@@ -24,6 +24,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **A wait for the card that lasts past 5 s** feeds the title's watchdog for up to 60 s more (`LARP_CARD_WAIT_FEED`, `0` leaves it out): one long submission on a card at its memory budget no longer lets the title's 30 s watchdog end a run that would have gone on.
 - **Ray tracing's stand-in top level** holds one instance no ray reaches instead of none (`LARP_RT_EMPTY_TOP`, `0` for the old one): a top level of no instances hung RDNA 2 cards on the way into the world.
 - **Readback uploads** can be taken as one snapshot no landing ran through (`LARP_READBACK_SNAPSHOT=1`, off), and the depth planes' view slots held by their lists (`LARP_PLANE_VIEWS_HELD=1`, off); the ring's writes into a slot still in use are said in the log.
+- **Stutter with the streamed memory pool full:** a thread refused more than 16 times in a row, with nothing given back in between, yields its core after each try instead of retrying at full speed; a placement heap let go, and the zeroing of a mip read, happen after the locks other threads wait on.
 
 #### Changed
 - **Pipeline workers** are capped by installed memory: 4 at 16 GB, 6 at 24 GB, 12 at 32 GB (`LARP_PRELOAD_THREADS` still sets any count).
