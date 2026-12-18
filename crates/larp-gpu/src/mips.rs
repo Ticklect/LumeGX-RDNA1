@@ -1701,10 +1701,11 @@ impl Store {
         };
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
-        // `LARP_KEPT_MIPS_MB`, or on a small card its default: no more than
-        // that kept, whatever the heaps' free space says (it counts every
-        // pool's holes, which a texture of another size does not fit: #889).
-        if let Some(cap) = kept_cap().or_else(|| small_card_kept_cap(f.system)) {
+        // `LARP_KEPT_MIPS_MB`, or on a small card (or a launch's
+        // `--card-budget` as small) its default: no more than that kept,
+        // whatever the heaps' free space says (it counts every pool's holes,
+        // which a texture of another size does not fit: #889).
+        if let Some(cap) = kept_cap().or_else(|| small_card_kept_cap(f.budget)) {
             while self.kept_bytes > cap {
                 if self.drop_oldest(frame).is_none() {
                     break;
@@ -1760,7 +1761,18 @@ fn kept_cap() -> Option<u64> {
 /// 8 GB script; upstream larp #1256).
 fn small_card_kept_cap(budget: u64) -> Option<u64> {
     const SMALL: u64 = 8704 << 20;
-    (budget != 0 && budget <= SMALL).then_some(512 << 20)
+    let cap = (budget != 0 && budget <= SMALL).then_some(512 << 20);
+    if let Some(bytes) = cap {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                mb = bytes >> 20,
+                budget_mb = budget >> 20,
+                "kept mip levels: no more than this kept on a card this small (LARP_KEPT_MIPS_MB sets another)"
+            )
+        });
+    }
+    cap
 }
 
 fn parse_kept_cap(value: Option<&str>) -> Option<u64> {

@@ -222,6 +222,56 @@ fn processors() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get())
 }
 
+/// The logical processors this process may run on: its affinity mask's, where
+/// that is fewer than the machine's (`std::thread::available_parallelism` counts
+/// the machine's on Windows, whatever the mask). For worker counts chosen by
+/// processor count: a launch bound to 8 of 32 processors got 32 storage workers
+/// and 24 pipeline workers on those 8 (ka1qux/clancy-larp 8d36fe3 counts the
+/// mask too). On a machine of more than 64 (more than one processor group) the
+/// machine's count is kept.
+pub fn usable_processors() -> usize {
+    static USABLE: OnceLock<usize> = OnceLock::new();
+    *USABLE.get_or_init(|| {
+        let machine = processors();
+        let usable = usable_of(machine, affinity_mask());
+        if usable != machine {
+            tracing::info!(usable, machine, "processors: the process may run on fewer than the machine has; worker counts go by those");
+        }
+        usable
+    })
+}
+
+/// The process's affinity mask; `None` if the system would not say.
+fn affinity_mask() -> Option<usize> {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+    let (mut process, mut system) = (0usize, 0usize);
+    // SAFETY: the pseudo-handle of this process and two locals.
+    let ok = unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) };
+    (ok != 0).then_some(process)
+}
+
+fn usable_of(machine: usize, mask: Option<usize>) -> usize {
+    match mask {
+        Some(m) if m != 0 && machine <= 64 => (m.count_ones() as usize).clamp(1, machine.max(1)),
+        _ => machine.max(1),
+    }
+}
+
+#[cfg(test)]
+mod usable_tests {
+    use super::usable_of;
+
+    #[test]
+    fn the_mask_counts_where_it_is_fewer() {
+        assert_eq!(usable_of(32, Some(0xFF)), 8);
+        assert_eq!(usable_of(32, Some(0xFFFF_FFFF)), 32);
+        assert_eq!(usable_of(32, None), 32);
+        assert_eq!(usable_of(32, Some(0)), 32);
+        assert_eq!(usable_of(128, Some(0xFF)), 128);
+        assert_eq!(usable_of(8, Some(0x1)), 1);
+    }
+}
+
 /// A tagged thread: its id, a handle to set its priority from another
 /// thread (0: none), the priority it had when first tagged, its role, and
 /// for a recording thread whether it is one of those with room
