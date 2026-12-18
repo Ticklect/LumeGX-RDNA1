@@ -1702,7 +1702,8 @@ fn next(index: usize, workers: usize) -> Option<(Arc<Pending>, bool)> {
 }
 
 /// How many workers make pipelines: three quarters of the logical
-/// processors, 2 to 24. A worker is busy for the whole of a compile (the
+/// processors, 2 to 24, and no more than the PC's memory allows
+/// ([`workers_for_ram`]). A worker is busy for the whole of a compile (the
 /// driver's compiler runs on the calling thread), and the whole set is
 /// made while the title stands at its menu ([`holding_input`]), where it
 /// has little to do itself. On a 32-thread PC (16 cores) the
@@ -1724,10 +1725,54 @@ fn worker_count() -> usize {
         Some("high") => (logical * 3 / 4).clamp(2, 24),
         Some("max" | "full") => logical.clamp(2, 32),
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)).unwrap_or((logical * 3 / 4).clamp(2, 24)),
-        None => (logical * 3 / 4).clamp(2, 24),
+        None => (logical * 3 / 4).clamp(2, 24).min(workers_for_ram(installed_ram())),
     };
     tracing::info!(workers, "host pipeline workers: started");
     workers
+}
+
+/// The PC's installed memory in bytes, from `GlobalMemoryStatusEx`.
+fn installed_ram() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.ullTotalPhys)
+}
+
+/// The most workers a PC of `ram` bytes runs unless asked otherwise: each
+/// driver compile holds hundreds of MB, and on a PC of 16 GB nine or more at
+/// once at the first start (8 measured at 9.9 GB private) paged hard or ran
+/// out of commit. 4 at 16 GB or less, 6 at 24 GB or less, 12 at 32 GB or
+/// less, no cap above
+/// (vodka 79a6612b / bf5d8e6c, larp-hawttawtyprincess 4ab35744, larp-amd
+/// 3b762b7 for the same failure). Not known: no cap.
+fn workers_for_ram(ram: Option<u64>) -> usize {
+    const GIB: u64 = 1 << 30;
+    match ram {
+        // A PC of 16 GB shows a little less than 16 GiB as installed.
+        Some(r) if r <= 17 * GIB => 4,
+        Some(r) if r <= 25 * GIB => 6,
+        Some(r) if r <= 33 * GIB => 12,
+        _ => usize::MAX,
+    }
+}
+
+#[cfg(test)]
+mod workers_for_ram_tests {
+    use super::workers_for_ram;
+
+    #[test]
+    fn small_pcs_get_fewer_compile_workers() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(workers_for_ram(Some(8 * GIB)), 4);
+        assert_eq!(workers_for_ram(Some(16 * GIB - (300 << 20))), 4);
+        assert_eq!(workers_for_ram(Some(24 * GIB)), 6);
+        assert_eq!(workers_for_ram(Some(32 * GIB)), 12);
+        assert_eq!(workers_for_ram(Some(64 * GIB)), usize::MAX);
+        assert_eq!(workers_for_ram(None), usize::MAX);
+    }
 }
 
 /// The stack of the threads that translate and make pipelines: 8 MiB, not

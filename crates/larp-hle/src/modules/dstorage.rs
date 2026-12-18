@@ -554,7 +554,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let default_workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let default_workers = storage_workers_for(std::thread::available_parallelism().map_or(4, |n| n.get()));
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
@@ -599,6 +599,28 @@ fn depth_now() -> (usize, usize) {
         .lanes
         .values()
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
+}
+
+/// Unset `LARP_DSTORAGE_WORKERS`'s workers on a PC with `logical` processors: one each, but at
+/// most 4 on 12 or fewer. On an i3-10105 (8 threads) 4 workers served the same bytes as 8 in half
+/// the workers' time, with fewer slow frames (run ds1, 11/12/2026); on 6- and 8-core processors
+/// a worker per thread took turns with the title's own threads for little more read speed
+/// (ka1qux/clancy-larp 8d36fe3; victory-bogdy's 2 + 2 workers, 43.7 to 15.9 hitches a minute on a
+/// Ryzen 5 3600X). Larger processors keep one per thread.
+fn storage_workers_for(logical: usize) -> usize {
+    let logical = logical.max(1);
+    if logical <= 12 { logical.min(4) } else { logical }
+}
+
+#[cfg(test)]
+#[test]
+fn small_processors_get_four_storage_workers() {
+    assert_eq!(storage_workers_for(0), 1);
+    assert_eq!(storage_workers_for(3), 3);
+    assert_eq!(storage_workers_for(8), 4);
+    assert_eq!(storage_workers_for(12), 4);
+    assert_eq!(storage_workers_for(16), 16);
+    assert_eq!(storage_workers_for(32), 32);
 }
 
 /// A worker, numbered `index` from 0: runs the next read of the most deserving queue.

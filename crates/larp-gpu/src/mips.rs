@@ -1699,10 +1699,10 @@ impl Store {
         };
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
-        // `LARP_KEPT_MIPS_MB`: no more than that kept, whatever the heaps'
-        // free space says (it counts every pool's holes, which a texture of
-        // another size does not fit: #889).
-        if let Some(cap) = kept_cap() {
+        // `LARP_KEPT_MIPS_MB`, or on a small card its default: no more than
+        // that kept, whatever the heaps' free space says (it counts every
+        // pool's holes, which a texture of another size does not fit: #889).
+        if let Some(cap) = kept_cap().or_else(|| small_card_kept_cap(f.system)) {
             while self.kept_bytes > cap {
                 if self.drop_oldest(frame).is_none() {
                     break;
@@ -1750,6 +1750,17 @@ fn kept_cap() -> Option<u64> {
     })
 }
 
+/// With `LARP_KEPT_MIPS_MB` unset, the store's cap on a card whose system
+/// budget is `budget`: 512 MiB at 8.5 GiB or less, none above. The heaps'
+/// free space counts holes no texture fits (#889), so on 8 GB cards the store
+/// grew to the edge and pushed the title's streaming out (larp-amd 5414ec2,
+/// larp-amd-rdna1's 512 MiB at 8 GiB for the RX 5700 XT, victory-bogdy's
+/// 8 GB script; upstream larp #1256).
+fn small_card_kept_cap(budget: u64) -> Option<u64> {
+    const SMALL: u64 = 8704 << 20;
+    (budget != 0 && budget <= SMALL).then_some(512 << 20)
+}
+
 fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
     let mb: u64 = value?.trim().parse().ok()?;
     Some(mb.min(1 << 20) << 20)
@@ -1757,7 +1768,16 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::parse_kept_cap;
+    use super::{parse_kept_cap, small_card_kept_cap};
+
+    #[test]
+    fn small_cards_keep_at_most_512_mib_by_default() {
+        assert_eq!(small_card_kept_cap(0), None);
+        assert_eq!(small_card_kept_cap(6 << 30), Some(512 << 20));
+        assert_eq!(small_card_kept_cap(7800 << 20), Some(512 << 20));
+        assert_eq!(small_card_kept_cap(12 << 30), None);
+        assert_eq!(small_card_kept_cap(30 << 30), None);
+    }
 
     #[test]
     fn the_cap_is_megabytes_and_unset_or_unreadable_is_no_cap() {

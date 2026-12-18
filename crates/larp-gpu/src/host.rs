@@ -7834,7 +7834,7 @@ impl Host {
             emit_copy_run(list, copies, run, local, opt)
         };
         let mut first_list: Option<Small> = None;
-        if opt && runs.len() > 1 {
+        if opt && runs.len() > 1 && self.copy_list_barrier() {
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
@@ -14168,6 +14168,31 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+/// [`Host::copy_list_barrier`] for an adapter: off on native AMD, on
+/// elsewhere, unless `asked` says `1`/`on` or `0`/`off`.
+fn copy_list_barrier_for(amd: bool, wine: bool, asked: Option<&str>) -> bool {
+    match asked.map(str::trim) {
+        Some("1" | "on") => true,
+        Some("0" | "off") => false,
+        _ => !(amd && !wine),
+    }
+}
+
+#[cfg(test)]
+mod copy_list_barrier_tests {
+    use super::copy_list_barrier_for;
+
+    #[test]
+    fn off_only_on_native_amd_unless_asked() {
+        assert!(!copy_list_barrier_for(true, false, None));
+        assert!(copy_list_barrier_for(true, true, None));
+        assert!(copy_list_barrier_for(false, false, None));
+        assert!(copy_list_barrier_for(true, false, Some("1")));
+        assert!(!copy_list_barrier_for(false, false, Some("0")));
+        assert!(!copy_list_barrier_for(true, false, Some("x")));
+    }
+}
+
 /// Whether we run under Wine (ntdll exports `wine_get_version`).
 pub(crate) fn on_wine() -> bool {
     static WINE: OnceLock<bool> = OnceLock::new();
@@ -15598,6 +15623,22 @@ impl Host {
             self.log_video_memory("right after that change");
         }
         Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+    }
+
+    /// Whether overlapping copy runs go in one copy-queue list ordered by a
+    /// `D3D12_BARRIER_TYPE_GLOBAL` barrier; otherwise each run is a submission
+    /// of its own, which the queue runs in order. Off on AMD outside Wine: AMD's
+    /// driver hangs the device (0x887A0006) on that barrier on the copy queue
+    /// (larpcity/larp cf59e5100, #2593). `LARP_COPY_ENHANCED_BARRIER=1`/`0`
+    /// forces it either way.
+    pub(crate) fn copy_list_barrier(&self) -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let asked = std::env::var("LARP_COPY_ENHANCED_BARRIER").ok();
+            let on = copy_list_barrier_for(self.is_amd(), on_wine(), asked.as_deref());
+            tracing::info!(on, "copy queue: overlapping copy runs in one list behind a global barrier (LARP_COPY_ENHANCED_BARRIER)");
+            on
+        })
     }
 
     /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).

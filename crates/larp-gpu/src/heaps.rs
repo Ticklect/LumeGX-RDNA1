@@ -105,15 +105,25 @@ struct Pool {
     heaps: Vec<Option<Heap>>,
     /// Said once: no more heaps of this kind can be made.
     refused: bool,
+    /// After a heap refused for want of memory: none is asked for again
+    /// before then ([`OOM_RETRY`]); buffers are committed meanwhile.
+    retry_at: Option<std::time::Instant>,
+    /// Whether a refusal for want of memory was said.
+    oom_said: bool,
 }
+
+/// How long after a heap refused for want of memory (`E_OUTOFMEMORY`, a card
+/// full for a moment) another is asked for. Any other failure stops heaps of
+/// that kind for the run, as before (from Larp-Navi 5174005).
+const OOM_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
 static POOLS: Mutex<[Pool; 4]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
+    Pool { heaps: Vec::new(), refused: false, retry_at: None, oom_said: false },
+    Pool { heaps: Vec::new(), refused: false, retry_at: None, oom_said: false },
+    Pool { heaps: Vec::new(), refused: false, retry_at: None, oom_said: false },
+    Pool { heaps: Vec::new(), refused: false, retry_at: None, oom_said: false },
 ]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
@@ -165,6 +175,12 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         if pool.refused {
             return None;
         }
+        if let Some(at) = pool.retry_at {
+            if std::time::Instant::now() < at {
+                return None;
+            }
+            pool.retry_at = None;
+        }
     }
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
@@ -185,12 +201,26 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
-    let Some(heap) = made.ok().and(heap) else {
+    let Some(heap) = made.as_ref().ok().and(heap) else {
+        let out_of_memory = made.as_ref().err().is_some_and(|e| e.code() == windows::Win32::Foundation::E_OUTOFMEMORY);
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
-        if !pool.refused {
+        if out_of_memory {
+            pool.retry_at = Some(std::time::Instant::now() + OOM_RETRY);
+            if !std::mem::replace(&mut pool.oom_said, true) {
+                tracing::warn!(
+                    kind = kind as usize,
+                    "no heap for placed buffers for want of memory: buffers of this kind are committed for a second, \
+                     then a heap is asked for again (said once)"
+                );
+            }
+        } else if !pool.refused {
             pool.refused = true;
-            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+            tracing::warn!(
+                kind = kind as usize,
+                error = ?made.err(),
+                "no heap for placed buffers: buffers of this kind are committed from now on"
+            );
         }
         return None;
     };
