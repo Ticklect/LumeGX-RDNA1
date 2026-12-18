@@ -951,12 +951,45 @@ impl Module {
         binding().unwrap_or(false)
     }
 
+    /// For each instruction, the kinds of heap handle made with it as their index: bit 0 for a
+    /// uniform handle, bit 1 for a non-uniform one.
+    ///
+    /// A buffer's size query has a non-uniform handle of its own, because AMD's compiler
+    /// (`amdxc64`) crashes where it shares the loads' uniform one. It crashes the same way where
+    /// the two handles share one index value, so [`Self::merge`] keeps their indices apart.
+    fn heap_index_kinds(&self) -> Vec<u8> {
+        let mut kinds = vec![0; self.insts.len()];
+        for inst in &self.insts {
+            // createHandleFromHeap(opcode, index, samplerHeap, nonUniformIndex)
+            if let Op::Call(f, args) = &inst.op
+                && let [_, V::Inst(index), _, nonuniform] = args[..]
+                && self.funcs[*f as usize].name.starts_with("dx.op.createHandleFromHeap")
+            {
+                let uniform = self.int_k(nonuniform).is_some_and(|(_, k)| k == 0);
+                kinds[index as usize] |= if uniform { 1 } else { 2 };
+            }
+        }
+        kinds
+    }
+
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
     /// dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
+        // Takes `i` into the equal value `first`, unless they index heap handles of different
+        // kinds ([`Self::heap_index_kinds`]).
+        let mut kinds = self.heap_index_kinds();
+        let mut join_kinds = |i: u32, first: V| {
+            let V::Inst(f) = first else { return true };
+            let (a, b) = (kinds[i as usize], kinds[f as usize]);
+            let alike = a == 0 || b == 0 || a == b;
+            if alike {
+                kinds[f as usize] |= a;
+            }
+            alike
+        };
         let effects = self.effects();
         let tree = self.dominator_tree();
         let fixed = (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
@@ -1070,10 +1103,11 @@ impl Module {
                     // that of another.
                     key.push((ty.0 as usize, V::Global(u32::MAX)));
                     match joins.get(&key) {
-                        Some(&first) => {
+                        Some(&first) if join_kinds(p, first) => {
                             repl[p as usize] = Some(first);
                             changed = true;
                         }
+                        Some(_) => {}
                         None => {
                             joins.insert(key, V::Inst(p));
                         }
@@ -1117,11 +1151,12 @@ impl Module {
                 };
                 if unchanging {
                     match known.get_or_insert(&self.insts, &self.types, i) {
-                        Lookup::Hit(first) => {
+                        Lookup::Hit(first) if join_kinds(i, first) => {
                             repl[i as usize] = Some(first);
                             changed = true;
                             continue;
                         }
+                        Lookup::Hit(_) => {}
                         Lookup::Inserted(hash) => known_undo.push((hash, i)),
                         Lookup::Unkeyable => {}
                     }
@@ -1131,6 +1166,7 @@ impl Module {
                 if passes & LOADS != 0
                     && matches!(class, Effect::Reads | Effect::Lanes)
                     && let Lookup::Hit(first) = read.get_or_insert(&self.insts, &self.types, i)
+                    && join_kinds(i, first)
                 {
                     repl[i as usize] = Some(first);
                     changed = true;
@@ -1764,6 +1800,39 @@ mod tests {
         );
         m.terminate(b_exit, Term::Ret);
         m
+    }
+
+    /// One computed index for a uniform and a non-uniform heap handle stays two values; for two
+    /// uniform handles it becomes one.
+    #[test]
+    fn indices_of_heap_handles_of_different_kinds_stay_apart() {
+        let adds = |nonuniform: bool| {
+            let mut m = Module::default();
+            let (i32t, i1t, void) = (m.int(32), m.int(1), m.void());
+            let main = m.func_ty(void, vec![]);
+            m.function("main", main, None, true);
+            let b = m.new_block();
+            let lane = m.func_ty(i32t, vec![i32t]);
+            let lane = m.function("dx.op.waveGetLaneIndex", lane, Some(Attr::NoUnwind), false);
+            let handle = m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+            let handle = m.function("dx.op.createHandleFromHeap", handle, Some(Attr::ReadNone), false);
+            let sink = m.func_ty(void, vec![i32t]);
+            let sink = m.function("dx.op.sink", sink, Some(Attr::NoUnwind), false);
+            let (op_lane, op, three, no) = (m.i32(111), m.i32(218), m.i32(3), m.bool(false));
+            let root = m.call(b, lane, vec![op_lane]);
+            for flag in [false, nonuniform] {
+                let index = m.bin(b, Bin::Add, root, three);
+                let flag = m.bool(flag);
+                let h = m.call(b, handle, vec![op, index, no, flag]);
+                m.call(b, sink, vec![h]);
+            }
+            m.terminate(b, Term::Ret);
+            m.optimise(ALL);
+            let body = &m.blocks[b].body;
+            body.iter().filter(|&&i| matches!(m.insts[i as usize].op, Op::Bin(Bin::Add, ..))).count()
+        };
+        assert_eq!(adds(true), 2);
+        assert_eq!(adds(false), 1);
     }
 
     #[test]

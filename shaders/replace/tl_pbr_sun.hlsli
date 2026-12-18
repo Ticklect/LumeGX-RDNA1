@@ -28,7 +28,14 @@
         }
     }
 
+#ifdef TL_GLINT
+    // The quad enters together (0x2e00): the glint term below works on whole quads.
+    float qsh = QuadReadAcrossX(ssh) + ssh;
+    qsh = qsh + QuadReadAcrossY(qsh);
+    if (0.0f < qsh) {
+#else
     if (ssh > 0.0f) {
+#endif
         // ---- cloud shadow (0xe50-0xfc8) ----
         Raw s2c = raw_view(ta, A_SSRCB);
         float cvis;
@@ -219,7 +226,34 @@
         float lhe = a2 * (asfloat(0x3a83126fu) + lhs);
         float vr = rcp(mad(lamLs, nv, lam * nls)) * 0.5f;
         lhe = lhe * rcp(mad(0.25f * c118.x, mad(3.0f, a, c118.x), lhe));
+#ifdef TL_GLINT
+        // ---- glint fade by distance (0x3434-0x3594) and the glint distribution (0x36b4-0x4238) ----
+        float gD = KPI * dterm;
+        if ((gl.fl & 3u) == 1u) {
+            Raw gfr = raw_view(ta, A_FRAME);
+            const float2 f668 = asfloat(ld2(gfr, 0x668));
+            const float gz = lin * rcp(ldf(wcam, 0x54) * c44.y);
+            const float e0 = f668.y + f668.x;
+            float gt = 0.0f;
+            if (e0 > gz) {
+                float ri = rcp(-f668.y);
+                ri = isinf(ri) ? abs(ri) : ri;
+                gt = saturate(ri * (gz - e0));
+            } else {
+                const float2 f670 = asfloat(ld2(gfr, 0x670));
+                const float e1 = f670.x - f670.y;
+                if (e1 < gz) {
+                    float ri = rcp(f670.y);
+                    ri = isinf(ri) ? abs(ri) : ri;
+                    gt = saturate(ri * (gz - e1));
+                }
+            }
+            gD = glint_D(gl, a, a2, max(ldf(gfr, 0x658), gt), gD, Hs.x, Hs.y);
+        }
+        float visv = ((vr * nls) * gD) * lhe;
+#else
         float visv = ((dterm * (KPI * nls)) * vr) * lhe;
+#endif
         float pa = mad(a, asfloat(0x3f3bc212u), asfloat(0xc02784cbu));
         float pn = mad(nls, asfloat(0x4090924fu), asfloat(0xc15b4140u));
         pa = mad(pa, a, asfloat(0x403168f1u));

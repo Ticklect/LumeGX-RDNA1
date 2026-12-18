@@ -119,6 +119,30 @@ fn phone_rules(k: f32) -> [(usize, Vec<u32>); 7] {
     ]
 }
 
+/// The sun cascades' min/max pyramid (`CS_MinMaxGenerateMipMaps`, 52a86f2c41d1882b). It reads
+/// level 3 of its input with eight point samples at texel edges, each coordinate an integer
+/// times the reciprocal of the level's size; on the RX 5700 XT the product can land a hair
+/// short of the edge, and the sample reads the texel before it (80x320: 103 of 400 places of
+/// level 3; 160x640: 495 of 1600). The console reads the texel the integer names.
+pub const CASCADE_POINT_HASH: u64 = 0x52a8_6f2c_41d1_882b;
+
+/// `LARP_CASCADE_POINT` (default on; `0` or `off`: the title's coordinates): the program's
+/// point samples at a whole level move by 1/512 of a texel of the level sampled, toward the
+/// texel the coordinate's integer names (`Lower::point_rounded`).
+pub fn cascade_point() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let v = std::env::var("LARP_CASCADE_POINT").unwrap_or_default();
+        let v = v.trim();
+        !(v == "0" || v.eq_ignore_ascii_case("off"))
+    })
+}
+
+/// Whether the program of hash `h` has its point samples moved ([`cascade_point`]).
+pub(super) fn point_rounded_of(h: u64) -> bool {
+    h == CASCADE_POINT_HASH && cascade_point()
+}
+
 /// Whether `code` is the phone screen's program.
 fn is_phone(code: &[u8]) -> bool {
     code.len() == PHONE_LEN && code_key(code) == PHONE_FNV
@@ -612,6 +636,12 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     }
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
+    // [`point_rounded_of`]: 1/512 of a texel
+    if point_rounded_of(h) {
+        f.u64(9);
+        f.u32(512);
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
@@ -695,6 +725,15 @@ mod phone_tests {
         assert_eq!([s & 0x1ff, (s >> 9) & 0x1ff, (s >> 18) & 0x1ff], [0x113, 0x114, 0x116]);
         assert_eq!(phone_rules(4.0)[3].1[2], 0x1000_0122);
         assert_eq!(phone_rules(4.0)[3].1[4], 0x0244_44F6);
+    }
+
+    /// The cascade's point samples are moved for its program alone.
+    #[test]
+    fn cascade_point_is_for_its_program_alone() {
+        assert_eq!(point_rounded_of(CASCADE_POINT_HASH), cascade_point());
+        for h in [0, 0x9991_e29f_eaa2_6e3e, CASCADE_POINT_HASH ^ 1] {
+            assert!(!point_rounded_of(h));
+        }
     }
 
 

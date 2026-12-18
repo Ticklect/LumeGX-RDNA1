@@ -74,7 +74,14 @@
         }
     }
 
+#ifdef TL_GLINT
+    // Quads go through the light together (0x56fc, 0x5aa8, 0x7b94): the glint term works on whole quads.
+    float qv = QuadReadAcrossX(vis) + vis;
+    qv = qv + QuadReadAcrossY(qv);
+    if (lg(0.0f, qv)) {
+#else
     if (lg(vis, 0.0f)) {
+#endif
         uint4 r50 = ld4(lr, rb + 0x50u);
         float sh = 1.0f;
         uint slot = r50.y & 0x1ffu;
@@ -106,7 +113,13 @@
         sh = mad((sh + -1.0f) * K255, ub(r60.x, 3), 1.0f);
         const float vis2 = sh * vis;
 
+#ifdef TL_GLINT
+        float qv2 = QuadReadAcrossX(vis2) + vis2;
+        qv2 = qv2 + QuadReadAcrossY(qv2);
+        if (lg(0.0f, qv2)) {
+#else
         if (lg(vis2, 0.0f)) {
+#endif
             const float dDL = mad(D.z, Lv.z, mad(D.x, Lv.x, D.y * Lv.y));
             const float s75 = U(h_lo(r50.x)), s28 = U(h_hi(r50.x));
             const float r2l = U(s70 * s70);
@@ -280,7 +293,13 @@
             }
 #else
             // ---- BRDF (0x3798-0x39cc) ----
+#ifdef TL_GLINT
+            float qg = QuadReadAcrossX(lo_.gate) + lo_.gate;
+            qg = qg + QuadReadAcrossY(qg);
+            if (0.0f < qg) {
+#else
             if (lo_.gate > 0.0f) {
+#endif
                 float a = aL;
                 float omnv = 1.0f - nv, omnl = 1.0f - ndl;
                 float a2x = a + a;
@@ -314,7 +333,48 @@
                 float o2 = omlh * omlh;
                 o2 = o2 * o2;
                 float dm = mad(asfloat(0xbeaced5au), a, 1.0f);
+#ifdef TL_GLINT
+                // ---- glint fade by the light's profile and by distance (0x7858-0x7a70), the glint
+                // distribution (0x7c70-0x8828) ----
+                float gD = KPI * dterm;
+                if ((gl.fl & 3u) == 1u) {
+                    Raw gfr = raw_view(ta, A_FRAME);
+                    bool sel = false;
+                    const uint prof = (r10.x >> 9) & 0x1ffu;
+                    if (prof != 0x1ffu) sel = ((ld1(cb_view(ta, 0x000u), prof * 0x88u) >> 5) & 1u) != 0u;
+                    const float fs = ldf(gfr, sel ? 0x660u : 0x65cu);
+                    float fl = 0.0f;
+                    if (!(fs >= 1.0f)) {
+                        const float lo2 = saturate(fs - max(asfloat(0x38d1b717u), ldf(gfr, 0x664)));
+                        float ri = rcp(fs - lo2);
+                        ri = isinf(ri) ? abs(ri) : ri;
+                        fl = saturate(ri * mad(lo_.d2, f0c, -lo2));
+                    }
+                    float fd = 0.0f;
+                    if (1.0f > fl) {
+                        const float2 f668 = asfloat(ld2(gfr, 0x668));
+                        const float gz = lin * rcp(ldf(cb_view(tb, B_WATERCAM), 0x54) * ldf(cam, 0x48));
+                        const float e0 = f668.y + f668.x;
+                        if (e0 > gz) {
+                            float ri = rcp(-f668.y);
+                            ri = isinf(ri) ? abs(ri) : ri;
+                            fd = saturate(ri * (gz - e0));
+                        } else {
+                            const float2 f670 = asfloat(ld2(gfr, 0x670));
+                            const float e1 = f670.x - f670.y;
+                            if (e1 < gz) {
+                                float ri = rcp(f670.y);
+                                ri = isinf(ri) ? abs(ri) : ri;
+                                fd = saturate(ri * (gz - e1));
+                            }
+                        }
+                    }
+                    gD = glint_D(gl, a, a2, max(fl, fd), gD, hs.x, hs.y);
+                }
+                visv = (gD * nls) * visv;
+#else
                 visv = (dterm * (KPI * nls)) * visv;
+#endif
                 float fc = o2 * omlh;
                 lhe = lhe * rcp(r65);
                 dm = dm * e2;

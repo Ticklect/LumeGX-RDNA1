@@ -42,6 +42,8 @@ pub const REVISIONS: &[(&str, u32)] = &[
     ("heap_nonuniform", 1),
     // AMD BVH atomic fences (`bvh_fences_enabled`).
     ("bvh_fences", 1),
+    // Descriptors joined after a per-lane branch kept per lane (`amd_keeps_split_joins`).
+    ("amd_split_joins", 1),
     // `LARP_MESH_COUNTS=exact`.
     ("mesh_counts_exact", 1),
     // Corner indices without their edge flags (`mesh_edge_flags`, on by default).
@@ -72,6 +74,7 @@ fn takes(name: &str) -> bool {
         "heap_first_lane" => lower::heap_first_lane(),
         "heap_nonuniform" => !lower::heap_nonuniform_programs().is_empty(),
         "bvh_fences" => lower::bvh_fences_enabled(),
+        "amd_split_joins" => lower::amd_keeps_split_joins(),
         "mesh_counts_exact" => lower::mesh_counts_exact(),
         "mesh_edge_flags" => super::mesh_edge_flags(),
         "mesh_index_list" => lower::mesh_index_list(),

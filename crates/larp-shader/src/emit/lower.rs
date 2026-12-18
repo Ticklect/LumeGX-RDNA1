@@ -2223,6 +2223,17 @@ pub(super) fn host_is_amd() -> bool {
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether a descriptor joined after a per-lane branch stays each lane's own (a non-uniform
+/// handle) rather than having the branch taken wave-wide ([`Lower::split_join`]): on an AMD card
+/// after RDNA 1. Their driver's compiler (`amdxc64`) crashes on the wave-wide form of compute
+/// c1eee35dbc50a9ef (a null read while the pipeline is made). `LARP_SPLIT_JOINS=widen` widens
+/// there too.
+pub(super) fn amd_keeps_split_joins() -> bool {
+    static WIDEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let widen = *WIDEN.get_or_init(|| std::env::var("LARP_SPLIT_JOINS").is_ok_and(|v| v.trim() == "widen"));
+    host_is_amd() && !host_rdna1() && !widen
+}
+
 /// Whether BVH builder (`is_spilled`) atomic instructions emit a UAV device
 /// memory fence (`dx.op.barrier(2)`): on by default on AMD GPUs (port of
 /// VIctory-Belobug-AMD `72e748ea` / Darner `builder_fences`), off by default
@@ -5401,6 +5412,52 @@ impl<'a> Lower<'a> {
             op,
             &[f],
         )
+    }
+
+    /// The level a sample by `sampler` at level `lod` reads, where the sampler is an immediate
+    /// one that points at a single texel (point minification, magnification and mip filters, no
+    /// reduction) and the level is a whole constant: the samples `point_rounded` moves.
+    fn point_level(&self, sampler: &Source, lod: V) -> Option<u32> {
+        let Source::Constant(words) = sampler else {
+            return None;
+        };
+        let words: [u32; 4] = words.get(..4)?.try_into().ok()?;
+        let point = super::sampler::StaticSampler::from_words(words).filter == 0;
+        // Mip filter point (without one the base level is read, whatever the level asked).
+        let mip_point = words[2] >> 26 & 3 == 1;
+        let lod = self.s.m.f32_value(lod)?;
+        (point && mip_point && lod >= 0.0 && lod.fract() == 0.0 && lod <= 15.0).then_some(lod as u32)
+    }
+
+    /// Normalized 2D coordinates `cs` of a point sample of view `h` at `level` moved by 1/512 of a
+    /// texel of the level read (the last one where the view has fewer), each axis on its own. A
+    /// coordinate meant for a texel's edge, an integer times the reciprocal of the level's size,
+    /// can land a few ulps short of it; the sample then reads the texel before. A 512th of a texel
+    /// is far above that error and far below the half texel that would reach a neighbour.
+    fn point_rounded(&mut self, h: V, level: u32, cs: &[V]) -> [V; 2] {
+        let c = self.cur;
+        let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+        let zero = self.s.m.i32(0);
+        let d0 = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, zero]);
+        let levels = self.s.m.extract(c, d0, 3);
+        let one = self.s.m.i32(1);
+        let last = self.s.m.bin(c, Bin::Sub, levels, one);
+        let at = self.s.m.i32(level);
+        // UMin
+        let mip = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[at, last]);
+        let d = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+        let parts = self.s.m.f32(512f32.to_bits());
+        let unit = self.s.m.f32(1f32.to_bits());
+        let mut out = [cs[0], cs[1]];
+        for (k, slot) in out.iter_mut().enumerate() {
+            let n = self.s.m.extract(c, d, k as u32);
+            let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);
+            let n = self.s.m.bin(c, Bin::Mul, n, parts);
+            let step = self.s.m.bin(c, Bin::SDiv, unit, n);
+            *slot = self.s.m.bin(c, Bin::Add, *slot, step);
+        }
+        out
     }
 
     fn binary(&mut self, op: u32, a: V, b: V) -> V {
@@ -10076,7 +10133,8 @@ impl<'a> Lower<'a> {
     /// console waves; a wave64 program on a host of 32-lane waves, whose
     /// retries are the forms of [`super::emit_forms`] for such programs; lane pairs or each
     /// host wave on its own; a program with an indirect exit, whose per-lane regions are not
-    /// known), or where the retry failed ([`with_split_joins`]), each lane keeps its own
+    /// known; an AMD card after RDNA 1, [`amd_keeps_split_joins`]), or where the retry failed
+    /// ([`with_split_joins`]), each lane keeps its own
     /// descriptor and the handle is non-uniform (`NonUniformResourceIndex`).
     fn split_join(&self, src: &Source) -> Result<bool, Why> {
         if self.joined_alike(src) {
@@ -10090,6 +10148,7 @@ impl<'a> Lower<'a> {
             && !(self.x.native.wave64 && host_uses_wave32())
             && !LANE_PAIRS.get()
             && !LOCAL_WAVES.get()
+            && !amd_keeps_split_joins()
             && self.whole_blocks.is_some();
         if !widenable || SPLIT_JOINS.get() {
             return Ok(true);
@@ -14394,6 +14453,17 @@ impl<'a> Lower<'a> {
                     } else {
                         self.s.m.f32(0)
                     };
+                    if super::by_hash::point_rounded_of(super::by_hash::current_hash())
+                        && kind == 2
+                        && !*unorm
+                        && !*a16
+                        && shs.len() == 1
+                    {
+                        if let Some(level) = self.point_level(ss, lod) {
+                            let moved = self.point_rounded(h, level, &args[2..4]);
+                            args[2..4].copy_from_slice(&moved);
+                        }
+                    }
                     args.extend(&os);
                     args.push(lod);
                     Some(("sampleLevel.f32", 62))
