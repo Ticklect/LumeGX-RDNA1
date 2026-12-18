@@ -161,7 +161,12 @@ struct Ready {
     decode: Pass,
     positions: Pass,
     /// The empty top level (built and run before anything could bind it).
+    /// "Empty" for the title: no ray hits it ([`make_empty`]).
     empty: ID3D12Resource,
+    /// The bottom level its one instance names, held for the process's life ([`make_empty`]);
+    /// `None` with `LARP_RT_EMPTY_TOP=0` (a top level of no instances).
+    #[allow(dead_code)]
+    empty_bottom: Option<ID3D12Resource>,
     /// The sites' counters (`larp_shader::emit::sites::RT_COUNTS` dwords), then the
     /// instance misses: written by shaders, read here.
     counts: ID3D12Resource,
@@ -264,12 +269,13 @@ fn make_ready() -> Option<Ready> {
     crate::host::name(&counts, || "host ray tracing counts".into());
     // SAFETY: the mapping of a buffer of that many bytes.
     unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
-    let empty = make_empty(host, &device)?;
+    let (empty, empty_bottom) = make_empty(host, &device)?;
     Some(Ready {
         device,
         decode,
         positions,
         empty,
+        empty_bottom,
         counts,
         #[cfg(feature = "diagnostics")]
         counts_data: data as usize,
@@ -527,28 +533,144 @@ const X_WITHOUT: usize = 8;
 const X_ARRAYS_MOVED: usize = 9;
 static POS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
-/// The empty top level, built on a list of ours and run now.
-fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Option<ID3D12Resource> {
+/// The empty top level, built on a list of ours and run now; and the bottom level it names.
+///
+/// "Empty" for the title, not for the card: one instance (mask 0xFF) of a bottom level of one
+/// triangle of 1 m, 17 000 km from the origin, far past any t max the title gives
+/// (10 km), so no ray hits it. A top level of no instances hung the RX 6650 XT (RDNA 2,
+/// `DXGI_ERROR_DEVICE_HUNG` ~3 s into the world with `LARP_RT=off`, where every query
+/// traces it): the driver's walk of a structure with no root. `LARP_RT_EMPTY_TOP=0` builds
+/// the top level of no instances, as before.
+fn make_empty(
+    host: &'static crate::host::Host,
+    device: &ID3D12Device5,
+) -> Option<(ID3D12Resource, Option<ID3D12Resource>)> {
+    let bare = std::env::var("LARP_RT_EMPTY_TOP").is_ok_and(|v| v.trim() == "0");
+    // The inputs: 3 vertices (36 bytes) then, at 64, the instance (64 bytes, 16-aligned).
+    let (inputs_buffer, data) = if bare {
+        (None, std::ptr::null_mut())
+    } else {
+        let (b, d) = host.shared_buffer(crate::hostmem::Pool::RayTracing, 128)?;
+        (Some(b), d)
+    };
+    let inputs_gpu = inputs_buffer.as_ref().map_or(0, |b| {
+        // SAFETY: a live buffer.
+        unsafe { b.GetGPUVirtualAddress() }
+    });
+    let mut bottom_inputs = None;
+    // Read by the bottom level's prebuild and build (through `bottom_inputs`) only.
+    let geometry = D3D12_RAYTRACING_GEOMETRY_DESC {
+        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+            Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                Transform3x4: 0,
+                IndexFormat: DXGI_FORMAT_UNKNOWN,
+                VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                IndexCount: 0,
+                VertexCount: 3,
+                IndexBuffer: 0,
+                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                    StartAddress: inputs_gpu,
+                    StrideInBytes: 12,
+                },
+            },
+        },
+    };
+    if !bare {
+        const FAR: f32 = 1.0e7;
+        let vertices: [f32; 9] = [FAR, -FAR, FAR, FAR + 1.0, -FAR, FAR, FAR, -FAR, FAR + 1.0];
+        // SAFETY: the mapping of a buffer of 128 bytes; 36 bytes at its start.
+        unsafe { std::ptr::copy_nonoverlapping(vertices.as_ptr().cast::<u8>(), data, 36) };
+        bottom_inputs = Some(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+            NumDescs: 1,
+            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+                pGeometryDescs: &geometry,
+            },
+            ..Default::default()
+        });
+    }
     let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+        NumDescs: u32::from(!bare),
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+            InstanceDescs: if bare { 0 } else { inputs_gpu + 64 },
+        },
         ..Default::default()
     };
     let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-    // SAFETY: plain inputs, no descriptions.
+    // SAFETY: plain inputs; the instance's address is only read by the build.
     unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+    let mut scratch_size = info.ScratchDataSizeInBytes;
+    let bottom = match &bottom_inputs {
+        Some(b) => {
+            let mut binfo = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+            // SAFETY: inputs naming one geometry description that lives through the call.
+            unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(b, &mut binfo) };
+            scratch_size = scratch_size.max(binfo.ScratchDataSizeInBytes);
+            let made = buffer(
+                binfo.ResultDataMaxSizeInBytes,
+                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                "ray tracing structure",
+            )?;
+            crate::host::name(&made, || {
+                "host ray tracing: the empty top level's bottom level".into()
+            });
+            Some(made)
+        }
+        None => None,
+    };
     let structure = buffer(
         info.ResultDataMaxSizeInBytes,
         D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
         "ray tracing structure",
     )?;
-    let scratch =
-        buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?;
-    crate::host::name(&structure, || "host ray tracing: the empty top level".into());
+    let scratch = buffer(
+        scratch_size.max(256),
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        "ray tracing scratch",
+    )?;
+    crate::host::name(&structure, || {
+        "host ray tracing: the empty top level".into()
+    });
+    if let (Some(b), false) = (&bottom, bare) {
+        // SAFETY: a live buffer.
+        let bottom_gpu = unsafe { b.GetGPUVirtualAddress() };
+        let instance = D3D12_RAYTRACING_INSTANCE_DESC {
+            Transform: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            // InstanceID 0, InstanceMask 0xFF.
+            _bitfield1: 0xFF << 24,
+            // Hit group 0, flags: none.
+            _bitfield2: 0,
+            AccelerationStructure: bottom_gpu,
+        };
+        const _: () = assert!(size_of::<D3D12_RAYTRACING_INSTANCE_DESC>() == 64);
+        // SAFETY: the mapping of a buffer of 128 bytes; 64 bytes at 64.
+        unsafe {
+            std::ptr::write_unaligned(
+                data.add(64).cast::<D3D12_RAYTRACING_INSTANCE_DESC>(),
+                instance,
+            )
+        };
+    }
     let list = host.new_list().ok()?;
     let l4 = list.list().cast::<ID3D12GraphicsCommandList4>().ok()?;
     // SAFETY: an open list of ours and live buffers.
     unsafe {
+        if let (Some(b), Some(bi)) = (&bottom, &bottom_inputs) {
+            let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                DestAccelerationStructureData: b.GetGPUVirtualAddress(),
+                Inputs: *bi,
+                SourceAccelerationStructureData: 0,
+                ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
+            };
+            l4.BuildRaytracingAccelerationStructure(&desc, None);
+            // The top level reads the bottom one and reuses the scratch.
+            l4.ResourceBarrier(&[uav_barrier()]);
+        }
         let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
             DestAccelerationStructureData: structure.GetGPUVirtualAddress(),
             Inputs: inputs,
@@ -556,11 +678,25 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
             ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
         };
         l4.BuildRaytracingAccelerationStructure(&desc, None);
+        // Whatever binds it next is on another list of the same queue or of another queue,
+        // behind this submission's end: no barrier more is needed.
     }
     list.keep(&scratch);
+    if let Some(b) = &inputs_buffer {
+        list.keep(b);
+    }
     list.close();
     host.execute(&[&list]);
-    Some(structure)
+    if bare {
+        tracing::info!(
+            "host ray tracing: the empty top level has no instances (LARP_RT_EMPTY_TOP=0)"
+        );
+    } else {
+        tracing::info!(
+            "host ray tracing: the empty top level holds one instance that no ray reaches"
+        );
+    }
+    Some((structure, bottom))
 }
 
 /// A device-local buffer that shaders may write, starting in `state`; `what` it is for, as

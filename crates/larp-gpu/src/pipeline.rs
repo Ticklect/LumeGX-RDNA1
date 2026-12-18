@@ -1005,6 +1005,7 @@ mod blobs;
 mod created;
 pub(crate) mod host;
 mod make;
+pub(crate) use make::{CardWaitFeed, card_wait_feeds};
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.

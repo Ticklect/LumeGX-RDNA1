@@ -624,6 +624,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             wait_budgeted(p, frame, budget);
         } else if waits_for_all() {
             wait_for(p, frame);
+        } else if let Some(cap) = lasting_live_wait(p, frame) {
+            wait_live(p, frame, cap);
         } else {
             wait(p, frame);
             if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
@@ -920,6 +922,7 @@ fn feeder() {
                     && (queue_feeds()
                         || IN_WAIT.load(Ordering::Relaxed) != 0
                         || AT_PHASES.load(Ordering::Relaxed)
+                        || CARD_WAITS.load(Ordering::Relaxed) != 0
                         || feeds_always())
                 {
                     // SAFETY: the heartbeat of this build of the title
@@ -949,6 +952,40 @@ fn feeder() {
 
 /// Times the watchdog was fed ([`feeder`]).
 static FEEDS: AtomicU64 = AtomicU64::new(0);
+
+/// Waits for the card ([`card_wait_feeds`]) that feed the watchdog now ([`feeder`]).
+static CARD_WAITS: AtomicU64 = AtomicU64::new(0);
+
+/// The watchdog is fed while this lives ([`card_wait_feeds`]).
+pub(crate) struct CardWaitFeed(());
+
+impl Drop for CardWaitFeed {
+    fn drop(&mut self) {
+        CARD_WAITS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Feeds the title's watchdog while a long wait for the card lasts (`host::wait_card`);
+/// `None` where its heartbeat is not known for this build, or with
+/// `LARP_CARD_WAIT_FEED=0`.
+///
+/// The title's thread waits for a fence the relay signals once the card ends a
+/// submission; while the card is held up the title stands still with no call of ours
+/// slow. On an 8 GB card at its memory budget one submission took 33 s and the card then
+/// went on, but the title's 30 s watchdog had ended the run (ka1qux/clancy-larp
+/// a317932, their #1008). A hung card is still reset by Windows at its GPU timeout, and
+/// the removed device ends the run with its own report; `host::wait_card` feeds for a
+/// bounded time only.
+pub(crate) fn card_wait_feeds() -> Option<CardWaitFeed> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| !std::env::var("LARP_CARD_WAIT_FEED").is_ok_and(|v| v.trim() == "0"));
+    if !on || HEARTBEAT.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    CARD_WAITS.fetch_add(1, Ordering::Relaxed);
+    feeder();
+    Some(CardWaitFeed(()))
+}
 
 /// Whether the queue feeds the watchdog ([`feeder`]): while anything is
 /// queued or being made; after a `drawn` hold ([`hold_drawn`]) while the
@@ -1331,6 +1368,10 @@ const HOLD_EMPTY: Duration = Duration::from_secs(3);
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
 
+/// Whether the title has passed [`wait_until_all_made`] once: the world's
+/// render phases are built ([`lasting_live_wait`]).
+static PHASES_DONE: AtomicBool = AtomicBool::new(false);
+
 /// Returns when no pipeline is queued or being made: called on the
 /// title's thread where the title itself waits for all its pipeline jobs,
 /// at the end of the routine that builds its render phases
@@ -1357,6 +1398,7 @@ pub fn wait_until_all_made() {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
+    PHASES_DONE.store(true, Ordering::Relaxed);
     if drawn {
         tracing::info!(
             queued_at_its_start = waiting,
@@ -1521,6 +1563,87 @@ static CREATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// with nothing counted yet and waited the whole half second, 2.5 s of
 /// waiting in every frame in which pipelines were being made (several runs:
 /// "2504 ms waiting for pipelines" in each such frame).
+/// `LARP_LASTING_LIVE_WAIT_MS=<ms>`: in the world, what a frame waits for compute
+/// pipelines not made yet, all of them together, instead of [`WAIT_BUDGET`] and then
+/// [`LASTING_FRAME`]; past it the dispatch is left out until a worker has made the
+/// pipeline. AMD's compiler takes seconds for some compute pipelines, and on Polaris and
+/// RDNA1 cards the world froze 0.5 to 4.5 s for each (bymsec/victory-rx580 533901a,
+/// `@lasting_wait`; kazin1898/Larp-Navi 277c37d). Culling programs ([`culls`]) and the
+/// first [`LIVE_WAIT_AFTER`] frames after the render phases are built keep the full wait.
+/// Unset or `0`: off.
+fn lasting_live_wait(p: &Pending, frame: u64) -> Option<Duration> {
+    static CAP: OnceLock<Option<Duration>> = OnceLock::new();
+    let cap = (*CAP.get_or_init(|| {
+        let cap = parse_wait_budget(std::env::var("LARP_LASTING_LIVE_WAIT_MS").ok().as_deref())?;
+        tracing::info!(
+            ms = cap.as_millis() as u64,
+            "pipelines (LARP_LASTING_LIVE_WAIT_MS): a frame in the world waits this long for compute pipelines not made yet"
+        );
+        Some(cap)
+    }))?;
+    if !p.computes() || !PHASES_DONE.load(Ordering::Relaxed) || culls(p) {
+        return None;
+    }
+    static WORLD: AtomicU64 = AtomicU64::new(u64::MAX);
+    let first = match WORLD.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => frame,
+        Err(first) => first,
+    };
+    (frame >= first.saturating_add(LIVE_WAIT_AFTER)).then_some(cap)
+}
+
+/// Frames from the first [`lasting_live_wait`] ask in the world with the full wait.
+const LIVE_WAIT_AFTER: u64 = 180;
+
+/// Names in a container that keep a compute pipeline's full wait under
+/// [`lasting_live_wait`]: the title's culling programs (a dropped one leaves stale counts,
+/// and trees and objects go), and the ambient light's probe and irradiance programs.
+const FULL_WAIT_NAMES: [&[u8]; 9] = [
+    b"BatchCull",
+    b"CullMeshlets",
+    b"DepthPyramid",
+    b"HiZ",
+    b"Hzb",
+    b"ResetCount",
+    b"IrradianceCache",
+    b"Probe",
+    b"Ambient",
+];
+
+/// Whether a container holds one of [`FULL_WAIT_NAMES`].
+fn full_wait_container(container: &[u8]) -> bool {
+    FULL_WAIT_NAMES.iter().any(|n| container.windows(n.len()).any(|w| w == *n))
+}
+
+/// Whether one of `p`'s shaders is one [`full_wait_container`] keeps waited for.
+fn culls(p: &Pending) -> bool {
+    p.shaders.iter().any(|s| full_wait_container(&s.container))
+}
+
+/// Waits for `p` while frame `frame` has `cap` left of [`lasting_live_wait`]'s budget.
+fn wait_live(p: &Arc<Pending>, frame: u64, cap: Duration) {
+    let _zone = larp_tracy::zone!("pipeline: world compute wait");
+    static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+    run_with_frame_budget(&SPENT, cap, frame, |left| {
+        bump(p);
+        until_made(p, left);
+    });
+}
+
+#[cfg(test)]
+mod lasting_live_wait_tests {
+    use super::full_wait_container;
+
+    #[test]
+    fn culling_and_ambient_programs_keep_the_full_wait() {
+        assert!(full_wait_container(b"..CS_Foliage_BatchCull.."));
+        assert!(full_wait_container(b"xxCS_BatchCullMeshletsxx"));
+        assert!(full_wait_container(b"..IrradianceCache_GatherVBuffer_WithFar.."));
+        assert!(!full_wait_container(b"..CS_PostFX_Bloom.."));
+        assert!(!full_wait_container(b""));
+    }
+}
+
 fn run_with_frame_budget(
     spent_lock: &Mutex<(u64, Duration)>,
     budget: Duration,

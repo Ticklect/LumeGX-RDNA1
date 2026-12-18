@@ -83,3 +83,30 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
         "skip submitting untouched title command lists",
     )
 }
+
+/// [`env_bool`] for a switch that is off unless `<FLAG>=1`.
+#[inline]
+pub(crate) fn env_opt_in(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
+    *cell.get_or_init(|| {
+        let on = std::env::var(var).is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "perf: {label} ({var})");
+        on
+    })
+}
+
+/// A readback object's upload reads title memory and publishes its hash as
+/// one snapshot no landing ran through (`LARP_READBACK_SNAPSHOT=1`, off).
+#[inline]
+pub(crate) fn readback_snapshot() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_opt_in(&ON, "LARP_READBACK_SNAPSHOT", "readback object upload snapshots")
+}
+
+/// The depth planes' pass gives each view's slot to the list that names it
+/// until that list has run or is reset, in more heaps when every slot of
+/// one is taken (`LARP_PLANE_VIEWS_HELD=1`, off: the ring of 256).
+#[inline]
+pub(crate) fn plane_views_held() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_opt_in(&ON, "LARP_PLANE_VIEWS_HELD", "depth planes' pass view slots held by their lists")
+}

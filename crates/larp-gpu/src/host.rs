@@ -3037,7 +3037,9 @@ float plane(float4 p : SV_Position) : SV_Depth {
 /// shortcut: a view must last until its list has run; with a pass for
 /// each command that writes a twin of a depth plane (a handful a frame)
 /// the ring is far from coming round.
-const PLANE_VIEWS: u32 = 256;
+const PLANE_VIEWS: u32 = plane_views::CHUNK;
+
+mod plane_views;
 
 /// What the pass draws with: the heap of its views of twins, and per kind
 /// of twin (16-bit steps or floats) and depth format the root signature
@@ -3047,7 +3049,11 @@ struct PlanePass {
     cpu: usize,
     gpu: u64,
     step: u32,
-    next: AtomicU32,
+    /// Who has which view's slot (`plane_views`).
+    slots: plane_views::Slots,
+    /// Heaps of [`PLANE_VIEWS`] past `views`, made when every slot before
+    /// them is leased (`LARP_PLANE_VIEWS_HELD`); `None`: the host refused.
+    more: Mutex<Vec<Option<ID3D12DescriptorHeap>>>,
     made: Mutex<Vec<(bool, i32, Option<PlanePipeline>)>>,
 }
 
@@ -3081,7 +3087,8 @@ fn plane_pass() -> Option<&'static PlanePass> {
                 gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
                 step: host.device.GetDescriptorHandleIncrementSize(kind),
                 views,
-                next: AtomicU32::new(0),
+                slots: plane_views::Slots::default(),
+                more: Mutex::default(),
                 made: Mutex::default(),
             })
         }
@@ -3138,6 +3145,41 @@ pub(crate) fn compile(
 }
 
 impl PlanePass {
+    /// The heap of slot `slot` and the slot's CPU and GPU handles in it;
+    /// `None` if a heap past the first could not be made.
+    fn place(&self, slot: u32) -> Option<(ID3D12DescriptorHeap, usize, u64)> {
+        let (chunk, at) = ((slot / PLANE_VIEWS) as usize, slot % PLANE_VIEWS);
+        if chunk == 0 {
+            let place = (at * self.step) as usize;
+            return Some((self.views.clone(), self.cpu + place, self.gpu + place as u64));
+        }
+        let heap = {
+            let mut more = self.more.lock().unwrap_or_else(|e| e.into_inner());
+            while more.len() < chunk {
+                let host = host()?;
+                // SAFETY: plain heap creation.
+                let heap = unsafe {
+                    host.device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: PLANE_VIEWS,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+                }
+                .ok();
+                if heap.is_some() {
+                    tracing::debug!(heaps = more.len() + 2, "depth planes' pass: every view slot leased, another heap of them");
+                }
+                more.push(heap);
+            }
+            more[chunk - 1].clone()?
+        };
+        // SAFETY: plain queries.
+        let (cpu, gpu) =
+            unsafe { (heap.GetCPUDescriptorHandleForHeapStart().ptr, heap.GetGPUDescriptorHandleForHeapStart().ptr) };
+        Some((heap, cpu + (at * self.step) as usize, gpu + u64::from(at * self.step)))
+    }
+
     /// The root signature and pipeline for a twin of 16-bit steps (`steps`)
     /// or of floats and the depth format `format`.
     fn pipeline(&self, steps: bool, format: DXGI_FORMAT) -> Option<PlanePipeline> {
@@ -3233,6 +3275,7 @@ impl PlanePass {
 /// (`HostList::pass_state_left`).
 fn record_plane_pass(
     list: &ID3D12GraphicsCommandList,
+    holder: &HostList,
     depth: &ID3D12Resource,
     plane: &ID3D12Resource,
 ) {
@@ -3253,9 +3296,18 @@ fn record_plane_pass(
     let Some((root, pipeline)) = pass.pipeline(steps, format) else {
         return;
     };
-    for slice in 0..u32::from(of.DepthOrArraySize) {
+    // Each view's slot is the list's until it has run or is reset.
+    let held = crate::perf_flags::plane_views_held();
+    let mut leases = Vec::new();
+    'all: for slice in 0..u32::from(of.DepthOrArraySize) {
         for mip in 0..u32::from(of.MipLevels) {
-            let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
+            let lease = pass.slots.take(held);
+            let Some((heap, cpu, gpu)) = pass.place(lease.slot()) else {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| tracing::warn!("depth planes' pass: no heap for more view slots; planes left undrawn"));
+                break 'all;
+            };
+            leases.push(lease);
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
@@ -3284,19 +3336,15 @@ fn record_plane_pass(
             };
             let target = host.dsv(depth, Some(&target));
             let (width, height) = ((of.Width >> mip).max(1) as u32, (of.Height >> mip).max(1));
-            let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
-                ptr: pass.cpu + (slot * pass.step) as usize,
-            };
-            let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
-                ptr: pass.gpu + u64::from(slot * pass.step),
-            };
+            let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu };
+            let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu };
             // SAFETY: an open list; a slot of our heap; live resources and
             // objects (the pass's own live as long as the process).
             unsafe {
                 host.device
                     .CreateShaderResourceView(plane, Some(&view), cpu);
                 crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
-                list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+                list.SetDescriptorHeaps(&[Some(heap)]);
                 list.SetGraphicsRootSignature(&root);
                 list.SetPipelineState(&pipeline);
                 list.SetGraphicsRootDescriptorTable(0, gpu);
@@ -3321,6 +3369,31 @@ fn record_plane_pass(
                 list.DrawInstanced(3, 1, 0, 0);
             }
             crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    holder.hold(Box::new(leases));
+}
+
+/// The most of the depth planes' pass's view slots leased at once since the
+/// start, and the views its ring wrote into a slot a list still named
+/// (`LARP_PLANE_VIEWS_HELD`): for the 5-second lines, once there are any.
+fn plane_views_line() {
+    let Some(pass) = plane_pass() else { return };
+    let (most, rewritten) = pass.slots.counts();
+    if most > 0 {
+        let held = crate::perf_flags::plane_views_held();
+        // A write into a slot still leased is the ring's overrun itself: said
+        // at info, so an ordinary log shows whether it happens.
+        if rewritten > 0 {
+            tracing::info!(
+                "depth planes' pass view slots since the start: the most leased at once {most} of {PLANE_VIEWS} in a heap; \
+                 views written into a slot still leased {rewritten} (held: {held})"
+            );
+        } else {
+            tracing::debug!(
+                "depth planes' pass view slots since the start: the most leased at once {most} of {PLANE_VIEWS} in a heap; \
+                 views written into a slot still leased {rewritten} (held: {held})"
+            );
         }
     }
 }
@@ -12180,7 +12253,7 @@ impl HostList {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list(), &[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
-            record_plane_pass(&self.list(), &depth.texture, &plane.texture);
+            record_plane_pass(&self.list(), self, &depth.texture, &plane.texture);
             self.own_use(plane, UNORDERED_ACCESS);
             crate::barriers::record_textures(&self.list(), &[back]);
         });
@@ -14095,11 +14168,38 @@ fn wait_card(event: HANDLE, what: &'static str) {
     }
     #[cfg(not(feature = "diagnostics"))]
     {
-        let _ = what;
+        // SAFETY: an event of ours.
+        if unsafe { WaitForSingleObject(event, CARD_WAIT_FEED_AFTER_MS) } != windows::Win32::Foundation::WAIT_TIMEOUT {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let feed = crate::pipeline::card_wait_feeds();
+        if feed.is_some() {
+            tracing::warn!(what, "card wait: not ended after 5 s; the title's watchdog is fed while it lasts, 60 s at most");
+        }
+        // SAFETY: an event of ours.
+        let ended = unsafe { WaitForSingleObject(event, CARD_WAIT_FEED_MOST_MS) } != windows::Win32::Foundation::WAIT_TIMEOUT;
+        drop(feed);
+        if ended {
+            tracing::warn!(what, ms = started.elapsed().as_millis() as u64 + u64::from(CARD_WAIT_FEED_AFTER_MS), "card wait: ended after all");
+            return;
+        }
+        tracing::warn!(what, "card wait: not ended after 60 s; the title's watchdog is no longer fed for it");
         // SAFETY: an event of ours.
         unsafe { WaitForSingleObject(event, INFINITE) };
     }
 }
+
+/// How long (ms) a wait for the card lasts before the title's watchdog is fed for it
+/// ([`wait_card`]): past the frame times of a card that is merely busy.
+#[cfg(not(feature = "diagnostics"))]
+const CARD_WAIT_FEED_AFTER_MS: u32 = 5_000;
+
+/// How long (ms) after [`CARD_WAIT_FEED_AFTER_MS`] the watchdog is fed at most: a card
+/// that has not ended by then is not coming back, and the watchdog's 30 s then end a run
+/// whose GPU timeout was raised far or turned off.
+#[cfg(not(feature = "diagnostics"))]
+const CARD_WAIT_FEED_MOST_MS: u32 = 55_000;
 
 /// Reads title memory at `src` into `dst`; false if a page of it is not
 /// readable.
@@ -14870,6 +14970,7 @@ impl Meter {
             let window_frames = count as f64;
             self.intervals_line();
             crate::reflex::line();
+            plane_views_line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
             #[cfg(feature = "diagnostics")]
