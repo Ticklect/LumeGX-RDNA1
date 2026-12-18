@@ -14,9 +14,7 @@
 //! takes a slot, but the light pass finds no map in it (it may use the
 //! light's cached map), so such slots are counted apart.
 //!
-//! With `LARP_SHADOW_CHURN_TRACE` the light score is watched too: an update
-//! with more than 3 handovers starts a window of 5 updates whose changed
-//! lights are logged with their score inputs ([`after_update`]). With
+//! With
 //! `LARP_SHADOW_HOLD=<ms>` (1000 when unset, 0 none) a light that got a slot ranks above the others
 //! for that long while it stays in view ([`held_score`]).
 
@@ -45,13 +43,6 @@ pub fn cap() -> Option<u8> {
             }
         }
     })
-}
-
-/// Whether the lights that change slots are logged (`LARP_SHADOW_CHURN_TRACE`
-/// set and not 0, with `LARP_CARD_TIMES`).
-pub fn churn_trace() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    on() && *ON.get_or_init(|| std::env::var("LARP_SHADOW_CHURN_TRACE").is_ok_and(|v| !v.is_empty() && v != "0"))
 }
 
 /// The hold when `LARP_SHADOW_HOLD` is unset, in milliseconds.
@@ -106,35 +97,6 @@ fn keys(slots: &[Slot], live: bool) -> Vec<u64> {
     k
 }
 
-/// One light as the update scored it (the trace).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct Scored {
-    /// Its key (the scene light's +0x340).
-    pub key: u64,
-    /// The score the update used (with the hold's boost) and the title's.
-    pub score: f32,
-    pub raw: f32,
-    /// Distance from the camera, screen cover (before the 1/4 power).
-    pub distance: f32,
-    pub cover: f32,
-    /// In view; in the camera's room; in last update's list and not off.
-    pub in_view: bool,
-    pub room: bool,
-    pub last: bool,
-    /// Rank among the lights in view (1 first), 0 when not in view.
-    pub rank: u16,
-    /// Its cached map's index (+0x354), -1 for none.
-    pub cache: i32,
-}
-
-/// The lights scored in the update running now.
-static SCORED: Mutex<Vec<Scored>> = Mutex::new(Vec::new());
-
-/// A light scored by the update (`apps/larp` `hooks::local_shadow_score`).
-pub fn scored(light: Scored) {
-    SCORED.lock().unwrap_or_else(|e| e.into_inner()).push(light);
-}
-
 /// The slot holders and since when they hold one (the hold).
 static HELD: Mutex<Option<HashMap<u64, Instant>>> = Mutex::new(None);
 /// Since the last line: scores the hold raised.
@@ -158,139 +120,20 @@ pub fn held_score(key: u64, in_view: bool, raw: f32) -> f32 {
     }
 }
 
-/// The trace's state between updates.
-struct Trace {
-    /// Slot holders after the last update (sorted), and its lights.
-    slots: Vec<u64>,
-    scored: Vec<Scored>,
-    /// Updates left to log, and the earliest start of the next window.
-    left: u8,
-    next: Option<Instant>,
-}
-
-static TRACE: Mutex<Trace> = Mutex::new(Trace { slots: Vec::new(), scored: Vec::new(), left: 0, next: None });
-
-/// Updates logged per window: the one with the handovers and the next 4.
-const WINDOW: u8 = 5;
-/// Windows start at most this often.
-const WINDOW_EVERY: Duration = Duration::from_secs(2);
-/// Lights listed on a line.
-const LISTED: usize = 8;
-
-/// Ranks the lights in view by score, highest first (ties by key, as the
-/// title sorts).
-fn rank(lights: &mut [Scored]) {
-    let mut order: Vec<usize> = (0..lights.len()).filter(|&i| lights[i].in_view).collect();
-    order.sort_by(|&a, &b| {
-        lights[b].score.partial_cmp(&lights[a].score).unwrap_or(std::cmp::Ordering::Equal).then(lights[a].key.cmp(&lights[b].key))
-    });
-    for (r, &i) in order.iter().enumerate() {
-        lights[i].rank = (r + 1).min(usize::from(u16::MAX)) as u16;
-    }
-}
-
-/// After each update (`apps/larp` `hooks::local_shadows_task`): the slots,
-/// the states of the lights in the update's list, and the camera-cut byte.
-/// Keeps the hold's holders (lights in live slots) and writes the trace's
-/// lines (lights that gain or lose a live slot).
-pub fn after_update(slots: &[Slot], states: &[(u64, u32)], cut: bool) {
-    let mut lights = std::mem::take(&mut *SCORED.lock().unwrap_or_else(|e| e.into_inner()));
-    let now = keys(slots, true);
-    if hold().is_some() {
-        let t = Instant::now();
-        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
-        let held = held.get_or_insert_with(HashMap::new);
-        held.retain(|k, _| now.binary_search(k).is_ok());
-        for &k in &now {
-            held.entry(k).or_insert(t);
-        }
-    }
-    if !churn_trace() {
+/// After each update (`apps/larp` `hooks::local_shadows_task`): the slots.
+/// Keeps the hold's holders (lights in live slots).
+pub fn after_update(slots: &[Slot]) {
+    if hold().is_none() {
         return;
     }
-    rank(&mut lights);
-    let mut trace = TRACE.lock().unwrap_or_else(|e| e.into_inner());
-    let gained: Vec<u64> = now.iter().copied().filter(|k| trace.slots.binary_search(k).is_err()).collect();
-    let lost: Vec<u64> = trace.slots.iter().copied().filter(|k| now.binary_search(k).is_err()).collect();
+    let now = keys(slots, true);
     let t = Instant::now();
-    if trace.left == 0 && gained.len() + lost.len() > 3 && trace.next.is_none_or(|n| t >= n) {
-        trace.left = WINDOW;
-        trace.next = Some(t + WINDOW_EVERY);
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    let held = held.get_or_insert_with(HashMap::new);
+    held.retain(|k, _| now.binary_search(k).is_ok());
+    for &k in &now {
+        held.entry(k).or_insert(t);
     }
-    if trace.left > 0 {
-        let line = churn_line(WINDOW - trace.left + 1, &gained, &lost, &lights, &trace.scored, slots, states, cut);
-        tracing::info!("{line}");
-        trace.left -= 1;
-    }
-    trace.slots = now;
-    trace.scored = lights;
-}
-
-/// One update's trace line: the lights that gained (+) or lost (-) a slot,
-/// at most [`LISTED`], with what the update scored for them (a lost light
-/// not scored is out of the update's lights: no longer wanting a shadow;
-/// its last score follows).
-#[allow(clippy::too_many_arguments)]
-fn churn_line(
-    nth: u8,
-    gained: &[u64],
-    lost: &[u64],
-    lights: &[Scored],
-    before: &[Scored],
-    slots: &[Slot],
-    states: &[(u64, u32)],
-    cut: bool,
-) -> String {
-    use std::fmt::Write;
-    let in_view = lights.iter().filter(|l| l.in_view).count();
-    let used = slots.iter().filter(|s| s.key != 0).count();
-    let live = slots.iter().filter(|s| s.live()).count();
-    let mut line = format!(
-        "local shadow churn (LARP_SHADOW_CHURN_TRACE) update {nth} of {WINDOW}: camera cut {}, in view {in_view}, slots {used} \
-         ({live} live), live slots {} gained, {} lost:",
-        u8::from(cut),
-        gained.len(),
-        lost.len(),
-    );
-    let changed = gained.iter().map(|&k| ('+', k)).chain(lost.iter().map(|&k| ('-', k))).take(LISTED);
-    for (sign, key) in changed {
-        let _ = write!(line, " [{sign}{key:#x}");
-        match lights.iter().find(|l| l.key == key) {
-            Some(l) => {
-                let _ = write!(
-                    line,
-                    " score {:.4}{} d {:.1} cover {:.4} view {} room {} last {} rank {} cache {}",
-                    l.raw,
-                    if l.score != l.raw { " held" } else { "" },
-                    l.distance,
-                    l.cover,
-                    u8::from(l.in_view),
-                    u8::from(l.room),
-                    u8::from(l.last),
-                    l.rank,
-                    l.cache,
-                );
-            }
-            None => line.push_str(" not scored"),
-        }
-        match slots.iter().find(|s| s.key == key) {
-            Some(s) => {
-                let _ = write!(line, " slot {} tier {}", if s.live() { "live" } else { "idle" }, s.tier);
-            }
-            None => line.push_str(" slot -"),
-        }
-        match states.iter().find(|s| s.0 == key) {
-            Some(s) => {
-                let _ = write!(line, " state {}", s.1);
-            }
-            None => line.push_str(" state -"),
-        }
-        if let Some(b) = before.iter().find(|l| l.key == key) {
-            let _ = write!(line, " (before: score {:.4} rank {})", b.raw, b.rank);
-        }
-        line.push(']');
-    }
-    line
 }
 
 /// Since the last line: updates, lights that gained a live slot, lights
@@ -407,36 +250,4 @@ mod tests {
         assert!(!Slot { key: 0, tier: 1, flags: 5 }.live());
     }
 
-    fn light(key: u64, score: f32, in_view: bool) -> Scored {
-        Scored { key, score, raw: score, distance: 10.0, cover: 0.01, in_view, ..Scored::default() }
-    }
-
-    #[test]
-    fn lights_in_view_rank_by_score_then_key() {
-        let mut l = [light(5, 1.0, true), light(3, 2.0, true), light(4, 9.0, false), light(2, 1.0, true)];
-        rank(&mut l);
-        assert_eq!(l.map(|l| l.rank), [3, 1, 0, 2]);
-    }
-
-    #[test]
-    fn a_line_lists_gained_and_lost_lights_with_their_inputs() {
-        let mut now = [light(1, 3.0, true), light(2, 1.0, true)];
-        rank(&mut now);
-        let before = [Scored { rank: 1, ..light(7, 4.0, true) }];
-        let slots = [Slot { key: 1, tier: 2, flags: 5 }, Slot::default(), Slot { key: 3, tier: 1, flags: 1 }];
-        let line = churn_line(1, &[1], &[7], &now, &before, &slots, &[(1, 0), (7, 2)], true);
-        assert!(line.contains("camera cut 1, in view 2, slots 2 (1 live), live slots 1 gained, 1 lost:"), "{line}");
-        assert!(
-            line.contains("[+0x1 score 3.0000 d 10.0 cover 0.0100 view 1 room 0 last 0 rank 1 cache 0 slot live tier 2 state 0]"),
-            "{line}"
-        );
-        assert!(line.contains("[-0x7 not scored slot - state 2 (before: score 4.0000 rank 1)]"), "{line}");
-    }
-
-    #[test]
-    fn a_line_lists_at_most_eight_lights() {
-        let gained: Vec<u64> = (1..=12).collect();
-        let line = churn_line(2, &gained, &[], &[], &[], &[], &[], false);
-        assert_eq!(line.matches('[').count(), LISTED);
-    }
 }

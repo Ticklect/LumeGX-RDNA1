@@ -368,7 +368,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         ran = true;
         let named = title.resources.map(|r| r.resource as This);
         // The colour kept for the screen probes' bounce light (the first resource).
-        crate::screenprobes::lit(list, state, named[0]);
+        crate::screenprobes::lit(list, state, named[0], title.reset != 0);
         crate::cardzones::own(list, "layer: the upscaler's evaluation");
         // Each resource stated as the title states it, where that holds
         // the runtime's use; else moved for the dispatch (module comment).

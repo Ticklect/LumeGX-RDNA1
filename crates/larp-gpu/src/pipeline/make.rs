@@ -2193,18 +2193,17 @@ fn shadow_rays_left_out(shaders: &[Arc<Shader>]) -> bool {
         && shaders.iter().any(|s| s.stage == "compute" && s.hash.eq_ignore_ascii_case(SHADOW_RAYS))
 }
 
-/// The screen-space reflections of opaque surfaces (`CS_RayPrePass_Opaque_SSR`,
-/// its rays, and `CS_ResolveScreenSpace_GBufferSSR`, which adds their hits),
-/// on a host without ray queries: the reflections' filtered colour is
-/// cleared there behind its filter (`crate::ambient`), and the resolve
-/// added the screen-space hits raw, unfiltered: a bright window made white
-/// specks along a wooden floor indoors and on a kitchen counter (play58,
-/// play59; play60 left both out and the floors were clean). Water keeps its
-/// own (`CS_RayPrePass_Water_SSR`). `LARP_SSR=1` keeps them.
+/// Whether the screen-space reflections of opaque surfaces (`CS_RayPrePass_Opaque_SSR`,
+/// its rays, and `CS_ResolveScreenSpace_GBufferSSR`, which adds their hits) are
+/// left out on a host without ray queries (`LARP_SSR=0`; kept by default). Without
+/// the lighting set the reflections' filtered colour is cleared there behind its
+/// filter (`crate::ambient`), and the resolve adds the screen-space hits raw,
+/// unfiltered: a bright window can make white specks along a wooden floor indoors.
+/// Water keeps its own (`CS_RayPrePass_Water_SSR`).
 fn ssr_left_out(shaders: &[Arc<Shader>]) -> bool {
     const SSR: [&str; 2] = ["CS_RayPrePass_Opaque_SSR", "CS_ResolveScreenSpace_GBufferSSR"];
     static KEEP: OnceLock<bool> = OnceLock::new();
-    !*KEEP.get_or_init(|| std::env::var("LARP_SSR").is_ok_and(|v| v.trim() == "1"))
+    !*KEEP.get_or_init(|| std::env::var("LARP_SSR").map_or(true, |v| !matches!(v.trim(), "0" | "off")))
         && !larp_shader::emit::host_ray_queries()
         && shaders.iter().any(|s| {
             s.stage == "compute" && entry_name(&s.container).is_some_and(|n| SSR.iter().any(|p| n.starts_with(p)))

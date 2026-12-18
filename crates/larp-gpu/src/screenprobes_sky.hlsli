@@ -1,0 +1,354 @@
+// The sky and the room's openings for the probes' rays (`crate::probesky`): pasted into screenprobes.hlsl where it
+// names this file, after the camera, the grids and the sky cube's reader. Light comes only from the title's sky cube
+// (this frame's, x 8 to the scene's units, / k to the probes'); what persists from frame to frame is geometry alone:
+// an occupancy grid of the world about the camera, and the openings' list.
+// Its constants (`cbuffer G4`) are declared at the head of screenprobes.hlsl.
+// The occupancy grid's side in cells (a power of two) and a cell's size in metres (`crate::screenprobes::sky`).
+static const uint occ_cells = 64;
+static const float occ_cell = 0.5;
+// the set's sky term: a ray that reaches nothing on screen takes the sky cube that way where the occupancy grid lets
+// it through, and the ground's bounce where it is blocked.
+static const uint G4_SKY = 1;
+// the set's openings: a probe inside takes the room's openings as area lights.
+static const uint G4_OPENINGS = 2;
+// The sky cube is bound (t11).
+static const uint G4_CUBE = 4;
+// The occupancy grid is filled this frame (u8).
+static const uint G4_OCC = 8;
+// The occupancy grid: occ_cells^3 words, a cell's slot its world index wrapped (as `grid`'s), 0 never seen, 1 seen
+// empty (a camera ray crossed it), 2 seen solid (a surface the depth showed in it). Its window's origin (a cell index)
+// is at byte occ_cells^3 * 4, then 1 once set. Never light: only what is where.
+RWByteAddressBuffer occ : register(u8);
+// The room's openings: 64 bytes each, four float4s, a corner's world position each (`crate::portals::Portal::record`).
+ByteAddressBuffer portals : register(t12);
+
+static const uint OCC_UNSEEN = 0;
+static const uint OCC_EMPTY = 1;
+static const uint OCC_SOLID = 2;
+uint occ_origin_at() { return occ_cells * occ_cells * occ_cells * 4; }
+int3 occ_origin() { return int3(floor(eye() / occ_cell)) - int(occ_cells / 2); }
+int occ_at(int3 c, int3 origin) {
+    int3 r = c - origin;
+    if (any(r < 0) || any(r >= int(occ_cells))) return -1;
+    uint3 u = uint3(c) & (occ_cells - 1);
+    return int(((u.z * occ_cells + u.y) * occ_cells + u.x) * 4);
+}
+
+// The cells new to the window since the frame before are cleared (their slots held cells now outside it).
+[numthreads(4, 4, 4)]
+void occ_scroll(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id >= occ_cells)) return;
+    int3 origin = occ_origin();
+    int3 old = int3(occ.Load3(occ_origin_at()));
+    bool had = occ.Load(occ_origin_at() + 12) == 1;
+    int3 c = origin + int3((id - uint3(origin)) & (occ_cells - 1));
+    if (!had || any(c < old) || any(c >= old + int(occ_cells))) occ.Store(((id.z * occ_cells + id.y) * occ_cells + id.x) * 4, OCC_UNSEEN);
+}
+
+// The cells between the camera and what every fourth pixel shows are empty (a cell short of the surface).
+// HY_OCC_QUICK: a quarter of those pixels a frame, another quarter each frame (`value`: the frame; the layer
+// dispatches half as many groups across and down), stepped a whole cell at a time, and a cell already empty is not
+// written again.
+static const uint HY_OCC_QUICK = 1u << 22;
+[numthreads(8, 8, 1)]
+void occ_carve(uint3 id : SV_DispatchThreadID)
+{
+    float2 size = render_size();
+    int3 origin = occ_origin();
+    if (all(id.xy == 0)) occ.Store4(occ_origin_at(), uint4(uint3(origin), 1));
+    bool quick = (hygiene & HY_OCC_QUICK) != 0;
+    uint quarter = value & 3;
+    int2 at = quick ? int2(id.xy) * 8 + int2(quarter & 1, quarter >> 1) * 4 + 2 : int2(id.xy) * 4 + 2;
+    if (at.x >= int(size.x) || at.y >= int(size.y)) return;
+    float d = depth[at];
+    float3 v = mul(basis(), float3(ndc_of(at, size), 1));
+    float len = length(v);
+    float far = (d > 0 ? lin_depth(d) : 1e4) * len - occ_cell;
+    float3 e = eye();
+    float3 u = v / len;
+    float step = quick ? occ_cell : occ_cell * 0.5;
+    for (uint i = 0; i < (quick ? occ_cells : occ_cells * 2); i++) {
+        float t = (i + 0.5) * step;
+        if (t >= far) break;
+        int cell = occ_at(int3(floor((e + u * t) / occ_cell)), origin);
+        if (cell < 0) break;
+        if (quick && occ.Load(cell) == OCC_EMPTY) continue;
+        occ.Store(cell, OCC_EMPTY);
+    }
+}
+
+// The cell of the surface every second pixel shows is solid.
+[numthreads(8, 8, 1)]
+void occ_solid(uint3 id : SV_DispatchThreadID)
+{
+    float2 size = render_size();
+    int2 at = int2(id.xy) * 2;
+    if (at.x >= int(size.x) || at.y >= int(size.y)) return;
+    float d = depth[at];
+    if (d <= 0 || figure_at(at)) return;
+    float3 p = eye() + position(basis(), at, lin_depth(d), size);
+    int cell = occ_at(int3(floor(p / occ_cell)), occ_origin());
+    if (cell >= 0) occ.Store(cell, OCC_SOLID);
+}
+
+// Whether a ray from a camera-relative place on a surface (normal n) reaches the open sky through the grid: 16 coarse
+// steps out to about 15 metres, started half a cell off the surface. A solid cell blocks it; a cell never seen blocks
+// it from a probe inside a room (the room's walls not yet seen) and lets it through outside. Past the window it is open.
+bool occ_open(float3 o, float3 n, float3 d, bool inside) {
+    if ((g4_flags & G4_OCC) == 0) return !inside;
+    float3 e = eye();
+    int3 origin = int3(floor(e / occ_cell)) - int(occ_cells / 2);
+    float3 from = e + o + n * (0.5 * occ_cell);
+    [loop] for (uint i = 0; i < 16; i++) {
+        float t = occ_cell * (0.7 + 1.1 * i) + 0.03 * i * i;
+        int cell = occ_at(int3(floor((from + d * t) / occ_cell)), origin);
+        if (cell < 0) return true;
+        uint w = occ.Load(cell);
+        if (w == OCC_SOLID || (w == OCC_UNSEEN && inside)) return false;
+    }
+    return true;
+}
+
+// The way of a ray from a probe outside through the grid (the steps of `occ_open`): open through cells seen empty,
+// blocked by a solid cell, or open only through cells never seen (above an awning the camera stands under, behind
+// the camera). Open where the grid is not filled or the sky term is off, as before.
+static const uint OCC_WAY_OPEN = 0;
+static const uint OCC_WAY_BLOCKED = 1;
+static const uint OCC_WAY_UNSEEN = 2;
+uint occ_way(float3 o, float3 n, float3 d) {
+    if ((g4_flags & G4_OCC) == 0 || (g4_flags & G4_SKY) == 0) return OCC_WAY_OPEN;
+    float3 e = eye();
+    int3 origin = int3(floor(e / occ_cell)) - int(occ_cells / 2);
+    float3 from = e + o + n * (0.5 * occ_cell);
+    uint way = OCC_WAY_OPEN;
+    [loop] for (uint i = 0; i < 16; i++) {
+        float t = occ_cell * (0.7 + 1.1 * i) + 0.03 * i * i;
+        int cell = occ_at(int3(floor((from + d * t) / occ_cell)), origin);
+        if (cell < 0) break;
+        uint w = occ.Load(cell);
+        if (w == OCC_SOLID) return OCC_WAY_BLOCKED;
+        if (w == OCC_UNSEEN) way = OCC_WAY_UNSEEN;
+    }
+    return way;
+}
+
+// The cube's light that way (the scene's units), its sun held: no more than four times the luminance of the sky's
+// level (the cube 30 degrees up, four ways round).
+float cube_level_at(float z) {
+    float r = sqrt(1 - z * z);
+    float3 s = cube_sky(float3(r, 0, z)) + cube_sky(float3(-r, 0, z)) + cube_sky(float3(0, r, z)) + cube_sky(float3(0, -r, z));
+    return dot(s * 0.25, float3(0.2126, 0.7152, 0.0722));
+}
+float3 cube_held(float3 d, float sky_level) {
+    float3 c = cube_sky(d);
+    return sky_level > 0 ? sun_held(c, 4 * sky_level) : c;
+}
+// The ground's level (the scene's units): the cube 30 degrees down, four ways round (the title's distant ground).
+float3 cube_ground() {
+    const float r = 0.8660254, z = -0.5;
+    return 0.25 * (cube_sky(float3(r, 0, z)) + cube_sky(float3(-r, 0, z)) + cube_sky(float3(0, r, z)) + cube_sky(float3(0, -r, z)));
+}
+// The cube's ground level and its sky level 30 degrees up (the scene's units), read once a trace thread.
+struct CubeLevels { float3 ground; float sky; };
+CubeLevels cube_levels() {
+    CubeLevels c;
+    c.ground = cube_ground();
+    c.sky = cube_level_at(0.5);
+    return c;
+}
+// The mean albedo about a probe's pixel (nine G-buffer reads 32 pixels apart), or 0.3 where the G-buffer's colour is not bound.
+float local_albedo(int2 pixel) {
+    uint w, h;
+    albedo.GetDimensions(w, h);
+    if (w == 0 || h == 0) return 0.3;
+    float s = 0;
+    [unroll] for (int y = -1; y <= 1; y++)
+        [unroll] for (int x = -1; x <= 1; x++)
+            s += dot(albedo[clamp(pixel + int2(x, y) * scaled_px(32, pixel_scale()), 0, int2(w, h) - 1)].rgb, 1.0 / 3);
+    return saturate(s / 9);
+}
+
+// The room's openings, per probe: a slot an opening, at most 256 (the nearest the layer uploaded).
+groupshared float4 opening_dir[256];
+groupshared float4 opening_light_of[256];
+
+// The solid angle of the triangle (a, b, c) seen from the origin (Van Oosterom and Strackee).
+float triangle_angle(float3 a, float3 b, float3 c) {
+    float la = length(a), lb = length(b), lc = length(c);
+    float num = dot(a, cross(b, c));
+    float den = la * lb * lc + dot(a, b) * lc + dot(a, c) * lb + dot(b, c) * la;
+    return abs(2 * atan2(num, den));
+}
+
+// The light of the room's openings on the ray `d` of a probe inside a room at `o` (camera-relative, normal n): each
+// opening seen from the probe is an area light of its solid angle, its radiance, where the grid shows open sky beyond,
+// what the ray meets that way (`beyond_opening`: the street, or the sky for a ray steep enough), else the street's
+// level (the view through a window is mostly the street and the houses across): the cube's ground level times
+// OPENING_STREET. An opening's light is spread over the probe's rays about its direction (a lobe as wide as the
+// opening or a texel, whichever is wider, whose integral over the sphere is the radiance times the solid angle); the
+// title's gather then weighs it by the cosine. The part of an opening the grid shows behind a solid cell is left out. Every thread
+// of the group calls this (it has barriers); `use` false gives 0.
+// The mean light of the surfaces outside, seen on screen by day, to the cube's ground level (the cube 30 degrees
+// down): 0.39 and 0.45 in the street at 13:00 and 18:30, 0.65 through a living room's windows at 13:00.
+static const float OPENING_STREET = 0.5;
+float k_street() { return OPENING_STREET; }
+// What a ray that leaves a room (through an opening, or out through the grid) meets beyond, by its own direction:
+// the street and the houses across (the cube's ground level x OPENING_STREET) up to WINDOW_SKY_LOW of the ray's
+// height, the sky cube that way above WINDOW_SKY_HIGH, blended between. Through the windows of a living room at
+// 13:00 the ray-traced rays that left on screen came back at about the street's level (0.1 to 0.6 x the cube's
+// ground) even at more than 24 degrees up, not at the sky's (6 to 8 x the cube's ground near the horizon): so a floor
+// or a table below a window, whose rays meet it from below, no longer takes the horizon's sky over the whole window,
+// while the walls level with it took the street's.
+static const float WINDOW_SKY_LOW = 0.5;
+static const float WINDOW_SKY_HIGH = 0.87;
+float3 beyond_opening(float3 d, float3 street, float sky_level) {
+    float s = smoothstep(WINDOW_SKY_LOW, WINDOW_SKY_HIGH, d.z);
+    return s > 0 ? lerp(street, cube_held(d, sky_level), s) : street;
+}
+// 1 where no solid cell of the grid lies on the way from `from` (world) to the point `v` (from the probe) short of
+// it by a cell and a half, else 0.
+float opening_way(float3 from, float3 v, int3 origin) {
+    float dist = length(v);
+    float3 dv = dist > 0 ? v / dist : 0;
+    float reach = dist - 1.5 * occ_cell;
+    [loop] for (uint i = 0; i < 16; i++) {
+        float t = occ_cell * (0.7 + 1.1 * i);
+        if (t >= reach) break;
+        int cell = occ_at(int3(floor((from + dv * t) / occ_cell)), origin);
+        if (cell < 0) break;
+        if (occ.Load(cell) == OCC_SOLID) return 0;
+    }
+    return 1;
+}
+// `any`: some ray of the probe may take them (an active probe inside); the group's openings are not looked at otherwise.
+// With HY_OPEN_SOLID each opening is looked at for the probe whether or not the ray of the thread that looks at it
+// reached a surface (else an opening was left out of every ray of the probe when that one ray hit), and `level` is this
+// thread's openings' share of the probe's mean light from them, worked out from their solid angles: the sum of seen x
+// omega x their light / 2 pi (the scene's units), whatever the probe's rays reach on screen.
+float3 openings_light(uint gi, bool use, bool any, float3 o, float3 n, float3 d, float inv_k, CubeLevels cube, out float3 level) {
+    level = 0;
+    uint count = (g4_flags & G4_OPENINGS) != 0 && (g4_flags & G4_CUBE) != 0 ? min(portal_count, 256u) : 0;
+    if (count == 0) return 0;
+    bool solid = (hygiene & HY_OPEN_SOLID) != 0;
+    float sky_level = cube.sky;
+    float3 ground = cube.ground * k_street();
+    float3 e = eye();
+    for (uint k = gi; k < (any ? count : 0); k += 64) {
+        float4 c0 = asfloat(portals.Load4(k * 64)), c1 = asfloat(portals.Load4(k * 64 + 16));
+        float4 c2 = asfloat(portals.Load4(k * 64 + 32)), c3 = asfloat(portals.Load4(k * 64 + 48));
+        float3 a = c0.xyz - e - o, b = c1.xyz - e - o, c = c2.xyz - e - o, q = c3.xyz - e - o;
+        float omega = triangle_angle(a, b, c) + (c0.w >= 4 ? triangle_angle(a, c, q) : 0);
+        float3 centre = (c0.w >= 4 ? (a + b + c + q) * 0.25 : (a + b + c) / 3);
+        float dist = length(centre);
+        float3 dc = dist > 0 ? centre / dist : 0;
+        float4 dir_out = 0;
+        float4 light_out = 0;
+        if ((solid ? any : use) && omega > 1e-5 && dist < 40 && dot(dc, n) > -0.1) {
+            // The share of the opening not behind a solid cell short of it (the grid, if filled): the ways to its
+            // centre and to its corners a quarter of the way in. A couch in front of a window, which the grid
+            // holds once seen, shades the part of it it covers, not the whole (the player's figure is not held).
+            float seen = 1;
+            if ((g4_flags & G4_OCC) != 0) {
+                int3 origin = occ_origin();
+                float3 from = e + o + n * (0.5 * occ_cell);
+                bool quad = c0.w >= 4;
+                seen = (opening_way(from, centre, origin) + opening_way(from, lerp(a, centre, 0.25), origin)
+                    + opening_way(from, lerp(b, centre, 0.25), origin) + opening_way(from, lerp(c, centre, 0.25), origin)
+                    + (quad ? opening_way(from, lerp(q, centre, 0.25), origin) : 0)) / (quad ? 5 : 4);
+            }
+            if (seen > 0) {
+                // Beyond the opening: the open sky where the grid lets the way out through (outside rules: unseen is
+                // open). What the ray meets there goes by the ray's own direction (`beyond_opening`), below.
+                bool sky_way = dc.z > 0.05 && occ_open(o + centre, dc, dc, false);
+                // A lobe as wide as the opening, or as a probe's texel (about 0.35 rad) where the opening is smaller.
+                float s2 = max(omega / 3.14159265, 0.35 * 0.35);
+                float kappa = 1 / s2;
+                dir_out = float4(dc, kappa);
+                light_out = float4(seen * omega * kappa / (2 * 3.14159265 * (1 - exp(-2 * kappa))), sky_way ? 1 : 0, 0, 1);
+                level += seen * omega / (2 * 3.14159265) * (sky_way ? beyond_opening(dc, ground, sky_level) : ground);
+            }
+        }
+        opening_dir[k] = dir_out;
+        opening_light_of[k] = light_out;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    float3 sum = 0;
+    if (use) {
+        // The openings' lobes on this ray, all and those with the open sky beyond.
+        float all_w = 0, sky_w = 0;
+        for (uint j = 0; j < count; j++) {
+            float4 l = opening_light_of[j];
+            if (l.w == 0) continue;
+            float4 od = opening_dir[j];
+            float w = l.x * exp(od.w * (dot(d, od.xyz) - 1));
+            all_w += w;
+            sky_w += l.y > 0 ? w : 0;
+        }
+        sum = (all_w * ground + sky_w * (beyond_opening(d, ground, sky_level) - ground)) * inv_k;
+    }
+    return all(sum == sum) && all(sum < 1e30) ? sum : 0;
+}
+
+// The sky term for a ray that reached nothing on screen and did not leave through an opening on it (`light`: what
+// the pass gave it so far; `openings`: [`openings_light`] for this ray; outside, `way` its [`occ_way`] and `p_open`
+// the probe's share of open sky among its settled rays). Open to the sky through the grid: the cube that way. Blocked
+// outside: the ground's bounce, the cube's ground level times the mean albedo about the probe (the surfaces that block
+// the ray, an awning's underside or a wall in shade, are lit by about the ground's light). Outside through cells never
+// seen: the two mixed by `p_open` (under an awning most settled rays are blocked; in the open street most are open).
+// Inside, open through the grid: what the ray meets beyond (`beyond_opening`). Blocked inside: the room's light as
+// before, with the openings' light added.
+// (`levels`: [`cube_levels`]; `albedo`: [`local_albedo`] about the probe's pixel.)
+float3 sky_term(float3 light, bool inside, float3 o, float3 n, float3 d, float albedo, float inv_k, float3 openings, uint way, float p_open, CubeLevels levels) {
+    bool cube = (g4_flags & G4_CUBE) != 0 && inv_k > 0 && inv_k < 1e20;
+    if ((g4_flags & G4_SKY) == 0 || !cube) return inside ? light + openings : light;
+    if (inside && occ_open(o, n, d, true)) {
+        // Out of the room through the grid: what the ray meets beyond; with HY_OPEN_SOLID, the room's level where that is
+        // brighter (a long open line inside, through a door left open, does not take a room lit by its lamps below it).
+        float3 beyond = beyond_opening(d, levels.ground * k_street(), levels.sky) * inv_k;
+        return (hygiene & HY_OPEN_SOLID) == 0 || dot(beyond, LUMA) >= dot(light, LUMA) ? beyond : light;
+    }
+    if (inside) return light + openings;
+    float3 ground = levels.ground * albedo * inv_k;
+    if (way == OCC_WAY_BLOCKED) return ground;
+    float3 open = cube_held(d, levels.sky) * inv_k;
+    return way == OCC_WAY_UNSEEN ? lerp(ground, open, saturate(p_open)) : open;
+}
+
+// the reflections' fill: the reflections' misses inside a room take the probes' light (the resolved diffuse light at
+// the pixel, times refl_share, at most 1) in place of the scaled sky, by daylight only: the gate goes from 0 at a sky
+// level (8 x the cube 30 degrees up, the scene's units) of 50 to 1 at 400, so rooms by night, lit by their lamps, keep
+// the scaled sky. Read in `reflection_fill`'s own pass (`crate::probesky`).
+float daylight_gate() {
+    float l = cube_level_at(0.5);
+    return l > 0 ? saturate(log2(l / 50) / 3) : 0;
+}
+// The reflections' exits are bound (u0, cells across and down in g4_exits): where the mirror ray leaves the room the
+// reflection keeps the sky.
+static const uint G4_EXITS = 16;
+// A thread a texel of the reflections (u2, as the title's ray misses wrote them, scaled): inside a room (the stencil's
+// interior bit), by daylight, the probes' resolved diffuse light there (t10) times refl_share in place of the scaled sky.
+[numthreads(8, 8, 1)]
+void reflection_fill(uint3 id : SV_DispatchThreadID)
+{
+    uint w, h;
+    history.GetDimensions(w, h);
+    if (id.x >= w || id.y >= h || (g4_flags & G4_CUBE) == 0) return;
+    float gate = daylight_gate();
+    if (!(gate > 0)) return;
+    uint sw, sh, rw, rh;
+    stencil.GetDimensions(sw, sh);
+    resolved.GetDimensions(rw, rh);
+    if (sw == 0 || rw == 0) return;
+    float2 uv = (float2(id.xy) + 0.5) / float2(w, h);
+    if ((stencil[min(uint2(uv * float2(sw, sh)), uint2(sw, sh) - 1)].g & stencil_bits) == 0) return;
+    if ((g4_flags & G4_EXITS) != 0) {
+        uint2 cells = uint2(g4_exits & 0xffffu, g4_exits >> 16);
+        uint2 e = min(uint2(uv * float2(cells)), cells - 1);
+        if (words.Load((e.y * cells.x + e.x) * 4) != 0) return;
+    }
+    float3 fill = un_e5(resolved[min(uint2(uv * float2(rw, rh)), uint2(rw, rh) - 1)]) * saturate(refl_share);
+    float4 c = history[id.xy];
+    if (!all(fill == fill) || !all(fill < 1e30)) return;
+    history[id.xy] = float4(lerp(c.rgb, fill, gate), c.a);
+}

@@ -87,6 +87,7 @@ pub mod copyback;
 mod constcheck;
 #[cfg(feature = "diagnostics")]
 pub mod passrec;
+pub mod portals;
 #[cfg(feature = "diagnostics")]
 mod copystat;
 /// The diagnostics build's counting allocator, for the binary to wrap its

@@ -977,7 +977,7 @@ pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, hash: 
                 .filter_map(|(_, w)| w.upgrade())
                 .collect();
             for v in &volumes {
-                hold_pass(list, state, v, factor);
+                hold_pass(list, state, v, factor, false);
             }
         }
         return;
@@ -987,10 +987,14 @@ pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, hash: 
         if scale < 1.0 {
             scale_reflections(list, state, scale);
         }
+        // the reflections' fill: the misses inside take the probes' light by daylight.
+        if let Some(target) = bound_reflections() {
+            crate::screenprobes::reflections_filled(list, state, &target);
+        }
         let factor = hold(Held::Reflections);
         if factor > 0.0 && on() {
             if let Some(target) = bound_reflections() {
-                hold_pass(list, state, &target, factor);
+                hold_pass(list, state, &target, factor, true);
             }
         }
         return;
@@ -1233,6 +1237,16 @@ const MASK_READ: D3D12_SHADER_RESOURCE_VIEW_DESC = D3D12_SHADER_RESOURCE_VIEW_DE
     },
 };
 
+/// The exits' buffer as raw dwords, read ([`scale_pass`], [`hold_pass`]).
+const EXITS_READ: D3D12_SHADER_RESOURCE_VIEW_DESC = D3D12_SHADER_RESOURCE_VIEW_DESC {
+    Format: DXGI_FORMAT_R32_TYPELESS,
+    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+        Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: 1920 * 1088, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
+    },
+};
+
 /// The reflections' colour times `scale`: 0 behind the spatial filter (cleared
 /// for the next frame), the misses' scale behind `CS_RayMiss` (the same root
 /// signature, the scaling pipeline), which writes a texel that is not a
@@ -1301,9 +1315,12 @@ fn scale_pass(
         );
     }
     let (stencil_width, stencil_height) = (size as u32, (size >> 32) as u32);
+    // This frame's exits, where the misses' reflection is scaled: whole where the mirror ray leaves the room.
+    let exits = (scale > 0.0 && !show && format == DXGI_FORMAT_R11G11B10_FLOAT).then(crate::screenprobes::exits).flatten();
     let flags = u32::from(scale > 0.0 && finite_only() && !show)
         | (u32::from(mask.is_some()) << 1)
-        | (u32::from(show && mask.is_some()) << 2);
+        | (u32::from(show && mask.is_some()) << 2)
+        | (u32::from(exits.is_some()) << 3);
     let constants = [
         scale.to_bits(),
         width,
@@ -1312,7 +1329,7 @@ fn scale_pass(
         stencil_width,
         stencil_height,
         mask_words(stencil_width),
-        0,
+        exits.map_or(0, |(_, across, down)| across | down << 16),
     ];
     let slot = next_slot();
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
@@ -1330,7 +1347,8 @@ fn scale_pass(
     // uses hold and our own buffer; our heap, root signature and pipeline,
     // live for the process.
     unsafe {
-        host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&NULL_TEXTURE), cpu(0));
+        // The exits' view, or a null one of its kind.
+        host.device.CreateShaderResourceView(exits.map(|e| e.0), Some(&EXITS_READ), cpu(0));
         // The mask's view, or a null one of its kind.
         host.device.CreateShaderResourceView(mask, Some(&MASK_READ), cpu(1));
         host.device.CreateUnorderedAccessView(&target.texture, None::<&ID3D12Resource>, Some(&write), cpu(2));
@@ -1348,13 +1366,17 @@ fn scale_pass(
     if let Some(mask) = mask {
         list.keep(mask);
     }
+    if let Some((exits, _, _)) = exits {
+        list.keep(exits);
+    }
     state.after_foreign(list);
 }
 
 /// The hold ([`HOLD`]) over `target`, an image or volume of float light the
 /// title's pass just wrote as unordered access: its light kept under
 /// `factor` times the surfaces' mean light in view.
-fn hold_pass(list: &HostList, state: &mut crate::draw::State, target: &std::sync::Arc<HostTexture>, factor: f32) {
+/// With `spare_exits` (the reflections), not where the pixel's mirror ray leaves the room this frame.
+fn hold_pass(list: &HostList, state: &mut crate::draw::State, target: &std::sync::Arc<HostTexture>, factor: f32, spare_exits: bool) {
     let Some(host) = crate::host::host() else { return };
     let Some(pass) = pass(&host.device) else { return };
     // SAFETY: a live resource.
@@ -1364,8 +1386,9 @@ fn hold_pass(list: &HostList, state: &mut crate::draw::State, target: &std::sync
         return;
     }
     let (width, height, depth) = (d.Width as u32, d.Height, if volume { u32::from(d.DepthOrArraySize) } else { 1 });
-    let flags = u32::from(finite_only()) | if local_on() { 2 } else { 0 };
-    let constants = [factor.to_bits(), width, height, depth, flags, 0, 0, 0];
+    let exits = (spare_exits && !volume).then(crate::screenprobes::exits).flatten();
+    let flags = u32::from(finite_only()) | if local_on() { 2 } else { 0 } | (u32::from(exits.is_some()) << 2);
+    let constants = [factor.to_bits(), width, height, depth, flags, 0, exits.map_or(0, |(_, across, down)| across | down << 16), 0];
     let slot = next_slot();
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
     let write = if volume {
@@ -1392,7 +1415,7 @@ fn hold_pass(list: &HostList, state: &mut crate::draw::State, target: &std::sync
     // and our level buffer; our heap, root signature and pipelines, live for
     // the process.
     unsafe {
-        host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&NULL_TEXTURE), cpu(0));
+        host.device.CreateShaderResourceView(exits.map(|e| e.0), Some(&EXITS_READ), cpu(0));
         host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&MASK_READ), cpu(1));
         host.device.CreateUnorderedAccessView(&target.texture, None::<&ID3D12Resource>, Some(&write), cpu(2));
         host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&NULL_TEXTURE), cpu(3));
@@ -1414,6 +1437,9 @@ fn hold_pass(list: &HostList, state: &mut crate::draw::State, target: &std::sync
     }
     list.keep(&target.texture);
     list.keep(&pass.level);
+    if let Some((exits, _, _)) = exits {
+        list.keep(exits);
+    }
     state.after_foreign(list);
 }
 
@@ -2021,10 +2047,11 @@ void main(uint3 t : SV_GroupThreadID)
 /// tinted green by that share.
 const CLEAR: &str = r"
 RWTexture2D<float4> target : register(u0);
+ByteAddressBuffer exits : register(t0);
 ByteAddressBuffer mask : register(t1);
 cbuffer C : register(b0) {
     float scale; uint width; uint height; uint flags;
-    uint stencil_width; uint stencil_height; uint words; uint unused;
+    uint stencil_width; uint stencil_height; uint words; uint exits_size;
 };
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
@@ -2050,6 +2077,12 @@ void main(uint3 id : SV_DispatchThreadID)
         }
         k = lerp(1.0, scale, inside);
     }
+    if ((flags & 8u) != 0) {
+        // Whole where the pixel's mirror ray leaves the room (a word a cell, rows of the low half of exits_size).
+        uint2 cells = uint2(exits_size & 0xffffu, exits_size >> 16);
+        uint2 e = min(uint2((float2(id.xy) + 0.5) * float2(cells) / float2(width, height)), cells - 1);
+        if (exits.Load((e.y * cells.x + e.x) * 4) != 0) k = 1.0;
+    }
     target[id.xy] = c * k;
 }
 ";
@@ -2066,8 +2099,9 @@ void main(uint3 id : SV_DispatchThreadID)
 const HOLD: &str = r"
 cbuffer C : register(b0) {
     float factor; uint width; uint height; uint depth;
-    uint flags; uint pad0; uint pad1; uint pad2;
+    uint flags; uint pad0; uint exits_size; uint pad2;
 };
+ByteAddressBuffer exits : register(t0);
 #if defined(VOLUME)
 RWTexture3D<float4> target : register(u0);
 float4 load_at(uint3 id) { return target[id]; }
@@ -2111,6 +2145,12 @@ void store_at(uint3 id, float4 c) { target[id.xy] = c; }
 void main(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= width || id.y >= height || id.z >= depth) return;
+    if ((flags & 4u) != 0) {
+        // Not held where the pixel's mirror ray leaves the room (as the scaling pass reads it).
+        uint2 cells = uint2(exits_size & 0xffffu, exits_size >> 16);
+        uint2 e = min(uint2((float2(id.xy) + 0.5) * float2(cells) / float2(width, height)), cells - 1);
+        if (exits.Load((e.y * cells.x + e.x) * 4) != 0) return;
+    }
     float mean = asfloat(level.Load(8));
     if (!(mean > 0.0 && mean < 65504.0)) return;
     if ((flags & 2u) != 0) {

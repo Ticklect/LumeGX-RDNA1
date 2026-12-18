@@ -456,7 +456,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     constants.reserved[0] = daylight;
     static SSR: OnceLock<bool> = OnceLock::new();
     if hdr && *SSR.get_or_init(|| {
-        std::env::var("LARP_SSR").is_ok_and(|v| v.trim() == "1")
+        std::env::var("LARP_SSR").map_or(true, |v| !matches!(v.trim(), "0" | "off"))
             && !larp_shader::emit::host_ray_queries()
     }) {
         constants.reserved[1] = 0.85;

@@ -5909,7 +5909,7 @@ impl State {
         if let Some(stage) = p.stages.first()
             && crate::screenprobes::watched(&stage.shader.hash)
         {
-            crate::screenprobes::noted(&self.table_views(p, true));
+            crate::screenprobes::noted(&stage.shader.hash, &self.table_views(p, true));
         }
         // Written by our own pass (`crate::screenprobes`).
         if let Some(stage) = p.stages.first()
@@ -5988,6 +5988,39 @@ impl State {
             .into_iter()
             .map(|(stage, slot, entry, view)| crate::passrec::Named { stage, slot, entry, view })
             .collect()
+    }
+
+    /// A draw of the title's openings (`crate::portals`): where its vertices are and its two constant views.
+    fn portal_drawn(&self, list: &HostList, vertices: u32, first: u32) {
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };
+        if !p.stages.iter().any(|s| s.shader.hash == crate::portals::PROGRAM) {
+            return;
+        }
+        let Some(e) = p.inputs.iter().find(|e| !e.per_instance) else { return };
+        let v = self.vertex[e.slot as usize & 31];
+        let views = self.table_views(p, false);
+        let constant = |entry: u32, len: usize| {
+            views
+                .iter()
+                .find(|(_, _, k, view)| *k == entry && matches!(view, View::Constant(..)))
+                .and_then(|(_, _, _, view)| crate::portals::constant_bytes(view, 0, len))
+                .unwrap_or_default()
+        };
+        crate::portals::drawn(
+            list,
+            crate::portals::Draw {
+                frame: crate::queue::presented() + 1,
+                topology: self.topology,
+                count: vertices,
+                first,
+                address: v.address,
+                size: v.size,
+                stride: v.stride,
+                offset: e.offset,
+                format: e.format,
+                cb0: constant(0, crate::portals::CB0_BYTES),
+            },
+        );
     }
 
     /// [`Self::record_views`]' views as (stage, table slot, entry, view).
@@ -9633,6 +9666,10 @@ impl State {
         {
             crate::ambient::room_marked(self.stencil.unwrap_or(0) & 8 != 0);
         }
+        // The room's openings (`crate::portals`, off by default).
+        if ready && crate::portals::on() {
+            self.portal_drawn(list, vertices, first);
+        }
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
         let rects = self.topology == RECTANGLES && !self.completes_rects();
@@ -10063,6 +10100,14 @@ impl State {
         if !ran {
             why("prepare failed");
             return false;
+        }
+        // The probes' views from an indirect dispatch too: the ray misses and the final gather run
+        // indirect (`crate::screenprobes`).
+        if kind == DISPATCH
+            && let Some(stage) = p.stages.first()
+            && crate::screenprobes::watched(&stage.shader.hash)
+        {
+            crate::screenprobes::noted(&stage.shader.hash, &self.table_views(p, true));
         }
         laps.lap(crate::census::STEP_BIND);
         #[cfg(feature = "diagnostics")]

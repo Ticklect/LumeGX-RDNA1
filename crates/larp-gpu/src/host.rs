@@ -14563,7 +14563,6 @@ impl Meter {
     /// one time to the next.
     fn intervals_line(&mut self) {
         let mut times = std::mem::take(&mut self.intervals);
-        present_times::window(&times);
         if times.len() >= 2 {
             let hitches = times.iter().filter(|&&t| t > 50_000).count();
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
@@ -14597,7 +14596,6 @@ impl Meter {
         let now = std::time::Instant::now();
         if let Some(before) = self.presented.replace(now) {
             self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
-            present_times::presented();
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -16482,60 +16480,6 @@ fn pump() {
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
-        }
-    }
-}
-
-/// `LARP_PRESENT_TIMES=1` (diagnostic, off by default): each time between presents, as the
-/// frame line's intervals take it, with the timeline clock's time of the present
-/// (`crate::timeline::now`, the clock of the frame timeline and its links), to
-/// `present-times.csv` in `LARP_DATA_DIR` (else the temp folder), written once a frame-rate
-/// line: route segments can then be cut and pooled offline, which per-window percentiles cannot.
-mod present_times {
-    use std::io::Write;
-    use std::sync::{Mutex, OnceLock};
-
-    fn on() -> bool {
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var("LARP_PRESENT_TIMES").is_ok_and(|v| v.trim() == "1"))
-    }
-
-    /// The timeline times of the presents of this window (the meter's thread alone).
-    static AT: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-
-    pub(super) fn presented() {
-        if on() {
-            AT.lock().unwrap_or_else(|e| e.into_inner()).push(crate::timeline::now());
-        }
-    }
-
-    /// The window's intervals (microseconds, in order) with their presents' times.
-    pub(super) fn window(intervals: &[u32]) {
-        if !on() {
-            return;
-        }
-        let at = std::mem::take(&mut *AT.lock().unwrap_or_else(|e| e.into_inner()));
-        static FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
-        static WINDOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let window = WINDOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut file = FILE.lock().unwrap_or_else(|e| e.into_inner());
-        if file.is_none() {
-            let path = std::env::var_os("LARP_DATA_DIR")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir)
-                .join("present-times.csv");
-            *file = std::fs::File::create(&path).ok().map(|mut f| {
-                let _ = writeln!(f, "window,cpu_ns,interval_us");
-                tracing::info!(path = %path.display(), "times between presents written here (LARP_PRESENT_TIMES)");
-                f
-            });
-        }
-        if let Some(f) = file.as_mut() {
-            let mut out = String::with_capacity(intervals.len() * 24);
-            for (t, us) in at.iter().zip(intervals) {
-                out.push_str(&format!("{window},{t},{us}\n"));
-            }
-            let _ = f.write_all(out.as_bytes());
         }
     }
 }

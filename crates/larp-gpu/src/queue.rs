@@ -1123,6 +1123,8 @@ extern "system" fn present(
     // Diagnostics: the pass recorder's frame, triggers and saves.
     #[cfg(feature = "diagnostics")]
     crate::passrec::presented(frame);
+    // The room's openings (`crate::portals`, off by default).
+    crate::portals::presented(frame);
     if let Some(hook) = ON_PRESENT.get() {
         hook();
     }

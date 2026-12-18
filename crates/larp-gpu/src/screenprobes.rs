@@ -54,6 +54,10 @@ use crate::host::HostList;
 use crate::object::This;
 use windows::core::Interface;
 
+#[path = "screenprobes_sky.rs"]
+mod sky;
+pub(crate) use sky::{openings_on, reflections_filled};
+
 /// Entry names of the ray programs left out.
 pub(crate) const LEFT_OUT: [&str; 6] = [
     "CS_ScreenProbes_ActivateRays",
@@ -67,6 +71,11 @@ pub(crate) const LEFT_OUT: [&str; 6] = [
 /// `CS_ScreenProbes_ActivateProbes`: the scene's depth and the camera are taken at its dispatch.
 const ACTIVATE: &str = "b538852f58c99307";
 /// `CS_ScreenProbes_Inject`.
+/// The first program of a frame that binds the title's lamps (records at t0+27, colours at t0+30, their count in
+/// the constants at t1+2), after the activation and before the filter.
+const LAMPS: &str = "e18931c72af42e46";
+const LAMP_BYTES: u64 = 512;
+const LAMPS_MOST: u32 = 384;
 const INJECT: &str = "6bb493a39685ddcc";
 /// `CS_ScreenProbes_RadianceSpatialFilter`.
 const FILTER: &str = "8cb27ccf2d50c606";
@@ -77,6 +86,8 @@ const MISSED: u32 = 0x003f_003f;
 const AGES: u32 = 0x1010_1010;
 /// Probes in a row of tiles' first slots: the activation's base probes come first, then three more sets.
 const SETS: u64 = 4;
+
+mod lampterm;
 
 static TAKEN: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
@@ -117,7 +128,96 @@ pub(crate) fn replaced(hash: &str) -> bool {
 
 /// Whether the views of a dispatch of `hash` are wanted ([`noted`]).
 pub(crate) fn watched(hash: &str) -> bool {
-    fast() && trace() && hash == ACTIVATE
+    fast()
+        && trace()
+        && (hash == ACTIVATE
+            || (lamp_term() && hash == LAMPS)
+            || ((loop_share() > 0.0 || sky::refl_share() > 0.0 || lamp_term()) && (hash == GATHER || hash == RESOLVE))
+            || ((sky_cube() || sky::wants_cube()) && hash == RAY_MISS)
+            || lampterm::watched(hash))
+}
+
+/// `CS_FinalGather_1_1_1_0`: reads the G-buffer's colour (its one view of an RGBA8 typeless texture, sRGB).
+const GATHER: &str = "940c2635dc1312f4";
+/// `CS_ScreenProbes_TemporalResolve_ReflectiveCaustics`: writes the resolved diffuse light (t1+22, R9G9B9E5 in
+/// 32-bit words), which the next frame's resolve reads as its history and the tiled light as its ambient diffuse.
+const RESOLVE: &str = "34fb51b8a0312e82";
+
+/// `CS_RayMiss`: runs without ray tracing too, and binds the title's sky cubes; the one of sky plus ground
+/// (128 x 128 x 6, R11G11B10F) is what [`sky_cube`] reads.
+const RAY_MISS: &str = "06bb6e728c7c99bf";
+
+/// A title texture a dispatch bound, held weakly (a frame reset makes the pools anew).
+struct Held {
+    resource: This,
+    copy: std::sync::Weak<crate::resource::HostTexture>,
+}
+// SAFETY: `This` is a title object's address, only handed to the layer's lookups while its copy lives.
+unsafe impl Send for Held {}
+/// The G-buffer's colour as the final gather binds it, and the resolved diffuse light the probes' resolve wrote
+/// last ([`loop_share`]).
+static ALBEDO: Mutex<Option<Held>> = Mutex::new(None);
+static RESOLVED: Mutex<Option<Held>> = Mutex::new(None);
+/// The title's sky cube of sky plus ground, as its ray misses bind it ([`sky_cube`]).
+static SKY_CUBE: Mutex<Option<Held>> = Mutex::new(None);
+
+/// The views of the title's ray misses: its sky cube of sky plus ground, the one of six faces in R11G11B10F.
+fn noted_sky(views: &Views) {
+    let found = views.iter().find_map(|v| {
+        if matches!(v.3, View::Unordered(..) | View::Placed(true, ..)) {
+            return None;
+        }
+        let (r, t) = texture(views, v.1, v.2)?;
+        // SAFETY: a live resource.
+        let d = unsafe { t.texture.GetDesc() };
+        (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.DepthOrArraySize == 6 && d.Width == u64::from(d.Height) && d.Format == DXGI_FORMAT_R11G11B10_FLOAT)
+            .then_some((r, t))
+    });
+    let mut kept = SKY_CUBE.lock().unwrap_or_else(|e| e.into_inner());
+    let new = found.as_ref().is_some_and(|(_, t)| !kept.as_ref().is_some_and(|h| h.copy.upgrade().is_some_and(|k| Arc::ptr_eq(&k, t))));
+    if found.is_some() || kept.as_ref().is_none_or(|h| h.copy.upgrade().is_none()) {
+        *kept = found.map(|(resource, t)| Held { resource, copy: Arc::downgrade(&t) });
+    }
+    if new {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Relaxed) < 4 {
+            tracing::info!("screen probes: the title's sky cube found (the set's sky cube)");
+        }
+    }
+}
+
+fn held(slot: &Mutex<Option<Held>>) -> Option<(This, Arc<crate::resource::HostTexture>)> {
+    let kept = slot.lock().unwrap_or_else(|e| e.into_inner());
+    kept.as_ref().and_then(|h| Some((h.resource, h.copy.upgrade()?)))
+}
+
+/// The views of the final gather or the probes' resolve: what the loop's break reads ([`loop_share`]).
+fn noted_loop(hash: &str, views: &Views) {
+    let found = if hash == RESOLVE {
+        texture(views, 1, 22).filter(|(_, t)| {
+            // SAFETY: a live resource.
+            let d = unsafe { t.texture.GetDesc() };
+            d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && matches!(d.Format, DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R32_TYPELESS)
+        })
+    } else {
+        views.iter().find_map(|v| {
+            let (r, t) = texture(views, v.1, v.2)?;
+            // SAFETY: a live resource.
+            let d = unsafe { t.texture.GetDesc() };
+            (!matches!(v.3, View::Unordered(..) | View::Placed(true, ..)) && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS)
+                .then_some((r, t))
+        })
+    };
+    let slot = if hash == RESOLVE { &RESOLVED } else { &ALBEDO };
+    let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let new = found.as_ref().is_some_and(|(_, t)| !kept.as_ref().is_some_and(|h| h.copy.upgrade().is_some_and(|k| Arc::ptr_eq(&k, t))));
+    *kept = found.map(|(resource, t)| Held { resource, copy: Arc::downgrade(&t) });
+    if new {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Relaxed) < 6 {
+            tracing::info!(hash, "screen probes: a texture for the loop's break found (the set's loop break)");
+        }
+    }
 }
 
 /// A buffer a dispatch binds: its host copy, title address and bytes.
@@ -185,22 +285,63 @@ struct Seen {
     camera: Words,
     /// The probe records as ActivateProbes writes them (its unordered view, t1+5), which the later programs read.
     records: Words,
+    /// The title's frame constants (t0+28): the camera's world position at byte 944.
+    globals: Option<Words>,
 }
 
 // SAFETY: `This` is a title object's address, only compared and handed to the layer's lookups.
 unsafe impl Send for Seen {}
 
 static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+/// The title's lamps as last bound: records, colours, count and the frame.
+static LAMPS_SEEN: Mutex<Option<(Words, Words, u32, u64)>> = Mutex::new(None);
+
+/// the set's lamps' level: a ray of a probe inside a room that reaches nothing on screen takes the level the
+/// room's bounce of the title's lamps reaches (`screenprobes_lamps.hlsli`). With `LARP_LIGHT_SET`, else off.
+pub(crate) fn lamp_term() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch("lamps' level", "1").is_some_and(|v| v.trim() == "1"))
+}
 
 /// A dispatch of ActivateProbes ([`watched`]) with the views of its tables.
-pub(crate) fn noted(views: &Views) {
+pub(crate) fn noted(hash: &str, views: &Views) {
+    if hash == GATHER || hash == RESOLVE {
+        noted_loop(hash, views);
+        return;
+    }
+    if hash == RAY_MISS {
+        noted_sky(views);
+        return;
+    }
+    if lampterm::noted(hash, views) {
+        return;
+    }
+    if hash == LAMPS {
+        let records = words(views, 0, 27, false);
+        let colours = words(views, 0, 30, false).filter(|w| w.len >= u64::from(LAMPS_MOST) * 16);
+        let count = match view(views, 1, 2) {
+            // SAFETY: title memory of a constants view of at least 16 bytes, the block the title wrote for this
+            // dispatch (the layer reads constants from title memory the same way).
+            Some(View::Constant(address, size)) if *address != 0 && *size >= 16 => Some(unsafe { ((*address + 12) as *const u32).read_unaligned() }),
+            _ => None,
+        };
+        let mut seen = LAMPS_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        *seen = match (records, colours, count) {
+            (Some(r), Some(c), Some(n)) if n <= LAMPS_MOST && r.len >= u64::from(n) * LAMP_BYTES => Some((r, c, n, crate::frame::current())),
+            _ => None,
+        };
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::info!(found = seen.is_some(), count = ?count, "screen probes: the title's lamps for the probes (the set's lamps' level)"));
+        return;
+    }
     let depth = texture(views, 0, 58);
     let camera = words(views, 1, 1, false).filter(|w| w.len >= 96);
     let records = words(views, 1, 5, true);
+    let globals = words(views, 0, 28, false).filter(|w| w.len >= 956);
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     *seen = match (depth, camera, records) {
         (Some((depth, depth_copy)), Some(camera), Some(records)) => {
-            Some(Seen { depth, depth_copy, camera, records })
+            Some(Seen { depth, depth_copy, camera, records, globals })
         }
         _ => None,
     };
@@ -224,6 +365,10 @@ struct Trace {
     camera: Words,
     depth: This,
     depth_copy: Arc<crate::resource::HostTexture>,
+    /// The title's lamps of this frame: records, colours and count.
+    lamps: Option<(Words, Words, u32)>,
+    /// The title's frame constants, for the camera's eye (reprojection, the occupancy grid).
+    globals: Option<Words>,
 }
 
 /// The plan for a dispatch of `hash` with `views`, or why there is none.
@@ -238,6 +383,16 @@ fn plan(hash: &str, views: &Views) -> Result<Plan, String> {
     }
     let value_a = if hash == INJECT { MISSED } else { 0 };
     let clear = if hash == FILTER { Some(image(views, 1, 13).ok_or("no 32-bit image at t1+13")?) } else { None };
+    if let Some(t) = &clear {
+        // The trace writes the probes in rows of the image's width / 8; those past its end are left out.
+        // SAFETY: a live resource.
+        let d = unsafe { t.texture.GetDesc() };
+        let room = (d.Width / 8) * u64::from(d.Height / 8);
+        if probes > room {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!(probes, room, width = d.Width, height = d.Height, "screen probes: more probes than the probes' image holds; those past its end are not written"));
+        }
+    }
     let trace = if hash == FILTER && trace() { traced(views, probes, &a, &b) } else { None };
     Ok(Plan { fills: vec![(a, value_a), (b, 0), (c, value_c)], clear, probes, trace })
 }
@@ -256,6 +411,12 @@ fn traced(views: &Views, probes: u64, flags: &Words, means: &Words) -> Option<Tr
     if probes % SETS != 0 {
         return None;
     }
+    let lamps = LAMPS_SEEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|l| lamp_term() && crate::frame::current().saturating_sub(l.3) <= 1)
+        .map(|l| (l.0.clone(), l.1.clone(), l.2));
     Some(Trace {
         records,
         k_now,
@@ -265,6 +426,8 @@ fn traced(views: &Views, probes: u64, flags: &Words, means: &Words) -> Option<Tr
         camera: seen.camera.clone(),
         depth: seen.depth,
         depth_copy: seen.depth_copy.clone(),
+        lamps,
+        globals: seen.globals.clone().filter(|_| reproject() || sky::occ_wanted()),
     })
 }
 
@@ -313,6 +476,10 @@ struct Pass {
     sky: ID3D12PipelineState,
     place: ID3D12PipelineState,
     trace: ID3D12PipelineState,
+    reflect: ID3D12PipelineState,
+    keep_view: ID3D12PipelineState,
+    lamp_level: ID3D12PipelineState,
+    filter: ID3D12PipelineState,
     views: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
@@ -321,6 +488,10 @@ struct Pass {
     spare: ID3D12Resource,
     /// The mean colour of the sky seen (three floats, then a count), carried from frame to frame.
     sky_mean: ID3D12Resource,
+    /// Which mirror rays leave the room, a word a cell of 2 x 2 pixels ([`exits`]).
+    exits: ID3D12Resource,
+    /// The filter's working buffer ([`FILTER_PROBES`] probes' texels), made where the filter is on.
+    filtered: Option<ID3D12Resource>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -342,8 +513,10 @@ unsafe impl Send for History {}
 
 static HISTORY: Mutex<Option<History>> = Mutex::new(None);
 
-/// Views a pass takes from our heap: t0 depth, t1 stencil, t5 colour, u1 image, u2 history.
-const TABLE: u32 = 5;
+/// Views a pass takes from our heap: t0 depth, t1 stencil, t5 colour, u1 image, u2 history, t9 the G-buffer's
+/// colour, t10 the resolved diffuse light, t11 the title's sky cube, u8 the sky term's occupancy grid, t12 the room's openings,
+/// t13..t15 the lamps' light list and shadow masks ([`lampterm`]).
+const TABLE: u32 = 13;
 /// Passes' views in our heap, used as a ring.
 const SLOTS: u32 = 64;
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -359,331 +532,65 @@ const P_RECORDS: u32 = 6; // u3
 const P_MEANS: u32 = 7; // u4
 const P_FLAGS: u32 = 8; // u5
 const P_SKY: u32 = 9; // u6
-const CONSTANTS: u32 = 16;
+const P_LAMPS: u32 = 10; // t6
+const P_COLOURS: u32 = 11; // t7
+// Root parameter 12 (u7) is no longer read; it stays so the root signature keeps its layout.
+const P_GLOBALS: u32 = 13; // t8
+const P_G4: u32 = 14; // b1, the sky term's constants
+const G4_CONSTANTS: u32 = 10;
+/// The sky's and the room's means (256 bytes), then 64 x 64 texels of 16 bytes no longer read (kept so the offsets stay).
+/// Then the lamps' level and the openings' share of it (`screenprobes_lamps.hlsli`, 80 bytes).
+const SKY_BYTES: u64 = 256 + 64 * 64 * 16 + 96;
+const CONSTANTS: u32 = 28;
+/// The hygiene bits of the trace's constant 24 (the shader's `HY_*`).
+const HY_RESET: u32 = 1;
 
-const SOURCE: &str = r"
-cbuffer C : register(b0) {
-    uint value; uint count; uint width; uint height;
-    uint probes; uint tiles; uint have_history; uint has_stencil;
-    uint steps; float reach; uint history_w; uint history_h;
-    uint stencil_bits; uint exit_frame; uint exit_cap; uint pad2;
-};
-RWByteAddressBuffer words : register(u0);
-RWTexture2D<uint> image : register(u1);
-RWTexture2D<float4> history : register(u2);
-RWByteAddressBuffer records : register(u3);
-RWByteAddressBuffer means : register(u4);
-RWByteAddressBuffer flags : register(u5);
-RWByteAddressBuffer sky : register(u6);
-Texture2D<float> depth : register(t0);
-Texture2D<uint2> stencil : register(t1);
-ByteAddressBuffer camera : register(t2);
-ByteAddressBuffer k_now : register(t3);
-ByteAddressBuffer k_before : register(t4);
-Texture2D<float4> colour : register(t5);
-
-[numthreads(64, 1, 1)]
-void fill(uint3 id : SV_DispatchThreadID)
-{
-    if (id.x < count) words.Store(id.x * 4, value);
+const SOURCE: &str = include_str!("screenprobes.hlsl");
+/// The pass's source with `screenprobes_sky.hlsli` and the lamps' level pasted where they are named (the compiler
+/// is given no files).
+fn source() -> &'static str {
+    static S: OnceLock<String> = OnceLock::new();
+    S.get_or_init(|| lampterm::included(&SOURCE.replace("#include \"screenprobes_sky.hlsli\"", include_str!("screenprobes_sky.hlsli"))))
 }
 
-[numthreads(8, 8, 1)]
-void clear(uint3 id : SV_DispatchThreadID)
-{
-    if (id.x < width && id.y < height) image[id.xy] = value;
+/// The exits' buffer: a word a cell of 2 x 2 pixels, for a scene of up to 3840 x 2176.
+const EXITS_BYTES: u64 = 1920 * 1088 * 4;
+/// The exits made last: cells across and down, and the frame they were made in.
+static EXITS: Mutex<Option<(u32, u32, u64)>> = Mutex::new(None);
+
+/// Whether the reflection of rays that miss is kept whole where the pixel's mirror ray leaves the room
+/// through an opening (part of the lighting set): the floor before a door reflects the sky seen
+/// through it, as with ray tracing, where otherwise the misses' reflection is scaled down and held
+/// everywhere. Made with the probes' trace, from the same depth, stencil and camera.
+pub(crate) fn miss_exits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch("reflections through openings", "1").is_some_and(|v| v.trim() == "1"))
 }
 
-// The upscaler's colour at half size: the mean of each 2 x 2, finite values only.
-[numthreads(8, 8, 1)]
-void lit(uint3 id : SV_DispatchThreadID)
-{
-    if (id.x >= history_w || id.y >= history_h) return;
-    float3 sum = 0;
-    float n = 0;
-    for (uint k = 0; k < 4; k++) {
-        uint2 p = min(id.xy * 2 + uint2(k & 1, k >> 1), uint2(width - 1, height - 1));
-        float3 c = colour[p].rgb;
-        if (all(c == c) && all(abs(c) < 65000)) { sum += max(c, 0); n += 1; }
+/// The exits the probes' pass made last, if within two frames (the title records its lists a frame apart
+/// at times, and a mask a frame old serves): the buffer (a word a cell, rows of `.1`), and the cells
+/// across and down. What it found is said once, and once more if none is found for long.
+pub(crate) fn exits() -> Option<(&'static ID3D12Resource, u32, u32)> {
+    if !miss_exits() {
+        return None;
     }
-    history[id.xy] = float4(n > 0 ? sum / n : 0, 1);
-}
-
-// The camera (ActivateProbes' t1+1).
-float lin_depth(float d) {
-    float a = asfloat(camera.Load(8)), b = asfloat(camera.Load(12));
-    return a / (b + 1 - d);
-}
-float2 render_size() { return float2(asfloat(camera.Load(68)), asfloat(camera.Load(72))); }
-float3x3 basis() {
-    return float3x3(asfloat(camera.Load3(16)), asfloat(camera.Load3(28)), asfloat(camera.Load3(40)));
-}
-float2 ndc_of(float2 pixel, float2 size) {
-    return float2(2 * (pixel.x + 0.5) / size.x - 1, 1 - 2 * (pixel.y + 0.5) / size.y);
-}
-// A pixel and its linear depth to a camera-relative world position.
-float3 position(float3x3 r, float2 pixel, float z, float2 size) {
-    return z * mul(r, float3(ndc_of(pixel, size), 1));
-}
-float3x3 inverse3(float3x3 m) {
-    float3 a = m[0], b = m[1], c = m[2];
-    float3 r0 = cross(b, c), r1 = cross(c, a), r2 = cross(a, b);
-    float det = dot(a, r0);
-    return transpose(float3x3(r0, r1, r2)) / det;
-}
-// A camera-relative world position to (pixel, linear depth).
-float3 project(float3x3 inv, float3 p, float2 size) {
-    float3 v = mul(inv, p);
-    float2 ndc = v.xy / v.z;
-    return float3((ndc.x + 1) * 0.5 * size.x - 0.5, (1 - ndc.y) * 0.5 * size.y - 0.5, v.z);
-}
-
-float3 unpack_normal(uint w) {
-    return normalize(float3(w & 255, (w >> 8) & 255, (w >> 16) & 255) * (1 / 127.5) - 1);
-}
-uint pack_normal(float3 n, uint rest) {
-    uint3 b = uint3(round(saturate(n * 0.5 + 0.5) * 255));
-    return b.x | (b.y << 8) | (b.z << 16) | (rest & 0xff000000u);
-}
-
-// The mean colour of the sky seen last frame (where this frame's depth is 0), carried over when none is seen.
-// Kept in the scene's own units (last frame's colour x its k), so frames of other exposures in between
-// do not leave it in a stale unit; the trace brings it to this frame's (x 1 / k).
-groupshared float4 sky_sum[256];
-[numthreads(256, 1, 1)]
-void sky_mean(uint3 tid : SV_GroupThreadID)
-{
-    float4 s = 0;
-    if (have_history != 0) {
-        for (uint k = 0; k < 16; k++) {
-            uint i = tid.x * 16 + k;
-            uint2 h = uint2((i % 64) * history_w / 64 + 2, (i / 64) * history_h / 64 + 2);
-            if (h.x < history_w && h.y < history_h && depth[min(h * 2, uint2(width - 1, height - 1))] == 0) {
-                s += float4(history[h].rgb, 1);
-            }
+    static FOUND: AtomicU64 = AtomicU64::new(0);
+    static MISSED: AtomicU64 = AtomicU64::new(0);
+    let made = *EXITS.lock().unwrap_or_else(|e| e.into_inner());
+    let now = crate::frame::current();
+    let found = made.filter(|m| now.abs_diff(m.2) <= 2);
+    let Some((across, down, frame)) = found else {
+        if MISSED.fetch_add(1, Relaxed) == 600 {
+            tracing::warn!(made = ?made, now, "reflections' exits: none made within two frames (the set's reflections through openings); the misses' reflection is scaled everywhere");
         }
+        return None;
+    };
+    if FOUND.fetch_add(1, Relaxed) == 0 {
+        tracing::info!(across, down, frame, now, "reflections' exits: the misses' reflection is kept whole where the mirror ray leaves the room (the set's reflections through openings)");
     }
-    sky_sum[tid.x] = s;
-    GroupMemoryBarrierWithGroupSync();
-    for (uint w = 128; w > 0; w >>= 1) {
-        if (tid.x < w) sky_sum[tid.x] += sky_sum[tid.x + w];
-        GroupMemoryBarrierWithGroupSync();
-    }
-    float k = asfloat(k_before.Load(0));
-    if (tid.x == 0 && sky_sum[0].w >= 8 && k > 0 && k < 1e20) {
-        float4 old = asfloat(sky.Load4(0));
-        float3 now = sky_sum[0].rgb / sky_sum[0].w * k;
-        float3 kept = old.w > 0 && all(old.rgb == old.rgb) ? lerp(old.rgb, now, 0.2) : now;
-        sky.Store4(0, asuint(float4(kept, 1)));
-    }
+    let host = crate::host::host()?;
+    Some((&pass(&host.device)?.exits, across, down))
 }
-
-// The normal at a pixel from the depth around it (the side with the nearer depth), facing the camera.
-float3 depth_normal(float3x3 r, int2 c, float3 p, float z, float2 size) {
-    int2 hi = int2(size) - 1;
-    float zl = lin_depth(depth[clamp(c - int2(1, 0), 0, hi)]), zr = lin_depth(depth[clamp(c + int2(1, 0), 0, hi)]);
-    float zu = lin_depth(depth[clamp(c - int2(0, 1), 0, hi)]), zd = lin_depth(depth[clamp(c + int2(0, 1), 0, hi)]);
-    float3 dx = abs(zr - z) < abs(zl - z) ? position(r, c + float2(1, 0), zr, size) - p : p - position(r, c - float2(1, 0), zl, size);
-    float3 dy = abs(zd - z) < abs(zu - z) ? position(r, c + float2(0, 1), zd, size) - p : p - position(r, c - float2(0, 1), zu, size);
-    float3 n = normalize(cross(dy, dx));
-    return dot(n, p) > 0 ? -n : n;
-}
-
-// The probes placed as the activation of rays placed them: a thread a tile. The base probe (slot t) is marked
-// traced; up to three more (slots t + tiles x k) at the centres of the tile's quarters no probe of it represents.
-[numthreads(64, 1, 1)]
-void place(uint3 id : SV_DispatchThreadID)
-{
-    uint t = id.x;
-    if (t >= tiles) return;
-    uint3 b = records.Load3(t * 12);
-    float zb = asfloat(b.y);
-    if (!(zb >= 0)) return;
-    records.Store(t * 12, b.x | 0x80000000u);
-    float2 size = render_size();
-    float3x3 r = basis();
-    uint across = (uint(size.x) + 31) / 32;
-    uint2 tile = uint2(t % across, t / across);
-    float3 ps[4];
-    float3 ns[4];
-    ps[0] = position(r, float2(b.x & 0x1fff, (b.x >> 13) & 0x1fff), zb, size);
-    ns[0] = unpack_normal(b.z);
-    uint have = 1;
-    for (uint k = 0; k < 4 && have < 4; k++) {
-        int2 c = int2(tile * 32 + uint2(8 + (k & 1) * 16, 8 + (k >> 1) * 16));
-        if (c.x >= int(size.x) || c.y >= int(size.y)) continue;
-        float d = depth[c];
-        if (d <= 0) continue;
-        float z = lin_depth(d);
-        float3 p = position(r, c, z, size);
-        float3 n = depth_normal(r, c, p, z, size);
-        bool covered = false;
-        for (uint j = 0; j < have; j++) {
-            covered = covered || (abs(dot(ns[j], p - ps[j])) < 0.03 * z && dot(n, ns[j]) > 0.9);
-        }
-        if (covered) continue;
-        records.Store3((t + tiles * have) * 12, uint3(uint(c.x) | (uint(c.y) << 13) | 0xa0000000u, asuint(z), pack_normal(n, b.z)));
-        ps[have] = p;
-        ns[have] = n;
-        have++;
-    }
-}
-
-// Texel (t) of the 8 x 8 tile to a direction on the hemisphere of normal n (Clarberg's equal-area map in Duff's frame,
-// as the spatial filter reads them).
-float3 texel_direction(uint2 t, float3 n) {
-    float u = (t.x + 0.5) * 0.25 - 1, v = (t.y + 0.5) * 0.25 - 1;
-    float a = (u + v) * 0.5, b = (u - v) * 0.5;
-    float d = 1 - abs(a) - abs(b);
-    float rr = 1 - abs(d);
-    float phi = (rr > 0 ? (abs(b) - abs(a)) / rr + 1 : 1) * 0.78539816;
-    float k = rr * sqrt(2 - rr * rr);
-    float3 l = float3((a < 0 ? -1 : 1) * abs(cos(phi)) * k, (b < 0 ? -1 : 1) * abs(sin(phi)) * k, 1 - rr * rr);
-    float s = n.z >= 0 ? 1 : -1;
-    float w = 1 / (s + n.z);
-    float3 tx = float3(s * n.x * n.x * w - 1, s * n.x * n.y * w, s * n.x);
-    float3 bx = float3(n.x * n.y * w, n.y * n.y * w - s, n.y);
-    return normalize(l.x * tx + l.y * bx + l.z * n);
-}
-
-// The producer's float -> R9G9B9E5 (the filter's store: clamp to 65408, a shared exponent by adding a power of two).
-uint e5(float3 c) {
-    c = clamp(c, 0, 65408.0);
-    float m = max(max(c.x, c.y), max(c.z, asfloat(0x37800000)));
-    uint e = (asuint(m) + 0x07804000u) & 0x7f800000u;
-    float ef = asfloat(e);
-    return (asuint(c.z + ef) << 18) | ((e << 4) + 0x10000000u) | (asuint(c.y + ef) << 9) | (asuint(c.x + ef) & 0x1ffu);
-}
-
-groupshared float4 hits[64];
-groupshared float2 logs[64];
-groupshared float4 lights[64];
-
-// The farthest surface within 32 pixels of a sky pixel, along the four axes (0: none, all sky).
-float frame_depth(int2 at, int2 hi) {
-    float far = 0;
-    const int2 axes[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
-    const int steps_out[3] = { 4, 12, 32 };
-    [unroll] for (uint a = 0; a < 4; a++) {
-        [unroll] for (uint k = 0; k < 3; k++) {
-            float d = depth[clamp(at + axes[a] * steps_out[k], 0, hi)];
-            if (d > 0) { far = max(far, lin_depth(d)); break; }
-        }
-    }
-    return far;
-}
-
-// A group a probe slot, a thread a texel: the ray along the texel's direction marched against the depth.
-[numthreads(8, 8, 1)]
-void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)
-{
-    // No return before the group's barriers: an inactive probe's threads march nothing and write nothing.
-    uint p = gid.x;
-    uint3 w = p < probes ? records.Load3(p * 12) : uint3(0, asuint(-1.0), 0);
-    float z = asfloat(w.y);
-    bool active = z >= 0;
-    float2 size = render_size();
-    float3x3 r = basis();
-    float3x3 inv = inverse3(r);
-    int2 pixel = int2(w.x & 0x1fff, (w.x >> 13) & 0x1fff);
-    float3 n = unpack_normal(w.z);
-    float3 dir = texel_direction(tid.xy, n);
-    float3 origin = position(r, pixel, z, size) + n * (0.02 + 0.004 * z);
-    float scale = asfloat(k_before.Load(0)) * asfloat(k_now.Load(4));
-    scale = (scale > 0.25 && scale < 4) ? scale : 1;
-    float2 hsize = float2(history_w, history_h);
-    bool hit = false;
-    float3 light = 0;
-    int2 hi = int2(size) - 1;
-    float last = 0;
-    // The sky pixel the ray last crossed on screen (an opening it left through), and whether it crossed one.
-    int2 sky_at = 0;
-    bool sky_crossed = false;
-    for (uint i = 1; i <= (active ? steps : 0); i++) {
-        float f = float(i) / steps;
-        float t = reach * f * f + 0.03;
-        float3 q = project(inv, origin + dir * t, size);
-        if (q.z <= 0.05 || any(q.xy < 0) || any(q.xy > size - 1)) break;
-        float d = depth[int2(q.xy)];
-        if (d <= 0) {
-            // Over an opening in the picture. The ray leaves through it only once it is as deep as the
-            // opening's frame (the farthest surface beside it): before that it only passes in front of it.
-            if (exit_frame == 0 || q.z >= 0.9 * frame_depth(int2(q.xy), hi)) { sky_at = int2(q.xy); sky_crossed = true; }
-            last = t;
-            continue;
-        }
-        float zs = lin_depth(d);
-        float thick = max(0.15, (t - last) * 1.5 + 0.02 * zs);
-        if (q.z > zs + 0.01 && q.z < zs + thick) {
-            hit = true;
-            if (have_history != 0) light = history[min(int2(q.xy * 0.5), int2(hsize) - 1)].rgb * scale;
-            break;
-        }
-        last = t;
-    }
-    // Inside, a ray that left through an opening takes the daylight seen there.
-    bool inside = has_stencil != 0 && (stencil[clamp(pixel, 0, hi)].g & stencil_bits) != 0;
-    bool exited = active && !hit && inside && sky_crossed && have_history != 0;
-    float3 daylight = exited ? history[min(sky_at / 2, int2(hsize) - 1)].rgb * scale : 0;
-    bool capped_exit = exited && exit_cap != 0;
-    // A hit far brighter than the probe's others (a lamp, the sun on a small surface: a speck once gathered) is
-    // brought to 8 x the geometric mean of the probe's hits, by luminance. With exit_cap, the rays that left
-    // through an opening count with the hits and are held the same way: a probe that saw an opening with a
-    // few rays only no longer takes the full daylight on them.
-    float lum = dot(hit ? light : daylight, float3(0.2126, 0.7152, 0.0722));
-    logs[gi] = (hit || capped_exit) ? float2(log2(max(lum, 1e-4)), 1) : 0;
-    GroupMemoryBarrierWithGroupSync();
-    for (uint a = 32; a > 0; a >>= 1) {
-        if (active && gi < a) logs[gi] += logs[gi + a];
-        GroupMemoryBarrierWithGroupSync();
-    }
-    float cap = logs[0].y > 0 ? 8 * exp2(logs[0].x / logs[0].y) : 0;
-    if (hit && lum > cap) light *= cap / lum;
-    if (capped_exit && lum > cap) daylight *= cap / lum;
-    hits[gi] = hit ? float4(light, 1) : 0;
-    GroupMemoryBarrierWithGroupSync();
-    for (uint b = 32; b > 0; b >>= 1) {
-        if (active && gi < b) hits[gi] += hits[gi + b];
-        GroupMemoryBarrierWithGroupSync();
-    }
-    float4 own = hits[0];
-    float3 hit_mean = own.w > 0 ? own.rgb / own.w : 0;
-    if (active && !hit) {
-        float4 seen_sky = asfloat(sky.Load4(0));
-        float inv_k = asfloat(k_now.Load(4));
-        bool sky_ok = seen_sky.w > 0 && all(seen_sky.rgb == seen_sky.rgb) && inv_k > 0 && inv_k < 1e20;
-        float3 sky_mean = sky_ok ? seen_sky.rgb * inv_k : 0;
-        if (exited) {
-            // Out through a window or a door to the sky seen there: daylight comes in.
-            light = daylight;
-        } else if (inside) {
-            light = hit_mean;
-        } else if (dir.z > -0.05) {
-            light = sky_mean;
-            float3 far = project(inv, dir, size);
-            if (have_history != 0 && far.z > 0 && all(far.xy >= 0) && all(far.xy <= size - 1) && depth[int2(far.xy)] == 0) {
-                light = history[min(int2(far.xy * 0.5), int2(hsize) - 1)].rgb * scale;
-            }
-        } else {
-            light = own.w > 0 ? hit_mean : sky_mean * 0.25;
-        }
-    }
-    if (active) image[uint2((p & 255) * 8 + tid.x, (p >> 8) * 8 + tid.y)] = e5(light);
-    lights[gi] = float4(light, 1);
-    GroupMemoryBarrierWithGroupSync();
-    for (uint c = 32; c > 1; c >>= 1) {
-        if (active && gi < c) lights[gi] += lights[gi + c];
-        GroupMemoryBarrierWithGroupSync();
-    }
-    if (gi == 0 && active) {
-        float3 s = lights[0].rgb + lights[1].rgb;
-        means.Store(p * 4, e5(s / 64));
-        uint shift = (p & 1) * 16;
-        uint old;
-        flags.InterlockedOr((p / 2) * 4, 8u << shift, old);
-    }
-}
-";
 
 /// Whether a probe ray over an opening in the picture leaves through it only once it is as deep as
 /// the opening's frame (on; `LARP_PROBE_EXIT_FRAME=0` leaves it out). Otherwise a ray passing in front
@@ -700,6 +607,301 @@ fn exit_cap() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| !std::env::var("LARP_PROBE_EXIT_CAP").is_ok_and(|v| v.trim() == "0"))
 }
+
+/// The probes' pass's hygiene, a part of the lighting set: the camera cut's reset, the kept means'
+/// expiry (150 frames), the sun's disc out of the sky, light that is not finite taken out, the true exposure
+/// ratio, the reprojection, the loop's break (share 1), the rays drawn within their texels and the easings by
+/// time ([`frame_steps`]).
+fn hygiene() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch("hygiene", "1").is_some_and(|v| v.trim() == "1"))
+}
+
+/// `LARP_LIGHT_SET`: the probes' lighting set (on; `0` or `off` turns it off; it acts only without ray queries):
+/// the hygiene, the loop break, the sky cube, the lamps' level, the sky term, the openings, the reflections' fill,
+/// the probe filter, the fill for rejected hits, the robustness rules, the openings' solid-angle fill, the window
+/// exit rules, the ceiling and firefly clamp, the quick occupancy carve, the local hold and the reflections
+/// through openings.
+fn light_set() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_LIGHT_SET").map_or(true, |v| !matches!(v.trim(), "0" | "off"));
+        if on {
+            tracing::info!("screen probes: the lighting set is on (LARP_LIGHT_SET)");
+        }
+        on
+    })
+}
+
+/// A part of the lighting set (named for the log and the code): `set` under [`light_set`], else none.
+fn switch(_part: &str, set: &str) -> Option<String> {
+    light_set().then(|| set.to_string())
+}
+
+/// A part of the hygiene (named for the code): on with [`hygiene`].
+fn hygiene_part(_part: &str) -> bool {
+    hygiene()
+}
+
+/// Whether a reset the upscaler is asked for (a camera cut) also resets the probes' pass
+/// (part of the lighting set): the next trace reads no kept colour, and the sky's, the room's and the
+/// outdoor surfaces' kept means are dropped. Otherwise the first frames after a cut are lit by the view before it.
+fn cut_reset() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| hygiene_part("cut reset"))
+}
+
+/// How many traces a kept mean (the sky's, the room's, the outdoor surfaces', the lamps' level) lasts without
+/// being refreshed before it is dropped ([`MEAN_LIFE`] with the hygiene; without it 0, kept for ever while nothing
+/// of its kind is in view, as a day sky was held at night).
+fn mean_expire() -> u32 {
+    static FRAMES: OnceLock<u32> = OnceLock::new();
+    *FRAMES.get_or_init(|| if hygiene() { MEAN_LIFE } else { 0 })
+}
+/// Whether the pass's easings and the kept means' ages go by the time between traces, not by the trace
+/// (part of the lighting set): the shader takes the time since the trace before as
+/// frames at 30 a second (between a quarter and 8), so at 8 frames a second a kept mean follows a change as fast in
+/// seconds as at 30, and a mean's life ([`MEAN_LIFE`]) is five seconds at any rate. Otherwise 0: a step a trace.
+fn frame_steps() -> f32 {
+    static ON: OnceLock<bool> = OnceLock::new();
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    if !*ON.get_or_init(|| hygiene_part("time steps")) {
+        return 0.0;
+    }
+    let now = std::time::Instant::now();
+    let last = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(now);
+    last.map_or(1.0, |l| (now.duration_since(l).as_secs_f32() * 30.0).clamp(0.25, 8.0))
+}
+
+/// A kept mean's life with the hygiene: five seconds at 30 frames a second.
+const MEAN_LIFE: u32 = 150;
+const HY_EXPIRE: u32 = 2;
+
+/// Whether the sky the probes read is held under four times the sky's kept mean, as the ambient pass's sky
+/// level is (part of the lighting set): in the kept mean and where a ray reads the sky on screen. Otherwise a
+/// texel looking at the sun took the sun's disc, and the mean carried it.
+fn sun_clamp() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| hygiene_part("sun clamp"))
+}
+const HY_SUN: u32 = 4;
+
+/// Whether light that is not finite is taken as none, where a probe ray reads it and before the probes' light
+/// is written for the title's filters and resolve (part of the lighting set). One NaN or infinity spreads
+/// through a probe's cap and mean, and through the resolve's history.
+fn scrub() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| hygiene_part("scrub"))
+}
+const HY_SCRUB: u32 = 8;
+
+/// Whether the kept colour is brought to this frame's units by the true ratio of the two frames' exposures
+/// (part of the lighting set). Off, a ratio past 0.25..4 (an exposure jump of 2 EV or more between two
+/// frames: a door, a cut) is taken as 1, and the bounce light is that many times too bright or too dark for
+/// a frame, which the title's resolve then keeps for some 16 frames. On, a ratio past 8 EV or not finite is a
+/// unit read wrong, and the kept colour is not read that frame.
+fn true_scale() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| hygiene_part("true scale"))
+}
+const HY_SCALE: u32 = 16;
+
+/// Whether a probe ray reads last frame's colour where what it reached was in last frame's view
+/// (part of the lighting set): reprojected with last frame's camera (its basis, its world position from
+/// the title's frame constants) and checked against last frame's depth within 5%; a surface last frame did not
+/// show there counts as reaching nothing. Off, hits, exits through openings and the sky on screen read last
+/// frame's colour at this frame's pixel, and a moving camera fetched another surface's light.
+fn reproject() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| hygiene_part("reproject"))
+}
+const HY_REPROJECT: u32 = 32;
+const HY_EYE: u32 = 64;
+
+/// The share of our own indirect light taken out of what a probe ray reads back
+/// (0.75 in the lighting set; off: 0). The colour the rays read is last frame's lit picture,
+/// and its light is the title's direct light plus the albedo times the diffuse light the title's probe
+/// resolve made from our probes: our own light comes round again, frame after frame (a loop gain of 0.3 to 0.7
+/// was measured in a room), which slows every change of light by that loop and holds a room at a dark fixed
+/// point. With this, a ray reads last frame's colour less the share x the G-buffer's colour (this frame's, at
+/// the pixel the ray reached) x the resolved diffuse light (last frame's, where that surface was), never below
+/// zero: what is left is the direct light, the sky and the emissive surfaces.
+fn loop_share() -> f32 {
+    static SHARE: OnceLock<f32> = OnceLock::new();
+    *SHARE.get_or_init(|| {
+        match switch("loop break", "0.75").and_then(|v| v.trim().parse::<f32>().ok()) {
+            Some(s) if s.is_finite() && s > 0.0 => s.min(1.0),
+            Some(_) => 0.0,
+            None => if hygiene() { 1.0 } else { 0.0 },
+        }
+    })
+}
+const HY_LOOP: u32 = 128;
+
+/// Whether each probe ray is drawn at a place within its texel's cell, another each frame and probe
+/// (part of the lighting set): the title's temporal resolve (up to 16 frames) then averages each texel over
+/// its solid angle. Off, the 64 directions of a probe are the same every frame, and the resolve has nothing to
+/// average: the grain stays fixed in place.
+fn jitter() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| hygiene_part("jitter"))
+}
+const HY_JITTER: u32 = 256;
+
+/// Whether a probe ray outside that reaches nothing takes the title's sky cube in its direction where no kept
+/// sky mean is held (part of the lighting set): before any sky was seen,
+/// after a cut's reset, or once the hygiene's expiry dropped the mean (looking down for long outdoors).
+/// Otherwise those rays take no light, and outdoor probes go dark. The cube is the one the title's ray misses
+/// bind (sky plus distant ground), at the title's own scale of 8 to the scene's units.
+fn sky_cube() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch("sky cube", "1").is_some_and(|v| v.trim() == "1"))
+}
+const HY_SKY_CUBE: u32 = 512;
+
+/// The probes' spatial filter (the radius in tiles; with the lighting set 2 at a render height of
+/// [`FILTER_WIDE_ROWS`] or more and 1 below, else 0, off): each probe's texels are blended with those
+/// of its neighbours in the tiles about (the same plane, a close normal, the same side of a room's wall and of the
+/// player's figure), each neighbour's texel weighted by how close the direction to its hit is to the texel's. The
+/// trace's grain spread over a few probes, its light moved, not made. A tile is 32 pixels at any size, so at a low
+/// render height the radius is less.
+fn filter_on() -> bool {
+    light_set()
+}
+/// The filter's radius at a render height of `height` rows.
+fn filter_radius(height: u32) -> u32 {
+    if !light_set() { 0 } else if height >= FILTER_WIDE_ROWS { 2 } else { 1 }
+}
+const FILTER_WIDE_ROWS: u32 = 900;
+const HY_FILTER1: u32 = 1 << 10;
+const HY_FILTER2: u32 = 1 << 11;
+/// The filter's working buffer: 8 bytes a texel of 64 for at most this many probes (the trace skips the filter past it).
+const FILTER_PROBES: u64 = 32768;
+
+/// Whether a probe ray whose hit last frame did not show (part of the lighting set), and outside a hit with no kept
+/// colour, takes the brighter of the probe's valid hits' mean and the surface's G-buffer colour times its level (inside
+/// the room's level, outside the sky cube's ground level) in place of the rule of a ray that reaches nothing
+/// (part of the lighting set): a surface the player's figure covered last frame no
+/// longer reads as a hole in the room's light.
+fn reject_fill() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch("reject fill", "1").is_some_and(|v| v.trim() == "1"))
+}
+const HY_REJECT_FILL: u32 = 1 << 12;
+
+/// The pass's robustness (part of the lighting set): a camera cut takes the room's level
+/// whole from that frame (it was left at zero for a frame); a trace whose camera is more than [`EYE_JUMP`] metres from
+/// the main view's, with no cut, reads the kept state but adds nothing to it (no occupancy grid, kept view, sums or
+/// means) until the jump is a cut or lasts [`EYE_FRAMES`] traces, and the openings uploaded are those about the trace's
+/// own camera; the sun is held under the sky cube's level where no sky mean is kept; a gap of more than half a second
+/// between traces (a loading screen) is taken as a cut; openings of rooms left are let go ([`crate::portals`]).
+pub(crate) fn robust() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch("robust", "1").is_some_and(|v| v.trim() == "1"))
+}
+const HY_ROBUST: u32 = 1 << 13;
+
+/// Whether the openings' light in the room's level is worked out from their solid angles (the sum over the openings a
+/// probe inside sees of the share left open x the solid angle x their light / 2 pi), not from the probe's rays that
+/// reach nothing on screen, and a ray out of the room through the grid keeps the room's level where that is brighter
+/// (part of the lighting set). Otherwise the room's daylight followed what was on
+/// screen, and an opening was dropped for a probe whose ray that looked at it hit a surface. Its own fitted fill.
+fn open_solid() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch("open solid", "1").is_some_and(|v| v.trim() == "1"))
+}
+const HY_OPEN_SOLID: u32 = 1 << 15;
+const HY_HOLD: u32 = 1 << 14;
+
+/// Whether a probe ray inside that reaches a surface, or leaves through an opening, is held under a soft ceiling of the
+/// light the room's rays are known to get (part of the lighting set): 12 x the room's
+/// level on the room's own surfaces, 8 x the brighter of it and the street's or the sky's level that way through an
+/// opening. Otherwise a ray through a window at night that met a
+/// street lamp, a car's lights or a sign took its whole colour: white spots on the walls.
+fn ceiling() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch("ceiling", "1").is_some_and(|v| v.trim() == "1"))
+}
+const HY_CEIL: u32 = 1 << 20;
+
+/// Whether the probes' filter holds each sample of a probe inside a room under 4 x the texel's robust mean over the probe and its neighbours
+/// (part of the lighting set): a lone bright texel
+/// is spread as a mild one, not as a speck.
+fn firefly() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch("firefly", "1").is_some_and(|v| v.trim() == "1"))
+}
+const HY_FIREFLY: u32 = 1 << 21;
+
+/// Whether the occupancy grid's carve takes a quarter of its pixels a frame, another quarter each frame, stepped a
+/// whole cell at a time and not writing a cell already empty (part of the lighting set). Otherwise every fourth pixel's ray each frame, at half a cell.
+fn occ_quick() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch("occ quick", "1").is_some_and(|v| v.trim() == "1"))
+}
+const HY_OCC_QUICK: u32 = 1 << 22;
+
+/// Whether a probe ray's hit is held under 8 x the light around the probe on screen (part of the lighting set): the brighter of the kept colour's geometric mean about
+/// the probe's pixel, the probe's own hits' where it has 8 or more, and the room's level inside, by a soft knee.
+/// Otherwise a probe facing open air, with few hits, took a lamp's disc seen on screen whole: white spots that came
+/// and went on the surfaces near a bright lamp.
+fn local_cap() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch("local cap", "1").is_some_and(|v| v.trim() == "1"))
+}
+const HY_LOCAL_CAP: u32 = 1 << 23;
+/// How far (metres) the camera may move between traces and stay the main view, and how many traces a jump must last
+/// to be taken as the main view.
+const EYE_JUMP: f32 = 8.0;
+const EYE_FRAMES: u32 = 3;
+/// A gap between traces taken as a cut (seconds).
+const GAP_CUT: f32 = 0.5;
+
+/// The main view's camera, and how many traces in a row were away from it.
+#[derive(Default)]
+struct MainEye {
+    at: Option<[f32; 3]>,
+    away: u32,
+}
+
+impl MainEye {
+    /// The trace's camera `eye` (None: not read), a cut or not: whether the trace only reads the kept state.
+    fn hold(&mut self, eye: Option<[f32; 3]>, cut: bool) -> bool {
+        let Some(e) = eye else { return false };
+        let jumped = self.at.is_some_and(|m| (0..3).map(|k| (e[k] - m[k]).powi(2)).sum::<f32>() > EYE_JUMP * EYE_JUMP);
+        if jumped && !cut && self.away + 1 < EYE_FRAMES {
+            self.away += 1;
+            return true;
+        }
+        *self = MainEye { at: Some(e), away: 0 };
+        false
+    }
+}
+
+/// The camera's world position in the title's frame constants (byte 944), read from title memory now; None where it
+/// cannot be read or is not finite.
+fn eye_of(globals: &Words) -> Option<[f32; 3]> {
+    if globals.len < 956 {
+        return None;
+    }
+    let from = crate::pieces::readable(globals.address + 944, 12, crate::pieces::Reader::Constants);
+    let mut b = [0u8; 12];
+    if !crate::safecopy::copy_known(from as *const u8, b.as_mut_ptr(), 12) {
+        return None;
+    }
+    let e: [f32; 3] = std::array::from_fn(|k| f32::from_le_bytes(b[k * 4..k * 4 + 4].try_into().unwrap_or_default()));
+    e.iter().all(|v| v.is_finite()).then_some(e)
+}
+
+/// Seconds since the trace before (0 for the first).
+fn trace_gap() -> f32 {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let now = std::time::Instant::now();
+    LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(now).map_or(0.0, |l| now.duration_since(l).as_secs_f32())
+}
+
+/// A reset asked of the upscaler since the last trace ([`lit`], [`cut_reset`]).
+static CUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
@@ -759,6 +961,11 @@ impl Pass {
             range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0, 2, 0),
             range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 1, 2),
             range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 2, 3),
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 9, 2, 5),
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 11, 1, 7),
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 8, 1, 8),
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 12, 1, 9),
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 13, 3, 10),
         ];
         let params = [
             crate::host::root_param_constants(0, CONSTANTS),
@@ -780,6 +987,11 @@ impl Pass {
             root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 4),
             root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 5),
             root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 6),
+            root_view(D3D12_ROOT_PARAMETER_TYPE_SRV, 6),
+            root_view(D3D12_ROOT_PARAMETER_TYPE_SRV, 7),
+            root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 7),
+            root_view(D3D12_ROOT_PARAMETER_TYPE_SRV, 8),
+            crate::host::root_param_constants(1, G4_CONSTANTS),
         ];
         let desc = D3D12_ROOT_SIGNATURE_DESC {
             NumParameters: params.len() as u32,
@@ -788,8 +1000,19 @@ impl Pass {
             pStaticSamplers: std::ptr::null(),
             Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
         };
-        let code = |entry| crate::host::compile(SOURCE, entry, s!("cs_5_1"));
-        let codes = [code(s!("fill"))?, code(s!("clear"))?, code(s!("lit"))?, code(s!("sky_mean"))?, code(s!("place"))?, code(s!("trace"))?];
+        let code = |entry| crate::host::compile(source(), entry, s!("cs_5_1"));
+        let codes = [
+            code(s!("fill"))?,
+            code(s!("clear"))?,
+            code(s!("lit"))?,
+            code(s!("sky_mean"))?,
+            code(s!("place"))?,
+            code(s!("trace"))?,
+            code(s!("reflect_exits"))?,
+            code(s!("keep_view"))?,
+            code(s!("lamp_level"))?,
+            code(s!("filter"))?,
+        ];
         // SAFETY: the descriptions point at live parameters, ranges and code;
         // the blob's bytes are used before it is dropped; plain creations
         // and queries.
@@ -806,13 +1029,17 @@ impl Pass {
                     ..Default::default()
                 })
             };
-            let [fill, clear, lit, sky, place, trace] = [
+            let [fill, clear, lit, sky, place, trace, reflect, keep_view, lamp_level, filter] = [
                 made(&codes[0])?,
                 made(&codes[1])?,
                 made(&codes[2])?,
                 made(&codes[3])?,
                 made(&codes[4])?,
                 made(&codes[5])?,
+                made(&codes[6])?,
+                made(&codes[7])?,
+                made(&codes[8])?,
+                made(&codes[9])?,
             ];
             let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -824,8 +1051,10 @@ impl Pass {
             let cpu = views.GetCPUDescriptorHandleForHeapStart().ptr;
             let gpu = views.GetGPUDescriptorHandleForHeapStart().ptr;
             let spare = buffer(device, 256)?;
-            let sky_mean = buffer(device, 256)?;
-            Ok(Pass { root, fill, clear, lit, sky, place, trace, views, cpu, gpu, step, spare, sky_mean })
+            let sky_mean = buffer(device, SKY_BYTES)?;
+            let exits = buffer(device, EXITS_BYTES)?;
+            let filtered = if filter_on() { Some(buffer(device, FILTER_PROBES * 64 * 8)?) } else { None };
+            Ok(Pass { root, fill, clear, lit, sky, place, trace, reflect, keep_view, lamp_level, filter, views, cpu, gpu, step, spare, sky_mean, exits, filtered })
         }
     }
 
@@ -846,8 +1075,25 @@ impl Pass {
                 Some(&uav(DXGI_FORMAT_R16G16B16A16_FLOAT)),
                 at(4),
             );
+            device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&srv(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 0)), at(5));
+            device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&srv(DXGI_FORMAT_R32_UINT, 0)), at(6));
+            device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&srv_faces(DXGI_FORMAT_R11G11B10_FLOAT)), at(7));
+            sky::null_views(device, at(8), at(9));
+            lampterm::null_views(device, at(10), at(11), at(12));
         }
         (cpu, self.gpu + u64::from(slot * self.step))
+    }
+}
+
+/// A view of the six faces of a cube as an array (read by face and texel, no sampler).
+fn srv_faces(format: DXGI_FORMAT) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MostDetailedMip: 0, MipLevels: 1, FirstArraySlice: 0, ArraySize: 6, PlaneSlice: 0, ResourceMinLODClamp: 0.0 },
+        },
     }
 }
 
@@ -920,14 +1166,16 @@ unsafe fn bind(l: &ID3D12GraphicsCommandList, pass: &Pass, table: u64, views: &[
         l.SetComputeRootSignature(&pass.root);
         l.SetComputeRootDescriptorTable(P_TABLE, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: table });
         let spare = pass.spare.GetGPUVirtualAddress();
-        for p in P_WORDS..=P_SKY {
-            let at = views.iter().find(|v| v.0 == p).map_or(spare, |v| v.1);
-            if matches!(p, P_CAMERA | P_K_NOW | P_K_BEFORE) {
+        for p in P_WORDS..=P_GLOBALS {
+            let own = spare;
+            let at = views.iter().find(|v| v.0 == p).map_or(own, |v| v.1);
+            if matches!(p, P_CAMERA | P_K_NOW | P_K_BEFORE | P_LAMPS | P_COLOURS | P_GLOBALS) {
                 l.SetComputeRootShaderResourceView(p, at);
             } else {
                 l.SetComputeRootUnorderedAccessView(p, at);
             }
         }
+        l.SetComputeRoot32BitConstants(P_G4, G4_CONSTANTS, [0u32; G4_CONSTANTS as usize].as_ptr().cast(), 0);
     }
 }
 
@@ -978,6 +1226,23 @@ fn record(list: &HostList, device: &ID3D12Device, pass: &Pass, plan: &Plan) {
     list.keep(&pass.spare);
 }
 
+/// Whether a ray of a probe inside a room also leaves through an opening that shows a surface outside
+/// the room, not the sky (part of the lighting set): it takes the light seen
+/// there. Without it a room whose door and windows show trees and houses gets no daylight by them.
+fn exit_outdoors() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch("exit outdoors", "1").is_some_and(|v| v.trim() == "1"))
+}
+
+/// Whether a ray leaves through an opening only once it is clearly behind the opening's frame, the frame
+/// looked for up to 320 pixels away (part of the lighting set). Without it a ray
+/// that passes in front of a wide door or window, far from its frame on screen, counts as having left through it, and
+/// the room takes daylight it does not get.
+fn exit_deep() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch("exit deep", "1").is_some_and(|v| v.trim() == "1"))
+}
+
 /// The placement and the trace, after the fills and the image's clear (the image's view is in the table's slot 3).
 #[allow(clippy::too_many_arguments)]
 fn traced_pass(
@@ -1000,11 +1265,132 @@ fn traced_pass(
     let (width, height) = (d.Width as u32, d.Height);
     let history = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
     let history = history.as_ref().filter(|h| h.width == width.div_ceil(2) && h.height == height.div_ceil(2));
-    let have_history = history.is_some_and(|h| crate::queue::presented().saturating_sub(h.frame) <= 2);
+    // A camera cut since the last trace: the colour kept is of the view before it (and lit by its probes).
+    let gap = trace_gap();
+    let cut = (cut_reset() && CUT.swap(false, Relaxed)) || (robust() && gap > GAP_CUT);
+    // The trace's camera, and whether it only reads the kept state (away from the main view).
+    let eye = if robust() || sky::occ_wanted() { t.globals.as_ref().and_then(eye_of) } else { None };
+    static MAIN: Mutex<MainEye> = Mutex::new(MainEye { at: None, away: 0 });
+    let hold = robust() && MAIN.lock().unwrap_or_else(|e| e.into_inner()).hold(eye, cut);
+    // The occupancy grid's window moves only when the camera's cell does: its scroll is left out otherwise.
+    static OCC_WINDOW_CELL: Mutex<Option<[i64; 3]>> = Mutex::new(None);
+    let cell = eye.map(|e| e.map(|c| (c / sky::OCC_CELL).floor() as i64));
+    let scroll = hold || cell.is_none() || OCC_WINDOW_CELL.lock().unwrap_or_else(|e| e.into_inner()).replace(cell.unwrap_or_default()) != cell;
+    let have_history = !cut && history.is_some_and(|h| crate::queue::presented().saturating_sub(h.frame) <= 2);
     let (history_w, history_h) = history.map_or((0, 0), |h| (h.width, h.height));
     let tiles = (probes / SETS) as u32;
+    let mut hygiene = if cut { HY_RESET } else { 0 };
+    if mean_expire() > 0 {
+        hygiene |= HY_EXPIRE;
+    }
+    if sun_clamp() {
+        hygiene |= HY_SUN;
+    }
+    if scrub() {
+        hygiene |= HY_SCRUB;
+    }
+    if true_scale() {
+        hygiene |= HY_SCALE;
+    }
+    if reproject() {
+        hygiene |= HY_REPROJECT | if t.globals.is_some() { HY_EYE } else { 0 };
+    }
+    // The loop's break: the G-buffer's colour and the resolved diffuse light, where both are bound and alive.
+    let own = if loop_share() > 0.0 { held(&ALBEDO).zip(held(&RESOLVED)) } else { None };
+    if own.is_some() {
+        hygiene |= HY_LOOP;
+    }
+    if jitter() {
+        hygiene |= HY_JITTER;
+    }
+    let cube = if sky_cube() || sky::wants_cube() { held(&SKY_CUBE) } else { None };
+    if light_set() && sky::wants_cube() {
+        // The set's sky and openings take their light from the title's sky cube: say once if it is not found.
+        static WITHOUT: AtomicU64 = AtomicU64::new(0);
+        if cube.is_none() && WITHOUT.fetch_add(1, Relaxed) == 300 {
+            tracing::warn!("screen probes: no sky cube seen in 300 traces; the lighting set's sky term and openings give no light (LARP_LIGHT_SET)");
+        }
+    }
+    if cube.is_some() && sky_cube() {
+        hygiene |= HY_SKY_CUBE;
+    }
+    // The filter, where its buffer holds this frame's probes.
+    let radius = filter_radius(height);
+    let filtered = pass.filtered.as_ref().filter(|_| probes <= FILTER_PROBES && radius > 0);
+    if filtered.is_some() {
+        hygiene |= if radius >= 2 { HY_FILTER2 } else { HY_FILTER1 };
+    } else if pass.filtered.is_some() && radius > 0 {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!(probes, most = FILTER_PROBES, "screen probes: more probes than the filter's buffer holds; not filtered (the set's probe filter)"));
+    }
+    if reject_fill() {
+        hygiene |= HY_REJECT_FILL;
+    }
+    if open_solid() {
+        hygiene |= HY_OPEN_SOLID;
+    }
+    if ceiling() {
+        hygiene |= HY_CEIL;
+    }
+    if firefly() && filtered.is_some() {
+        hygiene |= HY_FIREFLY;
+    }
+    if occ_quick() {
+        hygiene |= HY_OCC_QUICK;
+    }
+    if local_cap() {
+        hygiene |= HY_LOCAL_CAP;
+    }
+    if robust() {
+        hygiene |= HY_ROBUST | if hold { HY_HOLD } else { 0 };
+    }
+    if hold {
+        static HELD: AtomicU64 = AtomicU64::new(0);
+        let n = HELD.fetch_add(1, Relaxed);
+        if n < 4 || (n + 1).is_power_of_two() {
+            tracing::info!(traces = n + 1, eye = ?eye, "screen probes: a trace away from the main view reads the kept state only (the set's robust)");
+        }
+    }
+    // The lamps' level: its inputs, bound below where they were seen.
+    let lamp_inputs = if lamp_term() && t.lamps.is_some() { lampterm::inputs() } else { None };
+    if let Some(i) = &lamp_inputs {
+        hygiene |= i.bits;
+    }
+    // The room's level: the lamps' light, and with the openings (and the sky cube) the daylight they let in.
+    let room_level = lamp_inputs.is_some() || (sky::openings_on() && cube.is_some());
+    if room_level && (own.is_some() || held(&ALBEDO).is_some()) {
+        hygiene |= lampterm::HY_ALBEDO;
+    }
+    {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                cut_reset = cut_reset(),
+                mean_expire = mean_expire(),
+                sun_clamp = sun_clamp(),
+                scrub = scrub(),
+                true_scale = true_scale(),
+                reproject = reproject(),
+                loop_share = loop_share(),
+                jitter = jitter(),
+                sky_cube = sky_cube(),
+                filter = radius,
+                reject_fill = reject_fill(),
+                robust = robust(),
+                open_solid = open_solid(),
+                ceiling = ceiling(),
+                firefly = firefly(),
+                occ_quick = occ_quick(),
+                exit_outdoors = exit_outdoors(),
+                exit_deep = exit_deep(),
+                "screen probes: the pass's hygiene (the lighting set's hygiene)"
+            )
+        });
+    }
     let constants: [u32; CONSTANTS as usize] = [
-        0,
+        // The frame, for the passes that draw a number by it (the fills set their own value here).
+        crate::frame::current() as u32,
+        // The fills' count (the trace reads none here).
         0,
         width,
         height,
@@ -1019,11 +1405,24 @@ fn traced_pass(
         INTERIOR_BITS,
         u32::from(exit_frame()),
         u32::from(exit_cap()),
+        u32::from(exit_outdoors()),
+        // Slots the trace no longer reads, kept so the layout stays.
         0,
+        u32::from(exit_deep()),
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        hygiene,
+        mean_expire(),
+        loop_share().to_bits(),
+        frame_steps().to_bits(),
     ];
     // SAFETY: our live buffer.
     let sky = unsafe { pass.sky_mean.GetGPUVirtualAddress() };
-    let views = [
+    let mut views = vec![
         (P_CAMERA, t.camera.gpu()),
         (P_K_NOW, t.k_now.gpu()),
         (P_K_BEFORE, t.k_before.gpu()),
@@ -1032,6 +1431,28 @@ fn traced_pass(
         (P_FLAGS, t.flags.gpu()),
         (P_SKY, sky),
     ];
+    if let Some((records, colours, _)) = &t.lamps {
+        views.push((P_LAMPS, records.gpu()));
+        views.push((P_COLOURS, colours.gpu()));
+        list.hold_copy(&records.shadow);
+        list.hold_copy(&colours.shadow);
+    }
+    if let Some(f) = filtered {
+        // SAFETY: our live buffer.
+        views.push((P_WORDS, unsafe { f.GetGPUVirtualAddress() }));
+        list.keep(f);
+    }
+    if let Some(globals) = &t.globals {
+        views.push((P_GLOBALS, globals.gpu()));
+        list.hold_copy(&globals.shadow);
+    }
+    // the set's sky term, the set's openings: their constants, the occupancy grid and the openings.
+    let mut g4 = sky::frame(list, device, pass, cube.is_some(), t.globals.is_some(), eye, at(8), at(9));
+    if hold {
+        // The grid's window is the main view's: not read or filled away from it.
+        g4.no_grid();
+    }
+    sky::note_depth(t.depth, &t.depth_copy);
     // What the placement writes in the records reaches the title's readers after the list.
     t.records.shadow.gpu_writes(list, t.records.address, t.records.len);
     let l = &list.list();
@@ -1046,18 +1467,87 @@ fn traced_pass(
             device.CreateUnorderedAccessView(&h.texture, None::<&ID3D12Resource>, Some(&uav(DXGI_FORMAT_R16G16B16A16_FLOAT)), at(4));
             list.keep(&h.texture);
         }
+        if let Some(((albedo, albedo_copy), (resolved, resolved_copy))) = &own {
+            crate::list::uses(list, *albedo, 0x40);
+            crate::list::uses(list, *resolved, 0x40);
+            device.CreateShaderResourceView(&albedo_copy.texture, Some(&srv(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 0)), at(5));
+            device.CreateShaderResourceView(&resolved_copy.texture, Some(&srv(DXGI_FORMAT_R32_UINT, 0)), at(6));
+            list.keep(&albedo_copy.texture);
+            list.keep(&resolved_copy.texture);
+        } else if let Some((albedo, albedo_copy)) = held(&ALBEDO).filter(|_| room_level) {
+            crate::list::uses(list, albedo, 0x40);
+            device.CreateShaderResourceView(&albedo_copy.texture, Some(&srv(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 0)), at(5));
+            list.keep(&albedo_copy.texture);
+        }
+        if let Some(i) = &lamp_inputs {
+            lampterm::bind(list, device, i, at(10), at(11), at(12));
+        }
+        if let Some((cube, cube_copy)) = &cube {
+            crate::list::uses(list, *cube, 0x40);
+            device.CreateShaderResourceView(&cube_copy.texture, Some(&srv_faces(DXGI_FORMAT_R11G11B10_FLOAT)), at(7));
+            list.keep(&cube_copy.texture);
+        }
         bind(l, pass, table, &views);
         l.SetComputeRoot32BitConstants(P_CONSTANTS, CONSTANTS, constants.as_ptr().cast(), 0);
-        l.SetPipelineState(&pass.sky);
-        l.Dispatch(1, 1, 1);
+        l.SetComputeRoot32BitConstants(P_G4, G4_CONSTANTS, g4.constants.as_ptr().cast(), 0);
+        crate::cardzones::own(list, "layer: screen probes, sky mean and placement");
+        if !hold {
+            l.SetPipelineState(&pass.sky);
+            l.Dispatch(1, 1, 1);
+        }
         l.SetPipelineState(&pass.place);
         l.Dispatch(tiles.div_ceil(64), 1, 1);
     }
     barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+    if room_level && !hold {
+        // The room's level from this frame's placed probes, before the trace reads it.
+        crate::cardzones::own(list, "layer: screen probes, room level");
+        // SAFETY: as above.
+        unsafe {
+            l.SetPipelineState(&pass.lamp_level);
+            l.Dispatch(1, 1, 1);
+        }
+        barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+    }
+    crate::cardzones::own(list, "layer: screen probes, grids");
+    sky::fill(&g4, list, list7, width, height, scroll, hygiene & HY_OCC_QUICK != 0);
+    crate::cardzones::own(list, "layer: screen probes, trace");
     // SAFETY: as above.
     unsafe {
         l.SetPipelineState(&pass.trace);
         l.Dispatch(probes as u32, 1, 1);
+    }
+    if filtered.is_some() {
+        // The filter reads every probe's texels the trace wrote.
+        barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+        crate::cardzones::own(list, "layer: screen probes, filter");
+        // SAFETY: as above.
+        unsafe {
+            l.SetPipelineState(&pass.filter);
+            l.Dispatch(probes as u32, 1, 1);
+        }
+    }
+    if reproject() && history.is_some() && !hold {
+        // This frame's view and depth kept for the next frame's reprojection (after the trace has read last frame's).
+        barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+        crate::cardzones::own(list, "layer: screen probes, view kept");
+        // SAFETY: as above.
+        unsafe {
+            l.SetPipelineState(&pass.keep_view);
+            l.Dispatch(history_w.div_ceil(8), history_h.div_ceil(8), 1);
+        }
+    }
+    let (across, down) = (width.div_ceil(2), height.div_ceil(2));
+    if miss_exits() && stencil_format.is_some() && u64::from(across) * u64::from(down) * 4 <= EXITS_BYTES {
+        crate::cardzones::own(list, "layer: screen probes, mirror rays' exits");
+        // SAFETY: as above; our live buffer.
+        unsafe {
+            l.SetComputeRootUnorderedAccessView(P_WORDS, pass.exits.GetGPUVirtualAddress());
+            l.SetPipelineState(&pass.reflect);
+            l.Dispatch(across.div_ceil(8), down.div_ceil(8), 1);
+        }
+        list.keep(&pass.exits);
+        *EXITS.lock().unwrap_or_else(|e| e.into_inner()) = Some((across, down, crate::frame::current()));
     }
     for w in [&t.camera, &t.k_now, &t.k_before, &t.records, &t.means, &t.flags] {
         list.hold_copy(&w.shadow);
@@ -1073,10 +1563,17 @@ const REACH: f32 = 6.0;
 const INTERIOR_BITS: u32 = 0x08;
 
 /// The upscaler's colour this frame (`crate::dlss`, `crate::fsr`; the title's resource): kept at half size for
-/// the next frame's trace.
-pub(crate) fn lit(list: &HostList, state: &mut crate::draw::State, colour: This) {
+/// the next frame's trace. `reset`: the title asked the upscaler for a reset this frame (a camera cut).
+pub(crate) fn lit(list: &HostList, state: &mut crate::draw::State, colour: This, reset: bool) {
     if !fast() || !trace() || colour.is_null() {
         return;
+    }
+    if reset && cut_reset() {
+        CUT.store(true, Relaxed);
+        static CUTS: AtomicU64 = AtomicU64::new(0);
+        if CUTS.fetch_add(1, Relaxed) < 4 {
+            tracing::info!("screen probes: a camera cut; the next trace reads no kept colour and drops the kept means (the set's cut reset)");
+        }
     }
     let Some(copy) = crate::resource::host_copy_made(colour) else { return };
     // SAFETY: a live resource.
@@ -1105,6 +1602,8 @@ pub(crate) fn lit(list: &HostList, state: &mut crate::draw::State, colour: This)
     constants[3] = height;
     constants[10] = w;
     constants[11] = h;
+    // The alpha (last frame's depth) is left as it is for the reprojection.
+    constants[24] = if reproject() { HY_REPROJECT } else { 0 };
     crate::cardzones::own(list, "layer: screen probes, the lit colour kept");
     let l = &list.list();
     barrier(&list7, D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
@@ -1160,4 +1659,53 @@ fn history_texture(device: &ID3D12Device, width: u32, height: u32) -> Option<ID3
         return None;
     }
     made
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::core::s;
+
+    /// Every entry of the pass compiles for the profile the pass makes it with (one that does not gives the pass up
+    /// for the run, only in a game).
+    #[test]
+    fn the_passes_entries_compile() {
+        for entry in [
+            s!("fill"),
+            s!("clear"),
+            s!("lit"),
+            s!("sky_mean"),
+            s!("place"),
+            s!("trace"),
+            s!("filter"),
+            s!("reflect_exits"),
+            s!("keep_view"),
+            s!("lamp_level"),
+            s!("occ_scroll"),
+            s!("occ_carve"),
+            s!("occ_solid"),
+            s!("reflection_fill"),
+        ] {
+            // SAFETY: a static string.
+            let name = unsafe { entry.to_string() }.unwrap_or_default();
+            match crate::host::compile(super::source(), entry, s!("cs_5_1")) {
+                Ok(code) => assert!(!code.is_empty(), "{name}: empty"),
+                Err(e) => panic!("{name} did not compile: {e}"),
+            }
+        }
+    }
+
+    /// A jump of the camera is held off for two traces, then taken; a cut takes it at once; small moves follow.
+    #[test]
+    fn the_main_view_holds_through_a_jump() {
+        let mut m = super::MainEye::default();
+        assert!(!m.hold(Some([0.0, 0.0, 0.0]), false));
+        assert!(!m.hold(Some([3.0, 0.0, 0.0]), false));
+        assert!(m.hold(Some([100.0, 0.0, 0.0]), false));
+        assert!(!m.hold(Some([4.0, 0.0, 0.0]), false), "back near the main view");
+        assert!(m.hold(Some([100.0, 0.0, 0.0]), false));
+        assert!(m.hold(Some([100.0, 0.0, 0.0]), false));
+        assert!(!m.hold(Some([100.0, 0.0, 0.0]), false), "the third trace takes it");
+        assert!(!m.hold(Some([0.0, 0.0, 0.0]), true), "a cut takes it at once");
+        assert!(!m.hold(None, false));
+    }
 }

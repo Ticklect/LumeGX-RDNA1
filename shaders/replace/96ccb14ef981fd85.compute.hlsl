@@ -7218,7 +7218,7 @@ void comp_main()
                     }
                     _22469 = _24222;
                 }
-                uint4 _22470 = WaveActiveBallot(_22448);
+                uint4 _22470 = _22449; // the ballot taken before the branch above: a second call here is moved into both arms of that branch by the compiler, where each arm ballots alone and a record of the wave is lost
                 uint _22471 = _22470.x;
                 uint _22473 = WaveReadLaneAt(_22469, firstbitlow(_22471));
                 uint _22482 = _22473 + countbits(_22471 & ((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)));
@@ -7265,7 +7265,7 @@ void comp_main()
                             }
                             _22535 = _24221;
                         }
-                        uint4 _22536 = WaveActiveBallot(_22516);
+                        uint4 _22536 = _22517; // the ballot taken before the branch above: a second call here is moved into both arms of that branch by the compiler, where each arm ballots alone and a record of the wave is lost
                         if (!_22487)
                         {
                             uint _22547 = min(asuint(asfloat(_54.Load<uint>((min((((_118 + 416u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u);

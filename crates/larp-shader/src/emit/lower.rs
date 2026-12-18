@@ -2226,12 +2226,9 @@ pub(super) fn host_is_amd() -> bool {
 /// Whether a descriptor joined after a per-lane branch stays each lane's own (a non-uniform
 /// handle) rather than having the branch taken wave-wide ([`Lower::split_join`]): on an AMD card
 /// after RDNA 1. Their driver's compiler (`amdxc64`) crashes on the wave-wide form of compute
-/// c1eee35dbc50a9ef (a null read while the pipeline is made). `LARP_SPLIT_JOINS=widen` widens
-/// there too.
+/// c1eee35dbc50a9ef (a null read while the pipeline is made).
 pub(super) fn amd_keeps_split_joins() -> bool {
-    static WIDEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let widen = *WIDEN.get_or_init(|| std::env::var("LARP_SPLIT_JOINS").is_ok_and(|v| v.trim() == "widen"));
-    host_is_amd() && !host_rdna1() && !widen
+    host_is_amd() && !host_rdna1()
 }
 
 /// Whether BVH builder (`is_spilled`) atomic instructions emit a UAV device

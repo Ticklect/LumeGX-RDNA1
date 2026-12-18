@@ -2407,7 +2407,7 @@ static LOCAL_SHADOWS: std::sync::OnceLock<(usize, larp_game::hooks::LocalShadows
 /// the layer's cap is written first if one is set (the title writes its own
 /// when the settings are applied), then the update runs, then its slots and
 /// the lights that wanted one are counted (`larp_hle::shadowslots`), and the
-/// hold and the trace are told.
+/// hold is told.
 extern "system" fn local_shadows_task() -> u8 {
     use larp_game::hooks::{SLOT_FLAGS_AT, SLOT_KEY_AT, SLOT_SIZE, SLOTS};
     use larp_hle::shadowslots as ss;
@@ -2454,7 +2454,7 @@ extern "system" fn local_shadows_task() -> u8 {
         if ss::on() {
             ss::note(&slots, states.iter().copied(), ((base + t.cap) as *const u8).read());
         }
-        ss::after_update(&slots, &states, ((base + t.cut) as *const u8).read() != 0);
+        ss::after_update(&slots);
     }
     1
 }
@@ -2470,8 +2470,7 @@ static ORIG_SHADOW_SCORE: AtomicUsize = AtomicUsize::new(0);
 type ShadowScore =
     extern "system" fn(usize, usize, usize, usize, usize, *mut u8, *mut u8, *mut f32, u64, u64, u64, u64, u64, u64, usize) -> f32;
 
-/// The score of one light that wants a shadow: the title's, then for the
-/// trace its inputs are kept (`larp_hle::shadowslots::scored`), and with the
+/// The score of one light that wants a shadow: the title's, then with the
 /// hold a light that got its slot less than the hold ago and is still in
 /// view is ranked above the others (`held_score`).
 #[allow(clippy::too_many_arguments)]
@@ -2498,54 +2497,22 @@ extern "system" fn local_shadow_score(
     let raw = original(light, camera, view, view2, at2, in_view, in_view2, distance, a9, last, a11, a12, a13, a14, rooms);
     // SAFETY: the update passes its scene light and its own out-values, written by the call.
     let (key, seen) = unsafe { (((light + 0x340) as *const u64).read(), in_view.read() & 1 != 0) };
-    let score = ss::held_score(key, seen, raw);
-    if ss::churn_trace()
-        && let Some(&(base, t)) = LOCAL_SHADOWS.get()
-    {
-        #[repr(C, align(32))]
-        struct Scratch([f32; 16]);
-        let (mut out, mut scratch) = (Scratch([0.0; 16]), Scratch([0.0; 16]));
-        // SAFETY: the title's own reads on the same light, view and room ids as the score's,
-        // into our scratch; they write nothing else.
-        let (cover, room, d) = unsafe {
-            if seen {
-                let cover: extern "system" fn(*mut Scratch, usize, usize, *mut Scratch) -> u64 =
-                    std::mem::transmute(base + t.cover);
-                cover(&mut out, light, view, &mut scratch);
-            }
-            let same: extern "system" fn(usize, u32) -> u8 = std::mem::transmute(base + t.same_room);
-            (out.0[0], same(rooms, ((light + 0x348) as *const u32).read()) & 1 != 0, distance.read())
-        };
-        ss::scored(ss::Scored {
-            key,
-            score,
-            raw,
-            distance: d,
-            cover,
-            in_view: seen,
-            room,
-            last: last as u8 != 0,
-            rank: 0,
-            // SAFETY: the scene light's cached map index.
-            cache: unsafe { ((light + 0x354) as *const i32).read() },
-        });
-    }
-    score
+    ss::held_score(key, seen, raw)
 }
 
 /// Replaces the task of the local lights' shadow choice in the image at
 /// `base`, if it is a build we have it for and the choice is watched
 /// (`LARP_CARD_TIMES`), capped by the layer (`LARP_LOCAL_SHADOW_CAP`) or
-/// held (`LARP_SHADOW_HOLD`); the light score is detoured for the trace
-/// (`LARP_SHADOW_CHURN_TRACE`) and the hold. Call before the title runs.
+/// held (`LARP_SHADOW_HOLD`); the light score is detoured for the hold.
+/// Call before the title runs.
 pub fn local_shadows(blake3_hex: &str, base: usize) {
     use larp_hle::shadowslots as ss;
-    let scores = ss::churn_trace() || ss::hold().is_some();
+    let scores = ss::hold().is_some();
     if !ss::on() && ss::cap().is_none() && !scores {
         return;
     }
     let Some(t) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.local_shadows) else {
-        tracing::warn!("hook: none for this build (local shadow choice): not counted, cap as the title's, no trace or hold");
+        tracing::warn!("hook: none for this build (local shadow choice): not counted, cap as the title's, no hold");
         return;
     };
     let _ = LOCAL_SHADOWS.set((base, t));
@@ -2554,11 +2521,10 @@ pub fn local_shadows(blake3_hex: &str, base: usize) {
     // runs yet.
     match unsafe { larp_loader::replace(base + t.task.rva, t.task.entry, local_shadows_task as *const () as usize) } {
         Ok(()) => tracing::info!(
-            "hook: local shadow choice at title+{:#x} (counted: {}, cap: {}, trace: {}, hold: {})",
+            "hook: local shadow choice at title+{:#x} (counted: {}, cap: {}, hold: {})",
             t.task.rva,
             ss::on(),
             ss::cap().map_or("the title's".to_owned(), |n| n.to_string()),
-            ss::churn_trace(),
             ss::hold().map_or("off".to_owned(), |ms| format!("{ms} ms")),
         ),
         Err(e) => {
