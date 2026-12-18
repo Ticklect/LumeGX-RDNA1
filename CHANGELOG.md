@@ -3,9 +3,13 @@
 Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [1.0.9-beta1] - 2026-12-18
 
 ### RX 5700 XT (SonicRaT)
+
+#### Added
+- **Lighting without ray tracing** (18/12/2026): on cards without ray tracing, or with `LARP_RAY_QUERIES=0`, the screen probes are lit by a pass of our own from the scene on screen, the title's lamps, its sky cube and the room's openings, so rooms, windows and covered streets keep their indirect light; floors before a door or window reflect what is seen through it. On by default; `LARP_LIGHT_SET=0` turns it off (`docs/lighting-set.md`).
+- **Screen-space reflections of opaque surfaces kept without ray tracing** (18/12/2026), as the lighting set was played (`LARP_SSR=0` leaves them out).
 
 #### Changed
 - **Terrain glint lighting replaced** (16/12/2026): our own form of `60aa3af524b8e3d4` (about 0.9 ms less in the city at 1440p).
@@ -23,7 +27,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **The title keeps its own five recording threads by default** (18/12/2026): more turn its async compute off; `LARP_SUBRENDER_WORKERS=6..8` or `auto` asks for more.
 
 #### Fixed
-- **Crash in AMD's shader compiler on RX 9000 cards** (`amdxc64.dll`, exit `-1073741819` while pipelines are made): the translator no longer makes the forms it faults on, and a pipeline it still faults on is left out and named in the log (`LARP_COMPILER_GUARD`, `LARP_SPLIT_JOINS`).
+- **Crash in AMD's shader compiler on RX 9000 cards** (`amdxc64.dll`, exit `-1073741819` while pipelines are made): the translator no longer makes the forms it faults on, and a pipeline it still faults on is left out and named in the log (`LARP_COMPILER_GUARD`).
 - **Local shadow rays left out without ray tracing** (16/12/2026): `CS_TraceShadowRays_Checkerboard` rewrote blocks of the shadow masks from rays that all miss, so lamp shadows flickered with the camera (`LARP_SHADOW_RAYS=1` keeps it).
 - **White spots from openings** (16/12/2026): screen-probe rays leave through an opening only once they reach its frame, and are held like bright hits (`LARP_PROBE_EXIT_FRAME`, `LARP_PROBE_EXIT_CAP`).
 - **Thick 3D texture layout** (16/12/2026): each depth slab holds its whole mip chain, as AMD's addressing places it (`LARP_THICK_SLAB_CHAINS`).
