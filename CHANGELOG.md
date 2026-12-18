@@ -3,6 +3,21 @@
 Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.0.9-beta2] - 2026-12-18
+
+### Stability on weaker PCs
+
+#### Fixed
+- **Commit refused at the commit limit** (`LARP_COMMIT_RETRY`, `0` leaves it out): a commit Windows refuses while the page file grows is asked again (up to 12 asks in 10 s) before the title sees a failure.
+- **DirectStorage read refused for system resources** (error 1450): the read is halved, then retried after short waits, within 500 ms; any other error fails at once, as before.
+- **A panic on a DirectStorage worker or the texture thread** fails that request or texture alone, instead of leaving its queue waiting forever.
+- **Direct dispatches** are cut to D3D12's 65,535 groups a dimension (said once).
+- **Pipeline workers** get 8 MiB of stack (the translator's structuring recurses deeply on some programs).
+- **Start-up on Visual C++ runtimes older than 14.40:** the allocator's mutex is built at run time (`_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR`); a full texture heap now says so at once.
+- **A card budget of 0** is no reading, so it never counts as a full card.
+- **The null-view zeros buffer** is tried again (at most once a second) after a failure.
+- **EcoQoS:** the process opts out of speed throttling on Windows 11.
+
 ## [1.0.9-beta1] - 2026-12-18
 
 ### RX 5700 XT (SonicRaT)
