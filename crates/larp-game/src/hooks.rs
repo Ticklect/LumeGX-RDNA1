@@ -1326,6 +1326,7 @@ pub struct Hooks {
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub first_person: Option<FirstPerson>,
     pub population: Option<Population>,
+    pub local_shadows: Option<LocalShadows>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2084,7 +2085,83 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[4],
         },
     }),
+    local_shadows: Some(LocalShadows {
+        // sub rsp, 28h; call update; mov al, 1; add rsp, 28h; ret.
+        task: Function {
+            rva: 0x151_8420,
+            entry: &[0x48, 0x83, 0xEC, 0x28, 0xE8, 0x07, 0x00, 0x00, 0x00, 0xB0, 0x01, 0x48, 0x83, 0xC4, 0x28, 0xC3],
+            rip_relative: &[],
+        },
+        update: 0x151_8430,
+        slots: 0x84B_E240,
+        wanting: 0x849_C0B0,
+        wanting_index: 0x849_C0D0,
+        cap: 0x6AD_D8F4,
+        // Eight pushes.
+        score: Function {
+            rva: 0x328_1320,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53],
+            rip_relative: &[],
+        },
+        cover: 0x4F1_C930,
+        same_room: 0x4F1_C8F0,
+        cut: 0x84A_1025,
+    }),
 }];
+
+/// The local lights' shadow choice (`apps/larp` `hooks::local_shadows`,
+/// `larp_gpu::shadowslots`). The shadow manager's update scores the lights
+/// in view that want a shadow (size over distance, times their screen
+/// cover to the 1/4, and flag terms; 15 % more for one shadowed last frame),
+/// sorts them and gives the first ones a slot, at most the cap less a few
+/// kept back (title+0x1518430: the gather, two sorts, the slot loop).
+#[derive(Debug, Clone, Copy)]
+pub struct LocalShadows {
+    /// The task that runs the update and returns 1, replaced whole.
+    pub task: Function,
+    /// Offset in the image of the update (no arguments, its result unread).
+    pub update: usize,
+    /// The 20 slot records, [`SLOT_SIZE`] bytes each, of the update just made:
+    /// the light's key (its scene light's +0x340) at [`SLOT_KEY_AT`], flags
+    /// at [`SLOT_FLAGS_AT`] (bit 0 in use); the update zeroes both in the
+    /// slots it leaves free.
+    pub slots: usize,
+    /// Two lists of the lights in view that want a shadow, one an update
+    /// (16 bytes each: the entries' address, their count a u16 at +8), and
+    /// the index (u32) of the list the last update wrote. An entry is 24
+    /// bytes: the light's key at +0, its state (u32) at +0xC (read as 0 on, 1
+    /// fading in, 2 off, 3 fading out), its fade (u8) at +0x14.
+    pub wanting: usize,
+    pub wanting_index: usize,
+    /// The cap (u8): 16, 12 at the lowest local shadow quality, set when the
+    /// settings are applied.
+    pub cap: usize,
+    /// The score of one light, called by the update for each light that
+    /// wants a shadow (title+0x3281320), detoured for the trace and the hold
+    /// (`apps/larp` `hooks::local_shadow_score`). Arguments: the light, the
+    /// camera's position, the view, a second view (or null), its position,
+    /// out: in view (u8), out: in the second view (u8), out: the distance
+    /// (f32), a float, in last update's list and not off (u8), four flags,
+    /// the camera's room ids; the score is returned in xmm0.
+    pub score: Function,
+    /// The light's screen cover (out: f32 at +0, the light, the view, 32
+    /// bytes of scratch), as the score reads it before the 1/4 power.
+    pub cover: usize,
+    /// Whether the light (its room id, +0x348) is in the camera's room (the
+    /// score's room ids), the score's x1.3 test.
+    pub same_room: usize,
+    /// The camera-cut byte the view setup writes before the update: 1 when
+    /// the camera moved 0.84 m or turned 8 degrees since the last update,
+    /// or changed interior. Then the update forgets last update's list (no
+    /// x1.15 margin, no fades, states start over).
+    pub cut: usize,
+}
+
+/// The slots of [`LocalShadows::slots`], their size and fields.
+pub const SLOTS: usize = 20;
+pub const SLOT_SIZE: usize = 752;
+pub const SLOT_KEY_AT: usize = 0x238;
+pub const SLOT_FLAGS_AT: usize = 0x240;
 
 /// The title's first-person view, which no control of its reaches
 /// (`larp_hle::firstperson`). Seen working in this build on foot and in a

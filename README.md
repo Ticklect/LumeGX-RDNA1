@@ -74,7 +74,7 @@ refuse such cards at startup): **build this branch.**
    ```powershell
    .\play-rx5700xt.cmd "C:\path\to\game_scarlett_master.exe"
    ```
-   It runs as a Series S with a 2500 MB stream budget (`LARP_STREAM_BUDGET`; 2000 if VRAM runs
+   It runs as a Series S with a 3000 MB stream budget (`LARP_STREAM_BUDGET`; 2500 or 2000 if VRAM runs
    out, 1500 starved the title), `LARP_PIPELINE_HOLD=drawn` and two background pipeline workers
    (more took the four cores the game needs).
 

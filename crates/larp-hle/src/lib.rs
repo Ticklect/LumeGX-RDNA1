@@ -65,6 +65,7 @@ pub use larp_gpu::descriptor::view_slot_freeing;
 pub use larp_gpu::heapfeed;
 pub use larp_gpu::mips;
 pub use larp_gpu::slotfree;
+pub use larp_gpu::shadowslots;
 #[cfg(feature = "diagnostics")]
 pub use larp_gpu::tableslots;
 pub use larp_gpu::rootsize;

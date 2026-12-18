@@ -229,11 +229,53 @@ fn mode() -> Mode {
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
+    say_processors();
     if bound_to().is_some() {
         larp_gpu::on_frame_thread(frame_thread);
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(report);
     }
+}
+
+/// Of each efficiency class of `cores` (class, processors' mask), fastest
+/// first: the class, its cores and their hardware threads.
+fn kinds(cores: &[(u8, u64)]) -> Vec<(u8, usize, u32)> {
+    let mut kinds: Vec<(u8, usize, u32)> = Vec::new();
+    for &(class, mask) in cores {
+        match kinds.iter_mut().find(|k| k.0 == class) {
+            Some(k) => {
+                k.1 += 1;
+                k.2 += mask.count_ones();
+            }
+            None => kinds.push((class, 1, mask.count_ones())),
+        }
+    }
+    kinds.sort_by(|a, b| b.0.cmp(&a.0));
+    kinds
+}
+
+/// Says the host's processors in the log's block of what the host can do
+/// (`host can:`, with the card's): cores and hardware threads by kind, and
+/// the third-level caches.
+fn say_processors() {
+    match classed_cores() {
+        Ok(cores) => {
+            let kinds = kinds(&cores);
+            let said: Vec<String> = kinds
+                .iter()
+                .map(|&(class, cores, threads)| format!("{cores} cores of class {class} with {threads} hardware threads"))
+                .collect();
+            tracing::info!("host can: processors: {}", said.join(", "));
+        }
+        Err(_) => tracing::info!("host can: processors: not described in one group"),
+    }
+    let caches: Vec<String> = described(CACHE)
+        .unwrap_or_default()
+        .iter()
+        .filter(|entry| entry.len() >= 56 && entry[8] == 3)
+        .map(|entry| format!("{} MB over {}", word(entry, 12, 4) >> 20, listed(word(entry, 40, 8))))
+        .collect();
+    tracing::info!("host can: third-level caches: {}", if caches.is_empty() { "unknown".to_owned() } else { caches.join("; ") });
 }
 
 /// The processors the title's threads and the layer's frame threads are
@@ -509,5 +551,16 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processthreads-*",
         ],
         exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn kinds_count_cores_and_threads_fastest_first() {
+        // Two fast cores of two threads each, two slower ones of one.
+        let cores = [(0, 0b1_0000), (1, 0b11), (0, 0b10_0000), (1, 0b1100)];
+        assert_eq!(super::kinds(&cores), vec![(1, 2, 4), (0, 2, 2)]);
+        assert!(super::kinds(&[]).is_empty());
     }
 }

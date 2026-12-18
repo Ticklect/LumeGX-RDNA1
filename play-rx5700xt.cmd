@@ -31,7 +31,7 @@ rem pipeline, made on the game's thread: the window says it is not responding, a
 rem i3-10105 a run was still on the loading screen after 15 minutes.
 rem
 rem Usage: play-rx5700xt.cmd [path\to\game_scarlett_master.exe]
-rem   LARP_STREAM_BUDGET  streamed memory budget in MB (default 2500; 2000 if VRAM runs out)
+rem   LARP_STREAM_BUDGET  streamed memory budget in MB (default 3000; 2500 or 2000 if VRAM runs out)
 rem   LARP_MESH_RECORDS_MB  the mesh records buffer in MB (default 128)
 rem   LARP_FSR_PATH       folder of amd_fidelityfx_loader_dx12.dll (default target\release\fsr)
 rem   LARP_PIPELINE_HOLD  drawn (default here: the menu waits for the pipelines drawn before),
@@ -65,7 +65,7 @@ if not exist "%EXE%" (
   exit /b 2
 )
 
-if not defined LARP_STREAM_BUDGET set "LARP_STREAM_BUDGET=2500"
+if not defined LARP_STREAM_BUDGET set "LARP_STREAM_BUDGET=3000"
 if not defined LARP_PIPELINE_HOLD set "LARP_PIPELINE_HOLD=drawn"
 if not defined LARP_PIPELINE_BACKGROUND_THREADS set "LARP_PIPELINE_BACKGROUND_THREADS=2"
 if not defined LARP_DSTORAGE_WORKERS set "LARP_DSTORAGE_WORKERS=4"

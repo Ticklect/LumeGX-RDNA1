@@ -1,5 +1,6 @@
-//! More recording threads than the title's build has: eight, or what
-//! `LARP_SUBRENDER_WORKERS` asks (6 to 8; 5 leaves the title as it is).
+//! More recording threads than the title's build has, where
+//! `LARP_SUBRENDER_WORKERS` asks (6 to 8, or `auto` by the host's
+//! processors); unset or 5 leaves the title its own five.
 //!
 //! The title records its parallel render phases on five threads, a count
 //! compiled into it: its per-thread data are static arrays of five (by the
@@ -619,17 +620,48 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
+/// The recording threads that fit a host of `logical` processors, `most`
+/// at most: the title's eight task workers and its main and render threads
+/// run beside them, and a recording thread that waits for a processor in
+/// the middle of a list holds the frame up by its whole wait. (Where the
+/// steps lie is a guess between what others chose: not measured here yet.)
+fn fitting(logical: usize, most: usize) -> usize {
+    let threads = match logical {
+        0..=11 => BUILT,
+        12..=15 => 6,
+        _ => 8,
+    };
+    threads.clamp(BUILT, most.max(BUILT))
+}
+
+#[cfg(test)]
+#[test]
+fn recording_threads_fit_the_hosts_processors_and_what_the_build_allows() {
+    assert_eq!([4, 8, 11, 12, 15, 16, 32].map(|logical| fitting(logical, 8)), [5, 5, 5, 6, 6, 8, 8]);
+    // A build with room for fewer threads, or none.
+    assert_eq!(fitting(32, 6), 6);
+    assert_eq!(fitting(32, 5), 5);
+    assert_eq!(fitting(32, 0), 5);
+}
+
 /// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
+/// `LARP_SUBRENDER_WORKERS` asks for (a number, or `auto`: by the host's
+/// processors, [`fitting`]); unset, the title's own.
 fn asked(most: usize) -> Option<usize> {
     let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
-        return (most > BUILT).then_some(most);
+        return None;
     };
+    if text.trim().eq_ignore_ascii_case("auto") {
+        let logical = std::thread::available_parallelism().map_or(0, |n| n.get());
+        let threads = fitting(logical, most);
+        tracing::info!(logical, threads, "recording threads: by the host's processors (LARP_SUBRENDER_WORKERS=auto)");
+        return (threads > BUILT).then_some(threads);
+    }
     match text.trim().parse::<usize>() {
         Ok(n) if n == BUILT => None,
         Ok(n) if (BUILT + 1..=most).contains(&n) => Some(n),
         _ => {
-            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}");
+            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is not {BUILT} to {most} or auto; the title keeps its {BUILT}");
             None
         }
     }

@@ -2400,6 +2400,184 @@ pub fn population(blake3_hex: &str, base: usize) {
     larp_hle::population::mark_hooked(ok);
 }
 
+/// The image's base and the shadow choice's table, for [`local_shadows_task`].
+static LOCAL_SHADOWS: std::sync::OnceLock<(usize, larp_game::hooks::LocalShadows)> = std::sync::OnceLock::new();
+
+/// In place of the task that runs the shadow manager's update and returns 1:
+/// the layer's cap is written first if one is set (the title writes its own
+/// when the settings are applied), then the update runs, then its slots and
+/// the lights that wanted one are counted (`larp_hle::shadowslots`), and the
+/// hold and the trace are told.
+extern "system" fn local_shadows_task() -> u8 {
+    use larp_game::hooks::{SLOT_FLAGS_AT, SLOT_KEY_AT, SLOT_SIZE, SLOTS};
+    use larp_hle::shadowslots as ss;
+    let Some(&(base, t)) = LOCAL_SHADOWS.get() else {
+        return 1;
+    };
+    // SAFETY: the table is for this image, mapped at `base`: the cap is a byte of its data and
+    // the update a function with no arguments.
+    unsafe {
+        if let Some(cap) = ss::cap() {
+            ((base + t.cap) as *mut u8).write_volatile(cap);
+        }
+        let update: extern "system" fn() = std::mem::transmute(base + t.update);
+        update();
+    }
+    if !ss::on() && ss::hold().is_none() {
+        return 1;
+    }
+    // SAFETY: the update just ran on this thread, which alone writes its slots and lists; the
+    // list's entries are its count of 24-byte records.
+    unsafe {
+        let mut slots = [ss::Slot::default(); SLOTS];
+        for (i, s) in slots.iter_mut().enumerate() {
+            let slot = base + t.slots + i * SLOT_SIZE;
+            let flags = ((slot + SLOT_FLAGS_AT) as *const u32).read();
+            if flags & 1 != 0 {
+                *s = ss::Slot {
+                    key: ((slot + SLOT_KEY_AT) as *const u64).read(),
+                    tier: ((slot + SLOT_TIER_AT) as *const u8).read(),
+                    flags,
+                };
+            }
+        }
+        let index = ((base + t.wanting_index) as *const u32).read() as usize & 1;
+        let list = base + t.wanting + 16 * index;
+        let entries = (list as *const usize).read();
+        let count = if entries == 0 { 0 } else { ((list + 8) as *const u16).read() as usize };
+        let states: Vec<(u64, u32)> = (0..count)
+            .map(|i| {
+                let e = entries + 24 * i;
+                ((e as *const u64).read(), ((e + 0xC) as *const u32).read())
+            })
+            .collect();
+        if ss::on() {
+            ss::note(&slots, states.iter().copied(), ((base + t.cap) as *const u8).read());
+        }
+        ss::after_update(&slots, &states, ((base + t.cut) as *const u8).read() != 0);
+    }
+    1
+}
+
+/// Offset in a slot record of its tier (u8, the update's per-rank pick).
+const SLOT_TIER_AT: usize = 0x254;
+
+/// The light score as it was (title+0x3281320).
+static ORIG_SHADOW_SCORE: AtomicUsize = AtomicUsize::new(0);
+
+/// The score's arguments, passed through unchanged (stack ones whole, as
+/// eight-byte words), its result in xmm0.
+type ShadowScore =
+    extern "system" fn(usize, usize, usize, usize, usize, *mut u8, *mut u8, *mut f32, u64, u64, u64, u64, u64, u64, usize) -> f32;
+
+/// The score of one light that wants a shadow: the title's, then for the
+/// trace its inputs are kept (`larp_hle::shadowslots::scored`), and with the
+/// hold a light that got its slot less than the hold ago and is still in
+/// view is ranked above the others (`held_score`).
+#[allow(clippy::too_many_arguments)]
+extern "system" fn local_shadow_score(
+    light: usize,
+    camera: usize,
+    view: usize,
+    view2: usize,
+    at2: usize,
+    in_view: *mut u8,
+    in_view2: *mut u8,
+    distance: *mut f32,
+    a9: u64,
+    last: u64,
+    a11: u64,
+    a12: u64,
+    a13: u64,
+    a14: u64,
+    rooms: usize,
+) -> f32 {
+    use larp_hle::shadowslots as ss;
+    // SAFETY: placed only with the slot holding the function as it was, of this type.
+    let original: ShadowScore = unsafe { std::mem::transmute(ORIG_SHADOW_SCORE.load(Ordering::Acquire)) };
+    let raw = original(light, camera, view, view2, at2, in_view, in_view2, distance, a9, last, a11, a12, a13, a14, rooms);
+    // SAFETY: the update passes its scene light and its own out-values, written by the call.
+    let (key, seen) = unsafe { (((light + 0x340) as *const u64).read(), in_view.read() & 1 != 0) };
+    let score = ss::held_score(key, seen, raw);
+    if ss::churn_trace()
+        && let Some(&(base, t)) = LOCAL_SHADOWS.get()
+    {
+        #[repr(C, align(32))]
+        struct Scratch([f32; 16]);
+        let (mut out, mut scratch) = (Scratch([0.0; 16]), Scratch([0.0; 16]));
+        // SAFETY: the title's own reads on the same light, view and room ids as the score's,
+        // into our scratch; they write nothing else.
+        let (cover, room, d) = unsafe {
+            if seen {
+                let cover: extern "system" fn(*mut Scratch, usize, usize, *mut Scratch) -> u64 =
+                    std::mem::transmute(base + t.cover);
+                cover(&mut out, light, view, &mut scratch);
+            }
+            let same: extern "system" fn(usize, u32) -> u8 = std::mem::transmute(base + t.same_room);
+            (out.0[0], same(rooms, ((light + 0x348) as *const u32).read()) & 1 != 0, distance.read())
+        };
+        ss::scored(ss::Scored {
+            key,
+            score,
+            raw,
+            distance: d,
+            cover,
+            in_view: seen,
+            room,
+            last: last as u8 != 0,
+            rank: 0,
+            // SAFETY: the scene light's cached map index.
+            cache: unsafe { ((light + 0x354) as *const i32).read() },
+        });
+    }
+    score
+}
+
+/// Replaces the task of the local lights' shadow choice in the image at
+/// `base`, if it is a build we have it for and the choice is watched
+/// (`LARP_CARD_TIMES`), capped by the layer (`LARP_LOCAL_SHADOW_CAP`) or
+/// held (`LARP_SHADOW_HOLD`); the light score is detoured for the trace
+/// (`LARP_SHADOW_CHURN_TRACE`) and the hold. Call before the title runs.
+pub fn local_shadows(blake3_hex: &str, base: usize) {
+    use larp_hle::shadowslots as ss;
+    let scores = ss::churn_trace() || ss::hold().is_some();
+    if !ss::on() && ss::cap().is_none() && !scores {
+        return;
+    }
+    let Some(t) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.local_shadows) else {
+        tracing::warn!("hook: none for this build (local shadow choice): not counted, cap as the title's, no trace or hold");
+        return;
+    };
+    let _ = LOCAL_SHADOWS.set((base, t));
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, its entry compared by
+    // the call; the replacement does what the task did (the update, then 1) and no title code
+    // runs yet.
+    match unsafe { larp_loader::replace(base + t.task.rva, t.task.entry, local_shadows_task as *const () as usize) } {
+        Ok(()) => tracing::info!(
+            "hook: local shadow choice at title+{:#x} (counted: {}, cap: {}, trace: {}, hold: {})",
+            t.task.rva,
+            ss::on(),
+            ss::cap().map_or("the title's".to_owned(), |n| n.to_string()),
+            ss::churn_trace(),
+            ss::hold().map_or("off".to_owned(), |ms| format!("{ms} ms")),
+        ),
+        Err(e) => {
+            tracing::warn!("hook: local shadow choice at title+{:#x} not replaced: {e}", t.task.rva);
+            return;
+        }
+    }
+    if scores {
+        let s = t.score;
+        // SAFETY: exact verified prologue (eight pushes) in the mapped image before title execution.
+        match unsafe {
+            larp_loader::detour(base + s.rva, s.entry, s.rip_relative, local_shadow_score as *const () as usize, &ORIG_SHADOW_SCORE)
+        } {
+            Ok(()) => tracing::info!("hook: local shadow score at title+{:#x}", s.rva),
+            Err(e) => tracing::warn!("hook: local shadow score at title+{:#x} not placed (no trace, no hold): {e}", s.rva),
+        }
+    }
+}
+
 /// Mip streaming's decisions as they were, for the diagnostics counts
 /// (`larp_gpu::texevents::mips`): add entry, eligible, lower caps,
 /// records' expiry, handle release, record init, owner band (the swap-in's
