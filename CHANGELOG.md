@@ -5,6 +5,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### RX 5700 XT (SonicRaT)
+
+#### Changed
+- **Terrain glint lighting replaced** (16/12/2026): our own form of `60aa3af524b8e3d4` (about 0.9 ms less in the city at 1440p).
+- **Depth copies back made late** (16/12/2026): a copy of a twin back into its depth texture waits for the first command that names the texture, and is left out where that command ends what it holds (`LARP_TWIN_LATE`, on).
+- **Stream budget 3000 MB** in `play-rx5700xt.cmd`: at 2500 MB the title's streaming pool stayed full outdoors and its texture loads waited for seconds.
+- **Local shadow hold** (16/12/2026): a local light that got a shadow-map slot keeps first rank for 1 s while it stays in view, so lights near the title's cap stop trading slots (`LARP_SHADOW_HOLD`, `0` for the title's own choice).
+- **Recording cost** (16/12/2026): draws and dispatches are counted on each list and added up when it closes, and a mesh dispatch asks the list for no interface.
+- **Command recording and submission made cheaper** (18/12/2026), on by default, each switch `0` to turn it off (`docs/environment-variables.md`):
+  - recording: record reads wake on their writer (`LARP_RECORD_WAIT`), the fed heap held once a list (`LARP_FED_ONCE`), placed textures kept per thread (`LARP_PLACED_KEPT`), memory asked for ahead (`LARP_READ_AHEAD`), packed table words (`LARP_LIST_WORDS_PACKED`), host lists opened at their first command (`LARP_LIST_OPEN_LATE`), the heap pass under one lock (`LARP_HEAP_PASS_BATCH`, `old`), the per-list bind filter (`LARP_BIND_HEAD`, `old`), recording threads at the job threads' priority (`LARP_FRAME_THREADS`, `off`);
+  - descriptor tables: persistent lists shared (`LARP_TABLE_SHARED`), revisions reused (`LARP_TABLE_REVISION`), one read of each record (`LARP_BIND_SNAPSHOT`), published slots for transient tables (`LARP_TABLE_PUBLISHED`), lists published once and bound by offset (`LARP_TABLE_DIRECT`), access work owed again by class and group (`LARP_ACCESS_GPU_WRITE_ONCE`, `LARP_ACCESS_CLASSES`, `LARP_ACCESS_GROUPS`);
+  - written-down lists recorded by the layer's own threads (`LARP_LIST_THIN`, `auto`: from 12 processors), their arguments in pages (`LARP_LIST_THIN_PAGES`), the submitting thread records queued lists before it waits (`LARP_SETTLE_HELP`);
+  - submissions: freed slots and lingering slots walked once (`LARP_SUBMIT_SLOTFREE_CURSOR`, `LARP_SUBMIT_LINGER_ORDERED`), mip copies with the sends ahead (`LARP_SUBMIT_MIPS_AHEAD`), finished objects let go by submission (`LARP_SUBMIT_BURY_INPLACE`), the fed heap's copies as one pass on the card (`LARP_FEED_SCATTER`), large uploads from kept buffers (`LARP_FEED_BIG_RING`);
+  - no ray-tracing structures are built while the host's ray queries are off (`LARP_RT_STRUCTURES`, `1` builds them).
+  - uploads go through the copy queue on every card, as the set was played: buffers and the fed heap in card memory the CPU maps only where asked for (`LARP_GPU_UPLOAD_HEAPS`, `LARP_FED_MAPPED`: `auto` or `1`).
+- **The title keeps its own five recording threads by default** (18/12/2026): more turn its async compute off; `LARP_SUBRENDER_WORKERS=6..8` or `auto` asks for more.
+
+#### Fixed
+- **Crash in AMD's shader compiler on RX 9000 cards** (`amdxc64.dll`, exit `-1073741819` while pipelines are made): the translator no longer makes the forms it faults on, and a pipeline it still faults on is left out and named in the log (`LARP_COMPILER_GUARD`, `LARP_SPLIT_JOINS`).
+- **Local shadow rays left out without ray tracing** (16/12/2026): `CS_TraceShadowRays_Checkerboard` rewrote blocks of the shadow masks from rays that all miss, so lamp shadows flickered with the camera (`LARP_SHADOW_RAYS=1` keeps it).
+- **White spots from openings** (16/12/2026): screen-probe rays leave through an opening only once they reach its frame, and are held like bright hits (`LARP_PROBE_EXIT_FRAME`, `LARP_PROBE_EXIT_CAP`).
+- **Thick 3D texture layout** (16/12/2026): each depth slab holds its whole mip chain, as AMD's addressing places it (`LARP_THICK_SLAB_CHAINS`).
+- **Sun cascade sampling** (16/12/2026): the min/max pyramid's point samples no longer read a neighbouring texel at some sizes (`LARP_CASCADE_POINT`).
+- **Upscaler exposure guard**: a pre-exposure that is not finite or not above 0 goes as 1 (`LARP_EXPOSURE_GUARD`).
+
 ## [1.0.8] - 2026-12-15
 
 Stable release of the 1.0.8 betas with SonicRaT's RX 5700 XT work (LumeGX-RDNA1 #45).
