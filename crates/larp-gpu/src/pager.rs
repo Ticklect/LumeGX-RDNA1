@@ -1097,7 +1097,42 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     // look or a change of the pause that came while it ran, or loans taken
     // back, are not left to the next hand-out or release (review on #2203).
     t.settle();
+    drop(t);
+    if done {
+        REFUSAL_STREAK.set((0, 0));
+    } else if past_refusal_burst(GIVEN_BACK.load(Relaxed)) {
+        // Out of the title's lock: the threads that give memory back get it and the core.
+        std::thread::yield_now();
+    }
     done
+}
+
+/// Releases of maps so far ([`free_map`]): a refused thread's streak starts
+/// again after one, as something may fit now ([`past_refusal_burst`]).
+static GIVEN_BACK: AtomicU64 = AtomicU64::new(0);
+
+/// Refusals in a row a thread retries at full speed before it yields its core
+/// after each ([`alloc_map`]): a short run is the title trying a smaller detail
+/// level, and goes back at once.
+const REFUSAL_BURST: u32 = 16;
+
+thread_local! {
+    /// This thread's refusals in a row, and [`GIVEN_BACK`] at the last one.
+    static REFUSAL_STREAK: std::cell::Cell<(u64, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Counts a refused hand-out on this thread; true past [`REFUSAL_BURST`] in a row
+/// with no map released in between. With the streamed pool full, the title's
+/// streaming threads (its frame thread among them) try refused hand-outs again in
+/// a tight loop, each try taking the title's pager lock and a core from the threads
+/// that would give memory back. A yield returns at once when nothing else is
+/// ready and never sleeps out a timer tick, so the frame thread is not held
+/// (ka1qux/clancy-larp 920c68e; the same bound in vodka, Larp-Navi and larp).
+fn past_refusal_burst(given_back: u64) -> bool {
+    let (seen, streak) = REFUSAL_STREAK.get();
+    let streak = if streak == 0 || seen != given_back { 1 } else { streak.saturating_add(1) };
+    REFUSAL_STREAK.set((given_back, streak));
+    streak > REFUSAL_BURST
 }
 
 /// [`alloc_map`] under the title's lock, `t`.
@@ -1250,6 +1285,8 @@ pub unsafe fn free_map(map: *mut u8) {
         }
     }
     t.settle();
+    // Refused threads start their streak again: something may fit now.
+    GIVEN_BACK.fetch_add(1, Relaxed);
 }
 
 /// The trim of the chunk at `at`, `size` bytes, to its first `kept` slots
@@ -1449,6 +1486,26 @@ fn loan_past_room() -> bool {
             });
             !off
         })
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::{REFUSAL_BURST, REFUSAL_STREAK, past_refusal_burst};
+
+    #[test]
+    fn refusals_past_a_burst_yield_until_memory_comes_back() {
+        REFUSAL_STREAK.set((0, 0));
+        assert!((0..REFUSAL_BURST).all(|_| !past_refusal_burst(7)));
+        assert!(past_refusal_burst(7));
+        assert!(past_refusal_burst(7));
+        // A release since the last refusal: a new burst.
+        assert!(!past_refusal_burst(8));
+        assert!((1..REFUSAL_BURST).all(|_| !past_refusal_burst(8)));
+        assert!(past_refusal_burst(8));
+        // A hand-out that succeeded ends the streak.
+        REFUSAL_STREAK.set((0, 0));
+        assert!(!past_refusal_burst(8));
     }
 }
 
