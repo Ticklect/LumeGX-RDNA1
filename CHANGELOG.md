@@ -17,6 +17,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **A card budget of 0** is no reading, so it never counts as a full card.
 - **The null-view zeros buffer** is tried again (at most once a second) after a failure.
 - **EcoQoS:** the process opts out of speed throttling on Windows 11.
+- **Copy queue on AMD** (`LARP_COPY_ENHANCED_BARRIER`, `1` brings the old way back): overlapping uploads are sent as separate submissions instead of one list behind a global barrier, which AMD's driver can hang on (0x887A0006).
+- **An empty pool of the title's 48-byte records** no longer leads to a write at address 0 when a record is rebuilt (crash at `+0x4f3fc13`); said once and at each doubling.
+- **A shader making that waits for upload room** is woken when a copy is given up, instead of sleeping a full second.
+- **A heap the card refuses for want of memory** is asked for again a second later, instead of never for the rest of the run.
+
+#### Changed
+- **Pipeline workers** are capped by installed memory: 4 at 16 GB, 6 at 24 GB, 12 at 32 GB (`LARP_PRELOAD_THREADS` still sets any count).
+- **DirectStorage workers:** 4 at most on 12 logical processors or fewer, also without the launcher (`LARP_DSTORAGE_WORKERS` still sets any count).
+- **Kept texture mip levels:** 512 MB at most on cards with a budget of 8.5 GB or less (`LARP_KEPT_MIPS_MB` still sets any cap).
 
 ## [1.0.9-beta1] - 2026-12-18
 
