@@ -272,7 +272,7 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
-        marked(&list.list, &list.zones, key, scope, name());
+        marked(|| list.list(), &list.zones, key, scope, name());
     }
 }
 
@@ -283,8 +283,10 @@ pub(crate) fn own(list: &HostList, name: &'static str) {
 }
 
 /// A mark of `zones`, the marks of `list`, open.
-fn marked(
-    list: &ID3D12GraphicsCommandList,
+fn marked<'a>(
+    // (Asked for only where a stamp is recorded: a title list that takes none stays unopened,
+    // `LARP_LIST_OPEN_LATE`.)
+    list: impl FnOnce() -> &'a ID3D12GraphicsCommandList,
     zones: &OnList,
     key: u64,
     scope: Option<&'static str>,
@@ -309,7 +311,7 @@ fn marked(
     let at = m.marks.len() as u32;
     if let Some(stamps) = &m.stamps {
         // SAFETY: an open list and its own heap.
-        unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
+        unsafe { list().EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
     }
     m.marks.push(Mark { scope, name });
 }
@@ -320,11 +322,11 @@ pub(crate) fn close(list: &HostList) {
     if !on() {
         return;
     }
-    close_on(&list.list, &list.zones);
+    close_on(|| list.list(), &list.zones);
 }
 
 /// [`close`] of `list`, whose marks are `zones`.
-fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
+fn close_on<'a>(list: impl FnOnce() -> &'a ID3D12GraphicsCommandList, zones: &OnList) {
     let mut m = zones.marks();
     let count = m.marks.len() as u32;
     if !m.on || count == 0 {
@@ -333,6 +335,7 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
     let Some(stamps) = &m.stamps else {
         return;
     };
+    let list = list();
     // One close in so many measures what the read-back takes: the same
     // read-back first, into the buffer's second half, and a timestamp
     // behind it. The read-back that counts then takes that timestamp too.
@@ -417,7 +420,7 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
     layer.zones.reset();
     (layer.list, layer.queue, layer.ahead, layer.at) = (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, None);
     layer.sent = Sending::default();
-    marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name));
+    marked(|| list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name));
     LAYERS.with(|l| l.borrow_mut().push(layer));
 }
 
@@ -430,7 +433,7 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
     let at = list.as_raw() as usize;
     LAYERS.with(|layers| {
         if let Some(layer) = layers.borrow_mut().iter_mut().rev().find(|x| x.list == at && x.zones.marks().closed == 0) {
-            close_on(list, &layer.zones);
+            close_on(|| list, &layer.zones);
             // (A send ahead goes to its queue right after its close.)
             if layer.ahead
                 && times()
@@ -515,6 +518,7 @@ thread_local! {
 /// `queue`: noted at the first of them, for the time between lists
 /// ([`between`]). With the sums on only.
 pub(crate) fn sending(host: &crate::host::Host, queue: usize, number: u64, count: usize) {
+    crate::thin::sending();
     if !times() {
         return;
     }
@@ -997,6 +1001,7 @@ pub(crate) fn report() {
     }
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
+    crate::texture::volume_report(frames);
     crate::descriptor::stage::ways::report(frames);
     if !stood.is_empty() {
         tracing::info!(

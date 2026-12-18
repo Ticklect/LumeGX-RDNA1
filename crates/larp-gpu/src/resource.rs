@@ -413,6 +413,34 @@ pub(crate) fn twin_keep() -> bool {
     *ON.get_or_init(|| !std::env::var("LARP_TWIN_KEEP").is_ok_and(|v| v.trim() == "0"))
 }
 
+/// `LARP_TWIN_LATE=1`: a copy of a colour twin back into its depth texture
+/// (one plane, whole) is left for the first later command that names the
+/// texture, and left out where that naming ends what the texture holds
+/// (`crate::host` `LateBack`). On by default (`LARP_TWIN_LATE=0`: off). Off in diagnostics builds that
+/// capture (`LARP_CAPTURE`): the dumps read textures with no list naming
+/// them.
+pub(crate) fn twin_late() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = !std::env::var("LARP_TWIN_LATE").is_ok_and(|v| v.trim() == "0");
+        #[cfg(feature = "diagnostics")]
+        let asked = asked && crate::capture::folder().is_none();
+        if asked {
+            tracing::info!(
+                "depth twins: copies of colour twins back into their depth textures wait for the first command that \
+                 names the texture, and are left out where that ends what it holds (LARP_TWIN_LATE)"
+            );
+        }
+        asked
+    })
+}
+
+/// Since the last frame-rate line (`LARP_TWIN_LATE`): copies of twins
+/// back into depth textures left for later; of those (and of earlier
+/// ones), made later; and left out.
+pub(crate) static TWINS_LATE: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 /// Copies between depth textures and their colour twins, and depth plane
 /// passes, left out by `LARP_TWIN_KEEP` since the last frame-rate line.
 pub(crate) static TWINS_KEPT: [std::sync::atomic::AtomicU64; 2] =
@@ -3172,9 +3200,111 @@ pub(crate) fn first_mip(view: &[u32]) -> u32 {
     }
 }
 
+/// Whether a thread keeps the placed textures it was given ([`PlacedKept`]).
+///
+/// `LARP_PLACED_KEPT=0|1` (default 1). A diagnostics build asks the table
+/// every time, for its count of the descriptions that differ by filler.
+pub(crate) mod placed_kept {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+
+    static ON: AtomicU8 = AtomicU8::new(2);
+
+    #[inline]
+    pub(crate) fn on() -> bool {
+        if cfg!(feature = "diagnostics") {
+            return false;
+        }
+        match ON.load(Relaxed) {
+            2 => {
+                let on = crate::perf_flags::speed_on("LARP_PLACED_KEPT");
+                ON.store(u8::from(on), Relaxed);
+                on
+            }
+            on => on == 1,
+        }
+    }
+}
+
+/// Places of a [`PlacedKept`] (a power of two).
+const PLACED_KEPT_PLACES: usize = 1024;
+
+/// The placed textures [`texture_at`] gave a thread, by address: one per
+/// place, the last given there. An answer stands for the run, as the table's
+/// does (an entry of [`PLACED_TEXTURES`] is never taken out or changed, and
+/// its resource is kept), so a thread that was given one need not ask the
+/// table again: that is a lock every thread of the recording takes, and a
+/// walk of a tree whose keys are 64 bytes each.
+struct PlacedKept(Vec<(u64, [u32; 14], usize)>);
+
+impl PlacedKept {
+    #[inline]
+    fn place(address: u64) -> usize {
+        // Textures lie at 4 KiB and more of each other mostly, and several
+        // descriptions of one address are few: the address alone picks.
+        ((address >> 6).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - PLACED_KEPT_PLACES.trailing_zeros())) as usize
+    }
+
+    fn get(&self, address: u64, key: &[u32; 14]) -> Option<This> {
+        let (a, k, r) = self.0.get(Self::place(address))?;
+        (*a == address && k == key && *r != 0).then_some(*r as This)
+    }
+
+    fn put(&mut self, address: u64, key: &[u32; 14], resource: This) {
+        if self.0.is_empty() {
+            self.0.resize(PLACED_KEPT_PLACES, (0, [0; 14], 0));
+        }
+        self.0[Self::place(address)] = (address, *key, resource as usize);
+    }
+}
+
+thread_local! {
+    static PLACED_KEPT: std::cell::RefCell<PlacedKept> = const { std::cell::RefCell::new(PlacedKept(Vec::new())) };
+}
+
+#[cfg(test)]
+mod placed_kept_tests {
+    use super::{PLACED_KEPT_PLACES, PlacedKept, This};
+
+    #[test]
+    fn a_kept_texture_answers_its_own_address_and_description_only() {
+        let mut kept = PlacedKept(Vec::new());
+        let (one, other) = ([3u32; 14], [4u32; 14]);
+        assert!(kept.get(0x1000, &one).is_none());
+        // (Nothing kept answers the empty place's zeros.)
+        assert!(kept.get(0, &[0; 14]).is_none());
+        kept.put(0x1000, &one, 0x10 as This);
+        assert_eq!(kept.get(0x1000, &one), Some(0x10 as This));
+        assert!(kept.get(0x1000, &other).is_none());
+        assert!(kept.get(0, &[0; 14]).is_none());
+        // Another description of the address takes its place: the first is asked of the table again.
+        kept.put(0x1000, &other, 0x20 as This);
+        assert_eq!(kept.get(0x1000, &other), Some(0x20 as This));
+        assert!(kept.get(0x1000, &one).is_none());
+        // Addresses in a row do not all meet in one place.
+        let places: std::collections::BTreeSet<usize> =
+            (0..64u64).map(|k| PlacedKept::place(0x7ff0_0000_0000 + k * 0x1000)).collect();
+        assert!(places.len() > 48 && places.iter().all(|&p| p < PLACED_KEPT_PLACES));
+    }
+}
+
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+    if !placed_kept::on() {
+        return texture_at_table(address, desc);
+    }
+    let key = placed_desc_key(desc);
+    if let Some(kept) = PLACED_KEPT.with_borrow(|kept| kept.get(address, &key)) {
+        return Some(kept);
+    }
+    // (Not under the borrow: making a texture runs much else.)
+    let found = texture_at_table(address, &key)?;
+    PLACED_KEPT.with_borrow_mut(|kept| kept.put(address, &key, found));
+    Some(found)
+}
+
+/// [`texture_at`] by the table of all placed textures.
+fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
     #[cfg(feature = "diagnostics")]
     let raw = *desc;
     let key = placed_desc_key(desc);

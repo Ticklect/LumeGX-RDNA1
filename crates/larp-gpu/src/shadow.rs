@@ -303,20 +303,9 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
-    // Only while the card has room by the layer's budget
-    // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
-    if !crate::cardmem::may_place(size) {
-        return None;
-    }
-    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
-        return None;
-    }
-    let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, size);
-    if buffer.is_none() {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
-    }
-    buffer
+    // [`CARD_MOST`] at most, and only while the card has room by the
+    // layer's budget (`crate::cardmem::place`).
+    crate::cardmem::place(&CARD_BYTES[0], most, size, || host.uav_buffer(crate::hostmem::Pool::Copies, size)).ok()
 }
 
 /// The most bytes of windows outside buffers whose copies are buffers in
@@ -404,21 +393,26 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
-    let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
-        if room {
-            MAPPED[0].fetch_sub(size, Ordering::Relaxed);
-        }
-        MAPPED[2].fetch_add(1, Ordering::Relaxed);
+    // Without the host's GPU upload heaps there is none to make
+    // (`Host::card_mapped_buffer_as`): nothing is asked of the budget.
+    if !host.features.gpu_upload.on {
         return None;
     }
-    let made = host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true);
-    if made.is_none() {
-        MAPPED[0].fetch_sub(size, Ordering::Relaxed);
-    } else {
-        MAPPED[1].fetch_add(1, Ordering::Relaxed);
+    // [`WINDOW_MAPPED_MOST`] at most, and the layer's budget
+    // (`crate::cardmem::place`).
+    match crate::cardmem::place(&MAPPED[0], WINDOW_MAPPED_MOST, size, || {
+        host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true)
+    }) {
+        Ok(made) => {
+            MAPPED[1].fetch_add(1, Ordering::Relaxed);
+            Some(made)
+        }
+        Err(crate::cardmem::NotPlaced::NotMade) => None,
+        Err(_) => {
+            MAPPED[2].fetch_add(1, Ordering::Relaxed);
+            None
+        }
     }
-    made
 }
 
 /// The copies in the card's memory whose CPU side changed since they were
@@ -1966,6 +1960,17 @@ impl Shadow {
         })
     }
 
+    /// A copy of no title memory, only held or refreshed, write-watched or not.
+    #[cfg(test)]
+    pub(crate) fn for_test(buffer: &ID3D12Resource, start: u64, len: u64, owned: bool, watched: bool) -> Shadow {
+        let mut shadow = Shadow::new(buffer.clone(), std::ptr::null_mut(), 0, start, len);
+        shadow.owned = owned;
+        if !watched {
+            shadow.watched.store(NOT_WATCHED, Ordering::Relaxed);
+        }
+        shadow
+    }
+
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
@@ -2117,7 +2122,10 @@ impl Shadow {
         let size = len.next_multiple_of(1 << 16);
         let host = host()?;
         // In card memory the CPU maps where asked and the host has it: fed by the CPU's writes.
-        let mapped = crate::perf_flags::fed_mapped()
+        // (`crate::caps`: `LARP_FED_MAPPED` not `0`; the heaps as chosen there.)
+        let mapped = host
+            .features
+            .fed_mapped_asked
             .then(|| host.uav_buffer_in_mapped_heap(crate::hostmem::Pool::FedHeap, size, LEAD))
             .flatten();
         let (buffer, heap, mapped) = match mapped {
@@ -4037,6 +4045,9 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     for send in &sends {
         s.staging.taken(send.arena, number);
     }
+    let idle = s.staging.trim_now();
+    drop(s);
+    crate::staging::let_go(idle);
     sends
 }
 

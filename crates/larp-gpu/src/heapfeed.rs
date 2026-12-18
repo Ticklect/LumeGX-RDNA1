@@ -1699,16 +1699,19 @@ pub(crate) fn queued() -> bool {
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = {
+    let (queued, buffer, idle) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
         let queued = std::mem::take(&mut feed.queued);
         for q in &queued {
             feed.staging.taken(q.arena, number);
         }
-        let heap = feed.heap.as_ref()?;
-        (queued, heap.shadow.buffer.clone())
+        let idle = feed.staging.trim_now();
+        let buffer = feed.heap.as_ref().map(|heap| heap.shadow.buffer.clone());
+        (queued, buffer, idle)
     };
+    crate::staging::let_go(idle);
+    let buffer = buffer?;
     if queued.is_empty() {
         return None;
     }
@@ -1723,16 +1726,19 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let (queued, buffer) = {
+    let (queued, buffer, idle) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
         let queued = std::mem::take(&mut feed.queued);
         for q in &queued {
             feed.staging.taken(q.arena, number);
         }
-        let Some(heap) = &feed.heap else { return };
-        (queued, heap.shadow.buffer.clone())
+        let idle = feed.staging.trim_now();
+        let buffer = feed.heap.as_ref().map(|heap| heap.shadow.buffer.clone());
+        (queued, buffer, idle)
     };
+    crate::staging::let_go(idle);
+    let Some(buffer) = buffer else { return };
     if queued.is_empty() {
         return;
     }

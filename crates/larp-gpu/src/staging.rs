@@ -17,8 +17,17 @@
 //! and none is free, or the piece is a buffer of its own, it says what is
 //! wanted ([`Want`]). The user lets its lock go, has it made
 //! ([`Want::make`]), takes the lock again and cuts the piece from what was
-//! made ([`Staging::cut_with`]). Arenas are only ever added: one made by a
-//! thread that another thread's arena overtook meanwhile is a spare.
+//! made ([`Staging::cut_with`]). An arena made by a thread that another
+//! thread's arena overtook meanwhile is a spare.
+//!
+//! A burst (a load) makes arenas the frames after it never cut from again.
+//! An arena that nothing waits in, whose submissions have finished and that
+//! was not cut from for [`IDLE_FRAMES`] frames is let go ([`Staging::trim`],
+//! asked by the user where a submission takes its pieces), but for the one
+//! freed last; with the card past its target, after [`IDLE_PRESSED`] frames
+//! and that one too. Only such arenas: what a submission still reads, what
+//! waits and the arena cut from now are never among them, and a cut that
+//! then lacks an arena has one made, as the first cut has.
 //!
 //! What the users keep for it: a piece's bytes are read and its copy queued
 //! in one section of the user's lock, the cut included, so that a later
@@ -30,6 +39,10 @@ use crate::host::host;
 
 /// Bytes of an upload arena.
 const ARENA: u64 = 16 << 20;
+/// The frames a free arena is kept with no cut from it ([`Staging::trim`]).
+const IDLE_FRAMES: u64 = 600;
+/// The same with the card past its target.
+const IDLE_PRESSED: u64 = 8;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
 
@@ -47,7 +60,9 @@ pub(crate) struct Piece {
 
 /// One arena of upload memory.
 struct Arena {
-    buffer: ID3D12Resource,
+    /// None: let go ([`Staging::trim`]); its place is the next arena's (a
+    /// piece names its arena by its place).
+    buffer: Option<ID3D12Resource>,
     data: *mut u8,
     /// Bytes cut since it was last (re)started.
     used: u64,
@@ -56,6 +71,22 @@ struct Arena {
     /// The highest submission that took a piece of it: it is used again
     /// once that one has finished and nothing waits in it.
     sent_in: u64,
+    /// The frame a trim first found it free, since it was last cut from.
+    free_since: Option<u64>,
+}
+
+/// Of arenas free since the frames `free_since` (None: in use, or gone),
+/// those let go at frame `now`: free for `idle` frames or more, but for
+/// the `keep` freed last of all the free ones.
+fn idle_arenas(free_since: &[Option<u64>], now: u64, idle: u64, keep: usize) -> Vec<usize> {
+    let mut free: Vec<(u64, usize)> = free_since.iter().enumerate().filter_map(|(i, s)| s.map(|s| (s, i))).collect();
+    if free.len() <= keep {
+        return Vec::new();
+    }
+    // The longest free first; the last `keep` stay.
+    free.sort_unstable();
+    free.truncate(free.len() - keep);
+    free.into_iter().filter(|&(since, _)| now.saturating_sub(since) >= idle).map(|(_, i)| i).collect()
 }
 
 /// A user's arenas.
@@ -99,11 +130,11 @@ impl Staging {
                 .arenas
                 .iter()
                 .enumerate()
-                .position(|(i, a)| Some(i) != current && a.waiting == 0 && a.sent_in <= finished);
+                .position(|(i, a)| a.buffer.is_some() && Some(i) != current && a.waiting == 0 && a.sent_in <= finished);
             let Some(i) = free else {
                 return Err(want(false));
             };
-            self.arenas[i].used = 0;
+            (self.arenas[i].used, self.arenas[i].free_since) = (0, None);
             self.current = Some(i);
         }
         Ok(self.cut_current(piece))
@@ -127,10 +158,21 @@ impl Staging {
         if len > ARENA_PIECE_MOST {
             return Err(made);
         }
-        self.arenas.push(Arena { buffer: made.buffer, data: made.data, used: 0, waiting: 0, sent_in: 0 });
+        let arena = Arena { buffer: Some(made.buffer), data: made.data, used: 0, waiting: 0, sent_in: 0, free_since: None };
+        // (In the place of one let go, if there is one.)
+        let at = match self.arenas.iter().position(|a| a.buffer.is_none()) {
+            Some(at) => {
+                self.arenas[at] = arena;
+                at
+            }
+            None => {
+                self.arenas.push(arena);
+                self.arenas.len() - 1
+            }
+        };
         let piece = len.max(1).next_multiple_of(16);
         if self.current.is_none_or(|i| self.arenas[i].used + piece > ARENA) {
-            self.current = Some(self.arenas.len() - 1);
+            self.current = Some(at);
         }
         Ok(self.cut_current(piece))
     }
@@ -158,7 +200,8 @@ impl Staging {
         a.used += piece;
         a.waiting += 1;
         // SAFETY: inside the arena's mapping (`ARENA` bytes).
-        Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
+        let buffer = a.buffer.clone().expect("the current arena is not let go");
+        Piece { buffer, offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
     }
 
     /// A piece cut from arena `arena` (a [`Piece`]'s) is taken by
@@ -170,6 +213,95 @@ impl Staging {
             a.waiting = a.waiting.saturating_sub(1);
             a.sent_in = a.sent_in.max(number);
         }
+    }
+
+    /// The arenas let go now (module comment), `finished` being the last
+    /// submission finished, `now` the frame and `pressed` whether the card
+    /// is past its target: their buffers, for the caller to hand to
+    /// [`let_go`] with its lock let go. Called where the user's submission
+    /// takes its pieces, after [`Staging::taken`].
+    pub(crate) fn trim(&mut self, finished: u64, now: u64, pressed: bool) -> Vec<ID3D12Resource> {
+        let current = self.current;
+        let mut any = false;
+        for (i, a) in self.arenas.iter_mut().enumerate() {
+            let free = a.buffer.is_some() && Some(i) != current && a.waiting == 0 && a.sent_in <= finished;
+            a.free_since = match free {
+                true => Some(a.free_since.unwrap_or(now)),
+                false => None,
+            };
+            any |= free;
+        }
+        if !any {
+            return Vec::new();
+        }
+        let since: Vec<Option<u64>> = self.arenas.iter().map(|a| a.free_since).collect();
+        let (idle, keep) = if pressed { (IDLE_PRESSED, 0) } else { (IDLE_FRAMES, 1) };
+        idle_arenas(&since, now, idle, keep)
+            .into_iter()
+            .filter_map(|i| {
+                let a = &mut self.arenas[i];
+                (a.data, a.used, a.free_since) = (std::ptr::null_mut(), 0, None);
+                a.buffer.take()
+            })
+            .collect()
+    }
+
+    /// [`Staging::trim`] by the host's own counts: the last submission
+    /// finished, the frame, and the card's room at the last look (read with
+    /// no lock, `crate::cardmem::room`).
+    pub(crate) fn trim_now(&mut self) -> Vec<ID3D12Resource> {
+        if self.arenas.len() < 2 {
+            return Vec::new();
+        }
+        let pressed = crate::cardmem::room().1 == Some(0);
+        self.trim(crate::host::finished(), crate::frame::current(), pressed)
+    }
+}
+
+/// Arenas a [`Staging::trim`] let go, released once the submissions running
+/// now have finished. Called with the user's lock let go.
+pub(crate) fn let_go(arenas: Vec<ID3D12Resource>) {
+    if arenas.is_empty() {
+        return;
+    }
+    tracing::debug!(arenas = arenas.len(), "upload memory: idle arenas of {} MB let go", ARENA >> 20);
+    for arena in arenas {
+        crate::host::retire_release(ARENA as usize, arena);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::idle_arenas;
+
+    #[test]
+    fn an_arena_in_use_or_gone_is_never_let_go() {
+        assert!(idle_arenas(&[None, None, None], 10_000, 0, 0).is_empty());
+        assert!(idle_arenas(&[], 10_000, 0, 0).is_empty());
+        // The free one among them goes alone.
+        assert_eq!(idle_arenas(&[None, Some(5), None], 10_000, 600, 0), vec![1]);
+    }
+
+    #[test]
+    fn free_arenas_go_after_their_idle_frames_but_for_the_last_freed() {
+        let since = [Some(100), None, Some(400), Some(250)];
+        // Not idle long enough yet: none.
+        assert!(idle_arenas(&since, 699, 600, 1).is_empty());
+        // The longest free first; the one freed last (400) stays whatever its age.
+        assert_eq!(idle_arenas(&since, 700, 600, 1), vec![0]);
+        assert_eq!(idle_arenas(&since, 850, 600, 1), vec![0, 3]);
+        assert_eq!(idle_arenas(&since, 100_000, 600, 1), vec![0, 3]);
+        // One free arena alone stays.
+        assert!(idle_arenas(&[Some(0), None], 100_000, 600, 1).is_empty());
+    }
+
+    #[test]
+    fn with_the_card_past_its_target_every_idle_one_goes() {
+        let since = [Some(100), None, Some(400), Some(250)];
+        assert_eq!(idle_arenas(&since, 408, 8, 0), vec![0, 3, 2]);
+        assert_eq!(idle_arenas(&since, 407, 8, 0), vec![0, 3]);
+        // A frame count that went back lets nothing go early.
+        assert!(idle_arenas(&since, 50, 8, 0).is_empty());
     }
 }
 
@@ -186,6 +318,9 @@ impl Want {
     /// Makes it on the host, with no lock of the user's held (the host's
     /// call may wait). `None` if the host made no upload buffer.
     pub(crate) fn make(self) -> Option<Made> {
+        if self.own && big_ring_on() {
+            return big::made(self.len, self.made);
+        }
         let host = host()?;
         let bytes = if self.own { self.len } else { ARENA };
         let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
@@ -204,4 +339,129 @@ pub(crate) struct Made {
     data: *mut u8,
     own: bool,
     len: u64,
+}
+
+/// `LARP_FEED_BIG_RING`, on unless `0`: uploads over [`ARENA_PIECE_MOST`] take an upload
+/// buffer from a kept set ([`big`]) once nothing else holds it, instead of
+/// a buffer made for each upload and let go after one submission.
+fn big_ring_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::perf_flags::speed_on("LARP_FEED_BIG_RING");
+        if on {
+            tracing::info!("upload memory: uploads over {} MB reuse kept buffers (LARP_FEED_BIG_RING=1)", ARENA_PIECE_MOST >> 20);
+        }
+        on
+    })
+}
+
+/// The kept upload buffers for uploads over [`ARENA_PIECE_MOST`]. Each is
+/// held here by one reference; the piece cut from it is a clone, which its
+/// user retires once its copy is on a queue (`crate::host::retire`), and
+/// which the retirement drops once the submissions running then have
+/// finished. So a buffer whose only reference is this set's is read by no
+/// list that may still run, and is cut from again. Sizes are powers of two;
+/// one is used for an upload of at least half its size. One free for
+/// [`IDLE_FRAMES`] frames (with the card past its target, at once) is let
+/// go, and no more than [`BIG_KEPT`] bytes are kept.
+mod big {
+    use super::{IDLE_FRAMES, Made};
+    use std::sync::Mutex;
+    use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+
+    /// Bytes kept at most.
+    pub(super) const BIG_KEPT: u64 = 256 << 20;
+
+    struct Big {
+        buffer: ID3D12Resource,
+        data: *mut u8,
+        len: u64,
+        /// The frame it was last cut from.
+        used: u64,
+    }
+    // SAFETY: a mapped upload buffer, written only by the holder of its
+    // piece; D3D12 objects are free-threaded.
+    unsafe impl Send for Big {}
+
+    static KEPT: Mutex<Vec<Big>> = Mutex::new(Vec::new());
+
+    /// Of kept buffers (bytes, free), the one for an upload of `len`
+    /// bytes: free, at least `len` and at most twice the power of two above
+    /// it, the smallest such.
+    pub(super) fn pick(kept: &[(u64, bool)], len: u64) -> Option<usize> {
+        let most = len.next_power_of_two().saturating_mul(2);
+        kept.iter()
+            .enumerate()
+            .filter(|&(_, &(n, free))| free && n >= len && n <= most)
+            .min_by_key(|&(_, &(n, _))| n)
+            .map(|(i, _)| i)
+    }
+
+    /// Whether a free kept buffer last cut from at frame `used` goes at frame `now`.
+    pub(super) fn goes(used: u64, now: u64, pressed: bool) -> bool {
+        pressed || now.saturating_sub(used) >= IDLE_FRAMES
+    }
+
+    /// Upload memory of `len` bytes at least, a buffer of its own: a kept
+    /// one nothing else holds, or one made (and kept, within
+    /// [`BIG_KEPT`]). `made_note` is told of a buffer made.
+    pub(super) fn made(len: u64, made_note: fn(bool, u64)) -> Option<Made> {
+        let host = crate::host::host()?;
+        let now = crate::frame::current();
+        let pressed = crate::cardmem::room().1 == Some(0);
+        let mut gone = Vec::new();
+        {
+            let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+            let free: Vec<(u64, bool)> =
+                kept.iter().map(|b| (b.len, crate::host::references(&b.buffer) == 1)).collect();
+            if let Some(i) = pick(&free, len) {
+                let b = &mut kept[i];
+                b.used = now;
+                return Some(Made { buffer: b.buffer.clone(), data: b.data, own: true, len: b.len });
+            }
+            // The free ones idle long enough go (dropped below, unlocked);
+            // from the back, so that `free` still names the places before.
+            for i in (0..kept.len()).rev() {
+                if free[i].1 && goes(kept[i].used, now, pressed) {
+                    gone.push(kept.swap_remove(i).buffer);
+                }
+            }
+        }
+        drop(gone);
+        let bytes = len.next_power_of_two();
+        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
+        crate::host::name(&buffer, || "upload memory kept for large uploads".into());
+        made_note(false, bytes);
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let total: u64 = kept.iter().map(|b| b.len).sum();
+        if total + bytes <= BIG_KEPT {
+            kept.push(Big { buffer: buffer.clone(), data, len: bytes, used: now });
+        }
+        Some(Made { buffer, data, own: true, len: bytes })
+    }
+}
+
+#[cfg(test)]
+mod big_tests {
+    use super::IDLE_FRAMES;
+    use super::big::{goes, pick};
+
+    #[test]
+    fn a_kept_buffer_is_cut_only_free_and_of_a_fitting_size() {
+        let mb = 1u64 << 20;
+        // Held by a piece still (not free): never.
+        assert_eq!(pick(&[(8 * mb, false)], 5 * mb), None);
+        // Too small, or more than twice the power of two above: no.
+        assert_eq!(pick(&[(4 * mb, true), (32 * mb, true)], 5 * mb), None);
+        // The smallest that fits.
+        assert_eq!(pick(&[(16 * mb, true), (8 * mb, true), (8 * mb, false)], 5 * mb), Some(1));
+        assert_eq!(pick(&[(8 * mb, true)], 8 * mb), Some(0));
+    }
+
+    #[test]
+    fn a_free_one_goes_after_its_idle_frames_or_at_once_under_pressure() {
+        assert!(!goes(100, 100 + IDLE_FRAMES - 1, false));
+        assert!(goes(100, 100 + IDLE_FRAMES, false));
+        assert!(goes(100, 100, true));
+    }
 }

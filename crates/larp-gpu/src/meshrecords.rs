@@ -351,7 +351,7 @@ fn buffer_barrier(list: &crate::host::HostList, r: &Records, before: D3D12_BARRI
         Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: &b },
     };
     // SAFETY: an open list; the buffer lives as long as the process.
-    unsafe { list.list7.Barrier(&[group]) };
+    unsafe { list.list7().Barrier(&[group]) };
 }
 
 /// Before a part's compute pass: with `wait` (the list's first part, or the ring went round) the
@@ -362,9 +362,9 @@ pub(crate) fn before_compute(list: &crate::host::HostList, r: &Records, wait: bo
         if wait {
             buffer_barrier(list, r, D3D12_BARRIER_SYNC_VERTEX_SHADING | D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
         }
-        barriers(&list.list, &[other]);
+        barriers(&list.list(), &[other]);
     } else {
-        barriers(&list.list, &[wait.then(|| uav(r)), other]);
+        barriers(&list.list(), &[wait.then(|| uav(r)), other]);
     }
 }
 
@@ -373,9 +373,9 @@ pub(crate) fn before_compute(list: &crate::host::HostList, r: &Records, wait: bo
 pub(crate) fn after_compute(list: &crate::host::HostList, r: &Records, other: Option<D3D12_RESOURCE_BARRIER>) {
     if precise_on() {
         buffer_barrier(list, r, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_VERTEX_SHADING);
-        barriers(&list.list, &[other]);
+        barriers(&list.list(), &[other]);
     } else {
-        barriers(&list.list, &[Some(uav(r)), other]);
+        barriers(&list.list(), &[Some(uav(r)), other]);
     }
 }
 
@@ -489,7 +489,7 @@ pub(crate) fn clamp_to_records(list: &crate::host::HostList) {
         Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &b },
     };
     // SAFETY: an open list.
-    unsafe { list.list7.Barrier(&[group]) };
+    unsafe { list.list7().Barrier(&[group]) };
 }
 
 /// A global barrier from compute shading to compute shading (unordered
@@ -508,7 +508,7 @@ pub(crate) fn compute_to_compute(list: &crate::host::HostList) {
         Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &b },
     };
     // SAFETY: an open list.
-    unsafe { list.list7.Barrier(&[group]) };
+    unsafe { list.list7().Barrier(&[group]) };
 }
 
 /// Batches run and the executions in them, and those whose clamp could not be

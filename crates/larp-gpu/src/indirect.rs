@@ -777,7 +777,7 @@ pub(crate) fn mesh_records_batch_start(list: &HostList, start: u64) -> bool {
     constants[9] = start.min(u64::from(u32::MAX)) as u32;
     // SAFETY: an open list; our root signature and pipeline; live buffers.
     unsafe {
-        let l = &list.list;
+        let l = &list.list();
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         l.SetComputeRoot32BitConstants(0, CONSTANTS as u32, constants.as_ptr().cast(), 0);
@@ -827,7 +827,7 @@ pub(crate) fn mesh_records_batch_args(
         ring_bytes.min(u64::from(u32::MAX)) as u32,
         k.min(PLACE_WORDS - 1) as u32,
     ];
-    record_clamp_at(c, &list.list, (&dst, at), budget, src, count, spec, RECORDS | RECORDS_BATCHED, words)
+    record_clamp_at(c, &list.list(), (&dst, at), budget, src, count, spec, RECORDS | RECORDS_BATCHED, words)
         .then_some((dst, at))
 }
 
@@ -961,7 +961,7 @@ pub(crate) fn mesh_batch_clamps(
         passes.push((src_gpu, run_count.unwrap_or(src_gpu), dst_gpu, constants, n as u32, table));
         i = j;
     }
-    record_passes(c, &list.list, budget, &passes);
+    record_passes(c, &list.list(), budget, &passes);
     out
 }
 
@@ -1152,7 +1152,7 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     // buffer and the list's budget words, live. Nothing is written but the
     // budget's words 7 and 8, by atomics.
     unsafe {
-        let l = &list.list;
+        let l = &list.list();
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         l.SetComputeRootUnorderedAccessView(4, budget);
@@ -1193,7 +1193,7 @@ fn clamp_into_at(
     how: u32,
     records_words: [u32; 8],
 ) -> bool {
-    let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how, records_words);
+    let recorded = record_clamp_at(c, &list.list(), (dst, at), budget, src, count, spec, how, records_words);
     if recorded {
         crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
     }

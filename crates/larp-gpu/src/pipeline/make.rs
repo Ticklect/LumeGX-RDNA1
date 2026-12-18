@@ -80,6 +80,11 @@ unsafe impl Send for Pending {}
 unsafe impl Sync for Pending {}
 
 impl Pending {
+    /// Its host pipeline, if it is made.
+    pub(crate) fn made_now(&self) -> Option<&HostPipeline> {
+        self.made.get()?.as_deref()
+    }
+
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
         let key = key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
         Pending {
@@ -2174,6 +2179,20 @@ fn rt_resolve_left_out(shaders: &[Arc<Shader>]) -> bool {
         && shaders.iter().any(|s| s.stage == "compute" && entry_name(&s.container).is_some_and(|n| n.starts_with(RESOLVE)))
 }
 
+/// The local lights' shadow rays (`CS_TraceShadowRays_Checkerboard`), on a host without
+/// ray queries. The shadow masks first store each 8x8 block's shadow-map result, then list
+/// some blocks of some lights for this pass, which rewrites them from its rays alone. With
+/// nothing to hit every ray misses, so a listed block lost its light's shadow as lit, and
+/// which blocks were listed moved with the camera. Left out, those blocks keep the
+/// shadow-map result. `LARP_SHADOW_RAYS=1` keeps it.
+fn shadow_rays_left_out(shaders: &[Arc<Shader>]) -> bool {
+    const SHADOW_RAYS: &str = "559d9f0184e15fe3";
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    !*KEEP.get_or_init(|| std::env::var("LARP_SHADOW_RAYS").is_ok_and(|v| v.trim() == "1"))
+        && !larp_shader::emit::host_ray_queries()
+        && shaders.iter().any(|s| s.stage == "compute" && s.hash.eq_ignore_ascii_case(SHADOW_RAYS))
+}
+
 /// The screen-space reflections of opaque surfaces (`CS_RayPrePass_Opaque_SSR`,
 /// its rays, and `CS_ResolveScreenSpace_GBufferSSR`, which adds their hits),
 /// on a host without ray queries: the reflections' filtered colour is
@@ -2222,6 +2241,10 @@ fn named_left_out(shaders: &[Arc<Shader>]) -> bool {
 fn say_left_out() {
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| {
+        tracing::info!(
+            "the sun cascades' min/max pyramid (52a86f2c41d1882b): point samples at texel edges {} (LARP_CASCADE_POINT)",
+            if larp_shader::emit::cascade_point() { "moved 1/512 of a texel" } else { "as the title's" }
+        );
         let mut out: Vec<String> = Vec::new();
         for h in leave_out() {
             out.push(format!("{h} (named in LARP_LEAVE_OUT)"));
@@ -2321,6 +2344,12 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         return Some(
             "a ray-traced reflection's hit shading on a host without ray tracing: there are no hits, it shaded the \
              stale hits of other scenes into reflections (LARP_RT_RESOLVES=1 keeps it)",
+        );
+    }
+    if shadow_rays_left_out(shaders) {
+        return Some(
+            "the local lights' shadow rays on a host without ray tracing: every ray misses, and a miss \
+             overwrote the shadow map's result as lit (LARP_SHADOW_RAYS=1 keeps it)",
         );
     }
     if ssr_left_out(shaders) {

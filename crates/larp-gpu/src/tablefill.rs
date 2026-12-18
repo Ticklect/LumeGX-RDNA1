@@ -27,7 +27,7 @@
 //! described: there is no derivation from title memory to fall back on.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Mutex, OnceLock};
 
 /// What describes a table bound by address.
@@ -74,6 +74,7 @@ thread_local! {
 /// set would be read in the wrong words by the title's own fill: counted,
 /// and the first said.
 pub fn filled(table: u64, layout: u64) {
+    crate::thin::filled(table, layout);
     add(N::Fills, 1);
     if layout != 0 {
         // SAFETY: the layout the title's fill has just read, title data.
@@ -93,6 +94,24 @@ pub fn filled(table: u64, layout: u64) {
     NOTE.set((table, layout));
 }
 
+/// A fill the calling thread noted when it made a call now recorded by this thread
+/// (`crate::thin`): the note alone, the fill was counted at the call.
+pub(crate) fn note(table: u64, layout: u64) {
+    NOTE.set((table, layout));
+}
+
+/// The calling thread's note as it stands ([`note`] puts it back), for `crate::thin`'s tests.
+#[cfg(test)]
+pub(crate) fn note_now() -> (u64, u64) {
+    NOTE.get()
+}
+
+/// The thread has recorded a stream of another thread's calls: no note of those is left for
+/// the next stream.
+pub(crate) fn forget_note() {
+    NOTE.set((0, 0));
+}
+
 /// The layout of the calling thread's last fill, if it filled the table at
 /// `table`, which the thread binds now: the note is taken. A table with a
 /// note is a table just filled, whatever was bound at its address before.
@@ -100,6 +119,7 @@ pub(crate) fn noted(table: u64) -> Option<u64> {
     let (at, layout) = NOTE.get();
     (at == table && layout != 0).then(|| {
         NOTE.set((0, 0));
+        crate::thin::fill_taken();
         layout
     })
 }
@@ -194,6 +214,8 @@ struct Persistent {
     tables: Vec<Table>,
     layouts: Box<[u64]>,
     writes: Box<[AtomicU64]>,
+    /// With `crate::tabledirect`: the device's copies into each table under way ([`writing`]).
+    busy: Box<[std::sync::atomic::AtomicU32]>,
     /// The first table's start and the last one's end.
     low: u64,
     high: u64,
@@ -244,7 +266,8 @@ fn persistent() -> Option<&'static Persistent> {
     tables.sort_by_key(|t| t.start);
     let (low, high) = (tables.first().map_or(0, |t| t.start), tables.iter().map(|t| t.end).max().unwrap_or(0));
     let writes = (0..count).map(|_| AtomicU64::new(0)).collect();
-    let p = PERSISTENT.get_or_init(|| Persistent { tables, layouts, writes, low, high });
+    let busy = (0..count).map(|_| std::sync::atomic::AtomicU32::new(0)).collect();
+    let p = PERSISTENT.get_or_init(|| Persistent { tables, layouts, writes, busy, low, high });
     tracing::debug!(
         tables = p.tables.len(),
         "descriptor tables: the persistent ones read from the title's table objects, {:#x} to {:#x}",
@@ -262,6 +285,13 @@ pub(crate) fn writes(i: u32) -> u64 {
 /// The device wrote the view descriptors `[dst, dst + len)` (bytes): each
 /// persistent table it meets has its count of writes moved.
 pub(crate) fn written(dst: u64, len: u64) {
+    meeting(dst, len, |p, i| {
+        p.writes[i].fetch_add(1, SeqCst);
+    });
+}
+
+/// Calls `f` with each persistent table `[dst, dst + len)` meets.
+fn meeting(dst: u64, len: u64, mut f: impl FnMut(&Persistent, usize)) {
     let Some(p) = PERSISTENT.get() else {
         return;
     };
@@ -273,9 +303,46 @@ pub(crate) fn written(dst: u64, len: u64) {
     let from = p.tables.partition_point(|t| t.start <= dst).saturating_sub(1);
     for t in p.tables[from..].iter().take_while(|t| t.start < end) {
         if t.end > dst {
-            p.writes[t.index as usize].fetch_add(1, Relaxed);
+            f(p, t.index as usize);
         }
     }
+}
+
+/// A copy of the device's into `[dst, dst + len)` under way, from this call to the guard's
+/// drop, which comes after [`written`] (`crate::descriptor::copy_simple`): a publisher that
+/// reads a table while one is under way, or whose table's count moved while it read, does
+/// not take what it read as the table's ([`mark`]). One add and one subtract per table met;
+/// nothing waits.
+pub(crate) fn writing(dst: u64, len: u64) -> Writing {
+    meeting(dst, len, |p, i| {
+        p.busy[i].fetch_add(1, SeqCst);
+    });
+    Writing { dst, len }
+}
+
+/// [`writing`]'s guard.
+pub(crate) struct Writing {
+    dst: u64,
+    len: u64,
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        meeting(self.dst, self.len, |p, i| {
+            p.busy[i].fetch_sub(1, SeqCst);
+        });
+    }
+}
+
+/// Persistent table `i`'s change mark: its count of writes, and whether a copy into it is
+/// under way ([`writing`]). A reader that finds the same count and none under way before and
+/// after it read the table's records read them as no write changed them.
+pub(crate) fn mark(i: u32) -> (u64, bool) {
+    PERSISTENT.get().map_or((0, false), |p| {
+        let i = i as usize;
+        let busy = p.busy.get(i).is_some_and(|b| b.load(SeqCst) != 0);
+        (p.writes.get(i).map_or(0, |w| w.load(SeqCst)), busy)
+    })
 }
 
 /// What is counted of tables' lists, since the start.
@@ -324,6 +391,25 @@ pub(crate) enum N {
     Carries,
     Carried,
     CarriesInPlace,
+    /// Persistent tables' lists (`crate::draw`'s `SharedList`, `LARP_TABLE_SHARED`): those
+    /// published for other recordings after a build, with the entries of them another list may
+    /// take as they are; the lists built from a published one, the entries they took from it and
+    /// those they found themselves.
+    Published,
+    PublishedTaken,
+    Adopted,
+    AdoptedEntries,
+    AdoptedAnew,
+    /// Revisions (`crate::draw`'s `table_revision`, `LARP_TABLE_REVISION`): lists built that
+    /// took words from a revision published under other counts, the entries taken and those
+    /// found anew; transient lists published as their layout's revision; `check`: entries whose
+    /// word a revision would give, compared with the word found, and those that differ.
+    Revised,
+    RevisedTaken,
+    RevisedAnew,
+    Donated,
+    RevisedChecked,
+    RevisedDiffer,
     /// Diagnostics builds' check: carried entries
     /// whose word was found again as a build finds it, and those found
     /// another.
@@ -424,7 +510,11 @@ fn text(v: &[f64; COUNTS]) -> String {
          entries' work owed again (a write lock on an object opened); {:.1} lists copied forward into a bind's scratch \
          chunk; {:.1} draws or dispatches dropped for a table nothing described; {:.1} fills whose layout has +10 or +12 \
          set; {:.0} transient lists built from the list of the fill before at their root slot, {:.0} entries carried \
-         from it, {:.0} of those lists in its place (no word changed); root arguments at a bind, sent and not sent as \
+         from it, {:.0} of those lists in its place (no word changed); persistent lists published {:.1} ({:.0} entries \
+         of them for another list to take), built from a published one {:.0} ({:.0} entries taken, {:.0} found); built \
+         from a revision under other counts {:.0} ({:.0} entries taken, {:.0} found), transient lists published as \
+         their layout's revision {:.0}, revision words compared {:.0} ({:.0} other than found); root \
+         arguments at a bind, sent and not sent as \
          the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}{}",
         at(N::Fills),
         at(N::BuiltTransient),
@@ -446,6 +536,17 @@ fn text(v: &[f64; COUNTS]) -> String {
         at(N::Carries),
         at(N::Carried),
         at(N::CarriesInPlace),
+        at(N::Published),
+        at(N::PublishedTaken),
+        at(N::Adopted),
+        at(N::AdoptedEntries),
+        at(N::AdoptedAnew),
+        at(N::Revised),
+        at(N::RevisedTaken),
+        at(N::RevisedAnew),
+        at(N::Donated),
+        at(N::RevisedChecked),
+        at(N::RevisedDiffer),
         at(N::RootTables),
         at(N::RootTablesSame),
         at(N::RootViews),

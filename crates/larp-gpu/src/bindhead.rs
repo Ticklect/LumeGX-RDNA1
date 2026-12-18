@@ -92,7 +92,7 @@ fn asked() -> bool {
 }
 
 /// The path with no `LARP_BIND_HEAD`.
-const DEFAULT_FAST: bool = false;
+const DEFAULT_FAST: bool = true;
 
 /// `LARP_BIND_HEAD_ALTERNATE=<n>`: the path changes every `n` frame-rate windows.
 fn alternate() -> Option<u64> {

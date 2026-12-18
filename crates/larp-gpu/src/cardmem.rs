@@ -142,15 +142,118 @@ const RESERVE_MOST: u64 = 1 << 30;
 const HELD: Duration = Duration::from_millis(50);
 
 /// The last look at the system: the frame and the time of it, what it
-/// gave, and the bytes of the streamed textures' heaps then.
+/// gave, the bytes of the streamed textures' heaps then, and the bytes of
+/// copies [`may_place`] allowed since. The three are of one look: a new look
+/// sets the figures and the heaps and clears the copies under the one lock,
+/// and a copy is allowed under it too, so no copy is counted against a look
+/// it was not allowed by, and none allowed is lost to a look taken while it
+/// was being allowed.
+///
+/// What is on the card, or coming, past the look's use is one sum for both
+/// askers ([`Look::admit`], [`Look::admit_growth`]): the copies allowed
+/// since the look, what the heaps grew by since it (the allocator's own
+/// count, so a heap made past the target or for one large texture is in it
+/// too), and the heaps allowed that are being made. Each is counted once:
+/// a heap being made is in `growing` until its maker is done, and from then
+/// in the allocator's count.
 struct Look {
     frame: u64,
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
+    placed: u64,
+    /// The bytes of heap growth allowed whose allocation has not returned
+    /// ([`Growing`]). Of no one look: a look taken while a heap is being
+    /// made has it neither in its use nor, yet, in its heaps.
+    growing: u64,
+    /// The count of looks taken, for [`Placed`]: a copy allowed by one look
+    /// is given back only to that look.
+    count: u64,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+/// A copy [`may_place`] allowed: `bytes` counted with the look `look`. A
+/// copy that is then not made is given back ([`unplace`]).
+#[must_use]
+#[derive(Debug)]
+pub(crate) struct Placed {
+    look: u64,
+    bytes: u64,
+}
+
+impl Look {
+    const NONE: Look = Look { frame: 0, at: None, figures: None, heaps: 0, placed: 0, growing: 0, count: 0 };
+
+    /// A look that gave `figures`, with `heaps` bytes of the streamed
+    /// textures' heaps: what was allowed since the last is in its use now,
+    /// or will be, and is counted anew from here.
+    fn sample(&mut self, figures: Option<Figures>, heaps: u64) {
+        (self.figures, self.heaps, self.placed) = (figures, heaps, 0);
+        self.count = self.count.wrapping_add(1);
+    }
+
+    /// Whether a copy of `bytes` may be placed on the card ([`may_place`]):
+    /// the use, with what was allowed since the look and these bytes, stays
+    /// at or under four fifths of the budget; counted with the look if so.
+    /// With `heaps_now` (the heaps' bytes now), what the heaps grew by since
+    /// the look and what they are growing by are in the sum; `None` leaves
+    /// the heaps out ([`mixed`] off). With no figures, it may, and nothing
+    /// is counted. A sum past 64 bits is refused.
+    fn admit(&mut self, bytes: u64, heaps_now: Option<u64>) -> Option<Placed> {
+        let Some(f) = self.figures else { return Some(Placed { look: self.count, bytes: 0 }) };
+        let next = self.placed.checked_add(bytes)?;
+        let heaps = match heaps_now {
+            Some(now) => now.saturating_sub(self.heaps).checked_add(self.growing)?,
+            None => 0,
+        };
+        if f.used.checked_add(next)?.checked_add(heaps)? > f.budget / 10 * 8 {
+            return None;
+        }
+        self.placed = next;
+        Some(Placed { look: self.count, bytes })
+    }
+
+    /// Whether the streamed textures' heaps may grow by `bytes` ([`grow`]),
+    /// `heaps_now` being their bytes now: the use, with what the heaps grew
+    /// by since the look and these bytes, stays at or under the target; and
+    /// the bytes held as growing until the allocation returns
+    /// ([`Look::grown`]). With `mixed`, the copies allowed since the look
+    /// and the growth allowed and not yet made are in the sum, and a yes
+    /// holds its bytes; without it neither is counted and nothing is held.
+    /// With no figures, they may, and nothing is held. A no holds nothing:
+    /// a heap made all the same (a texture the title shows) is in the
+    /// allocator's count once made.
+    fn admit_growth(&mut self, bytes: u64, heaps_now: u64, mixed: bool) -> (bool, u64) {
+        let Some(f) = self.figures else { return (true, 0) };
+        let (placed, growing) = if mixed { (self.placed, self.growing) } else { (0, 0) };
+        let Some(grown) = heaps_now.saturating_sub(self.heaps).checked_add(growing) else { return (false, 0) };
+        if !growth_fits(f, placed, grown, bytes) {
+            return (false, 0);
+        }
+        if !mixed {
+            return (true, 0);
+        }
+        // (No overflow: the sum that fits holds both.)
+        self.growing += bytes;
+        (true, bytes)
+    }
+
+    /// An allocation that held `bytes` as growing has returned: what it made
+    /// is in the allocator's count now.
+    fn grown(&mut self, bytes: u64) {
+        self.growing = self.growing.saturating_sub(bytes);
+    }
+
+    /// A copy `p` allowed that was not made: its bytes come off the look
+    /// that allowed it. A later look's use was taken without it, so it is
+    /// not taken off a later look.
+    fn give_back(&mut self, p: Placed) {
+        if p.look == self.count {
+            self.placed = self.placed.saturating_sub(p.bytes);
+        }
+    }
+}
+
+static LOOK: Mutex<Look> = Mutex::new(Look::NONE);
 
 /// The card's room under the target at the last look, with the count of
 /// looks it is from, in one word ([`room`]): the count in the high 32 bits,
@@ -200,36 +303,35 @@ pub(crate) fn set_room(room: Option<u64>) {
 }
 
 
-/// The figures of this frame and the streamed textures' heaps' bytes at the
-/// look that gave them; the system is asked at the first call of a frame
-/// (and after [`HELD`] where none begins). `None`: the system reports none.
-fn look() -> (Option<Figures>, u64) {
+/// The look's lock, with the look taken anew where it is out of date: the
+/// system is asked at the first call of a frame (and after [`HELD`] where
+/// none begins).
+fn lock_look() -> std::sync::MutexGuard<'static, Look> {
     let frame = crate::frame::current();
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return (l.figures, l.heaps);
+        return l;
     }
     let asked = ASKED.load(Relaxed);
-    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
+    let figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
         budget: if asked == 0 { system } else { system.min(asked) },
         system,
         used,
     });
-    l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    l.sample(figures, crate::texheap::bytes().map_or(0, |[heaps, _]| heaps));
     publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
-    PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    (l.figures, l.heaps)
+    l
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
-    look().0
+    lock_look().figures
 }
 
 /// The texture detail the player asked for (`larp_game` `settings.rs`
@@ -472,13 +574,72 @@ pub fn texture_drop_status() -> String {
     }
 }
 
+/// The bytes of the streamed textures' heaps now, by the allocator's count.
+/// Asked under the look's lock, as a look asks it ([`lock_look`]).
+fn heaps_now() -> u64 {
+    crate::texheap::bytes().map_or(0, |[heaps, _]| heaps)
+}
+
+/// Heap growth [`grow`] allowed, held as growing until this is dropped: the
+/// allocation it was asked for has returned by then, with or without a heap
+/// made.
+#[must_use]
+pub(crate) struct Growing(u64);
+
+impl Drop for Growing {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).grown(self.0);
+        }
+    }
+}
+
 /// Whether the streamed textures' heaps may grow by `bytes`: the use, with
 /// what those heaps grew by since the frame's look, stays at or under the
-/// target. With no figures, they may.
-pub(crate) fn may_grow(bytes: u64) -> bool {
-    let (Some(f), at_look) = look() else { return true };
-    let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+/// target. The copies [`may_place`] allowed since that look are counted
+/// with it (they are on the card but not yet in the look's use), and so is
+/// growth allowed on other threads and not yet made: the answer is held
+/// with the look until the caller drops it, after its allocation, so two
+/// threads are not both given the last heap. `LARP_GROW_COUNTS_COPIES=0`:
+/// neither is counted, as before. With no figures, they may.
+///
+/// A policy, not a bound: a texture that finds no room in the heaps there
+/// are has a heap made all the same (`crate::texheap`), and that heap is in
+/// the allocator's count, so in the next answers here and of [`may_place`].
+pub(crate) fn grow(bytes: u64) -> (bool, Growing) {
+    let mixed = mixed();
+    let mut l = lock_look();
+    if l.figures.is_none() {
+        return (true, Growing(0));
+    }
+    let (may, held) = l.admit_growth(bytes, heaps_now(), mixed);
+    (may, Growing(held))
+}
+
+/// Whether the use `f.used` with `placed` bytes of copies and `grown` of
+/// heaps since its look, and `bytes` more, stays at or under the target; a
+/// sum past 64 bits does not.
+fn growth_fits(f: Figures, placed: u64, grown: u64, bytes: u64) -> bool {
+    f.used
+        .checked_add(placed)
+        .and_then(|u| u.checked_add(grown))
+        .and_then(|u| u.checked_add(bytes))
+        .is_some_and(|u| u <= f.target())
+}
+
+/// Whether the copies placed and the heaps' growth are counted together
+/// ([`Look`]): a copy is allowed by the use with the heaps' growth since
+/// the look, a heap by the use with the copies allowed since it. On unless
+/// `LARP_GROW_COUNTS_COPIES=0`, which counts each by itself, as before.
+fn mixed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = std::env::var("LARP_GROW_COUNTS_COPIES").is_ok_and(|v| v.trim() == "0");
+        if off {
+            tracing::info!("card memory: copies placed and the streamed textures' heaps' growth are each counted by themselves (LARP_GROW_COUNTS_COPIES=0)");
+        }
+        !off
+    })
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -486,17 +647,69 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// under four fifths of the budget. Copies are made as the world loads,
 /// before its textures and targets are on the card: the fifth is theirs.
 /// With no figures, it may. What was allowed since the frame's look is
-/// counted with the use: a load makes many copies between two looks.
-pub(crate) fn may_place(bytes: u64) -> bool {
-    let Some(f) = figures() else { return true };
-    reserve_placement(&PLACED_SINCE, f.used, f.budget / 10 * 8, bytes)
+/// counted with the use: a load makes many copies between two looks. A
+/// policy of the layer's, not a bound of the card's: the caller asks only
+/// for a copy it can make, after its own limits, and gives back one that is
+/// then not made ([`unplace`]).
+pub(crate) fn may_place(bytes: u64) -> Option<Placed> {
+    let mut l = lock_look();
+    // (With no figures nothing is counted: the heaps are not asked.)
+    let heaps = (l.figures.is_some() && mixed()).then(heaps_now);
+    l.admit(bytes, heaps)
 }
 
-fn reserve_placement(placed: &AtomicU64, used: u64, limit: u64, bytes: u64) -> bool {
-    placed.fetch_update(Relaxed, Relaxed, |current| {
-        let next = current.checked_add(bytes)?;
-        (next <= limit.checked_sub(used)?).then_some(next)
-    }).is_ok()
+/// A copy [`may_place`] allowed that was not made (its buffer was not
+/// had): its bytes come off the look that allowed it, and off no other.
+pub(crate) fn unplace(p: Placed) {
+    LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).give_back(p);
+}
+
+/// Why [`place`] made no copy on the card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotPlaced {
+    /// Past the caller's own limit.
+    Limit,
+    /// Past the layer's budget ([`may_place`]).
+    Budget,
+    /// Allowed, and its buffer was not had.
+    NotMade,
+}
+
+/// A copy of `size` bytes on the card, made by `make`: within the caller's
+/// own count `taken` of at most `most` bytes, then the layer's budget
+/// ([`may_place`]), in that order, so a copy refused by one is not counted
+/// by the other. A copy not made is taken off both: off the budget only
+/// while the look that allowed it is the last ([`unplace`]).
+pub(crate) fn place<T>(taken: &AtomicU64, most: u64, size: u64, make: impl FnOnce() -> Option<T>) -> Result<T, NotPlaced> {
+    place_by(taken, most, size, may_place, unplace, make)
+}
+
+/// [`place`], with the budget's `admit` and `give_back` named (for tests).
+fn place_by<T>(
+    taken: &AtomicU64,
+    most: u64,
+    size: u64,
+    admit: impl FnOnce(u64) -> Option<Placed>,
+    give_back: impl FnOnce(Placed),
+    make: impl FnOnce() -> Option<T>,
+) -> Result<T, NotPlaced> {
+    // Rejected reservations must never be visible to competing allocators.
+    // In particular, publishing a wrapped sum can admit another allocation.
+    if taken.fetch_update(Relaxed, Relaxed, |n| n.checked_add(size).filter(|&sum| sum <= most)).is_err() {
+        return Err(NotPlaced::Limit);
+    }
+    let Some(placed) = admit(size) else {
+        taken.fetch_sub(size, Relaxed);
+        return Err(NotPlaced::Budget);
+    };
+    match make() {
+        Some(made) => Ok(made),
+        None => {
+            taken.fetch_sub(size, Relaxed);
+            give_back(placed);
+            Err(NotPlaced::NotMade)
+        }
+    }
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -525,9 +738,6 @@ pub(crate) fn share_pool() -> bool {
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
-
-/// The bytes [`may_place`] allowed since the last look at the system.
-static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
@@ -792,21 +1002,374 @@ mod full_card_tests {
 mod placement_budget_tests {
     use super::*;
 
+    /// Figures of a `budget` (copies are placed up to four fifths of it) with
+    /// `used` in use.
+    fn figures(used: u64, budget: u64) -> Figures {
+        Figures { budget, system: budget, used }
+    }
+
+    fn look(figures: Option<Figures>) -> Look {
+        let mut l = Look::NONE;
+        l.sample(figures, 0);
+        l
+    }
+
     #[test]
     fn only_one_racing_request_can_take_the_last_bytes() {
-        let placed = AtomicU64::new(0);
+        // A limit of 24 (a budget of 30) with 16 in use: room for one copy of 8.
+        let l = std::sync::Mutex::new(look(Some(figures(16, 30))));
         let barrier = std::sync::Barrier::new(8);
         let winners = std::thread::scope(|s| {
-            let workers: Vec<_> = (0..8).map(|_| s.spawn(|| {
-                barrier.wait();
-                reserve_placement(&placed, 16, 24, 8)
-            })).collect();
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        l.lock().unwrap().admit(8, Some(0)).is_some()
+                    })
+                })
+                .collect();
             workers.into_iter().map(|w| usize::from(w.join().unwrap())).sum::<usize>()
         });
         assert_eq!(winners, 1);
-        assert_eq!(placed.load(Relaxed), 8);
-        assert!(!reserve_placement(&placed, 25, 24, 0));
-        assert!(!reserve_placement(&placed, 0, u64::MAX, u64::MAX));
-        assert_eq!(placed.load(Relaxed), 8);
+        let mut l = l.into_inner().unwrap();
+        assert_eq!(l.placed, 8);
+        assert!(l.admit(1, Some(0)).is_none());
+        assert_eq!(l.placed, 8);
+        // Past the limit already: not even nothing fits.
+        let mut over = look(Some(figures(25, 30)));
+        assert!(over.admit(0, Some(0)).is_none());
+        // A sum past 64 bits is refused, and counts nothing.
+        let mut big = look(Some(figures(0, u64::MAX)));
+        assert!(big.admit(8, Some(0)).is_some());
+        assert!(big.admit(u64::MAX, Some(0)).is_none());
+        assert_eq!(big.placed, 8);
+    }
+
+    #[test]
+    fn many_threads_never_place_past_the_limit() {
+        let budget = 10_000u64;
+        let l = std::sync::Mutex::new(look(Some(figures(1_000, budget))));
+        let taken = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..8)
+                .map(|t| {
+                    let l = &l;
+                    s.spawn(move || (0..1_000u64).filter(|i| l.lock().unwrap().admit(1 + (i + t) % 7, Some(0)).is_some()).map(|i| 1 + (i + t) % 7).sum::<u64>())
+                })
+                .collect();
+            workers.into_iter().map(|w| w.join().unwrap()).sum::<u64>()
+        });
+        let l = l.into_inner().unwrap();
+        assert_eq!(l.placed, taken, "each allowed copy counted once");
+        assert!(1_000 + l.placed <= budget / 10 * 8);
+        assert!(budget / 10 * 8 - (1_000 + l.placed) < 7, "filled to within a copy of the limit");
+    }
+
+    #[test]
+    fn with_no_figures_copies_are_placed_and_not_counted() {
+        let mut l = look(None);
+        assert!(l.admit(u64::MAX, Some(0)).is_some());
+        assert!(l.admit(1 << 40, Some(0)).is_some());
+        assert_eq!(l.placed, 0);
+    }
+
+    #[test]
+    fn a_new_look_counts_copies_anew_with_its_own_heaps() {
+        let mut l = look(Some(figures(0, 100)));
+        assert!(l.admit(60, Some(0)).is_some());
+        assert!(l.admit(21, Some(0)).is_none());
+        // The next look's use holds the 60; what is allowed from here is counted against it.
+        l.sample(Some(figures(60, 100)), 512);
+        assert_eq!((l.placed, l.heaps), (0, 512));
+        assert!(l.admit(21, Some(0)).is_none());
+        assert!(l.admit(20, Some(0)).is_some());
+        assert_eq!(l.placed, 20);
+        // A look with no figures clears the count too, and the next one starts from nothing.
+        l.sample(None, 0);
+        assert_eq!(l.placed, 0);
+        l.sample(Some(figures(0, 100)), 0);
+        assert!(l.admit(80, Some(0)).is_some());
+    }
+
+    #[test]
+    fn a_copy_not_made_is_given_back_to_its_own_look_only() {
+        let mut l = look(Some(figures(0, 100)));
+        let kept = l.admit(30, Some(0)).unwrap();
+        let failed = l.admit(40, Some(0)).unwrap();
+        assert_eq!(l.placed, 70);
+        // Its buffer was not had: the room is the look's again.
+        l.give_back(failed);
+        assert_eq!(l.placed, 30);
+        assert!(l.admit(50, Some(0)).is_some());
+        assert_eq!(l.placed, 80);
+        // A copy allowed by one look and given back after the next was taken
+        // takes nothing off the next: that look's use was taken without it.
+        let late = l.admit(0, Some(0)).unwrap();
+        let stale = Placed { look: late.look, bytes: 30 };
+        drop(late);
+        drop(kept);
+        l.sample(Some(figures(50, 100)), 0);
+        assert!(l.admit(5, Some(0)).is_some());
+        l.give_back(stale);
+        assert_eq!(l.placed, 5);
+        // One allowed with no figures counted nothing and gives back nothing.
+        let mut none = look(None);
+        let p = none.admit(64, Some(0)).unwrap();
+        assert_eq!(p.bytes, 0);
+        none.sample(Some(figures(0, 100)), 0);
+        assert!(none.admit(10, Some(0)).is_some());
+        let q = Placed { look: none.count, bytes: p.bytes };
+        none.give_back(q);
+        assert_eq!(none.placed, 10);
+    }
+
+    /// [`place_by`] against the look `l`, with `made` saying whether the
+    /// buffer is had; `sample` is taken between the budget's yes and the
+    /// buffer, as a look on another thread may be.
+    fn place_on(
+        l: &std::sync::Mutex<Look>,
+        taken: &AtomicU64,
+        most: u64,
+        size: u64,
+        made: bool,
+        sample: Option<Figures>,
+    ) -> Result<(), NotPlaced> {
+        place_by(
+            taken,
+            most,
+            size,
+            |b| l.lock().unwrap().admit(b, Some(0)),
+            |p| l.lock().unwrap().give_back(p),
+            || {
+                if let Some(f) = sample {
+                    l.lock().unwrap().sample(Some(f), 0);
+                }
+                made.then_some(())
+            },
+        )
+    }
+
+    #[test]
+    fn the_local_limit_cannot_wrap_under_competing_reservations() {
+        let l = std::sync::Mutex::new(look(None));
+        let taken = AtomicU64::new(u64::MAX - 64);
+        let made = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8).map(|_| scope.spawn(|| {
+                let mut made = 0;
+                for _ in 0..256 {
+                    assert_eq!(place_on(&l, &taken, u64::MAX, 128, true, None), Err(NotPlaced::Limit));
+                    if place_on(&l, &taken, u64::MAX, 1, true, None).is_ok() {
+                        made += 1;
+                    }
+                }
+                made
+            })).collect();
+            workers.into_iter().map(|w| w.join().unwrap()).sum::<usize>()
+        });
+        assert_eq!(made, 64);
+        assert_eq!(taken.load(Relaxed), u64::MAX);
+    }
+
+    #[test]
+    fn a_copy_refused_or_not_made_is_counted_nowhere() {
+        let l = std::sync::Mutex::new(look(Some(figures(0, 100))));
+        let taken = AtomicU64::new(0);
+        // Made: counted by both.
+        assert_eq!(place_on(&l, &taken, 50, 20, true, None), Ok(()));
+        assert_eq!((taken.load(Relaxed), l.lock().unwrap().placed), (20, 20));
+        // Past the caller's own limit: the budget is not asked.
+        assert_eq!(place_on(&l, &taken, 50, 31, true, None), Err(NotPlaced::Limit));
+        assert_eq!((taken.load(Relaxed), l.lock().unwrap().placed), (20, 20));
+        // Past the budget (20 + 61 > 80): the caller's count is taken back.
+        assert_eq!(place_on(&l, &taken, 1000, 61, true, None), Err(NotPlaced::Budget));
+        assert_eq!((taken.load(Relaxed), l.lock().unwrap().placed), (20, 20));
+        // Allowed and not made: taken off both.
+        assert_eq!(place_on(&l, &taken, 50, 30, false, None), Err(NotPlaced::NotMade));
+        assert_eq!((taken.load(Relaxed), l.lock().unwrap().placed), (20, 20));
+        // A limit sum past 64 bits is past the limit.
+        let full = AtomicU64::new(u64::MAX - 1);
+        assert_eq!(place_on(&l, &full, u64::MAX, 8, true, None), Err(NotPlaced::Limit));
+        assert_eq!(full.load(Relaxed), u64::MAX - 1);
+    }
+
+    #[test]
+    fn a_copy_not_made_after_a_new_look_takes_nothing_off_it() {
+        let l = std::sync::Mutex::new(look(Some(figures(0, 100))));
+        let taken = AtomicU64::new(0);
+        assert_eq!(place_on(&l, &taken, 1000, 10, true, None), Ok(()));
+        // A look between the yes and the failed buffer: the new look's count stays its own.
+        assert_eq!(place_on(&l, &taken, 1000, 40, false, Some(figures(10, 100))), Err(NotPlaced::NotMade));
+        assert_eq!(l.lock().unwrap().placed, 0);
+        assert_eq!(taken.load(Relaxed), 10);
+        assert_eq!(place_on(&l, &taken, 1000, 5, true, None), Ok(()));
+        assert_eq!(l.lock().unwrap().placed, 5);
+        // One made after a new look stays counted by the look that allowed it, now gone.
+        assert_eq!(place_on(&l, &taken, 1000, 7, true, Some(figures(15, 100))), Ok(()));
+        assert_eq!(l.lock().unwrap().placed, 0);
+    }
+
+    /// A budget whose target is `target` MB and whose copies' limit (four
+    /// fifths) is past it: 356 less the least margin of 256 gives 100.
+    const MB: u64 = 1 << 20;
+
+    #[test]
+    fn copies_and_heaps_share_the_room_in_either_order() {
+        let f = figures(0, 356 * MB);
+        assert_eq!(f.target(), 100 * MB);
+        // Copies first: 60 MB of them, then a heap of 64 is past the target.
+        let mut l = look(Some(f));
+        assert!(l.admit(60 * MB, Some(0)).is_some());
+        assert_eq!(l.admit_growth(64 * MB, 0, true), (false, 0));
+        // (Each by itself, as before: the heap is allowed.)
+        assert_eq!(l.admit_growth(64 * MB, 0, false), (true, 0));
+        assert_eq!(l.growing, 0);
+        // A heap first, still being made: a copy is counted with it.
+        let limit = f.budget / 10 * 8;
+        let mut l = look(Some(f));
+        assert_eq!(l.admit_growth(64 * MB, 0, true), (true, 64 * MB));
+        assert!(l.admit(limit - 64 * MB + 1, Some(0)).is_none());
+        assert!(l.admit(limit - 64 * MB, Some(0)).is_some());
+        // Made: out of what is growing and in the allocator's count, once.
+        l.grown(64 * MB);
+        assert_eq!(l.growing, 0);
+        assert!(l.admit(1, Some(64 * MB)).is_none());
+        // (Had the texture fitted with no heap made, the room would be a copy's again.)
+        assert!(l.admit(1, Some(0)).is_some());
+        // (Each by itself: the heaps are left out of a copy's sum.)
+        let mut alone = look(Some(f));
+        assert!(alone.admit(limit, None).is_some());
+    }
+
+    #[test]
+    fn two_threads_are_not_both_given_the_last_heap() {
+        let l = std::sync::Mutex::new(look(Some(figures(0, 356 * MB))));
+        let barrier = std::sync::Barrier::new(8);
+        // No heap is made while they ask: the allocator's count stays 0.
+        let held = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        l.lock().unwrap().admit_growth(64 * MB, 0, true)
+                    })
+                })
+                .collect();
+            workers.into_iter().map(|w| w.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert_eq!(held.iter().filter(|h| h.0).count(), 1);
+        assert_eq!(held.iter().map(|h| h.1).sum::<u64>(), 64 * MB);
+        let mut l = l.into_inner().unwrap();
+        assert_eq!(l.growing, 64 * MB);
+        // Its allocation returned with no heap made (the texture fitted): the room is back.
+        l.grown(64 * MB);
+        assert_eq!(l.admit_growth(64 * MB, 0, true), (true, 64 * MB));
+    }
+
+    #[test]
+    fn a_heap_made_past_the_target_is_counted_once_made() {
+        let f = figures(90 * MB, 356 * MB);
+        let mut l = look(Some(f));
+        // Refused: nothing held. The allocator made it all the same.
+        assert_eq!(l.admit_growth(64 * MB, 0, true), (false, 0));
+        assert_eq!(l.growing, 0);
+        let limit = f.budget / 10 * 8;
+        assert!(l.admit(limit - 90 * MB - 64 * MB + 1, Some(64 * MB)).is_none());
+        assert!(l.admit(limit - 90 * MB - 64 * MB, Some(64 * MB)).is_some());
+        assert_eq!(l.admit_growth(1, 64 * MB, true), (false, 0));
+    }
+
+    #[test]
+    fn growth_outlasts_a_look_and_copies_do_not() {
+        let f = figures(0, 356 * MB);
+        let mut l = look(Some(f));
+        assert!(l.admit(30 * MB, Some(0)).is_some());
+        assert_eq!(l.admit_growth(64 * MB, 0, true), (true, 64 * MB));
+        // A look while the heap is being made: the copies are in its use, the heap in neither
+        // its use nor its heaps, so it stays held.
+        l.sample(Some(figures(30 * MB, 356 * MB)), 0);
+        assert_eq!((l.placed, l.growing), (0, 64 * MB));
+        assert_eq!(l.admit_growth(64 * MB, 0, true), (false, 0));
+        assert_eq!(l.admit_growth(6 * MB, 0, true), (true, 6 * MB));
+        l.grown(6 * MB);
+        // Made after the look: in the allocator's count past the look's heaps.
+        l.grown(64 * MB);
+        assert_eq!(l.admit_growth(6 * MB, 64 * MB, true), (true, 6 * MB));
+        assert_eq!(l.admit_growth(1, 64 * MB, true), (false, 0));
+        l.grown(6 * MB);
+        // The next look has it in its use and its heaps: counted there alone.
+        l.sample(Some(figures(94 * MB, 356 * MB)), 64 * MB);
+        assert_eq!(l.admit_growth(6 * MB, 64 * MB, true), (true, 6 * MB));
+        // A heap freed since the look takes nothing off the sum.
+        assert_eq!(l.admit_growth(1, 0, true), (false, 0));
+        // One returned twice, or never held, takes nothing off another's.
+        l.grown(u64::MAX);
+        assert_eq!(l.growing, 0);
+    }
+
+    #[test]
+    fn with_no_figures_heaps_grow_and_nothing_is_held() {
+        let mut l = look(None);
+        assert_eq!(l.admit_growth(u64::MAX, u64::MAX, true), (true, 0));
+        assert_eq!(l.admit_growth(64 * MB, 0, false), (true, 0));
+        assert_eq!(l.growing, 0);
+        // Growth held under figures is still returned after a look without them.
+        l.sample(Some(figures(0, 356 * MB)), 0);
+        assert_eq!(l.admit_growth(64 * MB, 0, true), (true, 64 * MB));
+        l.sample(None, 0);
+        assert_eq!(l.admit_growth(1 << 40, 0, true), (true, 0));
+        l.grown(64 * MB);
+        assert_eq!(l.growing, 0);
+    }
+
+    #[test]
+    fn sums_past_64_bits_are_refused_and_count_nothing() {
+        let mut l = look(Some(figures(0, u64::MAX)));
+        assert_eq!(l.admit_growth(8, 0, true), (true, 8));
+        // The heaps' growth with what is growing, and a copy with either.
+        assert_eq!(l.admit_growth(1, u64::MAX, true), (false, 0));
+        assert!(l.admit(1, Some(u64::MAX)).is_none());
+        assert!(l.admit(u64::MAX - 7, Some(0)).is_none());
+        assert_eq!((l.placed, l.growing), (0, 8));
+        assert_eq!(l.admit_growth(u64::MAX, 0, true), (false, 0));
+        assert_eq!(l.growing, 8);
+    }
+
+    #[test]
+    fn a_copy_refused_for_the_heaps_growth_is_counted_nowhere() {
+        // The caller's path ([`place_by`]) against a look whose heaps grew by 70 since it: a
+        // copy the budget refuses for them leaves the caller's count as it was (the caller
+        // then keeps its copy in the PC's memory), and one not made gives its room back.
+        let f = figures(0, 100);
+        let l = std::sync::Mutex::new(look(Some(f)));
+        let taken = AtomicU64::new(0);
+        let on = |size: u64, made: bool| {
+            place_by(&taken, 1000, size, |b| l.lock().unwrap().admit(b, Some(70)), |p| l.lock().unwrap().give_back(p), || made.then_some(()))
+        };
+        assert_eq!(on(11, true), Err(NotPlaced::Budget));
+        assert_eq!((taken.load(Relaxed), l.lock().unwrap().placed), (0, 0));
+        assert_eq!(on(10, false), Err(NotPlaced::NotMade));
+        assert_eq!((taken.load(Relaxed), l.lock().unwrap().placed), (0, 0));
+        assert_eq!(on(10, true), Ok(()));
+        assert_eq!((taken.load(Relaxed), l.lock().unwrap().placed), (10, 10));
+        assert_eq!(on(1, true), Err(NotPlaced::Budget));
+    }
+
+    #[test]
+    fn heap_growth_counts_the_copies_placed_since_the_look() {
+        // A target of 100 MB (a budget of 356 less its least margin of 256), none in use.
+        let mb = 1u64 << 20;
+        let f = figures(0, 356 * mb);
+        assert_eq!(f.target(), 100 * mb);
+        // 60 MB of copies and a heap of 64: past the target together, under it apart.
+        assert!(!growth_fits(f, 60 * mb, 0, 64 * mb));
+        assert!(growth_fits(f, 0, 0, 64 * mb));
+        assert!(growth_fits(f, 36 * mb, 0, 64 * mb));
+        assert!(!growth_fits(f, 36 * mb + 1, 0, 64 * mb));
+        // The heaps' own growth since the look and the copies, each counted once.
+        assert!(growth_fits(f, 20 * mb, 16 * mb, 64 * mb));
+        assert!(!growth_fits(f, 20 * mb, 16 * mb + 1, 64 * mb));
+        // Sums past 64 bits do not fit.
+        assert!(!growth_fits(f, u64::MAX, 0, 1));
+        assert!(!growth_fits(f, 0, u64::MAX, 1));
+        assert!(!growth_fits(figures(u64::MAX, u64::MAX), 0, 0, 1));
     }
 }

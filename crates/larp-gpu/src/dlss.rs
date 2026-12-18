@@ -839,6 +839,43 @@ static FAILED: AtomicU64 = AtomicU64::new(0);
 static RESETS: AtomicU64 = AtomicU64::new(0);
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
 static NO_EXPOSURE: AtomicU64 = AtomicU64::new(0);
+/// Since the last frame-rate line: pre-exposures refused by [`pre_exposure_passed`].
+static BAD_EXPOSURE: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_EXPOSURE_GUARD` (default on; `0` or `off`: only 0 is refused, as before): a
+/// pre-exposure that is not finite or not above 0 goes to the upscaler as 1, as 0 always
+/// has. The upscaler divides the colour by it; such a value would scale a whole frame's
+/// history.
+fn exposure_guard() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let v = std::env::var("LARP_EXPOSURE_GUARD").unwrap_or_default();
+        let v = v.trim();
+        !(v == "0" || v.eq_ignore_ascii_case("off"))
+    })
+}
+
+/// The pre-exposure the upscaler is given for the title's `v`: 1 for 0 and, with
+/// [`exposure_guard`], for any value not finite or below 0 (counted, [`BAD_EXPOSURE`]).
+fn pre_exposure_passed(v: f32) -> f32 {
+    if v == 0.0 {
+        return 1.0;
+    }
+    if exposure_guard() && !(v.is_finite() && v > 0.0) {
+        BAD_EXPOSURE.fetch_add(1, Relaxed);
+        return 1.0;
+    }
+    v
+}
+
+/// The frame-rate line's end with [`exposure_guard`]: the pre-exposures refused since the
+/// last line.
+pub(crate) fn exposure_line() -> String {
+    if !exposure_guard() {
+        return String::new();
+    }
+    format!("; upscaler pre-exposures refused (LARP_EXPOSURE_GUARD) {}", BAD_EXPOSURE.swap(0, Relaxed))
+}
 static QUERIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The last dispatch's render and output size.
 static SIZES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
@@ -1356,7 +1393,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
-        let raw = list.list.as_raw();
+        let raw = list.list().as_raw();
         let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
         // The feature for these sizes, made on this list if it is not yet.
         // NGX's creation records into the list (`make_feature`), failed or
@@ -1416,7 +1453,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_f32(c"Sharpness", 0.0);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
-            map.set_f32(c"DLSS.Pre.Exposure", if pre_exposure == 0.0 { 1.0 } else { pre_exposure });
+            map.set_f32(c"DLSS.Pre.Exposure", pre_exposure_passed(pre_exposure));
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
             map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
             // SAFETY: an open host list, a live feature and its map.

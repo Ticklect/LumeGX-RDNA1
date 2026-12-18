@@ -38,4 +38,5 @@ fn main() {
         .file("d3d12ma/shim.cpp")
         .warnings(false)
         .compile("larp_d3d12ma");
+    cc::Build::new().file("d3d12ma/guard.c").compile("larp_guard");
 }

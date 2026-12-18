@@ -265,12 +265,14 @@ fn submit_cut(this: This, lists: &[This], call: u64) {
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
         let (taken, order) = crate::list::detach(&lists[..first]);
+        let _call = links::call_scope(call);
         host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
             .flat_map(|&l| crate::list::host_lists_of(l))
             .collect();
+        let _call = links::call_scope(call);
         host.execute(&now);
         // They have run: their descriptor tables' slots are free again, as
         // on the path without cuts ([`execute`]). This path replaced that
@@ -703,10 +705,20 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
     }
+    // The submission's number in the trace, taken at its entry: the settle's rows carry it.
+    let (call, entry) = if links::on() {
+        static CALLS: AtomicU64 = AtomicU64::new(1);
+        (CALLS.fetch_add(1, Ordering::Relaxed), crate::timeline::now())
+    } else { (0, 0) };
     let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
+    // (Its entry to its first send, with written-down lists on.)
+    let _submission = crate::thin::submission();
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        // Lists whose calls were written down are recorded first (`crate::thin`): ahead of this
+        // thread's role, which recording one of them itself would change.
+        crate::thin::settle_all(lists, call, entry);
         larp_tracy::title_thread_name("title: submits");
         crate::threadpol::tag(crate::threadpol::Role::Submit);
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
@@ -716,15 +728,13 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
                 crate::list::delivery_marks(list, |s| s.execute(at));
             }
         }
-        let call = if links::on() {
-            static CALLS: AtomicU64 = AtomicU64::new(1);
-            let call = CALLS.fetch_add(1, Ordering::Relaxed);
+        // (Its time as before: after the settle.)
+        if call != 0 {
             links::record(|| links::Row {
                 event: "execute", call, queue: if this.is_null() { u32::MAX } else { queue(this).kind },
                 data: [u64::from(count), 0, 0, 0], ..Default::default()
             });
-            call
-        } else { 0 };
+        }
         #[cfg(feature = "diagnostics")]
         crate::passes::submitted(
             this as usize,
@@ -764,7 +774,10 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             .iter()
             .flat_map(|&l| crate::list::host_lists_of(l))
             .collect();
-        host.execute(&host_lists);
+        {
+            let _call = links::call_scope(call);
+            host.execute(&host_lists);
+        }
         crate::list::tables_done(lists);
         // What the lists wrote at the bottom of the pipe may be a fence
         // another queue waits for.

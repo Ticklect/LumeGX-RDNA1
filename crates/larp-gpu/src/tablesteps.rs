@@ -93,6 +93,10 @@ fn tsc() -> u64 {
 
 #[inline(always)]
 pub(crate) fn on() -> bool {
+    // (Asked several times an entry: a build without the feature has no such question.)
+    if !cfg!(any(feature = "steps", feature = "diagnostics", test)) {
+        return false;
+    }
     match STATE.load(Relaxed) {
         2 => true,
         1 => false,

@@ -820,7 +820,34 @@ struct Entry {
     /// Of an entry of [`PLACED_TABLE`]: the generation it is given out at
     /// (0: never given), moved when it ends ([`left`]).
     generation: AtomicU32,
+    /// Published lists of persistent tables that name its slot (`crate::tabledirect`, [`pin`]):
+    /// while any does, the view is not let go as idle ([`sweep`]). Its other ends stand.
+    pins: AtomicU32,
 }
+
+/// A published list's claim on the view a table entry keeps ([`pin`]), given back when it is
+/// dropped.
+pub(crate) struct Pin(&'static AtomicU32);
+
+impl Drop for Pin {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
+
+/// A claim on the view the table entry of record `r` keeps (as [`use_of`] finds the entry):
+/// the view stays while the claim does, unless it ends by another way than idleness (each
+/// of which moves [`moved`]). None for a record no table entry keeps a view for.
+pub(crate) fn pin(r: &Record) -> Option<Pin> {
+    let e: &'static Entry = match r.generation >> KIND_SHIFT {
+        0 => entry_made(r.i)?,
+        PLACED | MIP => PLACED_TABLE.made(carried_entry(r)?.0)?,
+        _ => return None,
+    };
+    e.pins.fetch_add(1, Relaxed);
+    Some(Pin(&e.pins))
+}
+
 const PAGE: usize = 1 << 12;
 const PAGES: usize = 1 << 10;
 
@@ -1118,7 +1145,8 @@ pub(crate) struct Quick {
 pub(crate) fn quick(r: &Record) -> Option<Quick> {
     match r.generation >> KIND_SHIFT {
         0 => {
-            let key = entry_made(r.i)?.key.load(Acquire);
+            let e = entry_made(r.i)?;
+            let key = e.key.load(Acquire);
             let flags = (key >> 32) as u32;
             answers(key, r.generation).then_some(Quick {
                 index: key as u32,
@@ -1142,6 +1170,113 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
             })
         }
         _ => None,
+    }
+}
+
+/// A published shader word and its access information, borrowed for this bind.
+/// Neither the view pointer nor the publication may escape the live list.
+pub(crate) struct Published<'a> {
+    pub(crate) index: u32,
+    pub(crate) texture: bool,
+    entry: &'a Entry,
+    key: u64,
+    generation: u32,
+    words: Option<u64>,
+    _live: &'a Live,
+}
+
+impl Published<'_> {
+    /// A first access needs the backing resource. Reject a replacement
+    /// published between taking the word and reading its backing.
+    pub(crate) fn backing(&self) -> Option<Taken> {
+        let kept = kept_answering(self.entry, self.key, self.generation, self.words)?;
+        Some(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false })
+    }
+}
+
+/// Read the slot published by put_kept. Never allocate a slot or consult
+/// the view registry here. The original resolver owns misses and remaps.
+pub(crate) fn published<'a>(r: &Record, live: &'a Live, frame: u64) -> Option<Published<'a>> {
+    debug_assert_ne!(live.serial(), 0);
+    let (entry, generation, words) = match r.generation >> KIND_SHIFT {
+        0 => (entry_made(r.i)?, r.generation, None),
+        PLACED | MIP => {
+            let (i, generation) = carried_entry(r)?;
+            (PLACED_TABLE.made(i)?, generation, Some(u64::from(r.generation) << 32 | u64::from(r.i)))
+        }
+        _ => return None,
+    };
+    published_at(entry, generation, words, live, frame)
+}
+
+fn published_at<'a>(
+    entry: &'a Entry, generation: u32, words: Option<u64>, live: &'a Live, frame: u64,
+) -> Option<Published<'a>> {
+    let key = entry.key.load(Acquire);
+    if !answers(key, generation) {
+        return None;
+    }
+    let slot = Published {
+        index: key as u32,
+        texture: (key >> 32) as u32 & TEXTURE != 0,
+        entry, key, generation, words, _live: live,
+    };
+    // A placed view's identity includes its source words. Check even when
+    // this stage will only name the slot, as take_entry does.
+    if words.is_some() {
+        slot.backing()?;
+    }
+    touch(&entry.used, frame);
+    Some(slot)
+}
+
+/// Asks for what a look-up of `r` reads first (`crate::ahead`): its entry, or of a view of
+/// per-frame memory its slot's owner and place. By the record's words as they are, unchecked.
+#[inline]
+pub(crate) fn ahead_entry(r: &Record) {
+    let at = |e: Option<&'static Entry>| {
+        if let Some(e) = e {
+            crate::ahead::line(std::ptr::from_ref(e) as usize);
+        }
+    };
+    if r.generation >> KIND_SHIFT == 0 {
+        at(entry_made(r.i));
+        return;
+    }
+    let [slot, .., position, check] = r.carried;
+    if check == 0 || position == BYTES {
+        return;
+    }
+    if position == ENTRY {
+        at(PLACED_TABLE.made(slot));
+    } else if let Some(heap) = heap()
+        && let (Some(owner), Some(framed)) = (heap.owner.get(slot as usize), heap.framed.get(slot as usize))
+    {
+        crate::ahead::line(std::ptr::from_ref(owner) as usize);
+        crate::ahead::line(std::ptr::from_ref(framed) as usize);
+    }
+}
+
+/// Asks for the view a look-up of `r` finds, once [`ahead_entry`]'s lines are there.
+#[inline]
+pub(crate) fn ahead_view(r: &Record) {
+    let kept = |e: Option<&'static Entry>| {
+        if let Some(e) = e {
+            crate::ahead::lines(e.view.load(Relaxed) as usize, size_of::<Kept>());
+        }
+    };
+    if r.generation >> KIND_SHIFT == 0 {
+        kept(entry_made(r.i));
+        return;
+    }
+    let [slot, .., position, check] = r.carried;
+    if check == 0 || position == BYTES {
+        return;
+    }
+    if position == ENTRY {
+        kept(PLACED_TABLE.made(slot));
+    } else if let Some(framed) = heap().and_then(|h| h.framed.get(slot as usize)) {
+        crate::ahead::lines(framed.load(Relaxed) as usize, size_of::<Framed>());
     }
 }
 
@@ -1425,6 +1560,37 @@ fn touch(used: &AtomicU64, now: u64) {
     if used.load(Relaxed) != now {
         used.store(now, Relaxed);
     }
+}
+
+/// The use stamp of the table entry that keeps record `r`'s view ([`TABLE`], [`PLACED_TABLE`]):
+/// for a list that names the view's slot without taking it ([`take`] notes a use), so that the
+/// view is not let go as idle under it ([`sweep`]). None for a record no table entry keeps a
+/// view for (a view of per-frame memory, a view kept by its words).
+#[derive(Clone, Copy)]
+pub(crate) struct Use(&'static AtomicU64);
+
+impl Use {
+    /// A use in frame `now` ([`use_frame`]).
+    pub(crate) fn touch(&self, now: u64) {
+        touch(self.0, now);
+    }
+}
+
+pub(crate) fn use_of(r: &Record) -> Option<Use> {
+    match r.generation >> KIND_SHIFT {
+        0 => entry_made(r.i).map(|e| Use(&e.used)),
+        PLACED | MIP => {
+            let (i, _) = carried_entry(r)?;
+            let e: &'static Entry = PLACED_TABLE.made(i)?;
+            Some(Use(&e.used))
+        }
+        _ => None,
+    }
+}
+
+/// The frame number uses are noted at ([`Use::touch`]).
+pub(crate) fn use_frame() -> u64 {
+    now()
 }
 
 /// Whether kept view `k` is the one an entry whose key is `key` answers
@@ -2154,6 +2320,7 @@ fn sweep_table_incremental(
         return 0;
     }
     let budget = alloc_count.div_ceil(4);
+    let pinned = crate::tabledirect::on();
     let start = cursor.load(Relaxed) % PAGES;
     let mut swept = 0usize;
     let mut next_cursor = start;
@@ -2167,6 +2334,10 @@ fn sweep_table_incremental(
                 continue;
             }
             let key = e.key.load(Acquire);
+            // (Named by a published list of a persistent table: not idle.)
+            if key != 0 && pinned && e.pins.load(Relaxed) != 0 {
+                continue;
+            }
             if key != 0 && (used + IDLE_FRAMES >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
                 continue;
             }
@@ -2638,6 +2809,39 @@ mod tests {
 
     fn init_page(table: &Table, page_idx: usize) {
         let _ = table.0[page_idx].get_or_init(|| (0..PAGE).map(|_| Entry::default()).collect());
+    }
+
+    #[test]
+    fn published_slots_follow_producer_replacement_and_reject_stale_records() {
+        let mut live = Live::default();
+        live.begin();
+        let e = Entry::default();
+        let mut held = e.kept.lock().unwrap();
+        let generation = 42u32;
+        let key = u64::from(generation) << 32;
+        let words = key | 17;
+        let mut first = fake_kept(words, None);
+        Arc::get_mut(&mut first).unwrap().staged.index = 15;
+        assert!(published_at(&e, generation, None, &live, 2).is_none());
+        assert!(put_kept(&e, &mut held, &first, key | 15, 1).is_none());
+        assert!(published_at(&e, generation + 1, None, &live, 2).is_none());
+        assert!(published_at(&e, generation, Some(words + 1), &live, 2).is_none());
+        assert_eq!(e.used.load(Relaxed), 1);
+        let slot = published_at(&e, generation, Some(words), &live, 2).unwrap();
+        assert_eq!(slot.index, 15);
+        assert_eq!(slot.backing().unwrap().index(), 15);
+        assert_eq!(e.used.load(Relaxed), 2);
+        // Keep first alive through the old binding, just as retirement does.
+        let mut next = fake_kept(words, None);
+        Arc::get_mut(&mut next).unwrap().staged.index = 23;
+        let old = put_kept(&e, &mut held, &next, key | 23, 3).unwrap();
+        assert!(slot.backing().is_none());
+        let current = published_at(&e, generation, None, &live, 4).unwrap();
+        assert_eq!(current.index, 23);
+        assert_eq!(current.backing().unwrap().index(), 23);
+        assert_eq!(old.staged.index, 15);
+        e.key.store(0, Release);
+        assert!(published_at(&e, generation, None, &live, 5).is_none());
     }
 
     fn put_entry(

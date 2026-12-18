@@ -1395,7 +1395,10 @@ fn detile(
 /// slices was detiled.
 fn cpu_image_of(r: &mut Record, shape: &Shape) -> Option<CpuImage> {
     let layout = shape.layout();
-    if (r.cpu_slices.len() as u32) < layout.slices {
+    // A volume is one image of all its depth.
+    let three_d = layout.desc.dimension == larp_formats::texture::Dimension::Tex3d;
+    let want = if three_d { 1 } else { layout.slices };
+    if (r.cpu_slices.len() as u32) < want {
         return None;
     }
     let m = layout.mips.first()?;
@@ -1405,7 +1408,7 @@ fn cpu_image_of(r: &mut Record, shape: &Shape) -> Option<CpuImage> {
         bytes: bytes.into(),
         width: layout.desc.width,
         height: layout.desc.height,
-        depth: layout.slices,
+        depth: if three_d { m.depth } else { want },
         row_bytes: m.width * layout.desc.element_bytes,
         rows: m.height,
     })

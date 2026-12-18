@@ -397,31 +397,100 @@ pub(crate) struct Plan {
     /// The tables whose user-data dword the stage reads or whose entries it
     /// names, by root parameter in order.
     pub(crate) tables: Vec<TablePlan>,
+    /// The tables' metadata a bind reads together, in three blocks of the plan's own that the
+    /// tables' [`Span`]s index: the kinds of the entries they name; the bits of the entries
+    /// named and taken as a slot alone; the entries and dwords halves move through.
+    kinds: Box<[Option<larp_shader::ResourceType>]>,
+    bits: Box<[u64]>,
+    small: Box<[u32]>,
+    /// Its user-data dwords as a bind writes them, in the program's order ([`UserWord`]).
+    pub(crate) user: Vec<UserWord>,
+    /// It is the title's exposure program (`crate::exposure::CALCULATE`), whose constants a bind
+    /// looks at.
+    pub(crate) exposure: bool,
 }
 
-/// One table of a [`Plan`].
+/// A user-data dword of a stage, as a bind writes it (`crate::draw`'s `bind`), laid out once
+/// from the program's user data ([`user_words`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum UserWord {
+    /// The early bytes of root SRV `slot`'s raw view (`USER_VIEW_BIAS`).
+    Bias { index: u32, slot: u8 },
+    /// A word of ours (`RootType::Other(kind)`).
+    Host { index: u32, kind: u32, slot: u8, dword: u32 },
+    /// A table's dword: its list's offset where the bind made one, else the title's value.
+    Table { index: u32, slot: u8, dword: u32 },
+    /// The title's value at the root parameter, of that kind, dword.
+    Value { index: u32, slot: u8, root: larp_shader::RootType, dword: u32 },
+}
+
+/// [`Plan::user`] of a program's user data.
+pub(crate) fn user_words(user_data: &[larp_shader::emit::UserData]) -> Vec<UserWord> {
+    use larp_shader::RootType;
+    user_data
+        .iter()
+        .map(|u| match u.root {
+            RootType::Other(larp_shader::emit::USER_VIEW_BIAS) => UserWord::Bias { index: u.index, slot: u.slot },
+            RootType::Other(kind) => UserWord::Host { index: u.index, kind, slot: u.slot, dword: u.dword },
+            RootType::Table => UserWord::Table { index: u.index, slot: u.slot, dword: u.dword },
+            root => UserWord::Value { index: u.index, slot: u.slot, root, dword: u.dword },
+        })
+        .collect()
+}
+
+/// A run of one of a [`Plan`]'s blocks.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Span {
+    at: u32,
+    len: u32,
+}
+
+impl Span {
+    fn range(self) -> std::ops::Range<usize> {
+        self.at as usize..(self.at + self.len) as usize
+    }
+}
+
+/// `items` put at the end of `block`: their run.
+fn push_span<T: Copy>(block: &mut Vec<T>, items: &[T]) -> Span {
+    let at = block.len() as u32;
+    block.extend_from_slice(items);
+    Span { at, len: items.len() as u32 }
+}
+
+/// One table of a [`Plan`]. Its metadata a bind reads with the others' lies in the plan's
+/// blocks ([`Plan::named`], [`Plan::named_bits`], [`Plan::slot_bits`], [`Plan::halves`],
+/// [`Plan::half_dwords`]); what it reads off the list path or with a root constant's pick
+/// (`used`, `indexed`) is its own.
 pub(crate) struct TablePlan {
     pub(crate) slot: u8,
     /// Its used-resource entries.
     pub(crate) used: Vec<larp_shader::UsedResource>,
     /// The kind the stage names entry k as (its first used-resource entry
     /// there), for k up to the highest entry it names.
-    pub(crate) named: Vec<Option<larp_shader::ResourceType>>,
+    named: Span,
     /// The entries it names, a bit each (entry k: bit k % 64 of word
     /// k / 64): what a bind tests a list's owed entries against.
-    pub(crate) named_bits: Vec<u64>,
+    named_bits: Span,
+    /// The entries it names as unordered access views (it may write them), a bit each.
+    write_bits: Span,
     /// The views it picks by a root constant (`root_indexed_views`).
     pub(crate) indexed: Vec<larp_shader::resource::RootIndexedView>,
     /// The entries the shader moves halves through (`half_views`), in order,
     /// each once; and their dwords as the shader gives them.
-    pub(crate) halves: Vec<u32>,
-    pub(crate) half_dwords: Vec<u32>,
+    halves: Span,
+    half_dwords: Span,
     /// The entries whose dword the shader takes as a view's slot alone
     /// (`slot_views`), as bits (entry k is bit k % 64 of word k / 64);
     /// `every_slot`: every entry of the table. At the others a buffer
     /// view's bytes may be named by their place.
-    pub(crate) slot_bits: Vec<u64>,
+    slot_bits: Span,
     pub(crate) every_slot: bool,
+    /// Laid out once: the entries a bind reads beside those it names are `halves` alone (no
+    /// view picked by a root constant, none past the most a list holds); some entry's dword is
+    /// taken as a slot alone (`slot_bits` not all clear).
+    pub(crate) fixed_picks: bool,
+    pub(crate) slot_alone: bool,
     /// The constant views in the table the shader reads (`constant_reads`):
     /// dword of the view, end of its reads at fixed offsets, reads at
     /// computed ones. Diagnostics builds.
@@ -456,6 +525,7 @@ impl Plan {
             .collect();
         slots.sort_unstable();
         slots.dedup();
+        let (mut kinds, mut bits, mut small) = (Vec::new(), Vec::new(), Vec::new());
         let tables = slots
             .into_iter()
             .map(|slot| {
@@ -472,29 +542,39 @@ impl Plan {
                 for (k, _) in named.iter().enumerate().filter(|(_, kind)| kind.is_some()) {
                     named_bits[k / 64] |= 1 << (k % 64);
                 }
+                let mut write_bits = vec![0u64; named_bits.len()];
+                for u in used.iter().filter(|u| u.kind == larp_shader::ResourceType::Uav) {
+                    let k = (u.table_offset_dwords / 8) as usize;
+                    write_bits[k / 64] |= 1 << (k % 64);
+                }
                 let half_dwords: Vec<u32> = host.half_views.iter().filter(|h| h.0 == slot).map(|h| h.1).collect();
                 let mut halves: Vec<u32> = half_dwords.iter().map(|d| d / 8).collect();
                 halves.sort_unstable();
                 halves.dedup();
+                let indexed: Vec<_> = host.root_indexed_views.iter().filter(|v| v.table_slot == slot).copied().collect();
+                let slot_bits = {
+                    let mut bits = Vec::new();
+                    for v in host.slot_views.iter().filter(|v| v.0 == slot && v.1 != larp_shader::emit::EVERY_ENTRY) {
+                        let at = v.1 as usize / 64;
+                        if bits.len() <= at {
+                            bits.resize(at + 1, 0u64);
+                        }
+                        bits[at] |= 1 << (v.1 % 64);
+                    }
+                    bits
+                };
                 TablePlan {
                     slot,
                     used,
-                    named,
-                    named_bits,
-                    indexed: host.root_indexed_views.iter().filter(|v| v.table_slot == slot).copied().collect(),
-                    halves,
-                    half_dwords,
-                    slot_bits: {
-                        let mut bits = Vec::new();
-                        for v in host.slot_views.iter().filter(|v| v.0 == slot && v.1 != larp_shader::emit::EVERY_ENTRY) {
-                            let at = v.1 as usize / 64;
-                            if bits.len() <= at {
-                                bits.resize(at + 1, 0u64);
-                            }
-                            bits[at] |= 1 << (v.1 % 64);
-                        }
-                        bits
-                    },
+                    named: push_span(&mut kinds, &named),
+                    named_bits: push_span(&mut bits, &named_bits),
+                    write_bits: push_span(&mut bits, &write_bits),
+                    fixed_picks: indexed.is_empty() && halves.last().is_none_or(|&k| k < crate::draw::LIST_MOST),
+                    slot_alone: slot_bits.iter().any(|&w| w != 0),
+                    indexed,
+                    halves: push_span(&mut small, &halves),
+                    half_dwords: push_span(&mut small, &half_dwords),
+                    slot_bits: push_span(&mut bits, &slot_bits),
                     every_slot: host.slot_views.contains(&(slot, larp_shader::emit::EVERY_ENTRY)),
                     #[cfg(feature = "diagnostics")]
                     constant_reads: host
@@ -514,7 +594,42 @@ impl Plan {
             structure_user,
             table_used,
             tables,
+            kinds: kinds.into_boxed_slice(),
+            bits: bits.into_boxed_slice(),
+            small: small.into_boxed_slice(),
+            user: user_words(&host.user_data),
+            exposure: false,
         }
+    }
+
+    /// Table `t`'s kinds of the entries it names ([`TablePlan`]).
+    pub(crate) fn named(&self, t: &TablePlan) -> &[Option<larp_shader::ResourceType>] {
+        &self.kinds[t.named.range()]
+    }
+
+    /// Table `t`'s entries named, a bit each.
+    pub(crate) fn named_bits(&self, t: &TablePlan) -> &[u64] {
+        &self.bits[t.named_bits.range()]
+    }
+
+    /// Table `t`'s entries named as unordered access views, a bit each.
+    pub(crate) fn write_bits(&self, t: &TablePlan) -> &[u64] {
+        &self.bits[t.write_bits.range()]
+    }
+
+    /// Table `t`'s entries taken as a slot alone, a bit each.
+    pub(crate) fn slot_bits(&self, t: &TablePlan) -> &[u64] {
+        &self.bits[t.slot_bits.range()]
+    }
+
+    /// Table `t`'s entries halves move through, in order, each once.
+    pub(crate) fn halves(&self, t: &TablePlan) -> &[u32] {
+        &self.small[t.halves.range()]
+    }
+
+    /// Table `t`'s dwords halves move through, as the shader gives them.
+    pub(crate) fn half_dwords(&self, t: &TablePlan) -> &[u32] {
+        &self.small[t.half_dwords.range()]
     }
 
     /// Whether the shader adds the early bytes of root SRV `slot`'s raw view.
@@ -875,7 +990,7 @@ impl HostPipeline {
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                 heap_structures: crate::shader_replace::heap_structures(&shader.hash),
                 quad,
-                plan: Plan::of(translated),
+                plan: Plan { exposure: shader.hash == crate::exposure::CALCULATE, ..Plan::of(translated) },
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 && stage.user_data.is_none() {
@@ -1744,5 +1859,131 @@ fn root_signature(
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
         Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+    }
+}
+
+#[cfg(test)]
+mod user_word_tests {
+    use super::{UserWord, user_words};
+    use larp_shader::RootType;
+    use larp_shader::emit::{USER_VIEW_BIAS, UserData};
+
+    /// What a bind wrote at a user-data dword before the words were laid out: the program's
+    /// entry looked at for its kind at each bind (`crate::draw`'s `bind`), with `made` the
+    /// tables' list offsets of that bind.
+    fn before(u: &UserData, made: &[(u8, u32)]) -> String {
+        if u.root == RootType::Other(USER_VIEW_BIAS) {
+            return format!("bias {}", u.slot);
+        }
+        if let RootType::Other(kind) = u.root {
+            return format!("host {kind} {} {}", u.slot, u.dword);
+        }
+        match made.iter().find(|m| m.0 == u.slot && u.root == RootType::Table) {
+            Some(&(_, offset)) => format!("offset {offset}"),
+            None => format!("value {} {:?} {}", u.slot, u.root, u.dword),
+        }
+    }
+
+    /// The same from a laid-out word.
+    fn after(w: UserWord, made: &[(u8, u32)]) -> (u32, String) {
+        match w {
+            UserWord::Bias { index, slot } => (index, format!("bias {slot}")),
+            UserWord::Host { index, kind, slot, dword } => (index, format!("host {kind} {slot} {dword}")),
+            UserWord::Table { index, slot, dword } => match made.iter().find(|m| m.0 == slot) {
+                Some(&(_, offset)) => (index, format!("offset {offset}")),
+                None => (index, format!("value {slot} {:?} {dword}", RootType::Table)),
+            },
+            UserWord::Value { index, slot, root, dword } => (index, format!("value {slot} {root:?} {dword}")),
+        }
+    }
+
+    #[test]
+    fn laid_out_words_write_what_the_bind_wrote() {
+        let data = [
+            UserData { index: 0, slot: 3, root: RootType::Other(USER_VIEW_BIAS), dword: 0 },
+            UserData { index: 1, slot: 4, root: RootType::Other(7), dword: 2 },
+            UserData { index: 2, slot: 5, root: RootType::Table, dword: 0 },
+            UserData { index: 3, slot: 6, root: RootType::Table, dword: 1 },
+            UserData { index: 4, slot: 5, root: RootType::Constants, dword: 3 },
+            UserData { index: 5, slot: 8, root: RootType::Descriptor, dword: 1 },
+        ];
+        let words = user_words(&data);
+        assert_eq!(words.len(), data.len());
+        // A list made for slot 5 (and one for slot 9 no word reads), none for slot 6: slot 5's
+        // constants are the title's value, not the list's offset.
+        for made in [vec![], vec![(5u8, 640u32), (9, 8)], vec![(6, 16)]] {
+            for (u, &w) in data.iter().zip(&words) {
+                assert_eq!(after(w, &made), (u.index, before(u, &made)), "{u:?} with {made:?}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod plan_block_tests {
+    use super::{Plan, Translated};
+    use larp_shader::emit::{EVERY_ENTRY, HostShader, UserData};
+    use larp_shader::{ResourceType, RootType, UsedResource};
+
+    fn used(slot: u8, entry: u32, kind: ResourceType) -> UsedResource {
+        UsedResource { kind, root: RootType::Table, table_offset_dwords: entry * 8, lower_bound: 0, stride: 0, dwords: 8, user_data: 0, slot }
+    }
+
+    /// Three tables (entries named, halves, slots alone, the whole table as slots) and one the
+    /// stage reads only the dword of: each table's runs in the plan's blocks are its own.
+    #[test]
+    fn a_tables_metadata_in_the_plans_blocks_is_its_own() {
+        let host = HostShader {
+            stage: larp_shader::HwStage::Ps,
+            dxil: Vec::new(),
+            user_data: vec![UserData { index: 0, slot: 9, root: RootType::Table, dword: 0 }],
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: vec![(3, 16), (3, 8), (3, 16)],
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: vec![(2, 70), (2, 1), (4, EVERY_ENTRY)],
+        };
+        let t = Translated {
+            host,
+            used: vec![
+                used(2, 0, ResourceType::Srv),
+                used(2, 70, ResourceType::Uav),
+                used(3, 2, ResourceType::Cbv),
+                used(3, 2, ResourceType::Srv),
+                used(4, 5, ResourceType::Srv),
+            ],
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+            replaced: false,
+        };
+        let plan = Plan::of(&t);
+        let slots: Vec<u8> = plan.tables.iter().map(|t| t.slot).collect();
+        assert_eq!(slots, [2, 3, 4, 9]);
+        let [a, b, c, d] = &plan.tables[..] else { unreachable!() };
+        // Slot 2: entries 0 and 70 named; 1 and 70 taken as slots alone.
+        assert_eq!(plan.named(a).len(), 71);
+        assert_eq!((plan.named(a)[0], plan.named(a)[70]), (Some(ResourceType::Srv), Some(ResourceType::Uav)));
+        assert_eq!(plan.named_bits(a), [1, 1 << 6]);
+        assert_eq!(plan.slot_bits(a), [1 << 1, 1 << 6]);
+        assert!(a.slot_alone && !a.every_slot && a.fixed_picks && plan.halves(a).is_empty());
+        // Slot 3: entry 2 named by its first kind; halves through entries 1 and 2, in order, once.
+        assert_eq!(plan.named(b), [None, None, Some(ResourceType::Cbv)]);
+        assert_eq!(plan.named_bits(b), [1 << 2]);
+        assert_eq!(plan.halves(b), [1, 2]);
+        assert_eq!(plan.half_dwords(b), [16, 8, 16]);
+        assert!(plan.slot_bits(b).is_empty() && !b.slot_alone);
+        // Slot 4: every entry a slot alone, no bits of its own.
+        assert!(c.every_slot && !c.slot_alone && plan.slot_bits(c).is_empty());
+        assert_eq!(plan.named_bits(c), [1 << 5]);
+        // Slot 9: its dword alone.
+        assert!(plan.named(d).is_empty() && plan.named_bits(d).is_empty() && plan.halves(d).is_empty());
     }
 }

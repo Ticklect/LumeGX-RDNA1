@@ -601,8 +601,9 @@ pub(crate) struct Read {
     /// `copies`, its twin and the entry's subresource range. The twin is
     /// given what the depth texture holds behind the first kind, the depth
     /// texture what the twin holds ahead of the second (not where the
-    /// other layout is UNDEFINED: nothing is held).
-    twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])>,
+    /// other layout is UNDEFINED: nothing is held). Last, the host layout
+    /// the entry leaves the depth texture in.
+    twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6], u32)>,
     /// Depth textures with twins (places in `copies`) an entry discards or
     /// takes from or to UNDEFINED: their twins are no longer known to hold
     /// what they do (`crate::host::HostList::twin_forget`).
@@ -841,9 +842,9 @@ impl Read {
                 self.forget.push(at);
             }
             if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((true, at, twin, r.sub));
+                self.twins.push((true, at, twin, r.sub, after.0));
             } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((false, at, twin, r.sub));
+                self.twins.push((false, at, twin, r.sub, after.0));
             }
         }
         if let Some(method) = plan_zero(r, &copy.texture, self.direct, self.compute) {
@@ -1055,7 +1056,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
-    record(&list.list7, &[wait.global()], &[]);
+    record(&list.list7(), &[wait.global()], &[]);
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
@@ -1099,7 +1100,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
     }
     READ.with_borrow_mut(|read| {
         // SAFETY: a plain query on a live list.
-        let list_type = unsafe { list.list7.GetType() };
+        let list_type = unsafe { list.object7().GetType() };
         read.direct = list_type == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT;
         read.compute = list_type == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
         self::read(count, groups, read);
@@ -1124,13 +1125,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         #[cfg(feature = "diagnostics")]
         stated(list, read);
         for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
-            list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
+            let discard = ends_contents(texture.sub, texture.layout, texture.flags);
+            list.stated(&read.copies[at], texture.sub, texture.layout[1], says, discard);
         }
         for at in &read.forget {
             list.twin_forget(Some(&read.copies[*at]));
         }
-        for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
-            list.twin_out(&read.copies[*at], twin, *sub);
+        for (_, at, twin, sub, layout) in read.twins.iter().filter(|t| !t.0) {
+            list.twin_out(&read.copies[*at], twin, *sub, *layout);
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             if !read.kept.is_empty() {
@@ -1139,14 +1141,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
             if read.zeroed.is_empty() {
-                record(&list.list7, &read.kept, &read.textures);
+                record(&list.list7(), &read.kept, &read.textures);
             } else {
                 zero_textures(list, read);
             }
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
-        for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
+        for (_, at, twin, sub, _) in read.twins.iter().filter(|t| t.0) {
             list.twin_in(&read.copies[*at], twin, *sub);
         }
         // (The list holds the textures from here: `HostList::stated`.)
@@ -1156,6 +1158,26 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.forget.clear();
         read.orders_indirect
     })
+}
+
+/// Whether a texture entry with range `sub`, host layouts `layout` and
+/// flags `flags` ends what the whole texture holds: from or to UNDEFINED,
+/// or with the discard flag (`crate::host` `LateBack`).
+fn ends_contents(sub: [u32; 6], layout: [u32; 2], flags: u32) -> bool {
+    sub == WHOLE && (layout[0] == LAYOUT_UNDEFINED || layout[1] == LAYOUT_UNDEFINED || flags & 1 != 0)
+}
+
+#[cfg(test)]
+#[test]
+fn whole_undefined_or_discard_ends_contents() {
+    let u = LAYOUT_UNDEFINED;
+    assert!(ends_contents(WHOLE, [LAYOUT_DEPTH_STENCIL_WRITE, u], 0));
+    assert!(ends_contents(WHOLE, [u, LAYOUT_UNORDERED_ACCESS], 1));
+    assert!(ends_contents(WHOLE, [LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE], 1));
+    assert!(!ends_contents(WHOLE, [LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE], 0));
+    assert!(!ends_contents(WHOLE, [LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_GENERIC_READ], 0));
+    // A range ends what that range holds only.
+    assert!(!ends_contents([0, 1, 0, 1, 0, 1], [LAYOUT_DEPTH_STENCIL_WRITE, u], 0));
 }
 
 const SYNC_RENDER_TARGET: u32 = 0x40;
@@ -1640,12 +1662,12 @@ fn zero_textures(list: &HostList, read: &Read) {
             }
         }
     }
-    record(&list.list7, &read.kept, &first);
+    record(&list.list7(), &read.kept, &first);
     let gpu_uav_heap = if has_uav_clear {
         clear_uav_gpu_heap().inspect(|gpu| {
             list.keep(&gpu.heap);
             // SAFETY: an open direct or compute list and a live shader-visible heap.
-            unsafe { list.list7.SetDescriptorHeaps(&[Some(gpu.heap.clone())]) };
+            unsafe { list.list7().SetDescriptorHeaps(&[Some(gpu.heap.clone())]) };
             list.note_heaps_left();
         })
     } else {
@@ -1656,15 +1678,15 @@ fn zero_textures(list: &HostList, read: &Read) {
         // SAFETY: the texture is borrowed from `read.copies`, live for the call.
         let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }) else { continue };
         match entry.method {
-            ClearMethod::Rtv(view_format) => clear_rtv_range(&list.list7, texture, t.sub, view_format),
+            ClearMethod::Rtv(view_format) => clear_rtv_range(&list.list7(), texture, t.sub, view_format),
             ClearMethod::Uav(view_format, kind) => {
                 if let Some(gpu) = gpu_uav_heap {
-                    clear_uav_range(&list.list7, gpu, texture, t.sub, view_format, kind);
+                    clear_uav_range(&list.list7(), gpu, texture, t.sub, view_format, kind);
                 }
             }
         }
     }
-    record(&list.list7, &[], &then);
+    record(&list.list7(), &[], &then);
     if CLEARED.fetch_add(read.zeroed.len() as u64, Relaxed) == 0 {
         tracing::info!(
             "alias pool: a pooled texture the title discards is cleared to zero, as the console's discard leaves it (said once)"
@@ -1880,7 +1902,7 @@ pub(crate) fn sync_wait(list: &HostList) {
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
-    record(&list.list7, &[FULL], &[]);
+    record(&list.list7(), &[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }

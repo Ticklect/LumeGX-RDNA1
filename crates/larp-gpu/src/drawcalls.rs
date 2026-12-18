@@ -12,7 +12,7 @@
 //!   the layer spent finding the value, split by identical and not (the part spent on the
 //!   identical ones is work done again for nothing).
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
 /// Whether `LARP_DRAW_CALLS=1`.
@@ -66,7 +66,28 @@ const CALL_NAMES: [&str; CALLS] = [
     "CopyDescriptorsSimple",
 ];
 
-static CALL_COUNTS: [[AtomicU64; 2]; CALLS] = [const { [const { AtomicU64::new(0) }; 2] }; CALLS];
+/// Per call kind: calls at `2 * kind`, nanoseconds at `2 * kind + 1`; then per piece at
+/// [`PIECE_AT`]` + 4 * piece`: needed, identical, nanoseconds finding it when identical, when
+/// not. Each thread adds its own part in batches ([`HERE`], `crate::localsums`).
+static COUNTS: [AtomicU64; COUNTS_N] = [const { AtomicU64::new(0) }; COUNTS_N];
+const PIECE_AT: usize = 2 * CALLS;
+const COUNTS_N: usize = PIECE_AT + 4 * PIECES;
+thread_local! {
+    static HERE: std::cell::RefCell<crate::localsums::Sums<COUNTS_N>> =
+        const { std::cell::RefCell::new(crate::localsums::Sums::new(&COUNTS)) };
+}
+
+#[inline(always)]
+fn add(at: usize, values: &[u64]) {
+    let _ = HERE.try_with(|h| h.borrow_mut().add(at, values));
+}
+
+/// The calling thread's counts to the shared ones (`crate::list::flush_counters`).
+pub(crate) fn flush() {
+    if on() {
+        let _ = HERE.try_with(|h| h.borrow_mut().flush());
+    }
+}
 
 /// Runs `f`, a D3D12 call, counted and timed when [`on`].
 #[inline(always)]
@@ -78,8 +99,7 @@ pub(crate) fn timed<R>(call: Call, f: impl FnOnce() -> R) -> R {
     let started = Instant::now();
     let r = f();
     let ns = started.elapsed().as_nanos() as u64;
-    CALL_COUNTS[call as usize][0].fetch_add(1, Relaxed);
-    CALL_COUNTS[call as usize][1].fetch_add(ns, Relaxed);
+    add(2 * call as usize, &[1, ns]);
     r
 }
 
@@ -112,8 +132,6 @@ const PIECE_NAMES: [&str; PIECES] = [
     "user data (root constants)",
 ];
 
-/// Per piece: needed, identical, nanoseconds finding it when identical, when not.
-static PIECE_COUNTS: [[AtomicU64; 4]; PIECES] = [const { [const { AtomicU64::new(0) }; 4] }; PIECES];
 
 /// The clock for a piece, if [`on`].
 #[inline(always)]
@@ -133,14 +151,13 @@ pub(crate) fn piece_ns(piece: Piece, same: bool, ns: u64) {
     if !on() {
         return;
     }
-    let c = &PIECE_COUNTS[piece as usize];
-    c[0].fetch_add(1, Relaxed);
-    if same {
-        c[1].fetch_add(1, Relaxed);
-        c[2].fetch_add(ns, Relaxed);
-    } else {
-        c[3].fetch_add(ns, Relaxed);
-    }
+    add_piece(piece, same, ns);
+}
+
+#[inline(always)]
+fn add_piece(piece: Piece, same: bool, ns: u64) {
+    let at = PIECE_AT + 4 * piece as usize;
+    if same { add(at, &[1, 1, ns, 0]) } else { add(at, &[1, 0, 0, ns]) }
 }
 
 /// A piece was needed; `same` if it was what the list had; `started` from [`start`].
@@ -148,14 +165,7 @@ pub(crate) fn piece_ns(piece: Piece, same: bool, ns: u64) {
 pub(crate) fn piece(piece: Piece, same: bool, started: Option<Instant>) {
     let Some(started) = started else { return };
     let ns = started.elapsed().as_nanos() as u64;
-    let c = &PIECE_COUNTS[piece as usize];
-    c[0].fetch_add(1, Relaxed);
-    if same {
-        c[1].fetch_add(1, Relaxed);
-        c[2].fetch_add(ns, Relaxed);
-    } else {
-        c[3].fetch_add(ns, Relaxed);
-    }
+    add_piece(piece, same, ns);
 }
 
 /// The two tables, per frame over `frames`.
@@ -163,10 +173,11 @@ pub(crate) fn report(frames: f64) {
     if !on() {
         return;
     }
+    flush();
+    let all = crate::localsums::take(&COUNTS);
     let calls: Vec<String> = (0..CALLS)
         .filter_map(|i| {
-            let n = CALL_COUNTS[i][0].swap(0, Relaxed);
-            let ns = CALL_COUNTS[i][1].swap(0, Relaxed);
+            let (n, ns) = (all[2 * i], all[2 * i + 1]);
             (n > 0).then(|| {
                 format!(
                     "{} {:.0} a frame {:.2} ms a frame {:.2} us each",
@@ -181,8 +192,7 @@ pub(crate) fn report(frames: f64) {
     tracing::info!("D3D12 calls of the recording threads (LARP_DRAW_CALLS), all threads together: {}", calls.join("; "));
     let pieces: Vec<String> = (0..PIECES)
         .filter_map(|i| {
-            let c = &PIECE_COUNTS[i];
-            let [n, same, ns_same, ns_other] = std::array::from_fn(|k| c[k].swap(0, Relaxed));
+            let [n, same, ns_same, ns_other]: [u64; 4] = std::array::from_fn(|k| all[PIECE_AT + 4 * i + k]);
             (n > 0).then(|| {
                 format!(
                     "{}: needed {:.0} a frame, identical {:.1}%, finding it {:.2} ms a frame when identical ({:.2} us each), {:.2} ms a frame when not ({:.2} us each)",

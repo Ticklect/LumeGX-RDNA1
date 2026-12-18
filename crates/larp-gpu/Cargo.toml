@@ -43,6 +43,8 @@ syn = { version = "2", features = ["full"] }
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
 diagnostics = []
+# The clocks of a table's and an entry's steps (`LARP_TABLE_STEPS`, `LARP_ENTRY_STEPS`).
+steps = []
 # NVIDIA's Aftermath (`aftermath.rs`): off in every build unless asked for.
 aftermath = []
 

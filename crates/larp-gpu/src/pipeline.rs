@@ -591,6 +591,13 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
+    if crate::ahead::on() {
+        crate::ahead::lines(Arc::as_ptr(&p.host) as usize, size_of::<make::Pending>());
+        // (Read first: every recording thread's write took the line from the others.)
+        if p.bound.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+    }
     if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
@@ -1028,6 +1035,17 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
 /// while the title's threads wait for pipelines it is fed ([`make`]).
 pub fn feed_watchdog_at(at: usize) {
     make::feed_watchdog_at(at);
+}
+
+
+/// Asks for what a bind reads of the host pipeline of `this`, the pipeline a list has set
+/// (`crate::ahead`): called at the title's first root argument after it.
+pub(crate) fn ahead(this: This) {
+    if !this.is_null()
+        && let Some(p) = pipeline(this).host.made_now()
+    {
+        crate::ahead::lines(std::ptr::from_ref(p) as usize, size_of::<host::HostPipeline>());
+    }
 }
 
 /// Whether the title is kept at its menu while its pipelines are made

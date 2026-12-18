@@ -1074,9 +1074,9 @@ pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, hash: 
         NumBarriers: 1,
         Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: g },
     };
-    let Ok(list7) = list.list.cast::<ID3D12GraphicsCommandList7>() else { return };
+    let Ok(list7) = list.list().cast::<ID3D12GraphicsCommandList7>() else { return };
     crate::cardzones::own(list, "layer: ambient fill");
-    let l = &list.list;
+    let l = &list.list();
     // SAFETY: an open list; slots of our heap; live textures the list's uses
     // hold; our heap, root signature and pipeline, live for the process.
     unsafe {
@@ -1323,9 +1323,9 @@ fn scale_pass(
     };
     let into = our_barrier(D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
     let out = our_barrier(D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING);
-    let Ok(list7) = list.list.cast::<ID3D12GraphicsCommandList7>() else { return };
+    let Ok(list7) = list.list().cast::<ID3D12GraphicsCommandList7>() else { return };
     crate::cardzones::own(list, if show { "layer: interior mask shown" } else { "layer: reflections scaled" });
-    let l = &list.list;
+    let l = &list.list();
     // SAFETY: an open list; slots of our heap; a live texture the list's
     // uses hold and our own buffer; our heap, root signature and pipeline,
     // live for the process.
@@ -1385,9 +1385,9 @@ fn hold_pass(list: &HostList, state: &mut crate::draw::State, target: &std::sync
     };
     let into = our_barrier(D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
     let out = our_barrier(D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING);
-    let Ok(list7) = list.list.cast::<ID3D12GraphicsCommandList7>() else { return };
+    let Ok(list7) = list.list().cast::<ID3D12GraphicsCommandList7>() else { return };
     crate::cardzones::own(list, "layer: light held");
-    let l = &list.list;
+    let l = &list.list();
     // SAFETY: an open list; slots of our heap; a live texture the list keeps
     // and our level buffer; our heap, root signature and pipelines, live for
     // the process.
@@ -1461,9 +1461,9 @@ fn hold_buffer(
     };
     let into = our_barrier(D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
     let out = our_barrier(D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING);
-    let Ok(list7) = list.list.cast::<ID3D12GraphicsCommandList7>() else { return };
+    let Ok(list7) = list.list().cast::<ID3D12GraphicsCommandList7>() else { return };
     crate::cardzones::own(list, "layer: light held");
-    let l = &list.list;
+    let l = &list.list();
     // SAFETY: an open list; slots of our heap; a live buffer the list keeps
     // and our level buffer; our heap, root signature and pipeline, live for
     // the process.
@@ -1591,9 +1591,9 @@ fn make_mask(list: &HostList, state: &mut crate::draw::State) {
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
     let into = our_barrier(D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
     let out = our_barrier(D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING);
-    let Ok(list7) = list.list.cast::<ID3D12GraphicsCommandList7>() else { return };
+    let Ok(list7) = list.list().cast::<ID3D12GraphicsCommandList7>() else { return };
     crate::cardzones::own(list, "layer: interior mask");
-    let l = &list.list;
+    let l = &list.list();
     // SAFETY: an open list; slots of our heap; a live texture the list's
     // uses hold, whose stencil plane the title's dispatch just read; our own
     // buffer; our heap, root signature and pipeline, live for the process.

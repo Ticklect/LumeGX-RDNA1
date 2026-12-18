@@ -14,6 +14,12 @@ pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     })
 }
 
+/// A switch of the recording and submission set, read once by its caller: on unless the
+/// variable is `0` or `off`.
+pub(crate) fn speed_on(var: &str) -> bool {
+    std::env::var(var).map_or(true, |v| !matches!(v.trim(), "0" | "off"))
+}
+
 #[inline]
 pub(crate) fn fast_heap_tables() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -39,7 +45,8 @@ pub(crate) fn opt_list_reuse() -> bool {
 }
 
 /// The title's graphics heap fed straight into card memory the CPU maps
-/// (`LARP_FED_MAPPED`, on unless `0` / `off`): where the host has CPU-visible
+/// (`LARP_FED_MAPPED`, off unless `auto` or `1`, chosen in `crate::caps`):
+/// where the host has CPU-visible
 /// card heaps (`GPUUploadHeapSupported`: Resizable BAR on, a recent driver),
 /// the fed heap's card buffer lies in one, and an announcement's bytes go
 /// from title memory into it at once (`crate::heapfeed`), with no copy on
@@ -47,10 +54,8 @@ pub(crate) fn opt_list_reuse() -> bool {
 /// stay. From ka1qux/clancy-larp 25f21397 (CLANCY_FED_MAPPED), measured there
 /// on an RX 7800 XT: median frame the same, P95 37-39 to 36.6 ms, P99 46-54
 /// to 43-44 ms, about 1 ms less CPU a frame, 0.4 GB less working set.
-#[inline]
-pub(crate) fn fed_mapped() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_FED_MAPPED", "the fed graphics heap in card memory the CPU maps")
+pub(crate) fn fed_mapped() -> crate::caps::Switch {
+    crate::caps::Switch::from_env_or("LARP_FED_MAPPED", crate::caps::Switch::Off)
 }
 
 #[inline]

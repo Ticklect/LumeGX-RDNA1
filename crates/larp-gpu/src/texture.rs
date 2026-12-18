@@ -227,19 +227,19 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // SAFETY: an open list and live resources; the buffer is as big as
     // the footprints and rests in the common state between copies.
     unsafe {
-        list.list
+        list.list()
             .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
         for (index, (of_written, _)) in through.parts.iter().enumerate() {
-            list.list
+            list.list()
                 .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
         }
-        list.list
+        list.list()
             .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
         for (index, (_, of_read)) in through.parts.iter().enumerate() {
-            list.list
+            list.list()
                 .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
         }
-        list.list
+        list.list()
             .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
     list.keep(&through.buffer);
@@ -406,6 +406,9 @@ pub(crate) struct Part {
 /// (said once).
 pub(crate) fn detile_into(layout: &larp_formats::texture::Layout, tiled: &[u8], data: *mut u8, parts: &[Part]) -> bool {
     let _zone = larp_tracy::zone!("texture: detile");
+    if layout.thick && crate::cardzones::times() {
+        count_volume(layout);
+    }
     for p in parts {
         let f = p.footprint.Footprint;
         let pitch = f.RowPitch as usize;
@@ -418,6 +421,62 @@ pub(crate) fn detile_into(layout: &larp_formats::texture::Layout, tiled: &[u8], 
         }
     }
     true
+}
+
+/// Thick 3D textures detiled from the title's memory (`LARP_CARD_TIMES`):
+/// since the last report all of them and those with mips and more than one
+/// depth slab (where the slab layout decides the addresses); and the
+/// latter's shapes, each once, largest first.
+struct Volumes {
+    thick: u64,
+    chained: u64,
+    shapes: Vec<(u64, [u32; 3], u32, u32, u32)>,
+}
+
+static VOLUMES: Mutex<Volumes> = Mutex::new(Volumes { thick: 0, chained: 0, shapes: Vec::new() });
+
+fn count_volume(layout: &larp_formats::texture::Layout) {
+    let d = &layout.desc;
+    let chained = d.mips > 1 && d.depth > layout.block[2];
+    let mut v = VOLUMES.lock().unwrap_or_else(|e| e.into_inner());
+    v.thick += 1;
+    if !chained {
+        return;
+    }
+    v.chained += 1;
+    let shape = (layout.size, [d.width, d.height, d.depth], d.mips, d.element_bytes, d.swizzle.0);
+    if v.shapes.len() < 64 && !v.shapes.contains(&shape) {
+        v.shapes.push(shape);
+        v.shapes.sort_by(|a, b| b.cmp(a));
+    }
+}
+
+/// Behind the report of the card's time (`LARP_CARD_TIMES`): the thick 3D
+/// textures detiled from the title's memory since the last report.
+pub(crate) fn volume_report(frames: f64) {
+    let mut v = VOLUMES.lock().unwrap_or_else(|e| e.into_inner());
+    if v.thick == 0 && v.shapes.is_empty() {
+        return;
+    }
+    let largest: Vec<String> = v
+        .shapes
+        .iter()
+        .take(6)
+        .map(|(size, [w, h, d], mips, bytes, swizzle)| {
+            format!("{w}x{h}x{d} levels {mips} element {bytes} mode {swizzle} ({size:#x} bytes)")
+        })
+        .collect();
+    tracing::info!(
+        "thick 3D textures detiled from the title's memory (LARP_CARD_TIMES), over {frames:.0} frames: {} detiles, {} of \
+         them with levels and several depth slabs (slab chains {}); such shapes seen {}, largest: {}",
+        v.thick,
+        v.chained,
+        if larp_formats::texture::slab_chains() { "on" } else { "off" },
+        v.shapes.len(),
+        if largest.is_empty() { "none".to_string() } else { largest.join("; ") },
+    );
+    v.thick = 0;
+    v.chained = 0;
 }
 
 /// Whether `[at, at + len)` is committed memory (streamed textures may be
