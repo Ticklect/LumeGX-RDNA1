@@ -952,6 +952,51 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
+/// The texture thread's [`read_late`], surviving a panic in it. Without
+/// this the thread ended, its entry stayed `Reading`, and the next drain to
+/// need it (under the submissions' lock) waited forever. Now the entry is
+/// read with no copy, as when upload memory runs out: the drain goes without
+/// it and nothing is read twice. From ka1qux/clancy-larp e95627f.
+fn read_texture_kept(late: &Late) {
+    let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read_late(late, false)));
+    if read.is_err() {
+        abandon_read(&mut late.state());
+        late.settled.notify_all();
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::error!(
+                address = format_args!("{:#x}", late.address),
+                "texture events: the texture thread's read panicked; that texture goes without its copy (said once)"
+            );
+        }
+    }
+}
+
+/// After a read panicked: a read still marked `Reading` is done, with no copy.
+fn abandon_read(state: &mut Bytes) {
+    if matches!(*state, Bytes::Reading) {
+        *state = Bytes::Read(None, 0);
+    }
+}
+
+#[cfg(test)]
+mod abandon_read_tests {
+    use super::{Bytes, abandon_read};
+
+    #[test]
+    fn a_panicked_read_is_done_with_no_copy_and_nothing_else_changes() {
+        let mut reading = Bytes::Reading;
+        abandon_read(&mut reading);
+        assert!(matches!(reading, Bytes::Read(None, 0)));
+        let mut dropped = Bytes::Dropped;
+        abandon_read(&mut dropped);
+        assert!(matches!(dropped, Bytes::Dropped));
+        let mut waiting = Bytes::Waiting;
+        abandon_read(&mut waiting);
+        assert!(matches!(waiting, Bytes::Waiting));
+    }
+}
+
 /// Hands `late` to the texture thread, started at the first one. Without
 /// the thread the drain reads it.
 fn send_late(late: &Arc<Late>) {
@@ -961,7 +1006,7 @@ fn send_late(late: &Arc<Late>) {
         let work = move || {
             crate::host::frame_thread();
             for late in receive {
-                read_late(&late, false);
+                read_texture_kept(&late);
             }
         };
         match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {

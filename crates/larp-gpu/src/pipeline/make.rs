@@ -1232,7 +1232,7 @@ fn listed() {
     hold_drawn();
     let _ = HELD_FROM.set(Instant::now());
     HOLD.store(true, Ordering::Relaxed);
-    let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
+    let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).stack_size(WORKER_STACK).spawn(|| {
         let began = Instant::now();
         let bytes = super::created::container_bytes();
         let (list, mut stored, target_sets) = super::created::preload(&bytes);
@@ -1730,6 +1730,15 @@ fn worker_count() -> usize {
     workers
 }
 
+/// The stack of the threads that translate and make pipelines: 8 MiB, not
+/// Windows' 2 MiB. The translator's structuring (`Bools::forget` in
+/// `larp_shader::structure`) recurses over its decision diagram and went past
+/// 2 MiB on one of the title's programs in a fork of the same translator
+/// (ka1qux/clancy-larp 1f64afc, some 650,000 nodes). The standard library
+/// makes the thread with `STACK_SIZE_PARAM_IS_A_RESERVATION`: this is address
+/// space, and memory only for the pages a stack reaches.
+const WORKER_STACK: usize = 8 << 20;
+
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
@@ -1739,6 +1748,7 @@ fn workers() -> bool {
         for i in 0..workers {
             let spawned = std::thread::Builder::new()
                 .name(format!("larp-pipelines-{i}"))
+                .stack_size(WORKER_STACK)
                 .spawn(move || {
                     use windows::Win32::System::Threading::{
                         GetCurrentThread, GetCurrentThreadId, OpenThread, SetThreadPriority,

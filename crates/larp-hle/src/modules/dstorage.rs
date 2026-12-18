@@ -53,6 +53,12 @@ const FACTORY: Guid = Guid::new(
 );
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
+const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
+/// What a request reports when running it (or landing its mip level)
+/// panicked on a worker ([`guarded`]): the worker fails it and lives, instead
+/// of dying with the job running, its status never written and its lane's
+/// close waiting forever. A fault on our side, so not `E_INVALIDARG`.
+const WORKER_PANICKED: HRESULT = E_FAIL;
 /// `HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)`: the source ends early.
 const END_OF_FILE: HRESULT = 0x8007_0026_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_INVALID_DATA)`: a bad compressed stream.
@@ -618,7 +624,7 @@ fn work(scheduler: &'static Scheduler, index: usize) {
         let waited = job.queued.elapsed();
         let began = counting.then(std::time::Instant::now);
         stats::started(job.queued);
-        let result = execute(&job.request, job.into.as_ref());
+        let mut result = guarded(&job.request, "running the request", || execute(&job.request, job.into.as_ref()));
         if let Some(began) = began {
             larp_gpu::storageworkers::served(u64::from(job.request.destination_size), waited, began.elapsed());
         }
@@ -629,7 +635,14 @@ fn work(scheduler: &'static Scheduler, index: usize) {
         // names a level whose copy is not queued. Its hold on the buffer's
         // memory goes with it.
         if let Some(into) = job.into.take() {
-            larp_gpu::mips::landed(into, result.is_ok());
+            let ok = result.is_ok();
+            let landed = guarded(&job.request, "landing the mip level", || {
+                larp_gpu::mips::landed(into, ok);
+                Ok(Served::Failed)
+            });
+            if landed.is_err() && ok {
+                result = Err(WORKER_PANICKED);
+            }
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
         lanes = scheduler.lock();
@@ -638,6 +651,32 @@ fn work(scheduler: &'static Scheduler, index: usize) {
             scheduler.work.notify_all();
         }
         scheduler.finished.notify_all();
+    }
+}
+
+/// `run` with a panic caught: the request fails ([`WORKER_PANICKED`], said
+/// once per kind of step) and the worker goes on to its `finish`. `run` holds
+/// no scheduler lock and only reads the job, so unwinding out of it leaves
+/// nothing of the scheduler held. From larpcity/larp 4c51d5324 (#4371).
+fn guarded(request: &Request, doing: &'static str, run: impl FnOnce() -> Result<Served, HRESULT>) -> Result<Served, HRESULT> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(result) => result,
+        Err(panic) => {
+            let message = panic
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("(not a string)");
+            tracing::error!(
+                doing,
+                offset = request.offset,
+                destination_size = request.destination_size,
+                source_size = request.source_size,
+                panic = message,
+                "dstorage: a worker panicked; that request fails and the worker goes on"
+            );
+            Err(WORKER_PANICKED)
+        }
     }
 }
 
@@ -1305,6 +1344,103 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     stats::timed(Phase::Read, || read_from(request, out))
 }
 
+/// Win32 `ERROR_NO_SYSTEM_RESOURCES` (1450): transient kernel pool or MDL
+/// exhaustion during a large or concurrent file read, near the PC's memory limits.
+const ERROR_NO_SYSTEM_RESOURCES: i32 = 1450;
+
+/// The smallest piece [`read_whole`] splits a read into after
+/// [`ERROR_NO_SYSTEM_RESOURCES`].
+const MIN_READ_CHUNK: usize = 64 << 10;
+
+/// The waits between [`ERROR_NO_SYSTEM_RESOURCES`] retries once a piece is
+/// at or below [`MIN_READ_CHUNK`].
+const RESOURCE_RETRY_BACKOFFS: [std::time::Duration; 3] = [
+    std::time::Duration::from_millis(10),
+    std::time::Duration::from_millis(50),
+    std::time::Duration::from_millis(200),
+];
+
+/// The most one request spends retrying after [`ERROR_NO_SYSTEM_RESOURCES`].
+const RESOURCE_RETRY_DEADLINE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Fills `out` from `offset` with `read`. A failed request stops the title,
+/// so a transient [`ERROR_NO_SYSTEM_RESOURCES`] goes on from the first
+/// unread byte: a piece over [`MIN_READ_CHUNK`] is halved, one at or below
+/// it is retried after [`RESOURCE_RETRY_BACKOFFS`], within
+/// [`RESOURCE_RETRY_DEADLINE`]. Any other error, a premature end of file or
+/// a spent budget fails at once, as before.
+///
+/// From larpcity/larp 40614d5ee (#255); GPL-3.0-or-later.
+fn read_whole(
+    out: &mut [u8],
+    offset: u64,
+    mut read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+    mut wait: impl FnMut(std::time::Duration),
+    mut now: impl FnMut() -> std::time::Instant,
+) -> Result<(), HRESULT> {
+    let mut done = 0usize;
+    let mut chunk_cap = out.len();
+    let mut backoffs = RESOURCE_RETRY_BACKOFFS.into_iter();
+    let mut retry_spent = std::time::Duration::ZERO;
+    let mut in_retry = false;
+    let mut splits = 0u32;
+    let mut retries = 0u32;
+    while done < out.len() {
+        let Some(at) = u64::try_from(done).ok().and_then(|n| offset.checked_add(n)) else {
+            return Err(END_OF_FILE);
+        };
+        let want = (out.len() - done).min(chunk_cap);
+        let attempt_start = in_retry.then(&mut now);
+        match read(&mut out[done..done + want], at) {
+            Ok(0) => return Err(END_OF_FILE),
+            Ok(n) => {
+                if n > want {
+                    return Err(E_FAIL);
+                }
+                done += n;
+                in_retry = false;
+            }
+            Err(error) => {
+                if error.raw_os_error() != Some(ERROR_NO_SYSTEM_RESOURCES) {
+                    return Err(from_win32(&error));
+                }
+                if let Some(start) = attempt_start {
+                    retry_spent = retry_spent.saturating_add(now().saturating_duration_since(start));
+                }
+                if retry_spent >= RESOURCE_RETRY_DEADLINE {
+                    return Err(from_win32(&error));
+                }
+                in_retry = true;
+                if want > MIN_READ_CHUNK {
+                    chunk_cap = (want / 2).max(MIN_READ_CHUNK);
+                    splits += 1;
+                    continue;
+                }
+                let Some(delay) = backoffs.next() else {
+                    return Err(from_win32(&error));
+                };
+                let sleep_for = delay.min(RESOURCE_RETRY_DEADLINE.saturating_sub(retry_spent));
+                let sleep_start = now();
+                wait(sleep_for);
+                let waited = now().saturating_duration_since(sleep_start).max(sleep_for);
+                retry_spent = retry_spent.saturating_add(waited);
+                retries += 1;
+            }
+        }
+    }
+    if splits > 0 || retries > 0 {
+        tracing::debug!(
+            offset,
+            size_bytes = out.len(),
+            chunk_bytes = chunk_cap,
+            splits,
+            retries,
+            "dstorage: a file read recovered after ERROR_NO_SYSTEM_RESOURCES"
+        );
+    }
+    Ok(())
+}
+
 fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
@@ -1315,17 +1451,13 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let reader = state.reader();
     let file = reader.as_ref().unwrap_or(&state.file);
-    let mut done = 0;
-    let read = loop {
-        if done == out.len() {
-            break Ok(());
-        }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
-            Ok(0) => break Err(END_OF_FILE),
-            Ok(n) => done += n,
-            Err(error) => break Err(from_win32(&error)),
-        }
-    };
+    let read = read_whole(
+        out,
+        request.offset,
+        |buf, at| file.seek_read(buf, at),
+        std::thread::sleep,
+        std::time::Instant::now,
+    );
     if let Some(reader) = reader {
         state.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
     }
@@ -1403,6 +1535,130 @@ pub(crate) fn module() -> HleModule {
         name: "dstorage",
         dlls: &["xcrdapi.dll"],
         exports: vec![hle_export!(DStorageGetFactory)],
+    }
+}
+
+#[cfg(test)]
+mod read_retry_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::time::{Duration, Instant};
+
+    fn refused() -> std::io::Error {
+        std::io::Error::from_raw_os_error(ERROR_NO_SYSTEM_RESOURCES)
+    }
+
+    /// A read of `out` with calls numbered from 0: those in `refuse` fail with 1450, the
+    /// others give at most `piece` bytes, each its offset's low byte. Returns the result,
+    /// the offsets and lengths asked, and the waits.
+    fn run(
+        out: &mut [u8],
+        refuse: &[usize],
+        piece: usize,
+    ) -> (Result<(), HRESULT>, Vec<(u64, usize)>, Vec<Duration>) {
+        let clock = Cell::new(Instant::now());
+        let asked = RefCell::new(Vec::new());
+        let waits = RefCell::new(Vec::new());
+        let result = read_whole(
+            out,
+            100,
+            |buf, at| {
+                let call = asked.borrow().len();
+                asked.borrow_mut().push((at, buf.len()));
+                if refuse.contains(&call) {
+                    return Err(refused());
+                }
+                let n = buf.len().min(piece);
+                for (i, b) in buf[..n].iter_mut().enumerate() {
+                    *b = (at + i as u64) as u8;
+                }
+                Ok(n)
+            },
+            |d| {
+                waits.borrow_mut().push(d);
+                clock.set(clock.get() + d);
+            },
+            || clock.get(),
+        );
+        (result, asked.into_inner(), waits.into_inner())
+    }
+
+    #[test]
+    fn a_clean_read_is_one_call() {
+        let mut out = vec![0u8; 300];
+        let (result, asked, waits) = run(&mut out, &[], usize::MAX);
+        assert_eq!(result, Ok(()));
+        assert_eq!(asked, [(100, 300)]);
+        assert!(waits.is_empty());
+        assert!(out.iter().enumerate().all(|(i, b)| *b == (100 + i) as u8));
+    }
+
+    #[test]
+    fn a_big_refused_read_is_halved_and_goes_on_from_the_first_unread_byte() {
+        let c = MIN_READ_CHUNK;
+        let mut out = vec![0u8; 4 * c];
+        // The whole read refused, its halves met; then a half refused past the first piece.
+        let (result, asked, waits) = run(&mut out, &[0], usize::MAX);
+        assert_eq!(result, Ok(()));
+        assert_eq!(asked, [(100, 4 * c), (100, 2 * c), (100 + 2 * c as u64, 2 * c)]);
+        assert!(waits.is_empty(), "a split needs no wait");
+        assert!(out.iter().enumerate().all(|(i, b)| *b == (100 + i) as u8));
+        let mut out = vec![0u8; 4 * c];
+        let (result, asked, waits) = run(&mut out, &[1], 3 * c);
+        assert_eq!(result, Ok(()));
+        // The rest is one piece of the smallest size: retried after a wait, from where it stopped.
+        assert_eq!(asked[1], (100 + 3 * c as u64, c));
+        assert_eq!(asked[2], (100 + 3 * c as u64, c));
+        assert_eq!(waits, [RESOURCE_RETRY_BACKOFFS[0]]);
+        assert!(out.iter().enumerate().all(|(i, b)| *b == (100 + i) as u8));
+    }
+
+    #[test]
+    fn a_small_refused_read_is_retried_after_a_wait() {
+        let mut out = vec![0u8; 512];
+        let (result, asked, waits) = run(&mut out, &[0, 1], usize::MAX);
+        assert_eq!(result, Ok(()));
+        assert_eq!(asked.len(), 3);
+        assert_eq!(waits, RESOURCE_RETRY_BACKOFFS[..2]);
+    }
+
+    #[test]
+    fn a_read_refused_every_time_fails_with_its_error_within_the_budget() {
+        let mut out = vec![0u8; 512];
+        let (result, _, waits) = run(&mut out, &(0..100).collect::<Vec<_>>(), usize::MAX);
+        assert_eq!(result, Err(from_win32(&refused())));
+        assert!(waits.iter().sum::<Duration>() <= RESOURCE_RETRY_DEADLINE);
+    }
+
+    #[test]
+    fn a_panic_on_a_worker_fails_its_request_and_returns() {
+        let request = Request {
+            options: 0, destination: std::ptr::null_mut(), _page_offset: 0, destination_size: 16,
+            source: std::ptr::null(), offset: 40, source_size: 16, intermediate_size: 0, tag: 0,
+            name: std::ptr::null(),
+        };
+        assert_eq!(guarded(&request, "test", || panic!("a decoder index past its end")).map(drop), Err(WORKER_PANICKED));
+        assert_eq!(guarded(&request, "test", || panic!("{}", String::from("owned"))).map(drop), Err(WORKER_PANICKED));
+        assert!(matches!(guarded(&request, "test", || Ok(Served::Plain)), Ok(Served::Plain)));
+        assert_eq!(guarded(&request, "test", || Err(END_OF_FILE)).map(drop), Err(END_OF_FILE));
+    }
+
+    #[test]
+    fn another_error_fails_at_once() {
+        let mut out = vec![0u8; 512];
+        let mut calls = 0;
+        let result = read_whole(
+            &mut out,
+            0,
+            |_, _| {
+                calls += 1;
+                Err(std::io::Error::from_raw_os_error(5))
+            },
+            |_| panic!("no wait"),
+            Instant::now,
+        );
+        assert_eq!(result, Err(from_win32(&std::io::Error::from_raw_os_error(5))));
+        assert_eq!(calls, 1);
     }
 }
 

@@ -30,13 +30,22 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
-    cc::Build::new()
+    let mut d3d12ma = cc::Build::new();
+    d3d12ma
         .cpp(true)
         .std("c++17")
         .include("d3d12ma")
         .file("d3d12ma/inside.cpp")
         .file("d3d12ma/shim.cpp")
-        .warnings(false)
-        .compile("larp_d3d12ma");
+        .warnings(false);
+    if d3d12ma.get_compiler().is_like_msvc() {
+        // The allocator's std::mutex built at run time: a newer compiler
+        // builds it constant, and a Visual C++ runtime older than 14.40
+        // (msvcp140.dll) installed on the PC then reads a null table at the
+        // first lock and the process ends at start. Microsoft's own switch;
+        // a newer runtime takes either form (from ka1qux/clancy-larp fe32263).
+        d3d12ma.define("_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR", None);
+    }
+    d3d12ma.compile("larp_d3d12ma");
     cc::Build::new().file("d3d12ma/guard.c").compile("larp_guard");
 }

@@ -456,6 +456,14 @@ impl Watch {
     /// of it the layer waited on the card (0 leaves stalls out); `may_drop`:
     /// a level can be taken off the streamed textures.
     fn step(&mut self, used: u64, budget: u64, waited_ms: u64, may_drop: bool) -> Act {
+        // A budget of 0 is no reading (some drivers early in a run, or
+        // under Wine): no full card, no stall, no level taken off for the run.
+        // From larpcity/larp bde4e376b (#162).
+        if budget == 0 {
+            self.stalled = 0;
+            self.past = 0;
+            return Act::Nothing;
+        }
         self.settle = self.settle.saturating_sub(1);
         let stalling = used.saturating_add(NEAR) > budget && waited_ms >= STALL_WAIT_MS;
         self.stalled = if stalling { self.stalled.saturating_add(1) } else { 0 };
@@ -903,6 +911,17 @@ mod full_card_tests {
             .map(|s| (s, w.step(used, BUDGET, waited_ms, may_drop)))
             .filter(|(_, a)| *a != Act::Nothing)
             .collect()
+    }
+
+    #[test]
+    fn a_budget_of_zero_is_no_reading_and_never_a_full_card() {
+        let mut w = Watch::default();
+        let acts: Vec<Act> =
+            (0..60).map(|_| w.step(4 << 30, 0, 1000, true)).filter(|a| *a != Act::Nothing).collect();
+        assert_eq!(acts, []);
+        assert!(!w.full());
+        // A real reading afterwards is watched as before.
+        assert_eq!(run(&mut w, 70, 193, true), [(5, Act::Drop), (35, Act::Drop), (65, Act::Drop)]);
     }
 
     #[test]

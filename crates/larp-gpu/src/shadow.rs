@@ -4146,20 +4146,28 @@ pub(crate) fn in_null_page(address: u64) -> bool {
 
 /// A buffer of zeros of 64 KiB, made once, that nothing writes: what a
 /// root view at a null address reads ([`NULL_PAGE`]). Its GPU address,
-/// or `None` if it could not be made.
+/// or `None` if it could not be made. A failure is not kept for the run
+/// (a full card at the first ask): it is tried again at most once a second.
 pub(crate) fn zeros() -> Option<u64> {
-    static ZEROS: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
-    ZEROS
-        .get_or_init(|| {
-            // A committed resource starts zeroed.
-            let (buffer, _) = host()?.shared_buffer(crate::hostmem::Pool::Copies, NULL_PAGE)?;
-            crate::host::name(&buffer, || "zeros for views at a null address".into());
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            Some((buffer, gpu))
-        })
-        .as_ref()
-        .map(|z| z.1)
+    static ZEROS: std::sync::OnceLock<(ID3D12Resource, u64)> = std::sync::OnceLock::new();
+    static TRIED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    if let Some(z) = ZEROS.get() {
+        return Some(z.1);
+    }
+    let mut tried = TRIED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(z) = ZEROS.get() {
+        return Some(z.1);
+    }
+    if tried.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1)) {
+        return None;
+    }
+    *tried = Some(std::time::Instant::now());
+    // A committed resource starts zeroed.
+    let (buffer, _) = host()?.shared_buffer(crate::hostmem::Pool::Copies, NULL_PAGE)?;
+    crate::host::name(&buffer, || "zeros for views at a null address".into());
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    Some(ZEROS.get_or_init(|| (buffer, gpu)).1)
 }
 
 /// Diagnostics: asks in the first 64 KiB outside any buffer, by where in
