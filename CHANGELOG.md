@@ -29,7 +29,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 #### Changed
 - **Pipeline workers** are capped by installed memory: 4 at 16 GB, 6 at 24 GB, 12 at 32 GB (`LARP_PRELOAD_THREADS` still sets any count).
 - **DirectStorage workers:** 4 at most on 12 logical processors or fewer, also without the launcher (`LARP_DSTORAGE_WORKERS` still sets any count).
-- **Kept texture mip levels:** 512 MB at most on cards with a budget of 8.5 GB or less (`LARP_KEPT_MIPS_MB` still sets any cap).
+- **Kept texture mip levels:** 512 MB at most on cards with a budget of 8.5 GB or less, the system's or a lower `--card-budget` (`LARP_KEPT_MIPS_MB` still sets any cap); said once when it applies.
+- **Worker counts by processor** (pipeline and DirectStorage workers) go by the processors the process may run on, its affinity mask, not the machine's: a launch bound to 8 of 32 processors started 32 storage and 24 pipeline workers on those 8.
 - **In the world, a frame's wait for compute pipelines not made yet** can be capped (`LARP_LASTING_LIVE_WAIT_MS`, off): for AMD cards whose compiler froze the world 0.5 to 4.5 s on some programs; culling and lighting programs keep the full wait.
 
 ## [1.0.9-beta1] - 2026-12-18
