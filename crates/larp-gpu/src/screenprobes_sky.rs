@@ -83,28 +83,27 @@ unsafe impl Send for Pipes {}
 // SAFETY: as above.
 unsafe impl Sync for Pipes {}
 
+/// Makes the pipelines where this run uses them (`super::warm`).
+pub(super) fn warm(device: &ID3D12Device, pass: &Pass) {
+    if occ_wanted() || (refl_share() > 0.0 && trace()) {
+        let _ = pipes(device, pass);
+    }
+}
+
 fn pipes(device: &ID3D12Device, pass: &Pass) -> Option<&'static Pipes> {
     static PIPES: OnceLock<Option<Pipes>> = OnceLock::new();
     PIPES
         .get_or_init(|| {
             let made = || -> windows::core::Result<Pipes> {
                 use windows::core::s;
-                let make = |entry| -> windows::core::Result<ID3D12PipelineState> {
-                    let code = crate::host::compile(source(), entry, s!("cs_5_1"))?;
-                    // SAFETY: the description points at live code and our root signature.
-                    unsafe {
-                        device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                            pRootSignature: std::mem::transmute_copy(&pass.root),
-                            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
-                            ..Default::default()
-                        })
-                    }
-                };
+                let codes =
+                    crate::ours::codes(source(), &[s!("occ_scroll"), s!("occ_carve"), s!("occ_solid"), s!("reflection_fill")], s!("cs_5_1"))?;
+                let make = |i: usize| crate::pipeline::ours_compute(device, &pass.root, &pass.root_bytes, &codes[i]);
                 Ok(Pipes {
-                    occ_scroll: make(s!("occ_scroll"))?,
-                    occ_carve: make(s!("occ_carve"))?,
-                    occ_solid: make(s!("occ_solid"))?,
-                    reflect: make(s!("reflection_fill"))?,
+                    occ_scroll: make(0)?,
+                    occ_carve: make(1)?,
+                    occ_solid: make(2)?,
+                    reflect: make(3)?,
                     occ: buffer(device, OCC_BYTES)?,
                 })
             };

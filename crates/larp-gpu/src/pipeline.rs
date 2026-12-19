@@ -1032,6 +1032,41 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     blobs::use_pipeline_cache(dir);
 }
 
+/// The pipeline cache's folder, if the run keeps one (`crate::ours` keeps our
+/// passes' code beside it).
+pub(crate) fn cache_dir() -> Option<&'static std::path::PathBuf> {
+    blobs::dir()
+}
+
+/// One of our own compute pipelines (`crate::ours`): `code` with `root`, whose
+/// serialized description is `root_bytes`, kept with the title's pipelines'
+/// blobs so the driver's compile of it is kept across runs too.
+pub(crate) fn ours_compute(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    root: &windows::Win32::Graphics::Direct3D12::ID3D12RootSignature,
+    root_bytes: &[u8],
+    code: &[u8],
+) -> windows::core::Result<windows::Win32::Graphics::Direct3D12::ID3D12PipelineState> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let name = blobs::name("ours compute", root_bytes, &[code], "");
+    blobs::pipeline(&name, "compute", |cached| {
+        // SAFETY: the description points at live code, our root signature
+        // (borrowed, never released by the copy) and the cached blob, which
+        // outlive the call.
+        unsafe {
+            device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                CachedPSO: cached.map_or(D3D12_CACHED_PIPELINE_STATE::default(), |b| D3D12_CACHED_PIPELINE_STATE {
+                    pCachedBlob: b.as_ptr().cast(),
+                    CachedBlobSizeInBytes: b.len(),
+                }),
+                ..Default::default()
+            })
+        }
+    })
+}
+
 /// The title's watchdog heartbeat is at `at` (`larp_loader::watchdog_heartbeat`):
 /// while the title's threads wait for pipelines it is fed ([`make`]).
 pub fn feed_watchdog_at(at: usize) {

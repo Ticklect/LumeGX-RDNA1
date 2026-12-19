@@ -2251,6 +2251,11 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
+/// Makes the pass where this run fills (`crate::ours::warm`); whether it did.
+pub(crate) fn warm(device: &ID3D12Device) -> bool {
+    on() && pass(device).is_some()
+}
+
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| Pass::new(device).map_err(|e| give_up(format!("its heap, root signature or pipeline ({e})"))).ok())
@@ -2307,17 +2312,21 @@ impl Pass {
             pStaticSamplers: std::ptr::null(),
             Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
         };
-        let code = crate::host::compile(&format!("{GRID}{LOCAL}{SOURCE}"), s!("main"), s!("cs_5_1"))?;
-        let average_code = crate::host::compile(AVERAGE, s!("main"), s!("cs_5_1"))?;
-        let clear_code = crate::host::compile(CLEAR, s!("main"), s!("cs_5_1"))?;
-        let clear_uint_code = crate::host::compile(CLEAR_UINT, s!("main"), s!("cs_5_1"))?;
-        let hold_image_code = crate::host::compile(&format!("{GRID}{LOCAL}{HOLD}"), s!("main"), s!("cs_5_1"))?;
-        let hold_volume_code = crate::host::compile(&format!("#define VOLUME 1\n{GRID}{LOCAL}{HOLD}"), s!("main"), s!("cs_5_1"))?;
-        let hold_packed_code = crate::host::compile(&format!("#define PACKED 1\n{GRID}{LOCAL}{HOLD}"), s!("main"), s!("cs_5_1"))?;
-        let hold_rays_code =
-            crate::host::compile(&format!("#define PACKED 1\n#define RAYS 1\n{GRID}{LOCAL}{HOLD}"), s!("main"), s!("cs_5_1"))?;
-        let cells_code = crate::host::compile(&format!("{GRID}{CELLS}"), s!("main"), s!("cs_5_1"))?;
-        let spread_code = crate::host::compile(&format!("{GRID}{SPREAD}"), s!("main"), s!("cs_5_1"))?;
+        let texts = [
+            format!("{GRID}{LOCAL}{SOURCE}"),
+            AVERAGE.to_owned(),
+            CLEAR.to_owned(),
+            CLEAR_UINT.to_owned(),
+            format!("{GRID}{LOCAL}{HOLD}"),
+            format!("#define VOLUME 1\n{GRID}{LOCAL}{HOLD}"),
+            format!("#define PACKED 1\n{GRID}{LOCAL}{HOLD}"),
+            format!("#define PACKED 1\n#define RAYS 1\n{GRID}{LOCAL}{HOLD}"),
+            format!("{GRID}{CELLS}"),
+            format!("{GRID}{SPREAD}"),
+        ];
+        let jobs: Vec<_> = texts.iter().map(|t| (t.as_str(), s!("main"))).collect();
+        let [code, average_code, clear_code, clear_uint_code, hold_image_code, hold_volume_code, hold_packed_code, hold_rays_code, cells_code, spread_code] =
+            <[Vec<u8>; 10]>::try_from(crate::ours::many(&jobs, s!("cs_5_1"))?).map_err(|_| windows::core::Error::empty())?;
         // SAFETY: the descriptions point at live parameters, ranges and code;
         // the blob's bytes are used before it is dropped; plain creations
         // and queries.
@@ -2327,16 +2336,10 @@ impl Pass {
             let blob = blob.ok_or_else(windows::core::Error::empty)?;
             let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
             let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
-            let pipeline: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&root),
-                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
-                ..Default::default()
-            })?;
-            let average: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&root),
-                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: average_code.as_ptr().cast(), BytecodeLength: average_code.len() },
-                ..Default::default()
-            })?;
+            let root_bytes = bytes.to_vec();
+            let made = |code: &[u8]| crate::pipeline::ours_compute(device, &root, &root_bytes, code);
+            let pipeline = made(&code)?;
+            let average = made(&average_code)?;
             // The mean's buffer: one float, written and read on the card alone.
             let mut level: Option<ID3D12Resource> = None;
             device.CreateCommittedResource(
@@ -2358,26 +2361,8 @@ impl Pass {
                 &mut level,
             )?;
             let level = level.ok_or_else(windows::core::Error::empty)?;
-            let clear_uint: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&root),
-                CS: D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: clear_uint_code.as_ptr().cast(),
-                    BytecodeLength: clear_uint_code.len(),
-                },
-                ..Default::default()
-            })?;
-            let clear: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&root),
-                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: clear_code.as_ptr().cast(), BytecodeLength: clear_code.len() },
-                ..Default::default()
-            })?;
-            let made = |code: &[u8]| {
-                device.CreateComputePipelineState::<ID3D12PipelineState>(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    pRootSignature: std::mem::transmute_copy(&root),
-                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
-                    ..Default::default()
-                })
-            };
+            let clear_uint = made(&clear_uint_code)?;
+            let clear = made(&clear_code)?;
             let cells = made(&cells_code)?;
             let spread = made(&spread_code)?;
             let hold_image = made(&hold_image_code)?;
@@ -2387,11 +2372,7 @@ impl Pass {
             let mask = mask_wanted()
                 .then(|| {
                     let code = crate::host::compile(MASK, s!("main"), s!("cs_5_1"))?;
-                    device.CreateComputePipelineState::<ID3D12PipelineState>(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                        pRootSignature: std::mem::transmute_copy(&root),
-                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
-                        ..Default::default()
-                    })
+                    made(&code)
                 })
                 .and_then(|made| {
                     made.map_err(|e| tracing::warn!(error = %e, "interior mask: no pipeline for it, the misses are scaled everywhere"))

@@ -138,6 +138,7 @@ pub mod shader_replace;
 pub mod sharpen;
 mod ambient;
 mod screenprobes;
+mod ours;
 mod exposure;
 mod postsweep;
 mod census;

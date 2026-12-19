@@ -470,6 +470,8 @@ pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, hash: 
 /// Our root signature, pipelines and views.
 struct Pass {
     root: ID3D12RootSignature,
+    /// The root signature's serialized description (our pipelines' blobs are named by it).
+    root_bytes: Vec<u8>,
     fill: ID3D12PipelineState,
     clear: ID3D12PipelineState,
     lit: ID3D12PipelineState,
@@ -903,6 +905,18 @@ fn trace_gap() -> f32 {
 /// A reset asked of the upscaler since the last trace ([`lit`], [`cut_reset`]).
 static CUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Makes the pass, and the sky term's pipelines, where this run uses them (`crate::ours::warm`); whether it did.
+pub(crate) fn warm(device: &ID3D12Device) -> bool {
+    if !fast() {
+        return false;
+    }
+    let made = pass(device);
+    if let Some(pass) = made {
+        sky::warm(device, pass);
+    }
+    made.is_some()
+}
+
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| {
@@ -1000,19 +1014,19 @@ impl Pass {
             pStaticSamplers: std::ptr::null(),
             Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
         };
-        let code = |entry| crate::host::compile(source(), entry, s!("cs_5_1"));
-        let codes = [
-            code(s!("fill"))?,
-            code(s!("clear"))?,
-            code(s!("lit"))?,
-            code(s!("sky_mean"))?,
-            code(s!("place"))?,
-            code(s!("trace"))?,
-            code(s!("reflect_exits"))?,
-            code(s!("keep_view"))?,
-            code(s!("lamp_level"))?,
-            code(s!("filter"))?,
+        let entries = [
+            s!("fill"),
+            s!("clear"),
+            s!("lit"),
+            s!("sky_mean"),
+            s!("place"),
+            s!("trace"),
+            s!("reflect_exits"),
+            s!("keep_view"),
+            s!("lamp_level"),
+            s!("filter"),
         ];
+        let codes = crate::ours::codes(source(), &entries, s!("cs_5_1"))?;
         // SAFETY: the descriptions point at live parameters, ranges and code;
         // the blob's bytes are used before it is dropped; plain creations
         // and queries.
@@ -1022,13 +1036,8 @@ impl Pass {
             let blob = blob.ok_or_else(windows::core::Error::empty)?;
             let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
             let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
-            let made = |code: &[u8]| {
-                device.CreateComputePipelineState::<ID3D12PipelineState>(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    pRootSignature: std::mem::transmute_copy(&root),
-                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
-                    ..Default::default()
-                })
-            };
+            let root_bytes = bytes.to_vec();
+            let made = |code: &[u8]| crate::pipeline::ours_compute(device, &root, &root_bytes, code);
             let [fill, clear, lit, sky, place, trace, reflect, keep_view, lamp_level, filter] = [
                 made(&codes[0])?,
                 made(&codes[1])?,
@@ -1054,7 +1063,7 @@ impl Pass {
             let sky_mean = buffer(device, SKY_BYTES)?;
             let exits = buffer(device, EXITS_BYTES)?;
             let filtered = if filter_on() { Some(buffer(device, FILTER_PROBES * 64 * 8)?) } else { None };
-            Ok(Pass { root, fill, clear, lit, sky, place, trace, reflect, keep_view, lamp_level, filter, views, cpu, gpu, step, spare, sky_mean, exits, filtered })
+            Ok(Pass { root, root_bytes, fill, clear, lit, sky, place, trace, reflect, keep_view, lamp_level, filter, views, cpu, gpu, step, spare, sky_mean, exits, filtered })
         }
     }
 
@@ -1669,7 +1678,7 @@ mod tests {
     /// for the run, only in a game).
     #[test]
     fn the_passes_entries_compile() {
-        for entry in [
+        let entries = [
             s!("fill"),
             s!("clear"),
             s!("lit"),
@@ -1684,11 +1693,17 @@ mod tests {
             s!("occ_carve"),
             s!("occ_solid"),
             s!("reflection_fill"),
-        ] {
+        ];
+        // Side by side (`crate::ours::codes`, as the pass makes them) each is the code compiled alone.
+        let together = crate::ours::codes(super::source(), &entries, s!("cs_5_1")).expect("the entries compile");
+        for (entry, code) in entries.into_iter().zip(&together) {
             // SAFETY: a static string.
             let name = unsafe { entry.to_string() }.unwrap_or_default();
             match crate::host::compile(super::source(), entry, s!("cs_5_1")) {
-                Ok(code) => assert!(!code.is_empty(), "{name}: empty"),
+                Ok(alone) => {
+                    assert!(!alone.is_empty(), "{name}: empty");
+                    assert_eq!(&alone, code, "{name}: compiled side by side differs");
+                }
                 Err(e) => panic!("{name} did not compile: {e}"),
             }
         }

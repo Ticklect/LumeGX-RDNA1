@@ -2246,14 +2246,21 @@ fn vkd3d_reports_faults() -> Option<String> {
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
     static HOST: OnceLock<Option<Host>> = OnceLock::new();
-    HOST.get_or_init(|| match create() {
-        Ok(host) => Some(host),
-        Err(e) => {
-            tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
-            None
-        }
-    })
-    .as_ref()
+    let host = HOST
+        .get_or_init(|| match create() {
+            Ok(host) => Some(host),
+            Err(e) => {
+                tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
+                None
+            }
+        })
+        .as_ref();
+    // Our heavy passes, made once the host exists, at the title's menu (`crate::ours`).
+    static WARM: std::sync::Once = std::sync::Once::new();
+    if host.is_some() && !WARM.is_completed() {
+        WARM.call_once(crate::ours::warm);
+    }
+    host
 }
 
 fn create() -> windows::core::Result<Host> {
@@ -3097,8 +3104,18 @@ fn plane_pass() -> Option<&'static PlanePass> {
 }
 
 /// Compiles function `entry` of `source` for `target` with the system's
-/// compiler, as the indirect-argument clamp is (`crate::indirect`).
+/// compiler, as the indirect-argument clamp is (`crate::indirect`), or takes
+/// the code an earlier run kept of it (`crate::ours`).
 pub(crate) fn compile(
+    source: &str,
+    entry: windows::core::PCSTR,
+    target: windows::core::PCSTR,
+) -> windows::core::Result<Vec<u8>> {
+    crate::ours::code(source, entry, target, || compile_now(source, entry, target))
+}
+
+/// [`compile`] with the system's compiler, now.
+fn compile_now(
     source: &str,
     entry: windows::core::PCSTR,
     target: windows::core::PCSTR,
