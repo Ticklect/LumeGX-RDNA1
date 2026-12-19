@@ -684,7 +684,8 @@ impl App {
                 .collect(),
             "frame_rate" => ["30", "40", "60"].iter().map(|v| ((*v).to_owned(), format!("{v} FPS"))).collect(),
             "upscaler" => {
-                let mut v = Vec::new();
+                // Off first, as in the frame generation list.
+                let mut v = vec![("game taa".to_owned(), t("v_game_taa"))];
                 // HelixSR's DLSS on cards without NVIDIA's: the same modes, marked as its.
                 let helixsr = !self.has_nvidia && play::helixsr_dll(self.root.layer.as_ref()).is_some();
                 if self.has_nvidia || helixsr {
@@ -704,7 +705,6 @@ impl App {
                         v.push((format!("xess {m}"), self.t(&key).replace("FSR", "XeSS")));
                     }
                 }
-                v.push(("game taa".into(), t("v_game_taa")));
                 v
             }
             "fsr_version" => {
