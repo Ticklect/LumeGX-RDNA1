@@ -61,10 +61,51 @@ fn adapters() -> Vec<(String, String, u64)> {
         .collect()
 }
 
-/// An NVIDIA card in this PC (`LARP_LAUNCHER_NVIDIA=1` says yes, for testing).
+/// The display devices plugged in now, as Windows names them (`PCI\VEN_10DE&DEV_2484&…`), or
+/// `None` when Windows cannot list them. Unlike the registry's class keys, which keep an entry
+/// for every card a PC has had, this holds only the devices present, laptops' render-only cards
+/// included.
+fn present_displays() -> Option<Vec<String>> {
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+        CM_GETIDLIST_FILTER_CLASS, CM_GETIDLIST_FILTER_PRESENT, CM_Get_Device_ID_List_SizeW, CM_Get_Device_ID_ListW, CR_BUFFER_SMALL,
+        CR_SUCCESS,
+    };
+    let class = wide("{4d36e968-e325-11ce-bfc1-08002be10318}");
+    let flags = CM_GETIDLIST_FILTER_CLASS | CM_GETIDLIST_FILTER_PRESENT;
+    // A device can arrive between the two calls: then the list is a little longer; ask again.
+    for _ in 0..3 {
+        let mut len = 0u32;
+        // SAFETY: a terminated class name; `len` receives the list's length in characters.
+        if unsafe { CM_Get_Device_ID_List_SizeW(&mut len, class.as_ptr(), flags) } != CR_SUCCESS {
+            return None;
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        // SAFETY: a buffer of `buf.len()` characters.
+        match unsafe { CM_Get_Device_ID_ListW(class.as_ptr(), buf.as_mut_ptr(), buf.len() as u32, flags) } {
+            CR_SUCCESS => return Some(buf.split(|&c| c == 0).filter(|s| !s.is_empty()).map(String::from_utf16_lossy).collect()),
+            CR_BUFFER_SMALL => continue,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// A device name of NVIDIA's (PCI vendor 10DE).
+fn is_nvidia_device(id: &str) -> bool {
+    id.to_ascii_uppercase().contains("VEN_10DE")
+}
+
+/// An NVIDIA card in this PC now (`LARP_LAUNCHER_NVIDIA=1` says yes, for testing). A card that
+/// was taken out does not count: its driver's registry entry stays behind, and DLSS offered on
+/// that ground hid HelixSR on AMD cards and fetched NVIDIA's DLSS for them.
 pub fn has_nvidia() -> bool {
-    std::env::var("LARP_LAUNCHER_NVIDIA").is_ok_and(|v| v.trim() == "1")
-        || adapters().iter().any(|(n, p, _)| n.to_ascii_uppercase().contains("NVIDIA") || p.to_ascii_uppercase().contains("NVIDIA"))
+    if std::env::var("LARP_LAUNCHER_NVIDIA").is_ok_and(|v| v.trim() == "1") {
+        return true;
+    }
+    match present_displays() {
+        Some(ids) => ids.iter().any(|id| is_nvidia_device(id)),
+        None => adapters().iter().any(|(n, p, _)| n.to_ascii_uppercase().contains("NVIDIA") || p.to_ascii_uppercase().contains("NVIDIA")),
+    }
 }
 
 /// The RAM in bytes, and the commit limit (RAM and page files) in bytes.
@@ -306,6 +347,22 @@ pub fn memory_warning(lang: Lang) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nvidia_by_pci_vendor_only() {
+        assert!(is_nvidia_device(r"PCI\VEN_10DE&DEV_2484&SUBSYS_146B10DE&REV_A1\4&1A2B3C4D&0&0008"));
+        assert!(is_nvidia_device(r"pci\ven_10de&dev_1f08"));
+        // AMD (an RX 5500 XT), Intel and Microsoft's basic display driver.
+        assert!(!is_nvidia_device(r"PCI\VEN_1002&DEV_7340&SUBSYS_0B0E1002&REV_C5\6&2D5F1E3&0&00000019"));
+        assert!(!is_nvidia_device(r"PCI\VEN_8086&DEV_9BC5&SUBSYS_86941043&REV_05\3&11583659&0&10"));
+        assert!(!is_nvidia_device(r"ROOT\BasicDisplay\0000"));
+    }
+
+    #[test]
+    fn present_displays_lists_this_pcs_card() {
+        // Windows always has a display device here, the basic driver at least.
+        assert!(present_displays().is_some_and(|ids| !ids.is_empty()));
+    }
 
     fn hw(gpu: &str, vram: f64, w: u32, h: u32, hz: u32) -> Hardware {
         Hardware { gpu: gpu.into(), vram_gb: vram, screen_w: w, screen_h: h, hz, ram_gb: 32.0 }
