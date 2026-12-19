@@ -41,9 +41,15 @@ pub fn helixsr_k_dll(layer: Option<&Layer>) -> Option<std::path::PathBuf> {
     built.then(|| k.join("helixsr.dll"))
 }
 
-/// DLSS can run: NVIDIA's DLL fetched, or HelixSR's.
+/// NVIDIA's DLSS can run: its DLL fetched and an NVIDIA card in the PC. The DLL stays in `bin\dlss`
+/// after a card change; on another card it cannot run and must not stand in HelixSR's way.
+pub fn nvidia_dlss(layer: Option<&Layer>) -> bool {
+    has_dlss(layer) && crate::system::has_nvidia()
+}
+
+/// DLSS can run: NVIDIA's (see [`nvidia_dlss`]), or HelixSR's.
 pub fn dlss_runs(layer: Option<&Layer>) -> bool {
-    has_dlss(layer) || helixsr_dll(layer).is_some()
+    nvidia_dlss(layer) || helixsr_dll(layer).is_some()
 }
 
 /// Start a fresh install on the reference profile. An existing file, even
@@ -421,7 +427,7 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if matches!(s.get("window_mode"), "borderless" | "fullscreen") {
         set(&mut e, "LARP_DISPLAY_MODE", "borderless".into());
     }
-    if has_dlss(Some(layer)) {
+    if nvidia_dlss(Some(layer)) {
         set(&mut e, "LARP_DLSS_PATH", bin.join("dlss").display().to_string());
     } else if let Some(dll) = helixsr_dll(Some(layer)) {
         // No NVIDIA DLSS here: HelixSR's DLL is NGX's core, its network built into it; Preset K's
@@ -743,6 +749,29 @@ mod tests {
         let get = |k: &str| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("LARP_NGX_CORE"), Some(dll.display().to_string().as_str()));
         assert_eq!(get("LARP_DLSS_PATH"), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_leftover_nvidia_dll_runs_only_with_an_nvidia_card() {
+        let d = scratch("leftover-dlss");
+        let mut s = Settings::default();
+        s.set("game_dir", "D:\\G");
+        s.set("upscaler", "dlss quality");
+        // NVIDIA's DLL from a card the PC once had, and HelixSR built since.
+        let layer = layer_in(&d, true, true);
+        let dll = d.join("bin").join("helixsr").join("helixsr.dll");
+        std::fs::create_dir_all(dll.parent().unwrap()).unwrap();
+        std::fs::write(&dll, b"x").unwrap();
+        let e = environment(&s, &layer, true, "20260101-000000");
+        let get = |k: &str| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        if crate::system::has_nvidia() {
+            assert!(get("LARP_DLSS_PATH").is_some());
+            assert_eq!(get("LARP_NGX_CORE"), None);
+        } else {
+            assert_eq!(get("LARP_DLSS_PATH"), None);
+            assert_eq!(get("LARP_NGX_CORE"), Some(dll.display().to_string().as_str()));
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 
