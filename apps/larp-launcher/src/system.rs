@@ -156,6 +156,46 @@ pub fn hardware(layer: Option<&Layer>) -> Hardware {
     Hardware { gpu, vram_gb, screen_w: w, screen_h: h, hz, ram_gb: ram as f64 / f64::from(1u32 << 30) }
 }
 
+/// The processor's name, as Windows shows it.
+fn cpu_name() -> Option<String> {
+    let name = reg_text(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString")?;
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!name.is_empty()).then_some(name)
+}
+
+/// Windows' name, release and build: "Windows 11 Pro 24H2 (26100)".
+fn windows_name() -> Option<String> {
+    const KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+    let product = reg_text(KEY, "ProductName")?;
+    let build = reg_text(KEY, "CurrentBuild").unwrap_or_default();
+    Some(windows_text(&product, reg_text(KEY, "DisplayVersion").as_deref().unwrap_or(""), &build))
+}
+
+/// Windows 11 still names itself "Windows 10" in `ProductName`; its builds start at 22000.
+fn windows_text(product: &str, release: &str, build: &str) -> String {
+    let mut name = product.trim().to_owned();
+    if build.trim().parse::<u32>().is_ok_and(|b| b >= 22000) {
+        name = name.replacen("Windows 10", "Windows 11", 1);
+    }
+    for part in [release.trim(), &format!("({})", build.trim())] {
+        if !part.is_empty() && part != "()" {
+            name.push(' ');
+            name.push_str(part);
+        }
+    }
+    name
+}
+
+/// The bug report form's "graphics card" and "CPU, RAM and Windows" lines for `hw`:
+/// ("AMD Radeon RX 5700 XT, 8 GB", "AMD Ryzen 7 5800X, 32 GB, Windows 10 Pro 21H2 (19044)").
+/// The driver's version is left for the player: AMD's own number is not the one they know.
+pub fn report_lines(hw: &Hardware) -> (String, String) {
+    let card = if hw.vram_gb > 0.0 { format!("{}, {:.0} GB", hw.gpu, hw.vram_gb.round()) } else { hw.gpu.clone() };
+    let ram = (hw.ram_gb > 0.0).then(|| format!("{:.0} GB", hw.ram_gb.round()));
+    let system = [cpu_name(), ram, windows_name()].into_iter().flatten().collect::<Vec<_>>().join(", ");
+    (card.replace('?', "").trim().to_owned(), system)
+}
+
 /// The suggestion for `hw`: (resolution, upscaler, frame rate, texture detail). `helixsr`:
 /// HelixSR's DLSS is built in `bin\helixsr`, so DLSS runs here without an RTX card.
 pub fn recommendation(hw: &Hardware, helixsr: bool) -> [(&'static str, String); 4] {
@@ -362,6 +402,22 @@ mod tests {
     fn present_displays_lists_this_pcs_card() {
         // Windows always has a display device here, the basic driver at least.
         assert!(present_displays().is_some_and(|ids| !ids.is_empty()));
+    }
+
+    #[test]
+    fn windows_is_named_by_its_build() {
+        assert_eq!(windows_text("Windows 10 Pro", "24H2", "26100"), "Windows 11 Pro 24H2 (26100)");
+        assert_eq!(windows_text("Windows 10 IoT Enterprise LTSC 2021", "21H2", "19044"), "Windows 10 IoT Enterprise LTSC 2021 21H2 (19044)");
+        assert_eq!(windows_text("Windows 10 Home", "", ""), "Windows 10 Home");
+    }
+
+    #[test]
+    fn report_lines_name_the_card_and_its_memory() {
+        let (card, system) = report_lines(&hw("AMD Radeon RX 5700 XT", 7.98, 1920, 1080, 60));
+        assert_eq!(card, "AMD Radeon RX 5700 XT, 8 GB");
+        assert!(system.contains("32 GB"), "{system}");
+        // No answer from `larp.exe adapter` and none in the registry: the player fills it in.
+        assert_eq!(report_lines(&hw("?", 0.0, 1920, 1080, 60)).0, "");
     }
 
     fn hw(gpu: &str, vram: f64, w: u32, h: u32, hz: u32) -> Hardware {

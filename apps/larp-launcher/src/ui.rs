@@ -435,7 +435,7 @@ impl App {
             Then::Deps(sets) => self.start_task(Work::Deps(sets)),
             Then::Saves(None) => self.s.set("saves_import", "declined"),
             Then::Saves(Some(folder)) => self.import_saves(&folder),
-            Then::Report(crash, when) => self.report(&crash, &when),
+            Then::Report(crash, when) => self.report(Some((&crash, &when))),
             Then::Reco(changes) => {
                 for (k, v) in changes {
                     self.s.set(k, v);
@@ -593,15 +593,16 @@ impl App {
         self.ask(ask, Kind::Warning, Then::Report(crash, when));
     }
 
-    fn report(&mut self, crash: &services::Crash, when: &str) {
+    /// A report on GitHub: the logs' zip made and shown in Explorer, and the project's bug
+    /// report form opened, filled in with this PC and, after a crash, the crash (`crash`).
+    fn report(&mut self, crash: Option<(&services::Crash, &str)>) {
         let Some(layer) = self.root.layer.clone() else { return };
-        let zip = services::log_zip(&layer);
-        if zip.is_none() {
+        if services::log_zip(&layer).is_none() {
             self.say(self.t("m_no_zip"), Kind::Warning);
         }
         let hw = self.hw.clone().unwrap_or_else(|| system::hardware(Some(&layer)));
-        let url = services::report_url(crash, &self.root.version, &hw.gpu, hw.vram_gb, hw.ram_gb, when, zip.as_deref());
-        paths::open(&url);
+        let (card, pc) = system::report_lines(&hw);
+        paths::open(&services::report_url(crash, &self.root.version, &card, &pc));
     }
 
     /// The suggestion against the choices now; applied if the player says so. `first`: the

@@ -8,7 +8,7 @@ body:
       value: |
         **Obrigado por relatar!** O que mais ajuda é o **zip dos logs** que o LumeGX Launcher gera:
         - Depois de um crash, o launcher pergunta, na próxima vez que abre, se você quer relatar: aceite, ele gera o zip e mostra no Explorer.
-        - A qualquer hora: **LumeGX Launcher → Ferramentas → Logs para relatar um bug → Gerar zip**.
+        - A qualquer hora: **LumeGX Launcher → Ferramentas → Relatar um problema**: ele gera o zip, mostra no Explorer e abre este formulário já com a versão e o PC preenchidos.
 
         O zip sai **sem o seu usuário do Windows** e não leva nenhum arquivo do jogo. Mesmo assim, esta página é **pública**: não cole nada pessoal.
 
@@ -16,7 +16,7 @@ body:
 
         **Thanks for reporting!** What helps most is the **logs zip** the LumeGX Launcher makes:
         - After a crash, the launcher asks the next time it opens whether to report it: say yes, it makes the zip and shows it in Explorer.
-        - Any time: **LumeGX Launcher → Tools → Logs for a bug report → Make zip**.
+        - Any time: **LumeGX Launcher → Tools → Report a problem**: it makes the zip, shows it in Explorer and opens this form with the version and the PC filled in.
 
         The zip leaves out **your Windows user name** and holds no game file. This page is still **public**: paste nothing personal.
   - type: input
@@ -70,8 +70,8 @@ body:
     attributes:
       label: "Zip dos logs / Logs zip"
       description: |
-        Arraste aqui o zip de Ferramentas → Logs para relatar um bug → Gerar zip (ou o que o launcher gerou depois do crash).
-        Drag here the zip from Tools → Logs for a bug report → Make zip (or the one the launcher made after the crash).
+        Arraste aqui o zip de Ferramentas → Relatar um problema (ou o que o launcher gerou depois do crash).
+        Drag here the zip from Tools → Report a problem (or the one the launcher made after the crash).
       placeholder: "Arraste o arquivo .zip para cá / Drag the .zip file here"
     validations:
       required: true

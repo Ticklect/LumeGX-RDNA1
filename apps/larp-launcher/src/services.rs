@@ -56,22 +56,33 @@ pub fn escape(text: &str) -> String {
     out
 }
 
-/// The address of a new issue on GitHub filled in for `crash`.
-pub fn report_url(crash: &Crash, version: &str, gpu: &str, vram_gb: f64, ram_gb: f64, when: &str, zip: Option<&Path>) -> String {
-    let mut what = crash.what.clone();
-    let stripped = what.trim_start();
-    if stripped.len() >= 5 && stripped[..5].eq_ignore_ascii_case("larp:") {
-        what = stripped[5..].trim_start().to_owned();
+/// The project's bug report form (`.github/ISSUE_TEMPLATE`), whose fields a link can fill by id.
+const REPORT_FORM: &str = "bug_report.yml";
+
+/// The address of the project's bug report form, filled in with what the launcher knows: the
+/// version, `card` and `system` (see [`crate::system::report_lines`]) and, after a crash, the
+/// crash (`crash`, with its time as shown). The rest stays for the player: what happens (the
+/// form's list), what they were doing, and the zip, which a link cannot carry.
+pub fn report_url(crash: Option<(&Crash, &str)>, version: &str, card: &str, system: &str) -> String {
+    let mut url = format!("{}/issues/new?template={REPORT_FORM}", crate::paths::REPO_URL);
+    let mut field = |id: &str, value: &str| {
+        if !value.trim().is_empty() {
+            url.push_str(&format!("&{id}={}", escape(value)));
+        }
+    };
+    if let Some((crash, when)) = crash {
+        let mut what = crash.what.trim_start();
+        if what.len() >= 5 && what[..5].eq_ignore_ascii_case("larp:") {
+            what = what[5..].trim_start();
+        }
+        let title: String = format!("[Bug] Crash: {what}").chars().take(120).collect();
+        field("title", &title);
+        field("what", &format!("The game closed with an error ({when}):\n\n```\n{}\n```\n\nWhat I was doing: ", crash.what));
     }
-    let title: String = format!("Crash: {what}").chars().take(120).collect();
-    let zip_name = zip.and_then(|z| z.file_name()).map_or_else(|| "from the logs folder".to_owned(), |n| n.to_string_lossy().into_owned());
-    let body = format!(
-        "**LumeGX** {version}\n**GPU** {gpu} ({:.0} GB)\n**RAM** {:.0} GB\n**When** {when}\n\n```\n{}\n```\n\nWhat was happening in the game: \n\n(Drag the zip {zip_name} here.)\n",
-        vram_gb.round(),
-        ram_gb.round(),
-        crash.what
-    );
-    format!("{}/issues/new?title={}&body={}", crate::paths::REPO_URL, escape(&title), escape(&body))
+    field("version", version);
+    field("card", card);
+    field("system", system);
+    url
 }
 
 /// The logs' zip (`larp.exe zip-logs`), the newest in `logs`; shown in Explorer.
@@ -207,12 +218,18 @@ mod tests {
     }
 
     #[test]
-    fn the_report_address_is_escaped_and_named() {
+    fn a_crash_report_fills_the_form() {
         let c = Crash { when: 0, what: "larp: unhandled exception 0x80000003".into() };
-        let url = report_url(&c, "1.5.6", "AMD Radeon RX 7800 XT", 15.9, 31.8, "08/12/2026 12:00", Some(Path::new("C:\\x\\larp-logs-1.zip")));
-        assert!(url.starts_with("https://github.com/gabztoo/LumeGX-RDNA1/issues/new?title=Crash%3A%20unhandled%20exception%200x80000003&body="));
-        assert!(url.contains("%2A%2AGPU%2A%2A%20AMD%20Radeon%20RX%207800%20XT%20%2816%20GB%29"));
-        assert!(url.contains("larp-logs-1.zip"));
+        let url = report_url(Some((&c, "08/12/2026 12:00")), "1.5.6", "AMD Radeon RX 7800 XT, 16 GB", "32 GB, Windows 11 24H2 (26100)");
+        assert!(url.starts_with("https://github.com/gabztoo/LumeGX-RDNA1/issues/new?template=bug_report.yml&title=%5BBug%5D%20Crash%3A%20unhandled%20exception%200x80000003&what="));
+        assert!(url.contains("%60%60%60%0Alarp%3A%20unhandled%20exception%200x80000003%0A%60%60%60"));
+        assert!(url.contains("&version=1.5.6&card=AMD%20Radeon%20RX%207800%20XT%2C%2016%20GB&system=32%20GB%2C%20Windows%2011"));
         assert_eq!(escape("a b~é"), "a%20b~%C3%A9");
+    }
+
+    #[test]
+    fn a_report_without_a_crash_leaves_the_story_to_the_player() {
+        let url = report_url(None, "1.0.9", "AMD Radeon RX 5700 XT, 8 GB", "");
+        assert_eq!(url, "https://github.com/gabztoo/LumeGX-RDNA1/issues/new?template=bug_report.yml&version=1.0.9&card=AMD%20Radeon%20RX%205700%20XT%2C%208%20GB");
     }
 }

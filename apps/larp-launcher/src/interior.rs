@@ -1697,13 +1697,7 @@ impl App {
                     paths::open(&d.display().to_string());
                 }
             }
-            "zip" => {
-                if let Some(l) = layer
-                    && services::log_zip(&l).is_none()
-                {
-                    self.say(self.t("m_no_zip"), Kind::Warning);
-                }
-            }
+            "zip" => self.report(None),
             "cache" => {
                 if let Some(l) = layer {
                     if paths::game_running() {
