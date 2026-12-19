@@ -94,15 +94,29 @@ fn mode_of(upscaler: &str, prefix: &str) -> Option<&'static str> {
 }
 
 fn frame_generation(file: &mut Values, choice: &str) {
+    frame_generation_on(file, choice, crate::system::has_nvidia());
+}
+
+/// The frame generation `choice` as the game's file takes it. DLSS's frame generation needs an
+/// NVIDIA card: without one (`nvidia` false) "DLSS 2×" runs as FSR 2× and 3× or 4× on motion vectors, and with frame generation
+/// off the generator is set to FSR, so the F10 menu's own switch does not start on a DLSS that
+/// cannot run here (it then stays off, saying only "not available").
+fn frame_generation_on(file: &mut Values, choice: &str, nvidia: bool) {
     let (generator, factor) = match choice {
-        "dlss 2x" => ("dlss", "2x"),
-        "dlss 3x" => ("dlss", "3x"),
-        "dlss 4x" => ("dlss", "4x"),
-        "fsr 2x" => ("fsr", "2x"),
+        "dlss 2x" if nvidia => ("dlss", "2x"),
+        "dlss 3x" if nvidia => ("dlss", "3x"),
+        "dlss 4x" if nvidia => ("dlss", "4x"),
+        // Without an NVIDIA card: 2x on FSR, 3x and 4x on motion vectors (any card).
+        "dlss 2x" | "fsr 2x" => ("fsr", "2x"),
+        "dlss 3x" => ("mvfg", "3x"),
+        "dlss 4x" => ("mvfg", "4x"),
         "mvfg 2x" => ("mvfg", "2x"),
         "mvfg 3x" => ("mvfg", "3x"),
         "mvfg 4x" => ("mvfg", "4x"),
         _ => {
+            if !nvidia {
+                file.push(("frame_generator", "fsr".into()));
+            }
             file.push(("frame_generation", "off".into()));
             return;
         }
@@ -728,6 +742,23 @@ mod tests {
     }
 
     #[test]
+    fn dlss_frame_generation_needs_an_nvidia_card() {
+        let written = |choice: &str, nvidia: bool| {
+            let mut file = Values::new();
+            frame_generation_on(&mut file, choice, nvidia);
+            file
+        };
+        let pair = |g: &str, n: &str| vec![("frame_generator", g.to_owned()), ("frame_generation", n.to_owned())];
+        assert_eq!(written("dlss 2x", true), pair("dlss", "2x"));
+        assert_eq!(written("dlss 2x", false), pair("fsr", "2x"));
+        assert_eq!(written("mvfg 3x", false), pair("mvfg", "3x"));
+        // Off: on an NVIDIA card the game's generator is left as it is; without one it becomes FSR.
+        assert_eq!(written("off", true), vec![("frame_generation", "off".to_owned())]);
+        assert_eq!(written("off", false), pair("fsr", "off"));
+        assert_eq!(written("xess 3x", false), pair("fsr", "off"));
+    }
+
+    #[test]
     fn helixsr_runs_a_dlss_choice_as_ngx_core_without_nvidia_dlss() {
         let d = scratch("helixsr");
         let mut s = Settings::default();
@@ -815,7 +846,7 @@ mod tests {
         assert!(!e.iter().any(|(n, _)| n == "LARP_XESS_FG"));
         let mut file = Values::new();
         frame_generation(&mut file, s.get("frame_generation"));
-        assert_eq!(file, vec![("frame_generation", "off".to_owned())]);
+        assert!(file.contains(&("frame_generation", "off".to_owned())));
         // Got: its multiplier and its folder.
         let xess = d.join("bin").join("xess");
         std::fs::create_dir_all(&xess).unwrap();
