@@ -42,6 +42,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Worker counts by processor** (pipeline and DirectStorage workers) go by the processors the process may run on, its affinity mask, not the machine's: a launch bound to 8 of 32 processors started 32 storage and 24 pipeline workers on those 8.
 - **In the world, a frame's wait for compute pipelines not made yet** can be capped (`LARP_LASTING_LIVE_WAIT_MS`, off): for AMD cards whose compiler froze the world 0.5 to 4.5 s on some programs; culling and lighting programs keep the full wait.
 
+### AMD shader compiler
+
+#### Added
+- **Branches on a negated condition** can be rewritten on AMD cards (`LARP_AMD_BRANCHES=1`, off): a branch on `not c` branches on `c` with its two destinations exchanged, since AMD's Windows driver compiler can take the wrong side of such a branch. Every translated shader on an AMD host; other hosts and the switch unset translate as before. Part of the shader cache key, so turning it on translates the shaders again once.
+
 ## [1.0.9-beta1] - 2026-12-18
 
 ### RX 5700 XT (SonicRaT)

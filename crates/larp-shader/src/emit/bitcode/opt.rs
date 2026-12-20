@@ -453,6 +453,13 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
+        self.optimise_for(passes, crate::emit::amd_branches());
+    }
+
+    /// [`Module::optimise`], with branches on a negation made branches on
+    /// the condition where `plain_branches` ([`Module::branch_on_plain_conditions`]).
+    fn optimise_for(&mut self, passes: u32, plain_branches: bool) {
+        let plain_branches = plain_branches && passes & FOLD != 0;
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
@@ -462,10 +469,18 @@ impl Module {
                 if passes & FOLD != 0 {
                     changed |= self.prune();
                 }
+                if plain_branches {
+                    changed |= self.branch_on_plain_conditions();
+                }
                 if !changed {
                     break;
                 }
             }
+        }
+        // The last round's merge can leave a negation a branch reads (its
+        // operand replaced by a negation found equal to it).
+        if plain_branches && self.branch_on_plain_conditions() {
+            self.prune();
         }
         if passes & DEAD != 0 {
             self.drop_dead();
@@ -1250,6 +1265,54 @@ impl Module {
         true
     }
 
+    /// What `v` (an i1) is the negation of, if it is one: `select c, false,
+    /// true` or `xor` with true on either side.
+    fn bool_not(&self, v: V) -> Option<V> {
+        let V::Inst(i) = v else { return None };
+        let is = |x: V, bit: u64| self.int_k(x) == Some((1, bit));
+        match self.insts[i as usize].op {
+            Op::Select(c, t, f) if is(t, 0) && is(f, 1) => Some(c),
+            Op::Bin(Bin::Xor, a, b) if is(b, 1) => Some(a),
+            Op::Bin(Bin::Xor, a, b) if is(a, 1) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// A branch on a negation (nested ones too) branches on what it
+    /// negates, with its two destinations exchanged: AMD's Windows driver
+    /// compiler (`amdxc64`) can take the wrong side of a branch on a
+    /// negation. The edges stay the same, so do the joins' incoming blocks;
+    /// the negation stays for whatever else reads it. A branch with one
+    /// destination for both sides is left alone. Returns whether a branch
+    /// changed.
+    fn branch_on_plain_conditions(&mut self) -> bool {
+        let mut changed = false;
+        for b in 0..self.blocks.len() {
+            let Some(Term::CondBr(c0, t0, f0)) = self.blocks[b].term else {
+                continue;
+            };
+            if t0 == f0 {
+                continue;
+            }
+            let (mut c, mut t, mut f) = (c0, t0, f0);
+            // A block nothing reaches can hold a negation of itself, or a
+            // cycle of them: the walk is bounded.
+            for _ in 0..64 {
+                let Some(inner) = self.bool_not(c) else { break };
+                if inner == c {
+                    break;
+                }
+                c = inner;
+                std::mem::swap(&mut t, &mut f);
+            }
+            if (c, t, f) != (c0, t0, f0) {
+                self.blocks[b].term = Some(Term::CondBr(c, t, f));
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Whether instruction `i` must stay whatever reads it.
     fn has_effect(&self, effects: &[Effect], i: u32) -> bool {
         match &self.insts[i as usize].op {
@@ -1938,5 +2001,205 @@ mod tests {
             "200 large shaders (Shader::op+opt+write+md5): {:.2}ms ({big_bytes} bytes)",
             elapsed_big.as_secs_f64() * 1e3
         );
+    }
+
+    /// A branch on a negation of a lane's test: `entry` computes the test
+    /// `c` (lane index != 0), `negate` makes the condition from it there, and
+    /// `entry` branches on it to `yes` or `no`, which store 1 or 2 and meet
+    /// at `join`, whose phi (10 from `yes`, 20 from `no`) is stored. Returns
+    /// the module, `c`, the condition and the blocks `[entry, yes, no, join]`.
+    fn negated_branch(negate: impl FnOnce(&mut Module, usize, V) -> V) -> (Module, V, V, [usize; 4]) {
+        let mut m = Module::default();
+        let (i32t, void) = (m.int(32), m.void());
+        let main = m.func_ty(void, vec![]);
+        m.function("main", main, None, true);
+        let lane = m.func_ty(i32t, vec![i32t]);
+        let lane = m.function("dx.op.waveGetLaneIndex", lane, Some(Attr::NoUnwind), false);
+        let sink = m.func_ty(void, vec![i32t]);
+        let sink = m.function("dx.op.sink", sink, Some(Attr::NoUnwind), false);
+        let blocks @ [entry, yes, no, join] = [(); 4].map(|_| m.new_block());
+        let (op_lane, zero) = (m.i32(111), m.i32(0));
+        let index = m.call(entry, lane, vec![op_lane]);
+        let c = m.cmp(entry, pred::NE, index, zero);
+        let cond = negate(&mut m, entry, c);
+        m.terminate(entry, Term::CondBr(cond, yes, no));
+        for (b, k) in [(yes, 1), (no, 2)] {
+            let k = m.i32(k);
+            m.call(b, sink, vec![k]);
+            m.terminate(b, Term::Br(join));
+        }
+        let (ten, twenty) = (m.i32(10), m.i32(20));
+        let p = m.phi(join, i32t);
+        m.set_phi(p, vec![(ten, yes), (twenty, no)]);
+        m.call(join, sink, vec![p]);
+        m.terminate(join, Term::Ret);
+        (m, c, cond, blocks)
+    }
+
+    fn inverted_select(m: &mut Module, b: usize, c: V) -> V {
+        let (no, yes) = (m.bool(false), m.bool(true));
+        m.select(b, c, no, yes)
+    }
+
+    fn xor_true_after(m: &mut Module, b: usize, c: V) -> V {
+        let yes = m.bool(true);
+        m.bin(b, Bin::Xor, c, yes)
+    }
+
+    fn xor_true_before(m: &mut Module, b: usize, c: V) -> V {
+        let yes = m.bool(true);
+        m.bin(b, Bin::Xor, yes, c)
+    }
+
+    #[test]
+    fn a_branch_on_a_negation_branches_on_the_condition_with_its_sides_exchanged() {
+        let forms: [fn(&mut Module, usize, V) -> V; 3] = [inverted_select, xor_true_after, xor_true_before];
+        for negate in forms {
+            let (mut m, c, cond, [entry, yes, no, join]) = negated_branch(negate);
+            assert!(m.branch_on_plain_conditions());
+            assert_eq!(m.term(entry), Some(Term::CondBr(c, no, yes)));
+            // Again: nothing left to do.
+            assert!(!m.branch_on_plain_conditions());
+
+            // Through the whole clean-up: the negation is gone, the join keeps its incoming
+            // blocks, and the module writes.
+            let (mut m, c, _, _) = negated_branch(negate);
+            m.optimise_for(ALL, true);
+            assert_eq!(m.term(entry), Some(Term::CondBr(c, no, yes)));
+            let V::Inst(n) = cond else { unreachable!() };
+            assert!(!m.blocks[entry].body.contains(&n), "the negation nothing else reads is dropped");
+            let Op::Phi(incoming) = &m.insts[m.blocks[join].phis[0] as usize].op else { unreachable!() };
+            assert_eq!(incoming.iter().map(|&(_, from)| from).collect::<Vec<_>>(), [yes, no]);
+            let _ = m.write();
+
+            // Off: the branch stays on the negation.
+            let (mut m, _, cond, _) = negated_branch(negate);
+            m.optimise_for(ALL, false);
+            assert_eq!(m.term(entry), Some(Term::CondBr(cond, yes, no)));
+        }
+    }
+
+    #[test]
+    fn nested_negations_exchange_the_sides_once_per_negation() {
+        // not(not c): the sides as they were, on c.
+        let (mut m, c, _, [entry, yes, no, _]) = negated_branch(|m, b, c| {
+            let x = xor_true_after(m, b, c);
+            inverted_select(m, b, x)
+        });
+        assert!(m.branch_on_plain_conditions());
+        assert_eq!(m.term(entry), Some(Term::CondBr(c, yes, no)));
+        // not(not(not c)): exchanged.
+        let (mut m, c, _, [entry, yes, no, _]) = negated_branch(|m, b, c| {
+            let x = inverted_select(m, b, c);
+            let y = xor_true_before(m, b, x);
+            inverted_select(m, b, y)
+        });
+        assert!(m.branch_on_plain_conditions());
+        assert_eq!(m.term(entry), Some(Term::CondBr(c, no, yes)));
+        // A xor with false, or a select of true and false, is no negation.
+        let not_negations: [fn(&mut Module, usize, V) -> V; 2] = [
+            |m, b, c| {
+                let k = m.bool(false);
+                m.bin(b, Bin::Xor, c, k)
+            },
+            |m, b, c| {
+                let (t, f) = (m.bool(true), m.bool(false));
+                m.select(b, c, t, f)
+            },
+        ];
+        for form in not_negations {
+            let (mut m, _, cond, [entry, yes, no, _]) = negated_branch(form);
+            assert!(!m.branch_on_plain_conditions());
+            assert_eq!(m.term(entry), Some(Term::CondBr(cond, yes, no)));
+        }
+    }
+
+    #[test]
+    fn a_branch_with_one_destination_for_both_sides_is_left_alone() {
+        let (mut m, _, cond, [entry, yes, ..]) = negated_branch(inverted_select);
+        m.terminate(entry, Term::CondBr(cond, yes, yes));
+        assert!(!m.branch_on_plain_conditions());
+        assert_eq!(m.term(entry), Some(Term::CondBr(cond, yes, yes)));
+    }
+
+    #[test]
+    fn other_reads_of_the_negation_keep_it() {
+        let (mut m, c, cond, [entry, yes, no, join]) = negated_branch(inverted_select);
+        // The negation also picks a value the join stores (where neither side is known).
+        let sink = m.funcs.iter().position(|f| f.name == "dx.op.sink").unwrap() as u32;
+        let (one, two) = (m.i32(1), m.i32(2));
+        let picked = m.select(join, cond, one, two);
+        m.call(join, V::Func(sink), vec![picked]);
+        m.optimise_for(ALL, true);
+        assert_eq!(m.term(entry), Some(Term::CondBr(c, no, yes)));
+        let V::Inst(n) = cond else { unreachable!() };
+        assert!(m.blocks[entry].body.contains(&n), "the negation stays for its other reader");
+        let _ = m.write();
+    }
+
+    #[test]
+    fn phis_in_both_destinations_keep_their_incoming_blocks() {
+        let (mut m, c, _, [entry, yes, no, _]) = negated_branch(inverted_select);
+        let i32t = m.int(32);
+        let (k1, k2) = (m.i32(5), m.i32(6));
+        let p_yes = m.phi(yes, i32t);
+        m.set_phi(p_yes, vec![(k1, entry)]);
+        let p_no = m.phi(no, i32t);
+        m.set_phi(p_no, vec![(k2, entry)]);
+        assert!(m.branch_on_plain_conditions());
+        assert_eq!(m.term(entry), Some(Term::CondBr(c, no, yes)));
+        let incoming = |m: &Module, p: V| {
+            let V::Inst(p) = p else { unreachable!() };
+            let Op::Phi(inc) = &m.insts[p as usize].op else { unreachable!() };
+            inc.clone()
+        };
+        assert_eq!(incoming(&m, p_yes), [(k1, entry)]);
+        assert_eq!(incoming(&m, p_no), [(k2, entry)]);
+        // The edges are the same set: each destination still has the entry as its one way in.
+        let tree = m.dominator_tree();
+        assert_eq!(tree.preds[yes], [entry]);
+        assert_eq!(tree.preds[no], [entry]);
+    }
+
+    #[test]
+    fn a_constant_condition_is_left_to_the_pruning() {
+        let (mut m, _, _, [entry, yes, no, _]) = negated_branch(|m, _, _| m.bool(true));
+        let k = m.bool(true);
+        assert!(!m.branch_on_plain_conditions());
+        assert_eq!(m.term(entry), Some(Term::CondBr(k, yes, no)));
+        // A negation of a constant: folded, then the branch goes one way.
+        let (mut m, _, _, [entry, _, no, _]) = negated_branch(|m, b, _| {
+            let k = m.bool(true);
+            inverted_select(m, b, k)
+        });
+        m.optimise_for(ALL, true);
+        assert_eq!(m.term(entry), Some(Term::Br(no)));
+        let _ = m.write();
+    }
+
+    #[test]
+    fn a_cyclic_negation_in_a_block_nothing_reaches_ends() {
+        let (mut m, _, _, [_, yes, no, _]) = negated_branch(inverted_select);
+        let lost = m.new_block();
+        // x = xor x, true: a negation of itself.
+        let yes_k = m.bool(true);
+        let x = m.bin(lost, Bin::Xor, yes_k, yes_k);
+        let V::Inst(xi) = x else { unreachable!() };
+        m.insts[xi as usize].op = Op::Bin(Bin::Xor, x, yes_k);
+        m.terminate(lost, Term::CondBr(x, yes, no));
+        // And a cycle of two: y = select z, false, true; z = xor y, true.
+        let lost2 = m.new_block();
+        let no_k = m.bool(false);
+        let y = m.select(lost2, yes_k, no_k, yes_k);
+        let z = m.bin(lost2, Bin::Xor, y, yes_k);
+        let V::Inst(yi) = y else { unreachable!() };
+        m.insts[yi as usize].op = Op::Select(z, no_k, yes_k);
+        m.terminate(lost2, Term::CondBr(y, yes, no));
+        // The reached branch changes; the walks in the lost blocks end.
+        assert!(m.branch_on_plain_conditions());
+        assert_eq!(m.term(lost), Some(Term::CondBr(x, yes, no)));
+        let _ = m.branch_on_plain_conditions();
+        m.optimise_for(ALL, true);
+        let _ = m.write();
     }
 }

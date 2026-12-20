@@ -161,6 +161,11 @@ fn host_values(hash: &mut blake3::Hasher) {
     if larp_shader::emit::same_loads() {
         hash.update(b"LARP_SAME_LOADS=1");
     }
+    // Branches on a negation made branches on the condition: nothing where it is off (the
+    // switch unset, or a host other than AMD), so those keys stay as they were.
+    if larp_shader::emit::amd_branches() {
+        hash.update(b"LARP_AMD_BRANCHES=1");
+    }
     if let Some(value) = larp_shader::emit::structured_exits_key() {
         hash.update(b"LARP_STRUCTURED_EXITS=");
         hash.update(value.as_bytes());
@@ -290,6 +295,7 @@ fn build() -> &'static [u8; 32] {
             split_joins = larp_shader::emit::amd_split_joins(),
             ps_nonuniform_first_lane = larp_shader::emit::ps_nonuniform_first_lane(),
             mesh_records = crate::pipeline::mesh_records_on(),
+            amd_branches = larp_shader::emit::amd_branches(),
             "shader cache: this host's translation settings (a profile of the check tool with this signature verifies \
              them)"
         );
