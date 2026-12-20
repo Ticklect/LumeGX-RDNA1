@@ -5,6 +5,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [1.0.9-beta2] - 2026-12-18
 
+### Speed
+
+#### Changed
+- **Card memory the CPU maps is used again where the host has it** (Resizable BAR on, a recent driver): `LARP_GPU_UPLOAD_HEAPS` and `LARP_FED_MAPPED` are `auto` when not set, as in 1.0.8; `0` keeps the copies through the copy queue. On an RX 5700 XT with a six-core CPU: 39.5 to 35.9 ms a frame in a city scene.
+
 ### Stability on weaker PCs
 
 #### Fixed

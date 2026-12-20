@@ -45,7 +45,7 @@ pub(crate) fn opt_list_reuse() -> bool {
 }
 
 /// The title's graphics heap fed straight into card memory the CPU maps
-/// (`LARP_FED_MAPPED`, off unless `auto` or `1`, chosen in `crate::caps`):
+/// (`LARP_FED_MAPPED`, by the host unless `0` or `1`, chosen in `crate::caps`):
 /// where the host has CPU-visible
 /// card heaps (`GPUUploadHeapSupported`: Resizable BAR on, a recent driver),
 /// the fed heap's card buffer lies in one, and an announcement's bytes go
@@ -55,7 +55,7 @@ pub(crate) fn opt_list_reuse() -> bool {
 /// on an RX 7800 XT: median frame the same, P95 37-39 to 36.6 ms, P99 46-54
 /// to 43-44 ms, about 1 ms less CPU a frame, 0.4 GB less working set.
 pub(crate) fn fed_mapped() -> crate::caps::Switch {
-    crate::caps::Switch::from_env_or("LARP_FED_MAPPED", crate::caps::Switch::Off)
+    crate::caps::Switch::from_env_or("LARP_FED_MAPPED", crate::caps::Switch::Auto)
 }
 
 #[inline]

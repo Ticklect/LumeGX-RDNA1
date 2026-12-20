@@ -270,8 +270,9 @@ pub(crate) struct Features {
 
 impl Features {
     pub(crate) fn choose(caps: &Caps) -> Features {
-        // Off unless asked for (`auto` or `1`): the copies through the copy queue are the path played with.
-        Self::choose_with(caps, Switch::from_env_or("LARP_GPU_UPLOAD_HEAPS", Switch::Off), crate::perf_flags::fed_mapped())
+        // By the host unless switched (`0` or `1`): taken where it has such heaps, the copies through the copy
+        // queue elsewhere.
+        Self::choose_with(caps, Switch::from_env_or("LARP_GPU_UPLOAD_HEAPS", Switch::Auto), crate::perf_flags::fed_mapped())
     }
 
     /// [`Features::choose`] with the switches given.
