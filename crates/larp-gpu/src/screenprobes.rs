@@ -89,6 +89,7 @@ const SETS: u64 = 4;
 
 mod lampterm;
 mod score;
+mod simple;
 mod terms;
 mod worldcache;
 pub(crate) use score::{
@@ -441,7 +442,7 @@ fn traced(views: &Views, probes: u64, flags: &Words, means: &Words) -> Option<Tr
         depth: seen.depth,
         depth_copy: seen.depth_copy.clone(),
         lamps,
-        globals: seen.globals.clone().filter(|_| reproject() || sky::occ_wanted() || worldcache::on()),
+        globals: seen.globals.clone().filter(|_| reproject() || sky::occ_wanted() || worldcache::on() || simple::on()),
     })
 }
 
@@ -697,7 +698,8 @@ fn hygiene() -> bool {
 fn light_set() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_LIGHT_SET").map_or(true, |v| !matches!(v.trim(), "0" | "off"));
+        // Not with the simple light, which takes the place of all of it.
+        let on = !simple::on() && std::env::var("LARP_LIGHT_SET").map_or(true, |v| !matches!(v.trim(), "0" | "off"));
         if on {
             tracing::info!("screen probes: the lighting set is on (LARP_LIGHT_SET)");
         }
@@ -983,6 +985,7 @@ pub(crate) fn warm(device: &ID3D12Device) -> bool {
     let made = pass(device);
     if let Some(pass) = made {
         sky::warm(device, pass);
+        simple::pipes(device, pass);
     }
     made.is_some()
 }
@@ -1347,16 +1350,18 @@ fn traced_pass(
     let history = history.as_ref().filter(|h| h.width == width.div_ceil(2) && h.height == height.div_ceil(2));
     // A camera cut since the last trace: the colour kept is of the view before it (and lit by its probes).
     let gap = trace_gap();
-    let cut = (cut_reset() && CUT.swap(false, Relaxed)) || (robust() && gap > GAP_CUT);
+    let cut = ((cut_reset() || simple::on()) && CUT.swap(false, Relaxed)) || (robust() && gap > GAP_CUT);
     // The trace's camera, and whether it only reads the kept state (away from the main view).
-    let eye = if robust() || sky::occ_wanted() { t.globals.as_ref().and_then(eye_of) } else { None };
+    let eye = if robust() || sky::occ_wanted() || simple::on() { t.globals.as_ref().and_then(eye_of) } else { None };
     static MAIN: Mutex<MainEye> = Mutex::new(MainEye { at: None, away: 0 });
-    let hold = robust() && MAIN.lock().unwrap_or_else(|e| e.into_inner()).hold(eye, cut);
+    let hold = (robust() || simple::on()) && MAIN.lock().unwrap_or_else(|e| e.into_inner()).hold(eye, cut);
     // The occupancy grid's window moves only when the camera's cell does: its scroll is left out otherwise.
     static OCC_WINDOW_CELL: Mutex<Option<[i64; 3]>> = Mutex::new(None);
     let cell = eye.map(|e| e.map(|c| (c / sky::OCC_CELL).floor() as i64));
     let scroll = hold || cell.is_none() || OCC_WINDOW_CELL.lock().unwrap_or_else(|e| e.into_inner()).replace(cell.unwrap_or_default()) != cell;
-    let have_history = !cut && history.is_some_and(|h| crate::queue::presented().saturating_sub(h.frame) <= 2);
+    // The simple light reads the kept colour after a cut too (it is the cut's own frame): without it the frame had
+    // nothing to light the probes by.
+    let have_history = (!cut || simple::on()) && history.is_some_and(|h| crate::queue::presented().saturating_sub(h.frame) <= 2);
     let (history_w, history_h) = history.map_or((0, 0), |h| (h.width, h.height));
     let tiles = (probes / SETS) as u32;
     let mut hygiene = if cut { HY_RESET } else { 0 };
@@ -1500,7 +1505,8 @@ fn traced_pass(
         hygiene,
         mean_expire(),
         loop_share().to_bits(),
-        frame_steps().to_bits(),
+        // The simple light eases its grid by time too.
+        if simple::on() { (gap * 30.0).clamp(0.0, 8.0) } else { frame_steps() }.to_bits(),
     ];
     // SAFETY: our live buffer.
     let sky = unsafe { pass.sky_mean.GetGPUVirtualAddress() };
@@ -1603,10 +1609,15 @@ fn traced_pass(
     crate::cardzones::own(list, "layer: screen probes, grids");
     sky::fill(&g4, list, list7, width, height, scroll, hygiene & HY_OCC_QUICK != 0);
     crate::cardzones::own(list, "layer: screen probes, trace");
-    // SAFETY: as above.
-    unsafe {
-        l.SetPipelineState(&pass.trace);
-        l.Dispatch(probes as u32, 1, 1);
+    // The simple light writes every probe itself, in the trace's place.
+    if let Some(pipes) = simple::pipes(device, pass) {
+        simple::record(list, list7, pipes, probes, hold);
+    } else {
+        // SAFETY: as above.
+        unsafe {
+            l.SetPipelineState(&pass.trace);
+            l.Dispatch(probes as u32, 1, 1);
+        }
     }
     if filtered.is_some() {
         // The filter reads every probe's texels the trace wrote.
@@ -1670,7 +1681,7 @@ pub(crate) fn lit(list: &HostList, state: &mut crate::draw::State, colour: This,
     if !fast() || !trace() || colour.is_null() {
         return;
     }
-    if reset && cut_reset() {
+    if reset && (cut_reset() || simple::on()) {
         CUT.store(true, Relaxed);
         static CUTS: AtomicU64 = AtomicU64::new(0);
         if CUTS.fetch_add(1, Relaxed) < 4 {

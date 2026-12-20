@@ -24,6 +24,7 @@ used and the set does nothing.
 | `LARP_PROBE_OPENING_PLANE=0` | on | An opening covered at its own plane (a curtain, a blind, a shut door: most of 3 x 3 points over its face solid in the occupancy grid) gives no light. `LARP_PROBE_OPENING_LOG=1` logs each opening's points. |
 | `LARP_PROBE_WORLD_CACHE` | on (`0` or `off` leaves it out) | One light store for our probes' rays and the phone's screen (below). Off, the phone's screen has no correction at all. `LARP_PROBE_WORLD_CACHE_LOG=1` logs what it holds and answered once a second. |
 | `LARP_LIGHT_SCORE=1` | off | Once a second the room's light as numbers in the log, ray tracing on or off (below). |
+| `LARP_SCREEN_PROBES_LIGHT=simple` | off | Simple lighting in place of the trace and the rest of the set (below). |
 
 The set is made of these parts:
 - the probe pass's hygiene: cut reset, kept means expiring, sun clamp, non-finite scrub, true
@@ -84,6 +85,17 @@ the light settles below what the hits and openings give over 1 minus that colour
 
 The store's SH is the title's cache's units, the scene's radiance / 8; our probes' light is x 1/k, so a cell takes ours
 x k / 8.
+
+## Simple lighting (`LARP_SCREEN_PROBES_LIGHT=simple`, off)
+
+In place of the trace and the rest of the set, each probe is lit softly by a coarse grid (32 x 18) of last frame's
+colour on screen, with the sky the camera saw for the upward directions outside rooms. Diffuse light only; the
+launcher's **Simple lighting** switch sets it.
+
+The light store stays on with it. Simple lighting writes every probe's texels and mean as the trace does, so after it
+the store takes the probes' light on screen inside a room, keeps it off screen, and gives the adaptive emitters (the
+phone's screen) their W every frame as above. The store's answer to rays that reach nothing on screen belongs to the
+trace and is not used: simple lighting has no rays. Its grid has its own bytes in our buffer, apart from the store's.
 
 ## The light score (`LARP_LIGHT_SCORE=1`, off)
 
