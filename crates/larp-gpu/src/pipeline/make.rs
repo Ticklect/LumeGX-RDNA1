@@ -71,6 +71,9 @@ pub(crate) struct Pending {
     /// The worker making it at the lowest priority, its index + 1 (the
     /// rest after a `drawn` hold); 0 otherwise ([`raise_maker`]).
     maker: AtomicUsize,
+    /// Its draws go into the title's shadow maps ([`Pending::draws_shadows`]);
+    /// found at the first look.
+    shadow: OnceLock<bool>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -100,6 +103,7 @@ impl Pending {
             base: None,
             first: AtomicBool::new(false),
             maker: AtomicUsize::new(0),
+            shadow: OnceLock::new(),
         }
     }
 
@@ -120,6 +124,7 @@ impl Pending {
             base: Some(base.clone()),
             first: AtomicBool::new(false),
             maker: AtomicUsize::new(0),
+            shadow: OnceLock::new(),
         }
     }
 
@@ -261,6 +266,19 @@ impl Pending {
             || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
     }
 
+    /// Whether its draws go into the title's shadow maps: one of its shaders
+    /// has `Shadow` in its name ([`shadow_named`]). The far sun cascades and
+    /// the cached lamp shadows are drawn once and kept, so a caster dropped
+    /// while its pipeline is made stays missing until the map is drawn again;
+    /// such a draw waits a while longer ([`wait_shadow`]). Not a compute
+    /// pipeline (lasting already), nor a quad mask variant (its draw falls
+    /// back to its base pipeline meanwhile).
+    fn draws_shadows(&self) -> bool {
+        *self.shadow.get_or_init(|| {
+            self.base.is_none() && !self.computes() && self.shaders.iter().any(|s| shadow_named(&s.container))
+        })
+    }
+
     /// Its shaders with the title's names for them, from their containers
     /// (diagnostics).
     #[cfg(feature = "diagnostics")]
@@ -296,6 +314,13 @@ fn entry_name(container: &[u8]) -> Option<&str> {
         .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
         .map_or(0, |i| i + 1);
     std::str::from_utf8(&container[start..end]).ok()
+}
+
+/// Whether the title's name of the shader in `container` ([`entry_name`])
+/// says it draws shadows (`MS_VS_CascadeShadows_draw`, `PS_CascadeShadows_fade`,
+/// `MSNC_VS_Cable_LocalShadow`, ...).
+fn shadow_named(container: &[u8]) -> bool {
+    entry_name(container).is_some_and(|n| n.contains("Shadow"))
 }
 
 /// A draw or dispatch with `p` was dropped while it was being made
@@ -622,6 +647,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             && let Some(budget) = pipeline_wait_budget()
         {
             wait_budgeted(p, frame, budget);
+            if p.made.get().is_none() && p.draws_shadows() {
+                wait_shadow(p, frame);
+            }
         } else if waits_for_all() {
             wait_for(p, frame);
         } else if let Some(cap) = lasting_live_wait(p, frame) {
@@ -630,6 +658,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             wait(p, frame);
             if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
                 wait_lasting(p, frame);
+            } else if p.made.get().is_none() && p.draws_shadows() {
+                wait_shadow(p, frame);
             }
         }
     }
@@ -1696,6 +1726,35 @@ fn wait(p: &Pending, frame: u64) {
     });
 }
 
+/// What a frame waits for the pipelines of shadow draws ([`Pending::draws_shadows`])
+/// past the frame's other waits, all threads together: with a wait budget
+/// (`LARP_PIPELINE_WAIT_MS`) or where the title's watchdog is not fed (where
+/// it is, every draw waits for its pipeline already, [`waits_for_all`]). Past
+/// it the draw is dropped, as any other; its pipeline stays first in the
+/// workers' queue and the next frame's shadow draws wait again.
+const SHADOW_WAIT: Duration = Duration::from_millis(250);
+
+/// Waits past the frame's other waits for shadow draws ([`wait_shadow`]) that
+/// ended with the pipeline made, and those that did not; and their
+/// milliseconds (the "host pipelines: all made" line).
+static SHADOW_WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static SHADOW_WAIT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Waits for a worker to make `p`, whose draw goes into a shadow map, within
+/// what is left of frame `frame`'s [`SHADOW_WAIT`]; never made on the title's
+/// thread, so a slow compile holds the frame no longer than that.
+fn wait_shadow(p: &Arc<Pending>, frame: u64) {
+    let _zone = larp_tracy::zone!("pipeline: shadow draw wait");
+    static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+    let started = Instant::now();
+    run_with_frame_budget(&SPENT, SHADOW_WAIT, frame, |left| {
+        bump(p);
+        until_made(p, left);
+    });
+    SHADOW_WAITS[usize::from(p.made.get().is_none())].fetch_add(1, Ordering::Relaxed);
+    SHADOW_WAIT_MS.fetch_add(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+}
+
 /// Waits up to `budget` per title frame (shared across all threads) for a
 /// worker to finish `p`, never calling `make_here()` on the title thread.
 fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
@@ -2010,6 +2069,9 @@ fn say_drained() {
             lasting_waits_kept = KEPT[0].load(Ordering::Relaxed),
             lasting_waits_lost = KEPT[1].load(Ordering::Relaxed),
             lasting_wait_ms = KEPT_MS.load(Ordering::Relaxed),
+            shadow_waits_kept = SHADOW_WAITS[0].load(Ordering::Relaxed),
+            shadow_waits_lost = SHADOW_WAITS[1].load(Ordering::Relaxed),
+            shadow_wait_ms = SHADOW_WAIT_MS.load(Ordering::Relaxed),
             created_graphics = CREATED[0].load(Ordering::Relaxed),
             created_compute = CREATED[1].load(Ordering::Relaxed),
             short_wait_episodes = SHORT[0].load(Ordering::Relaxed),
@@ -2660,6 +2722,50 @@ mod tests {
 
     fn named(list: &[(&str, bool)]) -> Vec<(String, bool)> {
         list.iter().map(|&(name, of_rest)| (name.to_owned(), of_rest)).collect()
+    }
+
+    /// Shadow draws by their shaders' names; a compute pipeline and a quad
+    /// mask variant are not among them.
+    #[test]
+    fn shadow_draws_are_found_by_name() {
+        assert!(shadow_named(b"\0\x07MS_VS_CascadeShadows_draw_f6ce4799_Wrapped\0rest"));
+        assert!(shadow_named(b"MSNC_VS_Cable_LocalShadow_bfd6df04_Wrapped"));
+        assert!(!shadow_named(b"\0PS_DeferredLighting_0123abcd_Wrapped\0Shadow"));
+        assert!(!shadow_named(b"no name: Shadow"));
+        let with = |stage: &'static str, container: &[u8]| {
+            let shader = Arc::new(Shader {
+                stage,
+                hash: "0123456789abcdef".to_owned(),
+                container: container.to_vec(),
+                translated: OnceLock::new(),
+                quad: OnceLock::new(),
+            });
+            Arc::new(Pending::new(vec![shader], None))
+        };
+        let cascade = with("mesh", b"MS_VS_CascadeShadows_draw_f6ce4799_Wrapped");
+        assert!(cascade.draws_shadows());
+        assert!(!cascade.lasting(), "lasting stays as it was");
+        assert!(!Pending::quad_of(&cascade).draws_shadows());
+        assert!(!with("pixel", b"PS_DeferredLighting_0123abcd_Wrapped").draws_shadows());
+        assert!(!with("compute", b"CS_ShadowMask_0123abcd_Wrapped").draws_shadows());
+    }
+
+    /// A shadow draw's wait ends within the frame's bound when no worker makes
+    /// its pipeline, and a second in the same frame finds the bound spent;
+    /// both are counted as lost.
+    #[test]
+    fn a_shadow_wait_is_bounded_by_the_frame() {
+        let p = pending("mesh", "shadow wait");
+        let frame = u64::MAX - 7;
+        let lost = SHADOW_WAITS[1].load(Ordering::Relaxed);
+        let started = Instant::now();
+        wait_shadow(&p, frame);
+        let first = started.elapsed();
+        assert!(first >= SHADOW_WAIT - Duration::from_millis(5) && first < SHADOW_WAIT * 4, "{first:?}");
+        let started = Instant::now();
+        wait_shadow(&p, frame);
+        assert!(started.elapsed() < Duration::from_millis(50));
+        assert!(SHADOW_WAITS[1].load(Ordering::Relaxed) >= lost + 2);
     }
 
     #[test]
