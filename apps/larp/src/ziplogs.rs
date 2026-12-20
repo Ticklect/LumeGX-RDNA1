@@ -1,5 +1,6 @@
-//! `larp zip-logs`: bundles the latest logs and settings into a single `.zip`
-//! with the Windows username stripped out for safe bug reporting.
+//! `larp zip-logs`: bundles the latest logs and settings into a single
+//! compressed `.zip` with the Windows user and computer names stripped out
+//! for safe bug reporting.
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -8,31 +9,128 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 
-fn sanitize_text(input: &str) -> String {
-    let mut out = input.to_owned();
-    if let Ok(user) = std::env::var("USERNAME") {
-        if user.len() >= 2 {
-            out = out.replace(&format!("C:\\Users\\{user}"), "C:\\Users\\<user>");
-            out = out.replace(&format!("c:\\users\\{user}"), "c:\\users\\<user>");
-            out = out.replace(&format!("C:/Users/{user}"), "C:/Users/<user>");
+/// What gives the player away in a log, and what is written in its place.
+struct Private {
+    /// `(found, written instead, whole word)`, longest first. ASCII case is
+    /// ignored (Windows paths are not case-sensitive, and logs print them
+    /// as `C:\USERS\…` as well as `c:\users\…`). A path is matched only
+    /// where its last name ends (`\Users\Al` is not found in
+    /// `\Users\Alice`); a whole word also only where it starts.
+    found: Vec<(String, String, bool)>,
+}
+
+impl Private {
+    /// From this PC's `USERPROFILE`, `USERNAME` and `COMPUTERNAME`. The
+    /// profile folder is taken as well as the user name, because the two
+    /// differ once an account is renamed or a profile is made on a domain.
+    fn of_this_pc() -> Self {
+        let var = |name| std::env::var(name).ok().filter(|v: &String| !v.trim().is_empty());
+        Self::of(var("USERPROFILE"), var("USERNAME"), var("COMPUTERNAME"))
+    }
+
+    fn of(profile: Option<String>, user: Option<String>, computer: Option<String>) -> Self {
+        let mut found = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        let profile = profile.map(|p| p.trim_end_matches(['\\', '/']).to_owned());
+        if let Some(profile) = &profile
+            && let Some((parent, leaf)) = profile.rsplit_once(['\\', '/'])
+            && leaf.len() >= 2
+            && !parent.is_empty()
+        {
+            let instead = format!("{parent}\\<user>");
+            found.push((profile.replace('/', "\\"), instead.clone(), false));
+            found.push((profile.replace('\\', "/"), instead.replace('\\', "/"), false));
+            found.push((profile.replace('\\', "\\\\"), instead.replace('\\', "\\\\"), false));
+            names.push(leaf.to_owned());
+        }
+        if let Some(user) = user.filter(|u| u.len() >= 2)
+            && !names.iter().any(|n| n.eq_ignore_ascii_case(&user))
+        {
+            names.push(user);
+        }
+        for name in names {
+            for sep in ["\\", "/", "\\\\"] {
+                found.push((
+                    format!("{sep}Users{sep}{name}"),
+                    format!("{sep}Users{sep}<user>"),
+                    false,
+                ));
+            }
+        }
+        if let Some(computer) = computer.filter(|c| c.len() >= 3) {
+            found.push((computer, "<computer>".to_owned(), true));
+        }
+        found.sort_by_key(|(f, ..)| std::cmp::Reverse(f.len()));
+        Self { found }
+    }
+
+    fn strip(&self, text: &str) -> String {
+        let mut out = text.to_owned();
+        for (found, instead, word) in &self.found {
+            out = replace_private(&out, found, instead, *word);
+        }
+        out
+    }
+}
+
+/// A character that goes on a name: a name that `found` ends (or, for a
+/// whole word, starts) beside one of these is someone else's.
+fn continues_name(c: Option<char>) -> bool {
+    c.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-')
+}
+
+/// `text` with each `found` in it written as `instead`: ASCII case ignored
+/// when `found` is ASCII; otherwise as written, all lower case or all upper
+/// case.
+fn replace_private(text: &str, found: &str, instead: &str, word: bool) -> String {
+    let fits = |start: usize, end: usize| {
+        !continues_name(text[end..].chars().next())
+            && !(word && continues_name(text[..start].chars().next_back()))
+    };
+    let mut hits: Vec<(usize, usize)> = Vec::new();
+    if found.is_ascii() {
+        // Lowering ASCII keeps every byte where it was, and an ASCII needle
+        // never starts or ends inside a longer UTF-8 character.
+        let lower = text.to_ascii_lowercase();
+        let needle = found.to_ascii_lowercase();
+        hits.extend(memchr::memmem::find_iter(lower.as_bytes(), needle.as_bytes()).map(|i| (i, i + needle.len())));
+    } else {
+        for variant in [found.to_owned(), found.to_lowercase(), found.to_uppercase()] {
+            hits.extend(memchr::memmem::find_iter(text.as_bytes(), variant.as_bytes()).map(|i| (i, i + variant.len())));
+        }
+        hits.sort_unstable();
+        hits.dedup();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut done = 0;
+    for (start, end) in hits {
+        if start >= done && fits(start, end) {
+            out.push_str(&text[done..start]);
+            out.push_str(instead);
+            done = end;
         }
     }
+    out.push_str(&text[done..]);
     out
 }
 
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+/// An entry's bytes as the zip keeps them, and its method: raw deflate (8)
+/// at level 6, or the bytes as they are (Store, 0) when deflate would not
+/// make them smaller. Logs shrink to a tenth or less, which is what lets a
+/// zip of a long session go under GitHub's 25 MB attachment limit.
+fn packed(data: &[u8]) -> (u16, Vec<u8>) {
+    let mut buf = vec![0u8; zlib_rs::compress_bound(data.len())];
+    // Negative window bits: a raw deflate stream, with no zlib header.
+    let config = zlib_rs::DeflateConfig {
+        window_bits: -15,
+        ..zlib_rs::DeflateConfig::new(6)
+    };
+    match zlib_rs::compress_slice(&mut buf, data, config) {
+        (deflated, zlib_rs::ReturnCode::Ok) if deflated.len() < data.len() => (8, deflated.to_vec()),
+        _ => (0, data.to_vec()),
     }
-    !crc
 }
 
-/// Writes a standard uncompressed (Store) ZIP file containing `(name, bytes)` entries.
 /// The text of a log or settings file whatever its encoding: UTF-16 by its
 /// byte order mark (LE or BE), UTF-8 without its mark, and anything else as
 /// UTF-8 with the bytes that are not UTF-8 replaced, so no file is left out of
@@ -58,53 +156,57 @@ fn decode_text(bytes: &[u8]) -> String {
 }
 
 /// Adds the file at `path`, decoded ([`decode_text`]) and redacted
-/// ([`sanitize_text`]), to `entries` as `zip_name`; a file that cannot be
+/// ([`Private::strip`]), to `entries` as `zip_name`; a file that cannot be
 /// read is left out.
-fn add_text_file(entries: &mut Vec<(String, Vec<u8>)>, zip_name: String, path: &Path) {
+fn add_text_file(entries: &mut Vec<(String, Vec<u8>)>, private: &Private, zip_name: String, path: &Path) {
     if let Ok(bytes) = fs::read(path) {
-        let clean = sanitize_text(&decode_text(&bytes));
+        let clean = private.strip(&decode_text(&bytes));
         entries.push((zip_name, clean.into_bytes()));
     }
 }
 
+/// Writes a standard ZIP file of `(name, bytes)` entries, each deflated where
+/// that makes it smaller ([`packed`]).
 fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
     let mut f = File::create(dest).with_context(|| format!("creating {}", dest.display()))?;
     let mut central = Vec::new();
     let mut offset = 0u32;
 
-    for (name, data) in entries {
+    for (name, raw) in entries {
         let name_bytes = name.as_bytes();
-        let crc = crc32(data);
-        let size = data.len() as u32;
+        let crc = zlib_rs::crc32::crc32(0, raw);
+        let size = raw.len() as u32;
+        let (method, data) = packed(raw);
+        let packed_size = data.len() as u32;
 
         // Local file header
         let mut local = Vec::with_capacity(30 + name_bytes.len());
         local.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
         local.extend_from_slice(&20u16.to_le_bytes()); // version needed
         local.extend_from_slice(&0u16.to_le_bytes()); // flags
-        local.extend_from_slice(&0u16.to_le_bytes()); // method = Store
+        local.extend_from_slice(&method.to_le_bytes()); // method: deflate or Store
         local.extend_from_slice(&0u16.to_le_bytes()); // mod time
         local.extend_from_slice(&0u16.to_le_bytes()); // mod date
         local.extend_from_slice(&crc.to_le_bytes());
-        local.extend_from_slice(&size.to_le_bytes());
+        local.extend_from_slice(&packed_size.to_le_bytes()); // compressed size
         local.extend_from_slice(&size.to_le_bytes());
         local.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
         local.extend_from_slice(&0u16.to_le_bytes()); // extra len
         local.extend_from_slice(name_bytes);
 
         f.write_all(&local)?;
-        f.write_all(data)?;
+        f.write_all(&data)?;
 
         // Central directory header
         central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
         central.extend_from_slice(&20u16.to_le_bytes()); // version made by
         central.extend_from_slice(&20u16.to_le_bytes()); // version needed
         central.extend_from_slice(&0u16.to_le_bytes()); // flags
-        central.extend_from_slice(&0u16.to_le_bytes()); // method = Store
+        central.extend_from_slice(&method.to_le_bytes()); // method: deflate or Store
         central.extend_from_slice(&0u16.to_le_bytes()); // mod time
         central.extend_from_slice(&0u16.to_le_bytes()); // mod date
         central.extend_from_slice(&crc.to_le_bytes());
-        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&packed_size.to_le_bytes()); // compressed size
         central.extend_from_slice(&size.to_le_bytes());
         central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes()); // extra len
@@ -169,7 +271,8 @@ pub fn run() -> Result<()> {
     let root = bin_dir.parent().unwrap_or(bin_dir);
 
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut add_file = |zip_name: String, path: &Path| add_text_file(&mut entries, zip_name, path);
+    let private = Private::of_this_pc();
+    let mut add_file = |zip_name: String, path: &Path| add_text_file(&mut entries, &private, zip_name, path);
 
     // 1. logs\*.log beside larp
     for dir in [root.join("logs"), bin_dir.join("logs")] {
@@ -236,7 +339,7 @@ pub fn run() -> Result<()> {
         println!("No log files found yet.");
     }
     let kb = fs::metadata(&zip_path).map_or(0, |m| m.len()).div_ceil(1024);
-    println!("Logs zipped ({kb} KB, Windows username stripped): {}", zip_path.display());
+    println!("Logs zipped ({kb} KB, Windows user and computer names stripped): {}", zip_path.display());
     Ok(())
 }
 
@@ -260,7 +363,7 @@ mod encoding_tests {
         let path = dir.join("play.log");
         std::fs::write(&path, &bytes).expect("the log written");
         let mut entries = Vec::new();
-        add_text_file(&mut entries, "logs/play.log".to_owned(), &path);
+        add_text_file(&mut entries, &super::Private::of_this_pc(), "logs/play.log".to_owned(), &path);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(entries.len(), 1, "the log is in the zip");
         let got = String::from_utf8(entries[0].1.clone()).expect("UTF-8 in the zip");
@@ -334,5 +437,130 @@ mod crash_context_tests {
         assert!(newest_crash_contexts(&dir.join("none"), 3).is_empty(), "no folder, nothing");
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(got, [names[3], names[2], names[1]]);
+    }
+}
+
+#[cfg(test)]
+mod private_tests {
+    use super::Private;
+
+    fn on(profile: &str, user: &str, computer: &str) -> Private {
+        Private::of(Some(profile.to_owned()), Some(user.to_owned()), Some(computer.to_owned()))
+    }
+
+    /// The profile path in any case and with either slash, the user name
+    /// under any `Users` folder, and the computer's name as a word.
+    #[test]
+    fn user_and_computer_names_are_stripped_in_any_case() {
+        let p = on(r"C:\Users\Maria", "Maria", "DESKTOP-7Q2K9");
+        assert_eq!(p.strip(r"C:\USERS\MARIA\Larp\bin"), r"C:\Users\<user>\Larp\bin");
+        assert_eq!(p.strip(r"c:\users\maria\x"), r"C:\Users\<user>\x");
+        assert_eq!(p.strip("C:/Users/Maria/x"), "C:/Users/<user>/x");
+        assert_eq!(p.strip(r#"{"dir":"C:\\Users\\Maria\\x"}"#), r#"{"dir":"C:\\Users\\<user>\\x"}"#);
+        assert_eq!(p.strip(r"D:\Users\Maria\Games"), r"D:\Users\<user>\Games");
+        assert_eq!(p.strip("host desktop-7q2k9 up"), "host <computer> up");
+        assert_eq!(p.strip("\"DESKTOP-7Q2K9\"."), "\"<computer>\".");
+    }
+
+    /// A profile folder that is not the user name (a renamed account, a
+    /// domain profile) is stripped by the folder's own name as well.
+    #[test]
+    fn a_profile_folder_other_than_the_user_name_is_stripped() {
+        let p = on(r"C:\Users\mjsilva.CORP", "Maria", "PC-01");
+        assert_eq!(p.strip(r"C:\Users\mjsilva.CORP\AppData"), r"C:\Users\<user>\AppData");
+        assert_eq!(p.strip(r"E:\Users\MJSILVA.CORP\x"), r"E:\Users\<user>\x");
+        assert_eq!(p.strip(r"C:\Users\Maria\x"), r"C:\Users\<user>\x");
+    }
+
+    /// A short name is not taken out of a longer one, nor out of words.
+    #[test]
+    fn names_inside_other_names_are_left_alone() {
+        let p = on(r"C:\Users\Al", "Al", "LARP");
+        assert_eq!(p.strip(r"C:\Users\Alice\x"), r"C:\Users\Alice\x");
+        assert_eq!(p.strip(r"C:\Users\Al\x"), r"C:\Users\<user>\x");
+        assert_eq!(p.strip("LARP_DLSS_PATH larpLarp"), "LARP_DLSS_PATH larpLarp");
+        assert_eq!(p.strip("on larp, ok"), "on <computer>, ok");
+    }
+
+    /// Names with letters outside ASCII are found as written and in either case.
+    #[test]
+    fn names_outside_ascii_are_stripped() {
+        let p = on(r"C:\Users\José", "José", "ÉQUIPE");
+        assert_eq!(p.strip(r"C:\Users\José\x C:\USERS\JOSÉ\y"), r"C:\Users\<user>\x C:\Users\<user>\y");
+        assert_eq!(p.strip("pc équipe"), "pc <computer>");
+    }
+
+    /// No variables: the text is left as it is.
+    #[test]
+    fn nothing_known_strips_nothing() {
+        let p = Private::of(None, None, None);
+        assert_eq!(p.strip(r"C:\Users\Maria\x"), r"C:\Users\Maria\x");
+    }
+}
+
+#[cfg(test)]
+mod zip_tests {
+    use super::write_zip;
+
+    fn u16_at(b: &[u8], i: usize) -> u16 {
+        u16::from_le_bytes([b[i], b[i + 1]])
+    }
+    fn u32_at(b: &[u8], i: usize) -> u32 {
+        u32::from_le_bytes(b[i..i + 4].try_into().unwrap())
+    }
+
+    /// Each entry read back from the zip by its central directory: method,
+    /// sizes and CRC agree, and a deflated entry inflates to the original.
+    #[test]
+    fn the_zip_is_compressed_and_reads_back() {
+        let log: Vec<u8> = (0..20_000)
+            .flat_map(|i| format!("INFO frame {i}: 16.6 ms, gpu 12.1 ms\r\n").into_bytes())
+            .collect();
+        let entries = vec![
+            ("logs/play.log".to_owned(), log.clone()),
+            ("empty.ini".to_owned(), Vec::new()),
+            ("tiny.ini".to_owned(), b"a=1".to_vec()),
+        ];
+        let path = std::env::temp_dir().join(format!("larp-ziplogs-zip-{}.zip", std::process::id()));
+        write_zip(&path, &entries).expect("the zip written");
+        let zip = std::fs::read(&path).expect("the zip read");
+        let _ = std::fs::remove_file(&path);
+        assert!(zip.len() < log.len() / 10, "{} bytes for a {} byte log", zip.len(), log.len());
+
+        let end = zip.len() - 22;
+        assert_eq!(u32_at(&zip, end), 0x0605_4B50, "end of central directory");
+        assert_eq!(u16_at(&zip, end + 10) as usize, entries.len());
+        let mut at = u32_at(&zip, end + 16) as usize;
+        for (name, raw) in &entries {
+            assert_eq!(u32_at(&zip, at), 0x0201_4B50, "central header of {name}");
+            let method = u16_at(&zip, at + 10);
+            let crc = u32_at(&zip, at + 16);
+            let packed = u32_at(&zip, at + 20) as usize;
+            let size = u32_at(&zip, at + 24) as usize;
+            let name_len = u16_at(&zip, at + 28) as usize;
+            let local = u32_at(&zip, at + 42) as usize;
+            assert_eq!(&zip[at + 46..at + 46 + name_len], name.as_bytes());
+            assert_eq!(size, raw.len(), "{name}");
+            assert_eq!(crc, zlib_rs::crc32::crc32(0, raw), "{name}");
+            // The local header says the same.
+            assert_eq!(u16_at(&zip, local + 8), method, "{name}");
+            assert_eq!(u32_at(&zip, local + 18) as usize, packed, "{name}");
+            let start = local + 30 + u16_at(&zip, local + 26) as usize;
+            let data = &zip[start..start + packed];
+            let got = match method {
+                0 => data.to_vec(),
+                8 => {
+                    let mut out = vec![0u8; size];
+                    let config = zlib_rs::InflateConfig { window_bits: -15 };
+                    let (got, rc) = zlib_rs::decompress_slice(&mut out, data, config);
+                    assert_eq!(rc, zlib_rs::ReturnCode::Ok, "{name}");
+                    got.to_vec()
+                }
+                m => panic!("{name}: method {m}"),
+            };
+            assert_eq!(&got, raw, "{name}");
+            at += 46 + name_len;
+        }
+        assert_eq!(u16_at(&zip, u32_at(&zip, end + 16) as usize + 10), 8, "the log deflated");
     }
 }
