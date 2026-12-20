@@ -199,7 +199,7 @@ mod highlight_tests {
     fn badge_text_fits_each_language() {
         let ctx = egui::Context::default();
         fonts(&ctx);
-        let _ = ctx.run_ui(Default::default(), |ui| {
+        ctx.run_ui(Default::default(), |ui| {
             for f in FEATURES {
                 for lang in [Lang::Es, Lang::Pt, Lang::En] {
                     let width = f.badge(area(0., 0., 520., 64.), lang).width();
@@ -211,7 +211,7 @@ mod highlight_tests {
                     assert!(size.x + 29. <= width, "{text}: {}", size.x);
                 }
             }
-        });
+        }).textures_delta.clear();
     }
 
     #[test]
@@ -244,7 +244,7 @@ mod highlight_tests {
                         modifiers: egui::Modifiers::NONE,
                     });
                 }
-                let _ = ctx.run_ui(input, |ui| {
+                ctx.run_ui(input, |ui| {
                     app.switch(
                         ui,
                         row,
@@ -253,7 +253,7 @@ mod highlight_tests {
                         "beta_defer_note",
                         "\u{e8b1}",
                     );
-                });
+                }).textures_delta.clear();
             }
         };
         click(&mut app, row.right_center() - vec2(34., 0.));

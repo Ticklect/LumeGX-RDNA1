@@ -658,12 +658,14 @@ mod notification_tests {
             events,
             ..Default::default()
         };
-        ctx.run_ui(input, |_| {
+        let mut out = ctx.run_ui(input, |_| {
             if let Some(action) = app.show_dialog(ctx) {
                 assert!(!matches!(action, Then::Update(_)), "must confirm first");
                 app.run(action, ctx);
             }
-        })
+        });
+        out.textures_delta.clear();
+        out
     }
 
     fn positions(app: &mut App, ctx: &egui::Context, label: &str) -> Vec<Pos2> {

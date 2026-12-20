@@ -1743,7 +1743,8 @@ mod paste_tests {
                     modifiers: egui::Modifiers::NONE,
                 });
             }
-            let out = ctx.run_ui(input, |ui| app.extra_field(ui, row));
+            let mut out = ctx.run_ui(input, |ui| app.extra_field(ui, row));
+            out.textures_delta.clear();
             requested |= out.viewport_output.values().any(|vp| {
                 vp.commands
                     .iter()
@@ -1755,7 +1756,7 @@ mod paste_tests {
         let mut input = egui::RawInput::default();
         let data = "LARP_MESH_SKIP_BINDS=0; LARP_MESH_RECORDS_BATCH=128";
         input.events.push(egui::Event::Paste(data.to_owned()));
-        let _ = ctx.run_ui(input, |ui| app.extra_field(ui, row));
+        ctx.run_ui(input, |ui| app.extra_field(ui, row)).textures_delta.clear();
         assert_eq!(app.s.get("extra"), data);
     }
 }

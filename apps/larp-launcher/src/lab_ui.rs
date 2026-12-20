@@ -316,7 +316,7 @@ mod lab_interactions {
             fonts(&ctx);
             style(&ctx);
             let frame = |app: &mut App, events| {
-                ctx.run_ui(
+                let mut out = ctx.run_ui(
                     egui::RawInput {
                         screen_rect: Some(area(0., 0., 900., 440.)),
                         events,
@@ -325,7 +325,9 @@ mod lab_interactions {
                     |ui| {
                         app.lab_home(ui, area(20., 146., 860., 280.));
                     },
-                )
+                );
+                out.textures_delta.clear();
+                out
             };
             for _ in 0..3 {
                 frame(&mut app, vec![]);
