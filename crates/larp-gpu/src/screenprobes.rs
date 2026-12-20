@@ -509,7 +509,7 @@ struct Pass {
     /// The filter's working buffer ([`FILTER_PROBES`] probes' texels), made where the filter is on.
     filtered: Option<ID3D12Resource>,
     /// The light store's room mean, fill, the log's zeroing and the adaptive emitters, made with
-    /// `LARP_PROBE_WORLD_CACHE=1` ([`worldcache`]).
+    /// `LARP_PROBE_WORLD_CACHE` on ([`worldcache`]).
     cache: Option<[ID3D12PipelineState; 4]>,
 }
 

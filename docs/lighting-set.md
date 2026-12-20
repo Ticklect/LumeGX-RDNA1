@@ -22,7 +22,7 @@ used and the set does nothing.
 | `LARP_RAY_QUERIES=0` | (card) | The title's rays all miss and the set traces in their place. Needs a restart to switch. |
 | `LARP_SCREEN_PROBES=title` | | Keeps the title's own probe filters; the set's pass is not run. |
 | `LARP_PROBE_OPENING_PLANE=0` | on | An opening covered at its own plane (a curtain, a blind, a shut door: most of 3 x 3 points over its face solid in the occupancy grid) gives no light. `LARP_PROBE_OPENING_LOG=1` logs each opening's points. |
-| `LARP_PROBE_WORLD_CACHE=1` | off | One light store for our probes' rays and the phone's screen (below). `LARP_PROBE_WORLD_CACHE_LOG=1` logs what it holds and answered once a second. |
+| `LARP_PROBE_WORLD_CACHE` | on (`0` or `off` leaves it out) | One light store for our probes' rays and the phone's screen (below). Off, the phone's screen has no correction at all. `LARP_PROBE_WORLD_CACHE_LOG=1` logs what it holds and answered once a second. |
 | `LARP_LIGHT_SCORE=1` | off | Once a second the room's light as numbers in the log, ray tracing on or off (below). |
 
 The set is made of these parts:
@@ -51,7 +51,7 @@ The pass starts at, and writes into, these title dispatches. All of them still r
 - `CS_RayMiss`: the title's sky cube. Without it interiors fall dark; the log warns when the set sees no cube.
 - `VS_BlitInteriorStencilQuads`: the room's openings.
 
-## One light store (`LARP_PROBE_WORLD_CACHE=1`, off)
+## One light store (`LARP_PROBE_WORLD_CACHE`, on)
 
 Besides the screen probes the title keeps a world light cache: 5 levels of 32 x 32 x 32 cells about the camera, each
 cell with a probe of L2 SH, filled by its own trace of the screen probes. Without ray queries that trace is left out,

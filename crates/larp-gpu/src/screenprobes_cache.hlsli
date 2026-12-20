@@ -1,4 +1,4 @@
-// Our light store (`crate::screenprobes::worldcache`, LARP_PROBE_WORLD_CACHE=1), laid out as the title's world cache
+// Our light store (`crate::screenprobes::worldcache`, LARP_PROBE_WORLD_CACHE, on by default), laid out as the title's world cache
 // is (its levels and cells, read from the cache's constants), and the adaptive emitters' brightness from it.
 // Pasted at the end of the pass's text only with the switch: without it the text, and so every program, is as before.
 //
@@ -16,7 +16,6 @@
 // in 32 bytes. The store is u0 in the fill and the emitters' pass, u7 in the trace. t7 is the cache's constants.
 RWByteAddressBuffer wc_target : register(u7);
 #define wc_consts lamp_colours
-#define wc_limit unused1
 #define wc_counting unused3
 #define wc_store words
 // In `sky`: the room's mean light (rgb, the probes inside), the probes counted, then the log's counts: cells written

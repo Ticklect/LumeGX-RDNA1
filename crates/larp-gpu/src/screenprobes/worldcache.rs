@@ -1,4 +1,5 @@
-//! One light store for the room and the phone (`LARP_PROBE_WORLD_CACHE=1`, off when not set).
+//! One light store for the room and the phone (`LARP_PROBE_WORLD_CACHE`, on wherever the lighting set runs; `0` or
+//! `off` leaves it out).
 //!
 //! Without ray queries the title's own trace of the screen probes is left out, and with it the light its world
 //! irradiance cache holds indoors: the adaptive emitters (the phone's screen) that read that light at their own place
@@ -70,7 +71,12 @@ const STORE_BYTES: u64 = STORE_SLOTS * STORE_SLOT + 512;
 pub(super) const WC_READ: u32 = 1;
 const WC_COUNT_RAYS: u32 = 2;
 
-/// Whether `value` turns the switch on.
+/// Whether `value` of the store's switch leaves it on: on unless `0` or `off`.
+fn store_on(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim(), "0" | "off"))
+}
+
+/// Whether `value` turns the log on.
 fn switch_on(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1")
 }
@@ -78,7 +84,7 @@ fn switch_on(value: Option<&str>) -> bool {
 /// The switch alone (the pass's text follows it).
 pub(super) fn switched() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| switch_on(std::env::var("LARP_PROBE_WORLD_CACHE").ok().as_deref()))
+    *ON.get_or_init(|| store_on(std::env::var("LARP_PROBE_WORLD_CACHE").ok().as_deref()))
 }
 
 /// Whether the store is fed: the switch, with our trace of the probes.
@@ -534,14 +540,16 @@ mod tests {
     use super::*;
     use windows::core::s;
 
-    /// Off (not set, empty, 0 or anything but 1): no dispatch is watched or has anything recorded after it, and the
-    /// pass's text is the file's as before (so are its programs and the names they are kept under).
+    /// The store is on unless set to 0 or off (the log: on only with 1). Off: no dispatch is watched or has anything
+    /// recorded after it, and the pass's text is the file's as before (so are its programs and the names they are kept
+    /// under).
     #[test]
     fn off_watches_records_and_changes_nothing() {
         for v in [None, Some(""), Some("0"), Some("2"), Some("on")] {
             assert!(!switch_on(v), "{v:?}");
         }
         assert!(switch_on(Some("1")) && switch_on(Some(" 1 ")));
+        assert!(store_on(None) && store_on(Some("")) && store_on(Some("1")) && !store_on(Some("0")) && !store_on(Some(" off ")));
         for hash in [SAMPLE_CACHE, EMITTERS, "741447eb077ae6d3", "8cb27ccf2d50c606", ""] {
             assert!(!wanted(false, hash), "{hash} watched while off");
             assert!(!emitters_for(false, hash), "{hash} hooked while off");
@@ -629,7 +637,6 @@ mod tests {
     const NZ: u32 = 32;
     const LEVELS: u32 = 2;
     const CELLS: u32 = NXY * NXY * NZ * LEVELS;
-    const SH_PROBES: u32 = 64;
 
     /// The camera: forward +y, right +x, up +z; 0.7 across and 0.4 up per unit of depth.
     fn rows() -> [[f32; 3]; 3] {

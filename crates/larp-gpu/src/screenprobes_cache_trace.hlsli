@@ -1,4 +1,4 @@
-// The world cache's part of the trace (`crate::screenprobes::worldcache`, LARP_PROBE_WORLD_CACHE=1): pasted before the
+// The world cache's part of the trace (`crate::screenprobes::worldcache`, LARP_PROBE_WORLD_CACHE, on by default): pasted before the
 // trace only with the switch, as the cache's programs are pasted after the pass (`screenprobes_cache.hlsli`, where
 // `wc_ray` is). Without it the text, and so the trace, is as before.
 //
