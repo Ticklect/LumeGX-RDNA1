@@ -798,7 +798,7 @@ mod tests {
         let dll = d.join("bin").join("helixsr").join("helixsr.dll");
         std::fs::create_dir_all(dll.parent().unwrap()).unwrap();
         std::fs::write(&dll, b"x").unwrap();
-        let e = environment(&s, &layer, true, "20260101-000000");
+        let e = environment(&s, &layer, true);
         let get = |k: &str| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         if crate::system::has_nvidia() {
             assert!(get("LARP_DLSS_PATH").is_some());
