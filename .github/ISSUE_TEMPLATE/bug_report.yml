@@ -41,6 +41,11 @@ body:
       placeholder: "Core i3-10105, 16 GB, Windows 11 24H2"
     validations:
       required: true
+  - type: input
+    id: dlls
+    attributes:
+      label: "Componentes trocados / Componentes sustituidos / Replaced components"
+      description: "O launcher preenche, se achar uma DLL diferente da que ele instala. / El launcher lo rellena si encuentra una DLL distinta de la que instala. / The launcher fills this in if it finds a DLL other than the one it installs."
   - type: dropdown
     id: kind
     attributes:

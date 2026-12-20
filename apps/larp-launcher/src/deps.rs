@@ -132,6 +132,27 @@ pub fn all_swapped(bin: &Path) -> Vec<(Set, Swap)> {
     [Set::Agility, Set::Fsr, Set::Dlss, Set::Xess].into_iter().filter_map(|s| swapped(bin, s).map(|w| (s, w))).collect()
 }
 
+/// The bug report form's "replaced components" line for `swaps` (see [`all_swapped`]), empty when
+/// there are none: "FSR: amd_fidelityfx_upscaler_dx12.dll (another build); ...".
+pub fn report_line(swaps: &[(Set, Swap)]) -> String {
+    swaps
+        .iter()
+        .map(|(set, w)| {
+            let name = match set {
+                Set::Agility => "Agility SDK",
+                Set::Fsr => "FSR",
+                Set::Dlss => "NVIDIA DLSS",
+                Set::Xess => "XeSS",
+                Set::Helixsr => "HelixSR",
+                Set::PresetK => "Preset K",
+            };
+            let what = if w.publisher { "another version from its maker" } else { "another build" };
+            format!("{name}: {} ({what})", w.files.join(", "))
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// `url` into `to`, checked against `sha`; nothing left at `to` otherwise.
 fn save_checked(url: &str, to: &Path, sha: &str, say: &dyn Fn(String)) -> Result<()> {
     let name = to.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
@@ -661,6 +682,19 @@ mod tests {
         assert!(!w.publisher);
         assert_eq!(all_swapped(&d), vec![(Set::Fsr, w)]);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_report_line_names_each_set_its_files_and_whose_they_are() {
+        assert_eq!(report_line(&[]), "");
+        let swaps = [
+            (Set::Fsr, Swap { files: vec!["amd_fidelityfx_upscaler_dx12.dll"], publisher: false }),
+            (Set::Agility, Swap { files: vec!["D3D12Core.dll", "d3d12SDKLayers.dll"], publisher: true }),
+        ];
+        assert_eq!(
+            report_line(&swaps),
+            "FSR: amd_fidelityfx_upscaler_dx12.dll (another build); Agility SDK: D3D12Core.dll, d3d12SDKLayers.dll (another version from its maker)"
+        );
     }
 
     #[test]

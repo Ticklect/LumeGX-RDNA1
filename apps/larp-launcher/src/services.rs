@@ -61,9 +61,10 @@ const REPORT_FORM: &str = "bug_report.yml";
 
 /// The address of the project's bug report form, filled in with what the launcher knows: the
 /// version, `card` and `system` (see [`crate::system::report_lines`]) and, after a crash, the
-/// crash (`crash`, with its time as shown). The rest stays for the player: what happens (the
-/// form's list), what they were doing, and the zip, which a link cannot carry.
-pub fn report_url(crash: Option<(&Crash, &str)>, version: &str, card: &str, system: &str) -> String {
+/// crash (`crash`, with its time as shown), and the fetched DLLs found replaced (`dlls`, see
+/// [`crate::deps::report_line`]; left out when empty). The rest stays for the player: what
+/// happens (the form's list), what they were doing, and the zip, which a link cannot carry.
+pub fn report_url(crash: Option<(&Crash, &str)>, version: &str, card: &str, system: &str, dlls: &str) -> String {
     let mut url = format!("{}/issues/new?template={REPORT_FORM}", crate::paths::REPO_URL);
     let mut field = |id: &str, value: &str| {
         if !value.trim().is_empty() {
@@ -82,6 +83,7 @@ pub fn report_url(crash: Option<(&Crash, &str)>, version: &str, card: &str, syst
     field("version", version);
     field("card", card);
     field("system", system);
+    field("dlls", dlls);
     url
 }
 
@@ -287,7 +289,7 @@ mod tests {
     #[test]
     fn a_crash_report_fills_the_form() {
         let c = Crash { when: 0, what: "larp: unhandled exception 0x80000003".into() };
-        let url = report_url(Some((&c, "08/12/2026 12:00")), "1.5.6", "AMD Radeon RX 7800 XT, 16 GB", "32 GB, Windows 11 24H2 (26100)");
+        let url = report_url(Some((&c, "08/12/2026 12:00")), "1.5.6", "AMD Radeon RX 7800 XT, 16 GB", "32 GB, Windows 11 24H2 (26100)", "");
         assert!(url.starts_with("https://github.com/gabztoo/LumeGX-RDNA1/issues/new?template=bug_report.yml&title=%5BBug%5D%20Crash%3A%20unhandled%20exception%200x80000003&what="));
         assert!(url.contains("%60%60%60%0Alarp%3A%20unhandled%20exception%200x80000003%0A%60%60%60"));
         assert!(url.contains("&version=1.5.6&card=AMD%20Radeon%20RX%207800%20XT%2C%2016%20GB&system=32%20GB%2C%20Windows%2011"));
@@ -296,7 +298,13 @@ mod tests {
 
     #[test]
     fn a_report_without_a_crash_leaves_the_story_to_the_player() {
-        let url = report_url(None, "1.0.9", "AMD Radeon RX 5700 XT, 8 GB", "");
+        let url = report_url(None, "1.0.9", "AMD Radeon RX 5700 XT, 8 GB", "", "");
         assert_eq!(url, "https://github.com/gabztoo/LumeGX-RDNA1/issues/new?template=bug_report.yml&version=1.0.9&card=AMD%20Radeon%20RX%205700%20XT%2C%208%20GB");
+    }
+
+    #[test]
+    fn replaced_dlls_go_into_their_own_field() {
+        let url = report_url(None, "1.0.9", "", "", "FSR: amd_fidelityfx_upscaler_dx12.dll (another build)");
+        assert!(url.ends_with("&version=1.0.9&dlls=FSR%3A%20amd_fidelityfx_upscaler_dx12.dll%20%28another%20build%29"), "{url}");
     }
 }

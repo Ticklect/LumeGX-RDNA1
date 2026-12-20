@@ -618,7 +618,9 @@ impl App {
         }
         let hw = self.hw.clone().unwrap_or_else(|| system::hardware(Some(&layer)));
         let (card, pc) = system::report_lines(&hw);
-        paths::open(&services::report_url(crash, &self.root.version, &card, &pc));
+        // The Status check's answer, or, while it still runs, the same check here.
+        let swaps = if self.swaps_rx.is_some() { deps::all_swapped(&layer.bin) } else { self.swaps.clone() };
+        paths::open(&services::report_url(crash, &self.root.version, &card, &pc, &deps::report_line(&swaps)));
     }
 
     /// The suggestion against the choices now; applied if the player says so. `first`: the
