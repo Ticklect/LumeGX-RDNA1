@@ -64,7 +64,7 @@ impl Lang {
     }
 }
 
-static ES: [(&str, &str); 256] = [
+static ES: [(&str, &str); 257] = [
     ("agility_missing", "Falta este componente obligatorio"),
     ("all_pipes", "Crear todas las canalizaciones en el menú"),
     ("all_pipes_note", "Activado: todas se crean en el menú antes de jugar; el primer inicio tarda más y no queda ninguna por crear durante el juego. Desactivado: solo las que usaron partidas anteriores; el resto se crea mientras juegas."),
@@ -194,6 +194,7 @@ static ES: [(&str, &str); 256] = [
     ("m_share_no_game", "Selecciona primero la carpeta en Juego. Los ajustes de F10 se guardan con los datos del juego."),
     ("m_update_bad", "No se instaló la actualización. {0}"),
     ("m_update_done", "LumeGX se actualizó a v{0}. Se volverá a abrir el lanzador."),
+    ("m_zip_copied", "El ZIP de los registros está copiado: pégalo con Ctrl+V en el formulario de GitHub o en Discord. También queda abierta la carpeta donde está."),
     ("mesh_batch", "Tamaño de lote de mallas"),
     ("mesh_batch_note", "128 es el predeterminado. 32 y 64 son para pruebas."),
     ("missing", "Revisar instalación"),
@@ -323,7 +324,7 @@ static ES: [(&str, &str); 256] = [
     ("xess_missing", "Sin instalar o incompleto. Descarga 73 MB para usar Intel XeSS (reescalado y generación de fotogramas)."),
 ];
 
-static EN: [(&str, &str); 256] = [
+static EN: [(&str, &str); 257] = [
     ("agility_missing", "missing (required)"),
     ("all_pipes", "Make every pipeline at the menu"),
     ("all_pipes_note", "On: every pipeline is made at the menu before play; a longer first start, nothing left to make while you play. Off: only those earlier runs drew; the rest are made during play"),
@@ -453,6 +454,7 @@ static EN: [(&str, &str); 256] = [
     ("m_share_no_game", "Choose the game folder first (Game tab): F10's settings are kept with the game's data."),
     ("m_update_bad", "The update was not installed: {0}"),
     ("m_update_done", "LumeGX is now v{0}. The launcher opens again."),
+    ("m_zip_copied", "The logs' zip is copied: paste it with Ctrl+V into the GitHub form or into Discord. The folder holding it is open too."),
     ("mesh_batch", "Mesh draw batch"),
     ("mesh_batch_note", "128 is the default. 32 and 64 are for testing"),
     ("missing", "Something is missing: see Game"),
@@ -582,7 +584,7 @@ static EN: [(&str, &str); 256] = [
     ("xess_missing", "not there or incomplete: Get it (73 MB) for the Intel XeSS upscaler and frame generation choices"),
 ];
 
-static PT: [(&str, &str); 256] = [
+static PT: [(&str, &str); 257] = [
     ("agility_missing", "faltando (obrigatório)"),
     ("all_pipes", "Criar todos os pipelines no menu"),
     ("all_pipes_note", "Ligado: todos são criados no menu antes de jogar; a primeira abertura demora mais e nenhum fica para criar durante o jogo. Desligado: só os que partidas anteriores usaram; o resto é criado enquanto você joga"),
@@ -712,6 +714,7 @@ static PT: [(&str, &str); 256] = [
     ("m_share_no_game", "Escolha a pasta do jogo primeiro (aba Jogo): os ajustes do F10 ficam junto dos dados do jogo."),
     ("m_update_bad", "A atualização não foi instalada: {0}"),
     ("m_update_done", "O LumeGX agora está na v{0}. O launcher vai abrir de novo."),
+    ("m_zip_copied", "O zip dos logs foi copiado: cole com Ctrl+V no formulário do GitHub ou no Discord. A pasta onde ele está também fica aberta."),
     ("mesh_batch", "Lote de desenho de malhas"),
     ("mesh_batch_note", "128 é o padrão. 32 e 64 são para teste"),
     ("missing", "Falta algo: veja Jogo"),

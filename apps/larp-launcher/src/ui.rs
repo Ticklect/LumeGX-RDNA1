@@ -666,8 +666,11 @@ impl App {
     /// report form opened, filled in with this PC and, after a crash, the crash (`crash`).
     fn report(&mut self, crash: Option<(&services::Crash, &str)>) {
         let Some(layer) = self.root.layer.clone() else { return };
-        if services::log_zip(&layer).is_none() {
-            self.say(self.t("m_no_zip"), Kind::Warning);
+        // The zip on the clipboard, for the form opened below (a URL can't carry a file).
+        match services::log_zip(&layer) {
+            None => self.say(self.t("m_no_zip"), Kind::Warning),
+            Some(zip) if paths::copy_file(&zip) => self.say(self.t("m_zip_copied"), Kind::Info),
+            Some(_) => {}
         }
         let hw = self.hw.clone().unwrap_or_else(|| system::hardware(Some(&layer)));
         let (card, pc) = system::report_lines(&hw);

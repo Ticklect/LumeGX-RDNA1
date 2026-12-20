@@ -355,6 +355,51 @@ pub fn show_in_folder(file: &Path) {
     let _ = std::process::Command::new("explorer.exe").raw_arg(select_arg(file)).spawn();
 }
 
+/// `file` on the clipboard as a file (`CF_HDROP`, what Explorer's Copy puts there), so Ctrl+V
+/// attaches it: in Discord, in a GitHub comment or issue, in a folder. False when the clipboard
+/// could not be had (another program holding it open). Call from the window's thread: the
+/// launcher's active window owns the clipboard, as `SetClipboardData` needs an owner.
+pub fn copy_file(file: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+    use windows_sys::Win32::UI::Shell::DROPFILES;
+    const CF_HDROP: u32 = 15;
+
+    // DROPFILES, then the path in UTF-16, ended by two NULs (the end of the path and of the list).
+    let path: Vec<u16> = file.as_os_str().encode_wide().chain([0, 0]).collect();
+    let head = std::mem::size_of::<DROPFILES>();
+    unsafe {
+        let mem = GlobalAlloc(GMEM_MOVEABLE, head + path.len() * 2);
+        if mem.is_null() {
+            return false;
+        }
+        let at = GlobalLock(mem).cast::<u8>();
+        if at.is_null() {
+            GlobalFree(mem);
+            return false;
+        }
+        let drop = DROPFILES { pFiles: head as u32, pt: std::mem::zeroed(), fNC: 0, fWide: 1 };
+        at.cast::<DROPFILES>().write_unaligned(drop);
+        std::ptr::copy_nonoverlapping(path.as_ptr().cast::<u8>(), at.add(head), path.len() * 2);
+        GlobalUnlock(mem);
+        if OpenClipboard(GetActiveWindow()) == 0 {
+            GlobalFree(mem);
+            return false;
+        }
+        EmptyClipboard();
+        // Once set, the memory is the clipboard's; freed here only if it was refused.
+        let set = !SetClipboardData(CF_HDROP, mem).is_null();
+        if !set {
+            GlobalFree(mem);
+        }
+        CloseClipboard();
+        set
+    }
+}
+
 /// Explorer's `/select,"<file>"`, written as is. Passed as an ordinary argument, a path with a
 /// space gets the whole of it quoted (`"/select,C:\a b\x.zip"`), which Explorer does not take: it
 /// opens Documents with nothing selected. A Windows path holds no `"`.
@@ -508,6 +553,29 @@ pub fn stamp_now() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The zip on the clipboard reads back as that one file, as Explorer's Copy puts it. Ignored:
+    /// it replaces what the clipboard holds. `cargo test -- --ignored copy_file` runs it.
+    #[test]
+    #[ignore]
+    fn copy_file_puts_the_file_on_the_clipboard() {
+        use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+        use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
+        let file = std::env::temp_dir().join(format!("larp-logs clip {}.zip", std::process::id()));
+        std::fs::write(&file, b"PK").expect("a file to copy");
+        assert!(copy_file(&file), "the clipboard taken");
+        let got = unsafe {
+            assert_ne!(OpenClipboard(std::ptr::null_mut()), 0);
+            let drop = GetClipboardData(15) as HDROP;
+            let count = DragQueryFileW(drop, u32::MAX, std::ptr::null_mut(), 0);
+            let mut name = vec![0u16; 1024];
+            let len = DragQueryFileW(drop, 0, name.as_mut_ptr(), name.len() as u32) as usize;
+            CloseClipboard();
+            (count, String::from_utf16_lossy(&name[..len]))
+        };
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(got, (1, file.display().to_string()));
+    }
 
     #[test]
     fn bytes_and_thousands() {
