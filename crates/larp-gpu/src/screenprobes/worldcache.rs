@@ -224,6 +224,18 @@ pub(super) fn noted(_hash: &str, views: &Views) {
     *kept = consts.map(|consts| Cache { consts, frame: crate::frame::current() });
 }
 
+/// The title's frame constants as ActivateProbes last bound them, for the camera's world position at the emitters.
+/// Kept apart from what the trace takes (`SEEN`, taken at our trace, which runs before the emitters in the frame: read
+/// from there the emitters found it only on the rare frames the trace had not taken it yet).
+static GLOBALS: Mutex<Option<Words>> = Mutex::new(None);
+
+/// ActivateProbes' frame constants ([`GLOBALS`]), with the switch.
+pub(super) fn note_globals(globals: &Option<Words>) {
+    if on() && globals.is_some() {
+        *GLOBALS.lock().unwrap_or_else(|e| e.into_inner()) = globals.clone();
+    }
+}
+
 /// The pass's constants of the emitters (their t1+9, 32 bytes, read from title memory): white, toe, floor, gain,
 /// s40; None where they cannot be read or are not the curve's (a floor and s40 above 0, all finite).
 fn emitter_constants(views: &Views) -> Option<[f32; 5]> {
@@ -245,9 +257,7 @@ fn emitter_constants(views: &Views) -> Option<[f32; 5]> {
 /// (t1+6 for the set at t1+2, t1+5 for t1+4). Whether anything was recorded (the caller then sets the title's state
 /// again).
 pub(crate) fn emitters(list: &HostList, views: &Views) -> bool {
-    let Some(globals) = SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|s| s.globals.clone()) else {
-        return false;
-    };
+    let Some(globals) = GLOBALS.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return false };
     let Some(eye) = eye_of(&globals) else { return false };
     let Some(s) = emitter_constants(views) else {
         static SAID: std::sync::Once = std::sync::Once::new();
@@ -1054,11 +1064,12 @@ mod tests {
     /// On the card: the title's curve (`cache_curve`) gives the checks by hand at luminance 50 (0.0227, 0.0162 and
     /// 0.00117 at exposures 0, 0.022 and 1) and the CPU's values, the floor for a low light, and W 0.70 at base 50 for
     /// the light that makes it; W 2.66 at base 50 is past the most any light gives at exposure 0.0215 (the curve's
-    /// top), and is reached at a lower exposure. Then the emitters' program on a store of one
-    /// held cell: an adaptive emitter of the direct form there takes that cell's light (L00 x Y00 x 8), one of the
+    /// top), and is reached at a lower exposure. Then the emitters' program on a store of two
+    /// held cells: an adaptive emitter of the direct form at one takes the other's light, two cells off (L00 x Y00 x 8),
+    /// not its own cell's (left out: its own screen and the hand); one of the
     /// record form where no cell is held the room's mean (as irradiance, L00 x pi Y00 x 8), each its W by the curve
     /// times the title's W over its floor; one not adaptive and one whose W the title lit itself keep theirs; outside,
-    /// all keep theirs.
+    /// all keep theirs. The W is written on each of 8 frames in a row with the store unchanged.
     #[test]
     #[ignore = "needs a D3D12 device: cargo test --release -p larp-gpu --lib -- --ignored worldcache"]
     fn the_emitters_take_the_titles_curve_of_the_store() {
@@ -1130,13 +1141,18 @@ mod tests {
         let table_words: Vec<u32> = title_w.iter().flat_map(|w| [1.0f32.to_bits(), 2.0f32.to_bits(), 3.0f32.to_bits(), w.to_bits()]).collect();
         let mut store_bytes = vec![0u8; STORE_BYTES as usize];
         store_head(&mut store_bytes);
-        let (slot, tag) = world_slot(at_held);
-        let h = |v: f32| u32::from(half_bits(v));
-        let sb = slot * STORE_SLOT as usize;
-        store_bytes[sb..sb + 4].copy_from_slice(&(h(held_l00[0]) | h(held_l00[1]) << 16).to_le_bytes());
-        store_bytes[sb + 4..sb + 8].copy_from_slice(&h(held_l00[2]).to_le_bytes());
-        store_bytes[sb + 56..sb + 60].copy_from_slice(&tag[0].to_le_bytes());
-        store_bytes[sb + 60..sb + 64].copy_from_slice(&(tag[1] | 5 << 17).to_le_bytes());
+        // The emitter's own cell holds a bright light (its own screen and the hand: left out), the ring two cells off
+        // the light the emitter takes.
+        let ring = [at_held[0] + 2.0, at_held[1], at_held[2]];
+        for (place, l00) in [(at_held, [6.0f32, 5.0, 4.0]), (ring, held_l00)] {
+            let (slot, tag) = world_slot(place);
+            let h = |v: f32| u32::from(half_bits(v));
+            let sb = slot * STORE_SLOT as usize;
+            store_bytes[sb..sb + 4].copy_from_slice(&(h(l00[0]) | h(l00[1]) << 16).to_le_bytes());
+            store_bytes[sb + 4..sb + 8].copy_from_slice(&h(l00[2]).to_le_bytes());
+            store_bytes[sb + 56..sb + 60].copy_from_slice(&tag[0].to_le_bytes());
+            store_bytes[sb + 60..sb + 64].copy_from_slice(&(tag[1] | 5 << 17).to_le_bytes());
+        }
         let sky_with = |counted: u32| {
             let mut s = vec![0u8; SKY_BYTES as usize];
             let words = [room[0].to_bits(), room[1].to_bits(), room[2].to_bits(), 100, counted];
@@ -1162,7 +1178,9 @@ mod tests {
             ce[12 + k] = EYE[k].to_bits();
         }
         ce[21] = WC_READ;
-        let run = |counted: u32| -> (Vec<f32>, Vec<f32>) {
+        let run = |counted: u32, frame: u32| -> (Vec<f32>, Vec<f32>) {
+            let mut ce = ce;
+            ce[0] = frame;
             let table_a = card.buffer(&bytes32(&table_words));
             let table_b = card.buffer(&vec![0u8; 256]);
             let sky = card.buffer(&sky_with(counted));
@@ -1185,7 +1203,7 @@ mod tests {
             let floats = |b: Vec<u8>| b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<f32>>();
             (floats(card.read(&table_a, 0, 64)), floats(card.read(&sky, EMITTED_AT, 16)))
         };
-        let (w, l) = run(150);
+        let (w, l) = run(150, 10);
         let l0 = lum(held_l00) * 0.282095 * 8.0;
         let l1 = lum(room) * k * 0.125 * 4.0 * std::f32::consts::PI * 0.282095 * 0.886227 * 8.0;
         let w_of = |l: f32| floor_w / TITLE[2] * TITLE[2].max(TITLE[3] * curve(l, e, TITLE));
@@ -1195,7 +1213,12 @@ mod tests {
         assert!((w[7] - w_of(l1)).abs() <= 0.005 * w_of(l1), "the record form's W {}", w[7]);
         assert!(w[11] == 7.0 && w[15] == 0.5, "a W not ours changed: {w:?}");
         assert!(w[0] == 1.0 && w[1] == 2.0 && w[2] == 3.0, "the other components changed: {w:?}");
-        let (w, l) = run(300);
+        // Every one of 8 frames in a row, the title's table written afresh each frame, the store as it is.
+        for frame in 11..19 {
+            let (w, _) = run(150, frame);
+            assert!((w[3] - w_of(l0)).abs() <= 0.005 * w_of(l0) && (w[7] - w_of(l1)).abs() <= 0.005 * w_of(l1), "frame {frame}: W {w:?}");
+        }
+        let (w, l) = run(300, 19);
         println!("outside: W {:?}, L {l:?}", [w[3], w[7], w[11], w[15]]);
         assert!(w[3] == floor_w && w[7] == floor_w && w[11] == 7.0 && w[15] == 0.5, "outside a W changed: {w:?}");
         assert!(l[0] == -1.0 && l[1] == -1.0, "outside L {l:?}");

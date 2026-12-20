@@ -351,6 +351,7 @@ pub(crate) fn noted(hash: &str, views: &Views) {
     let camera = words(views, 1, 1, false).filter(|w| w.len >= 96);
     let records = words(views, 1, 5, true);
     let globals = words(views, 0, 28, false).filter(|w| w.len >= 956);
+    worldcache::note_globals(&globals);
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     *seen = match (depth, camera, records) {
         (Some((depth, depth_copy)), Some(camera), Some(records)) => {

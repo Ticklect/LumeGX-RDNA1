@@ -72,8 +72,9 @@ carries the light for both:
   openings' fill (the store carries what the room's surfaces send each other). A ray inside leaves the room only by
   an opening (the openings' lights, with their plane test, and the exits on screen), not through 15 m of empty grid;
 - after `LightMixOutputCS_Scene_Emitters`, each adaptive emitter inside a room (the phone's screen) gets the W the
-  title's own rule gives the store's light at its place (the 8 cells about it, trilinear; with none held, the room's
-  mean): the title's curve `x = L / (L E + 1)` and its toe over white 50 / 2200, with its own constants and exposure
+  title's own rule gives the store's light about its place, every frame (the mean of the held cells 2 to 3 m off
+  it, at the room's scale: the cells right at it hold the emitter's own screen, the hand and the body; with none
+  held, the room's mean): the title's curve `x = L / (L E + 1)` and its toe over white 50 / 2200, with its own constants and exposure
   texel, times the modulation the title worked out. Outside, or where the title lit the emitter above its floor
   itself, the title's W stays. The title's cache is not written.
 

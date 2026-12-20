@@ -44,6 +44,10 @@ static const float WC_BLEND = 0.1;
 // replayed for a bounded time, so light from before a change (a lamp, the hour, a term of the pass) cannot persist
 // in a cell the camera does not return to.
 static const uint WC_LIFE = 900;
+// The emitters read the store's cells within 3 of their own (a 7 m block at 1 m cells: the room's scale), leaving out
+// their own and its 26 neighbours (within 1.5 m: the emitter, the hand and the body round it).
+static const int WC_EMITTER_REACH = 3;
+static const int WC_EMITTER_OWN = 1;
 // The steps of a ray through the store, a cell of the finest level each.
 static const uint WC_RAY_STEPS = 8;
 
@@ -318,8 +322,8 @@ void wc_table_set(uint set, uint at, float w) {
 // world position, 21 WC_READ. t6 and t7 the two sets' records (128 bytes, the position at
 // 0, base at +0x2c, mode at +0x40, selector at +0x44), t4 their counts (t1+3), u7 and u5 the tables the title wrote
 // (16 bytes an emitter, W in the fourth word), t5 the exposure texel, u0 the store, u6 our sky buffer (the room's
-// mean, k). For an adaptive emitter (mode bit 0x100) inside a room (by the room's mean last made): L from the store at
-// its place (the held cells of the 8 about it, trilinear; none: the room's mean), in the title's units at its curve:
+// mean, k). For an adaptive emitter (mode bit 0x100) inside a room (by the room's mean last made): L from the store
+// about its place (the held cells of the ring round it; none: the room's mean), in the title's units at its curve:
 // the scene's light, the record form (selector >= 0) as irradiance (L00 x pi Y00 x 8), the direct form as radiance
 // (L00 x Y00 x 8), luminance. W = the title's W / floor x max(floor, gain x curve(L)): the title's W on our path is
 // its floor (base x its modulation x floor), so the modulation and tint it worked out stay as they are. A W above
@@ -345,33 +349,38 @@ void cache_emitters(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint
     float4 sc = wc_curve_s();
     float s40 = wc_curve_s40();
     float3 e = asfloat(uint3(stencil_bits, exit_frame, exit_cap));
-    // The store's light at the emitter's place: the 8 cells about it, trilinear, those holding light.
+    // The store's light about the emitter at the room's scale: the mean of the held cells of the finest level within
+    // WC_EMITTER_REACH cells of the emitter's own, leaving out those within WC_EMITTER_OWN of it. The cells right at
+    // the emitter hold what our probes on the emitter's own screen, the hand and the body round it saw (the camera's
+    // closest surfaces, lit by the emitter itself and by the window in front of them); the ring round them holds the
+    // room's light the emitter's own place gets. With none held there (or none lit), the room's mean.
     float3 c0 = 0;
-    float weight = 0;
+    float held_n = 0;
     uint4 head = wc_store.Load4(WC_HEAD);
     uint level;
     float3 s;
     float3 p = pos - e;
     if (head.w == 1 && head.x > 0 && head.y > 0 && wc_head_level(wc_store, head, p, level, s)) {
-        float3 g = (e + p) / s - 0.5;
-        float3 f0 = frac(g);
-        for (uint j = 0; j < 8; j++) {
-            float3 o = float3((j >> 2) & 1, (j >> 1) & 1, j & 1);
-            float3 q = (floor(g) + o + 0.5) * s - e;
+        int3 own = int3(floor((e + p) / s));
+        int span = 2 * WC_EMITTER_REACH + 1;
+        [loop] for (int j = 0; j < span * span * span; j++) {
+            int3 o = int3(j / (span * span), (j / span) % span, j % span) - WC_EMITTER_REACH;
+            if (max(abs(o.x), max(abs(o.y), abs(o.z))) <= WC_EMITTER_OWN) continue;
+            float3 q = (float3(own + o) + 0.5) * s - e;
             uint slot;
             uint2 tag;
             wc_world(q, e, s, head.xy, level, slot, tag);
             if (slot >= WC_SLOTS || !wc_holds(wc_store, slot, tag, value)) continue;
-            float3 t = lerp(1 - f0, f0, o);
-            float wt = t.x * t.y * t.z;
-            c0 += wt * wc_safe(wc_l00(wc_store, slot * WC_SLOT));
-            weight += wt;
+            c0 += wc_safe(wc_l00(wc_store, slot * WC_SLOT));
+            held_n += 1;
         }
     }
     float k = asfloat(sky.Load(WC_K_KEPT));
-    if (weight > 1e-6) c0 /= weight;
-    else if (k > 0 && k < 1e20) c0 = wc_safe(asfloat(room.xyz)) * (k * 0.125 * 4 * WC_PI * 0.282095);
-    else return;
+    if (held_n > 0) c0 /= held_n;
+    if (!(held_n > 0 && dot(c0, float3(0.2126, 0.7152, 0.0722)) > 0)) {
+        if (!(k > 0 && k < 1e20)) return;
+        c0 = wc_safe(asfloat(room.xyz)) * (k * 0.125 * 4 * WC_PI * 0.282095);
+    }
     float l = dot(c0, float3(0.2126, 0.7152, 0.0722)) * (sel >= 0 ? 0.886227 : 0.282095) * 8;
     uint at = i * 16 + 12;
     float w_title = wc_table_w(set, at);
