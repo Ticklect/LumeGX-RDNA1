@@ -738,6 +738,40 @@ pub(crate) fn compare_facts(decoded: &Facts, kept: &Facts, container: &[u8]) {
     }
 }
 
+/// Waits up to `timeout` for the entries handed to the cache's writer to be written, and says
+/// so (`why`: what came to an end). At the end of the pipeline hold (on a thread of its own,
+/// [`drain_soon`]) and when the process ends by its normal path (`pipeline::save_pipeline_cache`):
+/// a start ended by force after either has lost only what was made later.
+pub(crate) fn drain(why: &'static str, timeout: std::time::Duration) {
+    let Some(cache) = CACHE.get() else { return };
+    let began = std::time::Instant::now();
+    let done = cache.flush(timeout);
+    let s = cache.stats();
+    tracing::info!(
+        why,
+        done,
+        waited_ms = began.elapsed().as_millis() as u64,
+        written = s.written,
+        still_waiting = cache.waiting(),
+        not_written_queue_full = s.dropped,
+        not_written_failed = s.failed,
+        "shader cache: the writer drained"
+    );
+}
+
+/// [`drain`] on a thread of its own, with 10 s at most: the caller goes on at once.
+pub(crate) fn drain_soon(why: &'static str) {
+    if CACHE.get().is_none() {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("larp-shader-cache-drain".into())
+        .spawn(move || drain(why, std::time::Duration::from_secs(10)));
+    if let Err(e) = spawned {
+        tracing::debug!(error = %e, "shader cache: no thread to drain the writer");
+    }
+}
+
 /// The cache's summary since the start, in the log (at each "host pipelines: all made").
 pub(crate) fn say_summary() {
     let Some(cache) = CACHE.get() else { return };

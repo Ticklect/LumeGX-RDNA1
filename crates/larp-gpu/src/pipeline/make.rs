@@ -1503,6 +1503,7 @@ fn progress() {
                             "pipelines: every queued one is made, the title gets its input"
                         );
                     }
+                    crate::shader_cache::drain_soon("the pipeline hold ended");
                 }
                 if !HOLD.load(Ordering::Relaxed) {
                     batch_from = done.load(Ordering::Relaxed);

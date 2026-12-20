@@ -1052,6 +1052,8 @@ pub(crate) fn prepare_host() {
 /// (`blobs::end`), and the title's creations the lists on disk lack
 /// (`created::save`).
 pub fn save_pipeline_cache() {
+    // The translations still on their way to disk first (3 s at most).
+    crate::shader_cache::drain("the process ends", std::time::Duration::from_secs(3));
     blobs::end();
     blobs::save_created();
 }

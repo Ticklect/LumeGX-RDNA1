@@ -135,6 +135,9 @@ struct Inner {
     said_dropped: AtomicBool,
     said_failed: Arc<AtomicBool>,
     said_corrupt: AtomicBool,
+    /// Held by a test to stop the writer before its next entry.
+    #[cfg(test)]
+    gate: Arc<Mutex<()>>,
 }
 
 /// Content-addressed store under the user's cache directory.
@@ -167,6 +170,8 @@ impl Cache {
                 said_dropped: AtomicBool::new(false),
                 said_failed: Arc::default(),
                 said_corrupt: AtomicBool::new(false),
+                #[cfg(test)]
+                gate: Arc::default(),
             }),
         }
     }
@@ -184,6 +189,11 @@ impl Cache {
             failed: self.inner.failed.load(Ordering::Relaxed),
             corrupt: self.inner.corrupt.load(Ordering::Relaxed),
         }
+    }
+
+    /// Entries handed to the writer and not yet written (or failed).
+    pub fn waiting(&self) -> usize {
+        self.inner.pending.lock().unwrap_or_else(|e| e.into_inner()).entries.len()
     }
 
     /// Waits up to `timeout` for the entries handed to the writer to be
@@ -358,10 +368,14 @@ fn spawn_writer(inner: &Inner) -> Option<SyncSender<WriteJob>> {
     let (sender, jobs) = sync_channel(inner.queue_cap);
     let pending = inner.pending.clone();
     let (written, failed, said_failed) = (inner.written.clone(), inner.failed.clone(), inner.said_failed.clone());
+    #[cfg(test)]
+    let gate = inner.gate.clone();
     let spawned = std::thread::Builder::new().name("larp-cache-writer".into()).spawn(move || {
         for job in jobs {
             match job {
                 WriteJob::Entry { path, bytes, replace } => {
+                    #[cfg(test)]
+                    drop(gate.lock().unwrap_or_else(|e| e.into_inner()));
                     match write_entry(&path, &bytes, replace) {
                         Ok(()) => {
                             written.fetch_add(1, Ordering::Relaxed);
@@ -699,6 +713,38 @@ mod tests {
         }
         let s = [a.stats(), b.stats()];
         assert_eq!(s.iter().map(|s| s.failed + s.dropped).sum::<u64>(), 0, "{s:?}");
+    }
+
+    #[test]
+    fn a_flush_waits_for_every_queued_entry_and_no_longer_than_asked() {
+        let dir = Dir::new();
+        let made = AtomicUsize::new(0);
+        let cache = dir.cache();
+        // Nothing queued, no writer yet: at once.
+        assert!(cache.flush(Duration::ZERO));
+        let keys: Vec<CacheKey> = (0..500u32).map(|i| key(&i.to_le_bytes())).collect();
+        for (i, k) in keys.iter().enumerate() {
+            get(&cache, k, &(i as u32).to_le_bytes(), &made);
+        }
+        assert!(cache.flush(Duration::from_secs(30)));
+        assert_eq!(cache.waiting(), 0);
+        assert_eq!(cache.stats().written, 500);
+        for k in &keys {
+            assert!(cache.path_for(k).is_file());
+        }
+        // A writer held up (as by a slow disk: here before its next write):
+        // the flush gives up after its time, and the entries are written once it goes on.
+        let held = cache.inner.gate.lock().unwrap();
+        let more: Vec<CacheKey> = (500..600u32).map(|i| key(&i.to_le_bytes())).collect();
+        for k in &more {
+            get(&cache, k, b"m", &made);
+        }
+        let began = std::time::Instant::now();
+        assert!(!cache.flush(Duration::from_millis(200)));
+        assert!(began.elapsed() < Duration::from_secs(5), "bounded");
+        drop(held);
+        assert!(cache.flush(Duration::from_secs(30)));
+        assert_eq!(cache.stats().written, 600);
     }
 
     #[test]
