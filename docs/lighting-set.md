@@ -22,7 +22,7 @@ used and the set does nothing.
 | `LARP_RAY_QUERIES=0` | (card) | The title's rays all miss and the set traces in their place. Needs a restart to switch. |
 | `LARP_SCREEN_PROBES=title` | | Keeps the title's own probe filters; the set's pass is not run. |
 | `LARP_PROBE_OPENING_PLANE=0` | on | An opening covered at its own plane (a curtain, a blind, a shut door: most of 3 x 3 points over its face solid in the occupancy grid) gives no light. `LARP_PROBE_OPENING_LOG=1` logs each opening's points. |
-| `LARP_PROBE_WORLD_CACHE=1` | off | The title's world light cache is fed from our probes (below). `LARP_PROBE_WORLD_CACHE_LOG=1` logs what was marked and written once a second. |
+| `LARP_PROBE_WORLD_CACHE=1` | off | One light store for our probes' rays and the phone's screen (below). `LARP_PROBE_WORLD_CACHE_LOG=1` logs what it holds and answered once a second. |
 | `LARP_LIGHT_SCORE=1` | off | Once a second the room's light as numbers in the log, ray tracing on or off (below). |
 
 The set is made of these parts:
@@ -51,37 +51,38 @@ The pass starts at, and writes into, these title dispatches. All of them still r
 - `CS_RayMiss`: the title's sky cube. Without it interiors fall dark; the log warns when the set sees no cube.
 - `VS_BlitInteriorStencilQuads`: the room's openings.
 
-## The world light cache (`LARP_PROBE_WORLD_CACHE=1`, off)
+## One light store (`LARP_PROBE_WORLD_CACHE=1`, off)
 
 Besides the screen probes the title keeps a world light cache: 5 levels of 32 x 32 x 32 cells about the camera, each
-cell with a probe of L2 SH. Its own trace of the screen probes marks the cells it wants; without ray queries that trace
-is left out, so the cache holds only a few probes about the title's sample points, all lit by the sky. Emitters that read
-the cache at their own place (the phone's screen, among others) then find nothing indoors and fall to their floor.
+cell with a probe of L2 SH, filled by its own trace of the screen probes. Without ray queries that trace is left out,
+so the cache holds only a few sky-lit probes: the emitters that read it at their own place (the phone's screen) fall to
+their floor indoors, and the room's probes had no store of their own for what lies off screen.
 
-With the switch:
-- before `CS_LightMixer_ActivateIrradianceCache`, each of our probes marks the cell corner about it that faces the
-  camera, as the title's trace did; the title gives those cells probes the same frame;
-- after our trace, every cell with a probe gets our light: the SH of the nearest probe of ours on screen inside a room
-  (its hemisphere, the other half its mean). Outside the title's values stay, so the street is as before.
-- one store: what a cell is given is kept in a store of ours, a slot a cell at the cell's place in the world, tagged
-  with that place, whatever probe the title gives the cell. Off screen, behind the camera or hidden, a cell takes what
-  is kept for it; seen again, its new light goes into what is kept by a tenth a frame (at 30 frames a second: about the
-  title's own resolve's 16 frames, so a frame's jittered rays do not swing it, and a light turned on shows within a
-  second). A cell never seen takes inside the mean L0 of its kept neighbours, else the room's mean light.
-- the probes' rays inside that reach nothing on screen read the same store: the last cell holding light along the ray
+With the switch one store of ours, laid out as the title's cache's window (its levels and cells, from its constants),
+carries the light for both:
+- after our trace, every cell of the window on screen near one of our probes inside a room takes that probe's light
+  (its hemisphere, the other half its mean) as L2 SH, blended into what its slot holds by a tenth a frame (at 30 frames
+  a second: about the title's own resolve's 16 frames, so a frame's jittered rays do not swing it, and a light turned
+  on shows within a second). A slot a cell, at the cell's place in the world, tagged with that place and the frame it
+  was last written: off screen it keeps its light for 30 s, then holds nothing, so light from before a change is not
+  replayed for ever. Outside nothing is written;
+- the probes' rays inside that reach nothing on screen read the store: the last cell holding light along the ray
   before the occupancy grid's first solid cell (up to 8 cells of the finest level), times the room's mean colour, in
-  place of the room's level. Where the store holds nothing that way, the room's level as before. The sky term, the
-  openings and the opening plane are as they were.
+  place of the room's level. Where the store holds nothing that way, the room's level as before but without the
+  openings' fill (the store carries what the room's surfaces send each other). A ray inside leaves the room only by
+  an opening (the openings' lights, with their plane test, and the exits on screen), not through 15 m of empty grid;
+- after `LightMixOutputCS_Scene_Emitters`, each adaptive emitter inside a room (the phone's screen) gets the W the
+  title's own rule gives the store's light at its place (the 8 cells about it, trilinear; with none held, the room's
+  mean): the title's curve `x = L / (L E + 1)` and its toe over white 50 / 2200, with its own constants and exposure
+  texel, times the modulation the title worked out. Outside, or where the title lit the emitter above its floor
+  itself, the title's W stays. The title's cache is not written.
 
 The loop probe -> store -> probe cannot brighten the room: the store answers only rays that reached nothing on screen,
 and passes on the room's mean colour (at most 0.8) of what it holds, so each turn of the loop keeps less than it got and
 the light settles below what the hits and openings give over 1 minus that colour (a card test runs the loop).
 
-The cache's SH is the scene's radiance / 8; our probes' light is x 1/k, so a cell takes ours x k / 8. The cache's
-buffers are taken to be a pair that changes places each frame: the fill writes the pair
-`CS_LightMixer_SampleIrradianceCache` read this frame, which the emitters then read the next (the log says whether they
-do). The title's sampled records of this frame are not changed. Next frame,
-`LightMixOutputCS_Scene_Lights` reads the filled cells too, for the lights that read the cache at their own place.
+The store's SH is the title's cache's units, the scene's radiance / 8; our probes' light is x 1/k, so a cell takes ours
+x k / 8.
 
 ## The light score (`LARP_LIGHT_SCORE=1`, off)
 
@@ -93,7 +94,9 @@ the same way. Once a second the log's `light score` line gives:
 - `exposure`, `exposure_log2`: the exposure texel the emitters read (`PS_CalculateExposure`'s target);
 - `k`: the first word of the 16-byte exposure buffer the light programs read;
 - `adaptive`: each emitter on the adaptive path (mode bit 0x100), as set and index, selector (-1: it reads the world
-  cache at its own place), base and the W the emitters' pass wrote; `none` when there is none.
+  cache at its own place), base, its W (with the store, the one ours gave it) and `L`, the light the store gave it at
+  its curve's input (the scene's luminance; -1 outside, where the title's W stays; `-` without the store); `none`
+  when there is none. On the curve at exposure 0.0215 and base 50, W 0.25246 is L 2.07.
 
 Reference, the hotel room at 13:00 with ray tracing, phone up indoors: lit room 0.0020, gather room 0.0087, exposure
 0.0215, the phone's W 0.25246.

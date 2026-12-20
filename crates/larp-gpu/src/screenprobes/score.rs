@@ -6,7 +6,8 @@
 //!   at the upscaler's dispatch, when the scene is lit whole;
 //! - the final gather's diffuse light: t1+12 of `CS_FinalGather_1_1_1_0`, the second of the pair, which both write
 //!   it, read after that dispatch;
-//! - after `LightMixOutputCS_Scene_Emitters`: the exposure texel it reads (t0+98, `PS_CalculateExposure`'s target),
+//! - after `LightMixOutputCS_Scene_Emitters` (and, with the light store, after ours gives the adaptive emitters their
+//!   W): the exposure texel it reads (t0+98, `PS_CalculateExposure`'s target),
 //!   the 16-byte buffer of k (t0+21), its two sets of emitters (128-byte records at t1+2 and t1+4, their counts the
 //!   two words of t1+3) and the tables it wrote for them (t1+6 and t1+5, 16 bytes an emitter, W in the fourth word).
 //!
@@ -43,10 +44,11 @@ const AT_K: u64 = AT_EXPOSURE + 16;
 const AT_COUNTS: u64 = AT_K + 16;
 const AT_RECORDS: [u64; 2] = [AT_COUNTS + 16, AT_COUNTS + 16 + MOST * RECORD];
 const AT_TABLES: [u64; 2] = [AT_RECORDS[1] + MOST * RECORD, AT_RECORDS[1] + MOST * RECORD + MOST * 16];
-/// The 56-byte SH records the emitters read (t1+1: SampleIrradianceCache's, 128 of them), for the record form.
-const SH_RECORDS: u64 = 128 * 56;
-const AT_SH: u64 = AT_TABLES[1] + MOST * 16;
-const BYTES: u64 = AT_SH + SH_RECORDS;
+/// The light the light store gave each adaptive emitter (LARP_PROBE_WORLD_CACHE: `cache_emitters`), MOST floats a
+/// set, from our probes' sky buffer.
+const L_BYTES: u64 = 2 * MOST * 4;
+const AT_L: u64 = AT_TABLES[1] + MOST * 16;
+const BYTES: u64 = AT_L + L_BYTES;
 
 /// Whether `value` turns the switch on.
 fn switch_on(value: Option<&str>) -> bool {
@@ -241,7 +243,7 @@ struct Lens {
     counts: bool,
     records: [u64; 2],
     tables: [u64; 2],
-    sh: u64,
+    light: bool,
 }
 
 /// The second's parts: the half of the readback they go to, those still wanted and those taken, and what the
@@ -254,7 +256,7 @@ struct Clock {
     lens: [Lens; 2],
 }
 
-const NO_LENS: Lens = Lens { exposure: false, k: false, counts: false, records: [0; 2], tables: [0; 2], sh: 0 };
+const NO_LENS: Lens = Lens { exposure: false, k: false, counts: false, records: [0; 2], tables: [0; 2], light: false };
 static CLOCK: Mutex<Clock> = Mutex::new(Clock { since: None, half: 0, wanted: 0, taken: [0; 2], lens: [NO_LENS; 2] });
 
 /// Whether part `bit` is to be recorded now, and into which half. A new second turns to the other half, read first:
@@ -292,7 +294,7 @@ fn lens_of(half: u64, lens: Lens) {
 }
 
 /// A float view of a texture of `format` (the lit scene, the gather, the exposure), if it is one.
-fn float_view(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+pub(super) fn float_view(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     match format {
         DXGI_FORMAT_R16G16B16A16_TYPELESS | DXGI_FORMAT_R16G16B16A16_FLOAT => Some(DXGI_FORMAT_R16G16B16A16_FLOAT),
         DXGI_FORMAT_R11G11B10_FLOAT => Some(DXGI_FORMAT_R11G11B10_FLOAT),
@@ -304,11 +306,13 @@ fn float_view(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     }
 }
 
-/// One job of ours: a grid or a texel of a title texture, or a copy of a title buffer's words.
+/// One job of ours: a grid or a texel of a title texture, or a copy of a title buffer's words, or of ours (from a
+/// byte of it).
 enum Job {
     Grid(This, u32, u64),
     Texel(This, u32, u64),
     Copy(Words, u64, u64),
+    Ours(ID3D12Resource, u64, u64, u64),
 }
 
 /// Records `jobs` into `list` and the copy of `[at, at + bytes)` of our buffer into `half` of the readback;
@@ -341,6 +345,10 @@ fn record(list: &HostList, score: &Score, jobs: &[Job], spans: &[(u64, u64)], ha
                 list.hold_copy(&w.shadow);
                 ready.push((job, (0, 0)));
             }
+            Job::Ours(r, ..) => {
+                list.keep(r);
+                ready.push((job, (0, 0)));
+            }
         }
     }
     if ready.is_empty() {
@@ -367,11 +375,16 @@ fn record(list: &HostList, score: &Score, jobs: &[Job], spans: &[(u64, u64)], ha
                     l.SetPipelineState(if grid { &score.grid } else { &score.texel });
                     l.Dispatch(if grid { (POINTS as u32).div_ceil(64) } else { 1 }, 1, 1);
                 }
-                Job::Copy(w, at, bytes) => {
-                    let words = (*bytes / 4) as u32;
-                    let c = [*at as u32, words, 0, 0, 0, 0, 0, 0];
+                Job::Copy(..) | Job::Ours(..) => {
+                    let (source, from, at, bytes) = match job {
+                        Job::Copy(w, at, bytes) => (w.gpu(), 0, *at, *bytes),
+                        Job::Ours(r, from, at, bytes) => (r.GetGPUVirtualAddress(), *from as u32, *at, *bytes),
+                        _ => continue,
+                    };
+                    let words = (bytes / 4) as u32;
+                    let c = [at as u32, words, from, 0, 0, 0, 0, 0];
                     l.SetComputeRootDescriptorTable(P_IMAGE, table(SLOTS - 1));
-                    l.SetComputeRootShaderResourceView(P_SOURCE, w.gpu());
+                    l.SetComputeRootShaderResourceView(P_SOURCE, source);
                     l.SetComputeRoot32BitConstants(P_C, 8, c.as_ptr().cast(), 0);
                     l.SetPipelineState(&score.copy);
                     l.Dispatch(words.div_ceil(64), 1, 1);
@@ -437,7 +450,15 @@ pub(crate) fn dispatched(list: &HostList, hash: &str, views: &Views) -> bool {
         lens.records[1] = words_of(words(views, 1, 4, false), AT_RECORDS[1], MOST * RECORD);
         lens.tables[0] = words_of(words(views, 1, 6, true), AT_TABLES[0], MOST * 16);
         lens.tables[1] = words_of(words(views, 1, 5, true), AT_TABLES[1], MOST * 16);
-        lens.sh = words_of(words(views, 1, 1, false), AT_SH, SH_RECORDS);
+        // The light the store gave the adaptive emitters, written just before (`worldcache::emitters`).
+        if worldcache::on()
+            && let Some(pass) = pass(&host.device)
+            && pass.cache.is_some()
+        {
+            jobs.push(Job::Ours(pass.sky_mean.clone(), worldcache::EMITTED_AT, AT_L, L_BYTES));
+            spans.push((AT_L, L_BYTES));
+            lens.light = true;
+        }
         lens_of(half, lens);
         record(list, score, &jobs, &spans, half)
     };
@@ -466,13 +487,6 @@ pub(crate) fn upscaled(list: &HostList, state: &mut crate::draw::State) {
     }
 }
 
-/// A half's bits as a float.
-fn half_f32(h: u16) -> f32 {
-    let (s, e, m) = ((h >> 15) as u32, ((h >> 10) & 31) as i32, f32::from(h & 1023));
-    let v = if e == 0 { m * 2f32.powi(-24) } else if e == 31 { f32::NAN } else { (1.0 + m / 1024.0) * 2f32.powi(e - 15) };
-    if s == 1 { -v } else { v }
-}
-
 /// A median of the finite values (NaN: none).
 fn median(mut v: Vec<f32>) -> f32 {
     v.retain(|x| x.is_finite());
@@ -491,7 +505,7 @@ fn medians(points: &[f32]) -> (f32, f32) {
 }
 
 /// An emitter of the adaptive path (mode bit 0x100 at +0x40): its set (0: t1+2, 1: t1+4), index, selector (+0x44,
-/// -1: the direct cache form), base (+0x2c) and the W the pass wrote for it.
+/// -1: the direct cache form), base (+0x2c), its W after the pass (and, with the light store, after ours).
 #[derive(Debug, PartialEq)]
 struct Adaptive {
     set: usize,
@@ -499,12 +513,12 @@ struct Adaptive {
     selector: i32,
     base: f32,
     w: f32,
-    /// The luminance of the L00 of the SH record it selects (the cache's units: radiance / 8, x 4 pi Y00), NaN for the
-    /// direct form or a record not read.
-    record: f32,
+    /// The light the light store gave it (the scene's luminance at its curve's input; -1 outside, where the title's
+    /// W stays), NaN without the store.
+    light: f32,
 }
 
-fn adaptive(counts: [u32; 2], records: [&[u8]; 2], tables: [&[u8]; 2], sh: &[u8]) -> Vec<Adaptive> {
+fn adaptive(counts: [u32; 2], records: [&[u8]; 2], tables: [&[u8]; 2], light: &[u8]) -> Vec<Adaptive> {
     let word = |b: &[u8], at: usize| b.get(at..at + 4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
     let mut out = Vec::new();
     for set in 0..2 {
@@ -516,15 +530,13 @@ fn adaptive(counts: [u32; 2], records: [&[u8]; 2], tables: [&[u8]; 2], sh: &[u8]
                 continue;
             }
             let selector = word(records[set], r + 0x44).unwrap_or(0) as i32;
-            let half = |at: usize| sh.get(at..at + 2).map(|h| half_f32(u16::from_le_bytes([h[0], h[1]])));
-            let rec = usize::try_from(selector).ok().map(|s| s * 56).and_then(|at| Some(0.2126 * half(at)? + 0.7152 * half(at + 2)? + 0.0722 * half(at + 4)?));
             out.push(Adaptive {
                 set,
                 index,
                 selector,
                 base: f32::from_bits(word(records[set], r + 0x2c).unwrap_or(0)),
                 w: word(tables[set], index * 16 + 12).map_or(f32::NAN, f32::from_bits),
-                record: rec.unwrap_or(f32::NAN),
+                light: word(light, (set * MOST as usize + index) * 4).map_or(f32::NAN, f32::from_bits),
             });
         }
     }
@@ -561,14 +573,14 @@ fn said(score: &Score, half: u64, taken: u32, lens: Lens) {
             [counts[0], counts[1]],
             [span(AT_RECORDS[0], lens.records[0]), span(AT_RECORDS[1], lens.records[1])],
             [span(AT_TABLES[0], lens.tables[0]), span(AT_TABLES[1], lens.tables[1])],
-            span(AT_SH, lens.sh),
+            span(AT_L, if lens.light { L_BYTES } else { 0 }),
         );
         if found.is_empty() {
             "none".to_owned()
         } else {
             found
                 .iter()
-                .map(|a| format!("{}{} sel {} base {} W {} rec {}", if a.set == 0 { "a" } else { "b" }, a.index, a.selector, a.base, fmt(a.w), fmt(a.record)))
+                .map(|a| format!("{}{} sel {} base {} W {} L {}", if a.set == 0 { "a" } else { "b" }, a.index, a.selector, a.base, fmt(a.w), fmt(a.light)))
                 .collect::<Vec<_>>()
                 .join("; ")
         }
@@ -585,7 +597,7 @@ fn said(score: &Score, half: u64, taken: u32, lens: Lens) {
         k = %fmt(k[0]),
         adaptive = %adaptive_text,
         "light score (LARP_LIGHT_SCORE): luminance medians of the lit scene and the final gather (left third, whole), \
-         the exposure texel (x, y), k, and each adaptive emitter (set and index, selector, base, W, and the L00 luminance of the SH record it selects in the cache's units, - for the direct form); reference, the \
+         the exposure texel (x, y), k, and each adaptive emitter (set and index, selector, base, W, and the light the light store gave it, -1 outside, - without the store); reference, the \
          hotel room at 13:00 with ray tracing, phone up: lit room 0.0020, gather room 0.0087, exposure 0.0215, phone W 0.25246"
     );
 }
@@ -611,7 +623,8 @@ mod tests {
             assert_eq!(w[0].0 + w[0].1, w[1].0);
         }
         assert_eq!(AT_RECORDS[0], AT_COUNTS + 16);
-        assert!(AT_SH + SH_RECORDS == BYTES && AT_TABLES[1] + MOST * 16 == AT_SH && [AT_RECORDS[0], AT_RECORDS[1], AT_TABLES[0], AT_TABLES[1]].iter().all(|a| a % 16 == 0));
+        assert!(AT_L + L_BYTES == BYTES && AT_TABLES[1] + MOST * 16 == AT_L && [AT_RECORDS[0], AT_RECORDS[1], AT_TABLES[0], AT_TABLES[1], AT_L].iter().all(|a| a % 16 == 0));
+        assert_eq!(L_BYTES, 2 * 256, "the store's emitters' light, 64 floats a set (`WC_EMITTED`)");
     }
 
     /// Our three programs compile.
@@ -653,15 +666,12 @@ mod tests {
         put(&mut table, 6 * 16 + 12, 0.25246f32.to_bits());
         let found = adaptive([8, 3], [&a, &[]], [&table, &[]], &[]);
         assert_eq!(found.len(), 1);
-        assert!(found[0].set == 0 && found[0].index == 6 && found[0].selector == -1 && found[0].base == 2750.0 && found[0].w == 0.25246 && found[0].record.is_nan());
+        assert!(found[0].set == 0 && found[0].index == 6 && found[0].selector == -1 && found[0].base == 2750.0 && found[0].w == 0.25246 && found[0].light.is_nan());
         assert!(adaptive([100, 0], [&a[..256], &[]], [&table, &[]], &[]).is_empty());
-        // Selector 1: the second record's L00 (1, 0.5, 0.25) as halves gives its luminance.
-        put(&mut a, 6 * 128 + 0x44, 1);
-        let mut sh = vec![0u8; 3 * 56];
-        for (i, h) in [0x3c00u16, 0x3800, 0x3400].iter().enumerate() {
-            sh[56 + 2 * i..58 + 2 * i].copy_from_slice(&h.to_le_bytes());
-        }
-        let found = adaptive([8, 0], [&a, &[]], [&table, &[]], &sh);
-        assert!((found[0].record - (0.2126 + 0.7152 * 0.5 + 0.0722 * 0.25)).abs() < 1e-6, "{found:?}");
+        // With the store: the light at the emitter's index of its set.
+        let mut light = vec![0u8; L_BYTES as usize];
+        light[24..28].copy_from_slice(&2.08f32.to_le_bytes());
+        let found = adaptive([8, 0], [&a, &[]], [&table, &[]], &light);
+        assert_eq!(found[0].light, 2.08, "{found:?}");
     }
 }

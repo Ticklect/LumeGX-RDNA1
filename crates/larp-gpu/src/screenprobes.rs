@@ -95,7 +95,7 @@ pub(crate) use score::{
     LIT_PROGRAM as SCORE_LIT_PROGRAM, after_wanted as score_after, dispatched as score_dispatched, drawn as score_drawn, on as score_on,
     upscaled as score_upscaled,
 };
-pub(crate) use worldcache::{marked as cache_marked, marks_wanted as cache_marks_wanted, sampled as cache_sampled, sampled_wanted as cache_sampled_wanted};
+pub(crate) use worldcache::{emitters as cache_emitters, emitters_wanted as cache_emitters_wanted};
 
 static TAKEN: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
@@ -507,9 +507,9 @@ struct Pass {
     exits: ID3D12Resource,
     /// The filter's working buffer ([`FILTER_PROBES`] probes' texels), made where the filter is on.
     filtered: Option<ID3D12Resource>,
-    /// The world cache's marks, room mean, fill and the log's zeroing, made with `LARP_PROBE_WORLD_CACHE=1`
-    /// ([`worldcache`]).
-    cache: Option<[ID3D12PipelineState; 5]>,
+    /// The light store's room mean, fill, the log's zeroing and the adaptive emitters, made with
+    /// `LARP_PROBE_WORLD_CACHE=1` ([`worldcache`]).
+    cache: Option<[ID3D12PipelineState; 4]>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.

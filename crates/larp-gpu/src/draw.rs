@@ -5920,30 +5920,6 @@ impl State {
                 return;
             }
         }
-        // Our marks in the title's world cache, before its own (`crate::screenprobes`, LARP_PROBE_WORLD_CACHE): the
-        // title's pipeline and roots are set again after them.
-        if let Some(stage) = p.stages.first()
-            && crate::screenprobes::cache_marks_wanted(&stage.shader.hash)
-            && crate::screenprobes::cache_marked(list, &self.table_views(p, true))
-        {
-            self.after_foreign(list);
-            if !self.bind(list, p, true) {
-                list.counts.dropped();
-                return;
-            }
-        }
-        // Our store written into the title's world cache before its sampling reads it (`crate::screenprobes`,
-        // LARP_PROBE_WORLD_CACHE): the title's pipeline and roots are set again after it.
-        if let Some(stage) = p.stages.first()
-            && crate::screenprobes::cache_sampled_wanted(&stage.shader.hash)
-            && crate::screenprobes::cache_sampled(list, &self.table_views(p, true))
-        {
-            self.after_foreign(list);
-            if !self.bind(list, p, true) {
-                list.counts.dropped();
-                return;
-            }
-        }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
@@ -5995,6 +5971,14 @@ impl State {
         list.counts.dispatched();
         if let Some(stage) = p.stages.first() {
             crate::ambient::dispatched(list, self, &stage.shader.hash);
+        }
+        // The adaptive emitters' W from our light store (`crate::screenprobes`, LARP_PROBE_WORLD_CACHE), before the
+        // light score reads them.
+        if let Some(stage) = p.stages.first()
+            && crate::screenprobes::cache_emitters_wanted(&stage.shader.hash)
+            && crate::screenprobes::cache_emitters(list, &self.table_views(p, true))
+        {
+            self.after_foreign(list);
         }
         // The light score's read of what the dispatch wrote (`LARP_LIGHT_SCORE`).
         if let Some(stage) = p.stages.first()
@@ -10214,6 +10198,13 @@ impl State {
             // Indirect dispatches too: the probe rays' miss pass is one.
             if let Some(stage) = p.stages.first() {
                 crate::ambient::dispatched(list, self, &stage.shader.hash);
+            }
+            // The adaptive emitters' W from our light store (`crate::screenprobes`, LARP_PROBE_WORLD_CACHE).
+            if let Some(stage) = p.stages.first()
+                && crate::screenprobes::cache_emitters_wanted(&stage.shader.hash)
+                && crate::screenprobes::cache_emitters(list, &self.table_views(p, true))
+            {
+                self.after_foreign(list);
             }
             // The light score's read of what the dispatch wrote (`LARP_LIGHT_SCORE`): the final gather runs indirect.
             if let Some(stage) = p.stages.first()
