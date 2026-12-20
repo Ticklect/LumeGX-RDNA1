@@ -549,10 +549,21 @@ const HY_RESET: u32 = 1;
 
 const SOURCE: &str = include_str!("screenprobes.hlsl");
 /// The pass's source with `screenprobes_sky.hlsli` and the lamps' level pasted where they are named (the compiler
-/// is given no files).
+/// is given no files), and the set's opening plane and its log turned on in the text where their switches are (a text
+/// of its own: our passes' cache keeps another entry for it).
 fn source() -> &'static str {
     static S: OnceLock<String> = OnceLock::new();
-    S.get_or_init(|| lampterm::included(&SOURCE.replace("#include \"screenprobes_sky.hlsli\"", include_str!("screenprobes_sky.hlsli"))))
+    S.get_or_init(|| source_with(sky::opening_plane(), sky::opening_plane_log()))
+}
+fn source_with(plane: bool, log: bool) -> String {
+    let mut text = lampterm::included(&SOURCE.replace("#include \"screenprobes_sky.hlsli\"", include_str!("screenprobes_sky.hlsli")));
+    if plane {
+        text = text.replace("static const bool OPEN_PLANE = false;", "static const bool OPEN_PLANE = true;");
+    }
+    if plane && log {
+        text = text.replace("static const bool OPEN_PLANE_LOG = false;", "static const bool OPEN_PLANE_LOG = true;");
+    }
+    text
 }
 
 /// The exits' buffer: a word a cell of 2 x 2 pixels, for a scene of up to 3840 x 2176.
@@ -1558,6 +1569,8 @@ fn traced_pass(
         list.keep(&pass.exits);
         *EXITS.lock().unwrap_or_else(|e| e.into_inner()) = Some((across, down, crate::frame::current()));
     }
+    // The opening plane's log: the openings' words the trace wrote.
+    sky::plane_log(&g4, list, list7, constants[0]);
     for w in [&t.camera, &t.k_now, &t.k_before, &t.records, &t.means, &t.flags] {
         list.hold_copy(&w.shadow);
     }
@@ -1705,6 +1718,29 @@ mod tests {
                     assert_eq!(&alone, code, "{name}: compiled side by side differs");
                 }
                 Err(e) => panic!("{name} did not compile: {e}"),
+            }
+        }
+    }
+
+    /// The opening plane: the trace compiles with it and with its log; with it off the trace is the code it was
+    /// without the test at all (the text's switch leaves no code behind).
+    #[test]
+    fn the_opening_plane_compiles_and_leaves_no_code_when_off() {
+        let off = super::source_with(false, false).replace("\r\n", "\n");
+        let call = off.find("                if (OPEN_PLANE) {").expect("the test's call");
+        let end = call + off[call..].find("\n                }\n").expect("its end") + "\n                }\n".len();
+        let without = format!("{}{}", &off[..call], &off[end..]);
+        let without = without.replace("static const bool OPEN_PLANE = false;", "").replace("static const bool OPEN_PLANE_LOG = false;", "");
+        assert!(!without.contains("if (OPEN_PLANE)"));
+        let trace = |text: &str| crate::host::compile(text, s!("trace"), s!("cs_5_1")).expect("the trace compiles");
+        assert_eq!(trace(&off), trace(&without), "with the opening plane off the trace is its code without the test");
+        for (plane, log) in [(true, false), (true, true)] {
+            let text = super::source_with(plane, log);
+            assert!(text.contains("static const bool OPEN_PLANE = true;"));
+            assert_eq!(text.contains("static const bool OPEN_PLANE_LOG = true;"), log);
+            assert_ne!(trace(&text), trace(&off), "plane {plane} log {log}: the test is in the code");
+            for entry in [s!("occ_scroll"), s!("occ_carve"), s!("occ_solid"), s!("reflection_fill"), s!("sky_mean"), s!("place")] {
+                crate::host::compile(&text, entry, s!("cs_5_1")).expect("the entry compiles");
             }
         }
     }

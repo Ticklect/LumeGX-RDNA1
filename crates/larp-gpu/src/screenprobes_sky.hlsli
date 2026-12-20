@@ -221,6 +221,48 @@ float opening_way(float3 from, float3 v, int3 origin) {
     }
     return 1;
 }
+// The set's opening plane (`LARP_PROBE_OPENING_PLANE=1`) and its log: set true in the text the pass is compiled from
+// (`crate::screenprobes::source`), so with the switch off the pass is the code it was.
+static const bool OPEN_PLANE = false;
+static const bool OPEN_PLANE_LOG = false;
+// The log's word of opening k, after the grid's origin: the frame's low 16 bits, then the points tested and shut.
+uint occ_plane_at(uint k) { return occ_origin_at() + 16 + k * 4; }
+// The share of an opening (world corners w0..w3, round it; a triangle without w3) left open by what the grid holds at
+// its own plane: a curtain, a blind or a shut door, which the ways to it (`opening_way`, short of it by a cell and a
+// half) never reach. Points over its face, 3 x 3 on a quad (a cell in from its edges, where the wall round it shares
+// the cells) and the centre and three between it and the corners on a triangle, each read just inside the plane on
+// the probe's side (0.1 and 0.35 m): a point is shut where either cell is solid. Half of the points shut or fewer: 1;
+// all: 0; between, in proportion. An opening under two cells across either way is not tested (1): no point of it
+// is a cell from its frame. Cells never seen or empty leave it open.
+float opening_plane_open(float3 w0, float3 w1, float3 w2, float3 w3, bool quad, float3 probe, int3 origin, out uint shut, out uint total) {
+    shut = 0;
+    total = 0;
+    float3 u = w1 - w0, v = (quad ? w3 : w2) - w0;
+    float lu = length(u), lv = length(v);
+    float3 nrm = cross(w1 - w0, w2 - w0);
+    float ln = length(nrm);
+    if (ln <= 0 || (quad && min(lu, lv) < 2 * occ_cell)) return 1;
+    float3 centre = quad ? (w0 + w1 + w2 + w3) * 0.25 : (w0 + w1 + w2) / 3;
+    nrm /= ln;
+    if (dot(nrm, probe - centre) < 0) nrm = -nrm;
+    float su = quad ? occ_cell / lu : 0, sv = quad ? occ_cell / lv : 0;
+    [loop] for (uint i = 0; i < (quad ? 9u : 4u); i++) {
+        float3 p;
+        if (quad) {
+            float s = i % 3 == 0 ? su : (i % 3 == 1 ? 0.5 : 1 - su);
+            float t = i / 3 == 0 ? sv : (i / 3 == 1 ? 0.5 : 1 - sv);
+            p = w0 + u * s + v * t;
+        } else {
+            p = i == 0 ? centre : lerp(i == 1 ? w0 : (i == 2 ? w1 : w2), centre, 0.5);
+        }
+        int near_cell = occ_at(int3(floor((p + nrm * 0.1) / occ_cell)), origin);
+        int deep_cell = occ_at(int3(floor((p + nrm * 0.35) / occ_cell)), origin);
+        bool solid = (near_cell >= 0 && occ.Load(near_cell) == OCC_SOLID) || (deep_cell >= 0 && occ.Load(deep_cell) == OCC_SOLID);
+        shut += solid ? 1 : 0;
+        total += 1;
+    }
+    return saturate(2 - 2 * float(shut) / float(total));
+}
 // `any`: some ray of the probe may take them (an active probe inside); the group's openings are not looked at otherwise.
 // With HY_OPEN_SOLID each opening is looked at for the probe whether or not the ray of the thread that looks at it
 // reached a surface (else an opening was left out of every ray of the probe when that one ray hit), and `level` is this
@@ -256,6 +298,12 @@ float3 openings_light(uint gi, bool use, bool any, float3 o, float3 n, float3 d,
                 seen = (opening_way(from, centre, origin) + opening_way(from, lerp(a, centre, 0.25), origin)
                     + opening_way(from, lerp(b, centre, 0.25), origin) + opening_way(from, lerp(c, centre, 0.25), origin)
                     + (quad ? opening_way(from, lerp(q, centre, 0.25), origin) : 0)) / (quad ? 5 : 4);
+                if (OPEN_PLANE) {
+                    // What hangs at the opening itself (`opening_plane_open`).
+                    uint shut, total;
+                    seen *= opening_plane_open(c0.xyz, c1.xyz, c2.xyz, c3.xyz, quad, e + o, origin, shut, total);
+                    if (OPEN_PLANE_LOG) occ.Store(occ_plane_at(k), (value & 0xffffu) << 16 | total << 8 | shut);
+                }
             }
             if (seen > 0) {
                 // Beyond the opening: the open sky where the grid lets the way out through (outside rules: unseen is

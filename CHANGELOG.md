@@ -46,6 +46,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 #### Added
 - **Branches on a negated condition** can be rewritten on AMD cards (`LARP_AMD_BRANCHES=1`, off): a branch on `not c` branches on `c` with its two destinations exchanged, since AMD's Windows driver compiler can take the wrong side of such a branch. Every translated shader on an AMD host; other hosts and the switch unset translate as before. Part of the shader cache key, so turning it on translates the shaders again once.
+### Lighting without ray tracing
+
+#### Fixed
+- **A curtained room by day** (`LARP_PROBE_OPENING_PLANE=1`, off): a window or door the occupancy grid shows covered at its own plane (most of 3 x 3 points over its face solid just inside it: a curtain, a blind, a shut door) no longer lights the room as an open opening; half covered or less, it stays open. Openings under 1 m across are not tested. `LARP_PROBE_OPENING_LOG=1` says each opening's points shut in the log.
 
 ## [1.0.9-beta1] - 2026-12-18
 
