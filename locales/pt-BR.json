@@ -527,6 +527,7 @@
     "status.fg_needs_upscaler": "Precisa do upscaler da camada (DLSS ou FSR) ativado.",
     "status.fg_next_present": "{0}: será aplicado na próxima apresentação do jogo.",
     "status.fsr_answers": "FSR responde.",
+    "status.xess_answers": "XeSS {0} faz o upscaling.",
     "status.fsr_version_answers": "FSR {0} responde.",
     "status.not_readied": "não preparado",
     "status.not_there": "Ausente: {0}.",

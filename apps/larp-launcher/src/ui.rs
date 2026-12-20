@@ -697,10 +697,22 @@ impl App {
                     let key = format!("v_fsr_{m}");
                     v.push((format!("fsr {m}"), self.t(&key).to_owned()));
                 }
+                if play::has_xess_sr(self.root.layer.as_ref()) {
+                    for m in ["native", "quality", "balanced", "performance"] {
+                        let key = format!("v_fsr_{m}");
+                        v.push((format!("xess {m}"), self.t(&key).replace("FSR", "XeSS")));
+                    }
+                }
                 v.push(("game taa".into(), t("v_game_taa")));
                 v
             }
-            "fsr_version" => vec![("newest".into(), t("v_newest")), ("3.1".into(), "FSR 3.1".into())],
+            "fsr_version" => {
+                let mut v = vec![("newest".into(), t("v_newest")), ("3.1".into(), "FSR 3.1".into())];
+                if play::helix_fsr_dir(self.root.layer.as_ref()).is_some() {
+                    v.push(("helix".into(), "FSR 4 (HelixSR)".into()));
+                }
+                v
+            }
             "dlss_model" => vec![("e".into(), t("v_model_e")), ("k".into(), "Preset K".into())],
             "sharpening" => {
                 let mut v = vec![("default".to_owned(), t("v_sharp_default")), ("off".to_owned(), t("v_off_f"))];

@@ -44,7 +44,10 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_HDR` | `0`, `1` | `0` | Enables native HDR10 (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`) when Windows HDR is on. |
 | `LARP_HDR_MAX_NITS` | `200..10000` | EDID | Overrides display peak luminance reported to the title in HDR10 mode. |
 | `LARP_HDR_PAPER_WHITE` | `80..500` | `150` | SDR HUD / UI brightness in nits when `LARP_HDR=1`. |
-| `LARP_UPSCALER` | `off` | on | The title's FidelityFX upscaler is answered by DLSS (NGX) or FSR (`LARP_FSR_PATH`). With neither there, or `off`, the title's upscaler pick is detoured to its own upscaler where it would take FidelityFX (as a Series S does): the console's FidelityFX passes (FSR 4 for Xbox) do not translate (`no DXIL part`), and the world would show black. The log says `dlss the title's own upscaler where it would take the console's FidelityFX`. |
+| `LARP_UPSCALER` | `off` | on | The title's FidelityFX upscaler is answered by DLSS (NGX), FSR (`LARP_FSR_PATH`) or XeSS (`xess`, never taken unless asked for). With neither there, or `off`, the title's upscaler pick is detoured to its own upscaler where it would take FidelityFX (as a Series S does): the console's FidelityFX passes (FSR 4 for Xbox) do not translate (`no DXIL part`), and the world would show black. The log says `dlss the title's own upscaler where it would take the console's FidelityFX`. |
+| `LARP_XESS_PATH` | a folder | `xess` beside `larp.exe` | Where Intel's `libxess.dll` (the upscaler), `libxess_fg.dll` and `libxell.dll` (frame generation) are. |
+| `LARP_XESS_SANITIZE` | `0` | on | A pass before the XeSS upscaler that replaces colour texels that are not finite or out of range. |
+| `LARP_XESS_JITTER` | `negate` | off | Flips the jitter XeSS is given, to look for a sign slip. |
 | `LARP_MFG_UNLOCKER` | `0`, `1` | `0` | Loads `winmm.dll` from `mfg\` before D3D12/NGX init to unlock DLSS Frame Gen on RTX 30-series GPUs. |
 | `LARP_MFG_UNLOCKER_DLL` | `<path>` | unset | Explicit path to MFGUnlocker `winmm.dll`. |
 

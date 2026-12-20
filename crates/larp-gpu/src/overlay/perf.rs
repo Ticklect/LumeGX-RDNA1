@@ -652,6 +652,7 @@ mod sampler {
             let named = |kind: u32| match kind {
                 crate::dlss::DLSS => "DLSS".to_owned(),
                 crate::dlss::FSR => fsr(crate::fsr::version()),
+                crate::dlss::XESS => "XeSS".to_owned(),
                 _ => larp_core::i18n::text("perf.title_own").to_owned(),
             };
             let told = crate::dlss::told();

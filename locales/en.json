@@ -527,6 +527,7 @@
     "status.fg_needs_upscaler": "Needs the layer's upscaler (DLSS or FSR) on.",
     "status.fg_next_present": "{0}: taken at the title's next present.",
     "status.fsr_answers": "FSR answers.",
+    "status.xess_answers": "XeSS {0} upscales.",
     "status.fsr_version_answers": "FSR {0} answers.",
     "status.not_readied": "not readied",
     "status.not_there": "Not there: {0}.",

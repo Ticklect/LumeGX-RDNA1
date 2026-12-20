@@ -10,6 +10,15 @@ pub fn has_fsr(layer: Option<&Layer>) -> bool {
     layer.is_some_and(|l| l.bin.join("fsr").join("amd_fidelityfx_loader_dx12.dll").is_file())
 }
 
+/// HelixSR's FSR 4 beside AMD's files (`bin\helixsr-fsr`, made by the Get it button): the folder.
+pub fn helix_fsr_dir(layer: Option<&Layer>) -> Option<std::path::PathBuf> {
+    let dir = layer?.bin.join("helixsr-fsr");
+    ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_upscaler_dx12.dll", "amd_fidelityfx_upscaler_dx12.amd.dll"]
+        .iter()
+        .all(|n| dir.join(n).is_file())
+        .then_some(dir)
+}
+
 pub fn has_dlss(layer: Option<&Layer>) -> bool {
     layer.is_some_and(|l| l.bin.join("dlss").join("nvngx_dlss.dll").is_file())
 }
@@ -45,6 +54,11 @@ pub fn load_settings(path: &Path, layer: Option<&Layer>) -> Settings {
         s.apply_16gb(dlss_runs(layer));
     }
     s
+}
+
+/// Intel's XeSS upscaler (`bin\xess\libxess.dll`), apart from its frame generation ([`has_xess`]).
+pub fn has_xess_sr(layer: Option<&Layer>) -> bool {
+    layer.is_some_and(|l| l.bin.join("xess").join("libxess.dll").is_file())
 }
 
 pub fn has_xess(layer: Option<&Layer>) -> bool {
@@ -125,8 +139,19 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
     {
         up = format!("fsr {mode}");
     }
+    // The same for XeSS without its runtime here.
+    if let Some(mode) = mode_of(&up, "xess ")
+        && !has_xess_sr(layer)
+    {
+        up = format!("fsr {mode}");
+    }
     if let Some(mode) = mode_of(&up, "dlss ") {
         file.push(("upscaler", "dlss".into()));
+        file.push(("upscaler_mode", mode.into()));
+        file.push(("upscaler_sharpening", s.get("sharpening").into()));
+        frame_generation(&mut file, s.get("frame_generation"));
+    } else if let Some(mode) = mode_of(&up, "xess ") {
+        file.push(("upscaler", "xess".into()));
         file.push(("upscaler_mode", mode.into()));
         file.push(("upscaler_sharpening", s.get("sharpening").into()));
         frame_generation(&mut file, s.get("frame_generation"));
@@ -421,10 +446,14 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         && has_xess(Some(layer))
     {
         set(&mut e, "LARP_XESS_FG", factor.into());
+    }
+    if has_xess(Some(layer)) || has_xess_sr(Some(layer)) {
         set(&mut e, "LARP_XESS_PATH", bin.join("xess").display().to_string());
     }
     if has_fsr(Some(layer)) {
-        set(&mut e, "LARP_FSR_PATH", bin.join("fsr").display().to_string());
+        // HelixSR's folder lists its FSR 4 first, so it is what runs unless a version is named.
+        let folder = helix_fsr_dir(Some(layer)).filter(|_| s.get("fsr_version") == "helix");
+        set(&mut e, "LARP_FSR_PATH", folder.unwrap_or_else(|| bin.join("fsr")).display().to_string());
         if s.get("fsr_version") == "3.1" {
             set(&mut e, "LARP_FSR_VERSION", "3".into());
         }
@@ -1016,5 +1045,20 @@ mod frame_generation_tests {
             frame_generation(&mut file, choice);
             assert_eq!(file, [("frame_generation", "off".to_owned())], "{choice}");
         }
+    }
+}
+
+#[cfg(test)]
+mod xess_upscaler_tests {
+    use super::{menu_choices, mode_of};
+    use crate::settings::Settings;
+
+    #[test]
+    fn a_xess_choice_without_the_runtime_is_the_same_mode_by_fsr_or_nothing() {
+        assert_eq!(mode_of("xess quality", "xess "), Some("quality"));
+        let mut s = Settings::parse("");
+        s.set("upscaler", "xess quality");
+        let (file, _) = menu_choices(&s, None);
+        assert!(file.contains(&("upscaler", "off".to_owned())), "{file:?}");
     }
 }

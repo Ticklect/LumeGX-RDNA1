@@ -887,6 +887,19 @@ impl App {
                     Some(deps::Set::Helixsr),
                 )),
             }
+            // HelixSR's FSR 4, beside AMD's files.
+            if play::has_fsr(l) {
+                match play::helix_fsr_dir(l) {
+                    Some(dir) => rows.push(("st_helixfsr", Dot::Good, found.clone(), dir.display().to_string(), None)),
+                    None => rows.push((
+                        "st_helixfsr",
+                        Dot::Warn,
+                        self.t("helixfsr_missing").to_owned(),
+                        String::new(),
+                        Some(deps::Set::HelixFsr),
+                    )),
+                }
+            }
             // Its optional Preset K network, once HelixSR is there.
             if play::helixsr_dll(l).is_some() {
                 match play::helixsr_k_dll(l) {
@@ -907,7 +920,7 @@ impl App {
                 }
             }
         }
-        if play::has_xess(l) {
+        if play::has_xess(l) && play::has_xess_sr(l) {
             rows.push((
                 "st_xess",
                 Dot::Good,
@@ -1013,7 +1026,7 @@ impl App {
                         deps::Set::Fsr => paths::FSR_PAGE,
                         deps::Set::Dlss => paths::DLSS_PAGE,
                         deps::Set::Xess => paths::XESS_PAGE,
-                        deps::Set::Helixsr | deps::Set::PresetK => paths::HELIXSR_PAGE,
+                        deps::Set::Helixsr | deps::Set::PresetK | deps::Set::HelixFsr => paths::HELIXSR_PAGE,
                     };
                     if can && res.clicked() {
                         get = Some(*source);

@@ -425,6 +425,7 @@
     "status.fg_needs_upscaler": "需要开启兼容层超分（DLSS 或 FSR）。",
     "status.fg_next_present": "{0}：将在游戏下一帧生效。",
     "status.fsr_answers": "FSR 运行中。",
+    "status.xess_answers": "由 XeSS {0} 超分辨率。",
     "status.fsr_version_answers": "FSR {0} 运行中。",
     "status.not_readied": "尚未就绪",
     "status.not_there": "不可用：{0}。",

@@ -528,7 +528,7 @@ pub fn status() -> String {
             };
             larp_core::i18n::format("status.sharpen_nis_mode", &[&mode])
         }
-        crate::dlss::DLSS => larp_core::i18n::text("status.sharpen_nis").to_owned(),
+        crate::dlss::DLSS | crate::dlss::XESS => larp_core::i18n::text("status.sharpen_nis").to_owned(),
         crate::dlss::FSR => larp_core::i18n::text("status.sharpen_fsr").to_owned(),
         _ => larp_core::i18n::text("status.sharpen_title_unsupported").to_owned(),
     }

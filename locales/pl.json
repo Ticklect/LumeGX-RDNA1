@@ -425,6 +425,7 @@
     "status.fg_needs_upscaler": "Wymaga włączonego skalera warstwy (DLSS lub FSR).",
     "status.fg_next_present": "{0}: aktywne od następnej prezentacji.",
     "status.fsr_answers": "FSR aktywny.",
+    "status.xess_answers": "XeSS {0} skaluje obraz.",
     "status.fsr_version_answers": "FSR {0} aktywny.",
     "status.not_readied": "niegotowy",
     "status.not_there": "Niedostępne: {0}.",

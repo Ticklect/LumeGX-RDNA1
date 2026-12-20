@@ -49,6 +49,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 #### Added
 - **Branches on a negated condition** can be rewritten on AMD cards (`LARP_AMD_BRANCHES=1`, off): a branch on `not c` branches on `c` with its two destinations exchanged, since AMD's Windows driver compiler can take the wrong side of such a branch. Every translated shader on an AMD host; other hosts and the switch unset translate as before. Part of the shader cache key, so turning it on translates the shaders again once.
+### Upscaling and frame generation
+
+#### Added
+- **Frame generation from the title's motion vectors** (2x to 4x, any card; `LARP_FRAME_GENERATOR=mvfg`, the menu's Frame generator row, the launcher): the launcher offered it before with nothing behind it.
+- **Intel XeSS upscaling on any card** (`LARP_UPSCALER=xess`, the menu's Upscaler row, the launcher once `libxess.dll` is fetched into `xess\`).
+- **HelixSR's FSR 4 as an FSR choice in the launcher**, once its Get it button has put it beside AMD's files.
+- **DLSS frame generation 3x and 4x** in the launcher, on NVIDIA cards (lowered by the layer where the card does less).
+
+#### Fixed
+- **XeSS frame generation:** failed calls are said in the log, warnings are not taken for failures, present ids start at 1, depth is tagged at its own size, and the panel no longer keeps a multiplier that stopped. The performance panel shows motion-vector frame generation as frame generation.
+
 ### Lighting without ray tracing
 
 #### Fixed

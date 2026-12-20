@@ -7,7 +7,7 @@
 //! - `bin\fsr\`: AMD FidelityFX SDK v2.4.0's loader, upscaler and frame generation (AMD's
 //!   GitHub, `signedbin`);
 //! - `bin\dlss\`: NVIDIA DLSS v310.9.16 (NVIDIA's GitHub), on a PC with an NVIDIA card;
-//! - `bin\xess\`: Intel XeSS frame generation and XeLL from the XeSS SDK v3.0.2 (Intel's GitHub
+//! - `bin\xess\`: Intel XeSS (upscaler and frame generation) and XeLL from the XeSS SDK v3.0.2 (Intel's GitHub
 //!   release; the whole package, 73 MB, of which two DLLs and Intel's license are kept), when asked;
 //! - `bin\helixsr\`: HelixSR 3.4.1's DLSS (github.com/lonewolf0622/HelixSR, freeware, closed
 //!   source), on a card without NVIDIA's, when asked: its release fetched and checked, then its own
@@ -43,7 +43,8 @@ const DLSS_FILES: [(&str, &str); 2] = [
 
 const XESS_URL: &str = "https://github.com/intel/xess/releases/download/v3.0.2/XeSS_SDK_3.0.2.zip";
 const XESS_SHA: &str = "88B8A373F30E33F3558A77A93E634F11B8132FC3047EA1A8EDEEAD32B8471990";
-const XESS_FILES: [(&str, &str); 2] = [
+const XESS_FILES: [(&str, &str); 3] = [
+    ("libxess.dll", "251659DD84A3E84DE67C886A4186E01F3ECA49B00641906FE38BB6B807E5D5B7"),
     ("libxess_fg.dll", "EC5E0C65E075570C6EDE72618BB666D0BE0C2E10B2EA9762C0FE8CB8E375AB27"),
     ("libxell.dll", "D2030DCD694FDA8F2EC7E044B13E6DB8F0B56D4BA9113A5EFAD334E3F3DED8C7"),
 ];
@@ -76,6 +77,8 @@ pub enum Set {
     Helixsr,
     /// HelixSR's optional Preset K (NVIDIA's DLSS 4 transformer network), built into `bin\helixsr\k`.
     PresetK,
+    /// HelixSR's FSR 4 upscaler, AMD's FidelityFX drop-in, beside copies of AMD's files in `bin\helixsr-fsr`.
+    HelixFsr,
 }
 
 fn has_sha(path: &Path, sha: &str) -> bool {
@@ -117,11 +120,14 @@ pub fn install(bin: &Path, set: Set, progress: &Progress) -> Result<Vec<String>>
     if set == Set::PresetK {
         return install_preset_k(bin, &say);
     }
+    if set == Set::HelixFsr {
+        return install_helix_fsr(bin, &say);
+    }
     let mut done = Vec::new();
     let temp = std::env::temp_dir().join("larp-deps");
     std::fs::create_dir_all(&temp)?;
     match set {
-        Set::Helixsr | Set::PresetK => unreachable!("installed above"),
+        Set::Helixsr | Set::PresetK | Set::HelixFsr => unreachable!("installed above"),
         Set::Agility => {
             let dir = bin.join("D3D12");
             std::fs::create_dir_all(&dir)?;
@@ -207,6 +213,44 @@ pub fn install(bin: &Path, set: Set, progress: &Progress) -> Result<Vec<String>>
     }
     let _ = std::fs::remove_dir_all(&temp);
     Ok(done)
+}
+
+/// HelixSR's FSR 4 drop-in (its release's `HLX-FSR4`, which needs no build) into `bin\helixsr-fsr`,
+/// as its readme lays it out: AMD's loader (and frame generation) as fetched into `bin\fsr`, AMD's
+/// upscaler under the name the drop-in looks for it by, the drop-in under AMD's. `bin\fsr` is left
+/// as it is.
+fn install_helix_fsr(bin: &Path, say: &dyn Fn(String)) -> Result<Vec<String>> {
+    const MEMBER: &str = "HelixSR-3.4.1/HLX-FSR4/amd_fidelityfx_upscaler_dx12.dll";
+    const LICENSE: &str = "HelixSR-3.4.1/LICENSE";
+    let amd = bin.join("fsr");
+    let upscaler = amd.join("amd_fidelityfx_upscaler_dx12.dll");
+    if !upscaler.is_file() || !amd.join("amd_fidelityfx_loader_dx12.dll").is_file() {
+        bail!("AMD's FSR is not in {} yet: get it first, then HelixSR's FSR 4", amd.display());
+    }
+    let work = bin.join("helixsr-fsr-build");
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work)?;
+    let zip = work.join("HelixSR-3.4.1.zip");
+    save_checked(HELIXSR_URL, &zip, HELIXSR_SHA, say)?;
+    say("HelixSR FSR 4: unpacking".to_owned());
+    larp_net::unzip(&zip, &work, &[MEMBER.to_owned(), LICENSE.to_owned()])?;
+    let new = bin.join("helixsr-fsr.new");
+    let _ = std::fs::remove_dir_all(&new);
+    std::fs::create_dir_all(&new)?;
+    for entry in std::fs::read_dir(&amd)? {
+        let from = entry?.path();
+        if from.is_file() {
+            std::fs::copy(&from, new.join(from.file_name().context("a file with no name")?))?;
+        }
+    }
+    std::fs::rename(new.join("amd_fidelityfx_upscaler_dx12.dll"), new.join("amd_fidelityfx_upscaler_dx12.amd.dll"))?;
+    std::fs::copy(work.join(MEMBER), new.join("amd_fidelityfx_upscaler_dx12.dll"))?;
+    std::fs::copy(work.join(LICENSE), new.join("HelixSR-LICENSE.txt"))?;
+    let dir = bin.join("helixsr-fsr");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::rename(&new, &dir)?;
+    let _ = std::fs::remove_dir_all(&work);
+    Ok(vec![format!("HelixSR 3.4.1's FSR 4: in {} (its release's SHA-256 checked)", dir.display())])
 }
 
 /// HelixSR's DLSS into `bin\helixsr`: its release fetched and unpacked beside `bin` (some 700 MB,

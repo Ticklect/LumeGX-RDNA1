@@ -8,7 +8,7 @@ pub enum Lang {
     Pt,
 }
 
-static ES: [(&str, &str); 271] = [
+static ES: [(&str, &str); 273] = [
     ("agility_missing", "Falta este componente obligatorio"),
     ("all_pipes", "Compilar todas las canalizaciones al iniciar"),
     ("all_pipes_note", "Reduce tirones a cambio de más memoria y un inicio más lento."),
@@ -95,6 +95,7 @@ static ES: [(&str, &str); 271] = [
     ("grp_window", "Ventana e imagen"),
     ("hdr", "Salida HDR10"),
     ("hdr_note", "Rec. 2100 PQ requiere HDR en Windows. Al desactivarlo se usa SDR con gamma 2,4."),
+    ("helixfsr_missing", "Sin instalar. Obtener (descarga 281 MB) para FSR 4 en GPU sin él"),
     ("helixsr_missing", "Sin instalar. La instalación de DLSS ocupa unos 400 MB y tarda entre 10 y 20 minutos."),
     ("helixsr_tip", "Descarga HelixSR 3.4.1 de GitHub, verifica su SHA-256 y prepara la red DLSS en este PC."),
     ("home_upd", "Disponible la versión {0}"),
@@ -193,10 +194,11 @@ static ES: [(&str, &str); 271] = [
     ("st_dlss", "NVIDIA DLSS · Opcional"),
     ("st_fsr", "AMD FidelityFX FSR · Opcional"),
     ("st_game", "Carpeta del juego"),
+    ("st_helixfsr", "FSR 4 de HelixSR · Opcional"),
     ("st_helixsr", "DLSS mediante HelixSR · Opcional"),
     ("st_layer", "Motor (larp.exe)"),
     ("st_presetk", "Red DLSS Preset K · Opcional"),
-    ("st_xess", "Intel XeSS FG · Opcional"),
+    ("st_xess", "Intel XeSS · Opcional"),
     ("subtitle", "Edición RDNA 1"),
     ("t_cache", "Caché de shaders"),
     ("t_cache_note", "Vacíala solo si falla después de una actualización."),
@@ -279,10 +281,10 @@ static ES: [(&str, &str); 271] = [
     ("wait_note", "Una nueva canalización puede aparecer un fotograma después."),
     ("window", "Modo de ventana"),
     ("window_note", "Alt + Intro cambia el modo durante la partida."),
-    ("xess_missing", "Sin instalar. Descarga 73 MB para usar Intel XeSS FG."),
+    ("xess_missing", "Sin instalar o incompleto. Descarga 73 MB para usar Intel XeSS (reescalado y generación de fotogramas)."),
 ];
 
-static EN: [(&str, &str); 271] = [
+static EN: [(&str, &str); 273] = [
     ("agility_missing", "missing (required)"),
     ("all_pipes", "Make every known pipeline at the start"),
     ("all_pipes_note", "Fewer hitches; a slower start and more memory"),
@@ -369,6 +371,7 @@ static EN: [(&str, &str); 271] = [
     ("grp_window", "Window and picture"),
     ("hdr", "HDR10 output"),
     ("hdr_note", "Rec.2100 PQ; needs HDR on in Windows. Off: SDR, gamma 2.4"),
+    ("helixfsr_missing", "not there: Get it (281 MB download) for FSR 4 on cards without it"),
     ("helixsr_missing", "not there: Get it (about 400 MB, 10 to 20 minutes) for DLSS on this card"),
     ("helixsr_tip", "Downloads HelixSR 3.4.1 from its GitHub release (SHA-256 checked) and builds DLSS's network on this PC"),
     ("home_upd", "New version: v{0}"),
@@ -467,10 +470,11 @@ static EN: [(&str, &str); 271] = [
     ("st_dlss", "NVIDIA DLSS, optional"),
     ("st_fsr", "AMD FidelityFX (FSR), optional"),
     ("st_game", "Game folder"),
+    ("st_helixfsr", "HelixSR FSR 4, optional"),
     ("st_helixsr", "DLSS by HelixSR, optional"),
     ("st_layer", "Layer (larp.exe)"),
     ("st_presetk", "DLSS Preset K network, optional"),
-    ("st_xess", "Intel XeSS frame generation, optional"),
+    ("st_xess", "Intel XeSS, optional"),
     ("subtitle", "RDNA 1 edition · built for cards without mesh shaders"),
     ("t_cache", "Shader cache"),
     ("t_cache_note", "Clear it only after an update that breaks it"),
@@ -553,10 +557,10 @@ static EN: [(&str, &str); 271] = [
     ("wait_note", "A new pipeline may show a frame late"),
     ("window", "Window mode"),
     ("window_note", "Alt+Enter switches while playing"),
-    ("xess_missing", "not there: Get it (73 MB) for the Intel XeSS frame generation choices"),
+    ("xess_missing", "not there or incomplete: Get it (73 MB) for the Intel XeSS upscaler and frame generation choices"),
 ];
 
-static PT: [(&str, &str); 271] = [
+static PT: [(&str, &str); 273] = [
     ("agility_missing", "faltando (obrigatório)"),
     ("all_pipes", "Criar todos os pipelines conhecidos na abertura"),
     ("all_pipes_note", "Menos engasgos; abre mais devagar e usa mais memória"),
@@ -643,6 +647,7 @@ static PT: [(&str, &str); 271] = [
     ("grp_window", "Janela e imagem"),
     ("hdr", "Saída HDR10"),
     ("hdr_note", "Rec.2100 PQ; precisa do HDR ligado no Windows. Desligado: SDR, gama 2,4"),
+    ("helixfsr_missing", "ausente: Baixar (281 MB) para ter FSR 4 em placas sem ele"),
     ("helixsr_missing", "ausente: Baixar (uns 400 MB, 10 a 20 minutos) para ter DLSS nesta placa"),
     ("helixsr_tip", "Baixa o HelixSR 3.4.1 da release no GitHub (SHA-256 conferido) e monta a rede do DLSS neste PC"),
     ("home_upd", "Nova versão disponível: v{0}"),
@@ -741,10 +746,11 @@ static PT: [(&str, &str); 271] = [
     ("st_dlss", "NVIDIA DLSS, opcional"),
     ("st_fsr", "AMD FidelityFX (FSR), opcional"),
     ("st_game", "Pasta do jogo"),
+    ("st_helixfsr", "FSR 4 do HelixSR, opcional"),
     ("st_helixsr", "DLSS pelo HelixSR, opcional"),
     ("st_layer", "Camada (larp.exe)"),
     ("st_presetk", "Rede Preset K do DLSS, opcional"),
-    ("st_xess", "Geração de quadros Intel XeSS, opcional"),
+    ("st_xess", "Intel XeSS, opcional"),
     ("subtitle", "Edição RDNA 1 · feita para placas sem mesh shaders"),
     ("t_cache", "Cache de shaders"),
     ("t_cache_note", "Limpe só depois de uma atualização que o quebre"),
@@ -827,7 +833,7 @@ static PT: [(&str, &str); 271] = [
     ("wait_note", "Um pipeline novo pode aparecer um frame depois"),
     ("window", "Modo de janela"),
     ("window_note", "Alt+Enter alterna durante o jogo"),
-    ("xess_missing", "ausente: Baixar (73 MB) para as opções de geração de quadros Intel XeSS"),
+    ("xess_missing", "ausente ou incompleto: Baixar (73 MB) para o upscaler e a geração de quadros Intel XeSS"),
 ];
 
 /// The text of `key` in `lang` (the key itself where it has none, so that a missing one shows).
