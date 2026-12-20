@@ -411,7 +411,8 @@ pub fn set_ini_values(path: &Path, values: &Values) -> std::io::Result<()> {
         let line = format!("{k} = {v}");
         let at = lines.iter().rposition(|l| {
             let t = l.trim_start();
-            t.len() >= k.len() && t[..k.len()].eq_ignore_ascii_case(k) && t[k.len()..].trim_start().starts_with('=')
+            // By `get`: a byte count can fall inside an accented letter, and a slice there panics.
+            t.get(..k.len()).is_some_and(|h| h.eq_ignore_ascii_case(k)) && t[k.len()..].trim_start().starts_with('=')
         });
         match at {
             Some(i) => lines[i] = line,
@@ -732,6 +733,18 @@ mod tests {
         set_ini_values(&p, &vec![("resolution", "2560x1440".into()), ("hdr", "1".into())]).unwrap();
         let t = std::fs::read_to_string(&p).unwrap();
         assert_eq!(t, "keep = 1\r\nResolution = a\r\nresolution = 2560x1440\r\nhdr = 1\r\n");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_line_with_accents_is_kept_and_does_not_stop_play() {
+        let d = scratch("ini-accents");
+        let p = d.join("settings.ini");
+        std::fs::create_dir_all(&d).unwrap();
+        // "first_person" is 12 bytes: the 12th byte of the comment falls inside "ç".
+        std::fs::write(&p, "first_person = 0\n; Configuração\n").unwrap();
+        set_ini_values(&p, &vec![("first_person", "1".into())]).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "first_person = 1\r\n; Configuração\r\n");
         let _ = std::fs::remove_dir_all(&d);
     }
 
