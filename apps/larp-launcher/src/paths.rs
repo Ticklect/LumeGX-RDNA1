@@ -191,32 +191,86 @@ pub fn folder_mb(dir: &Path) -> u64 {
     (walk(dir) + (1 << 19)) >> 20
 }
 
-/// Whether a process named `larp.exe` (the game) runs.
+/// The `larp.exe` processes the launcher runs for a question of its own (`adapter`, `zip-logs`,
+/// `nv-profile`, the F10 settings' import and export) while they run: not the game.
+static HELPERS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// `cmd` (a `larp.exe` helper command) run to its end, as `Command::output` runs it, without it
+/// counting as the game meanwhile: `larp.exe adapter` at start was taken for a running game, and
+/// "Close the game first" stood until the next look 15 s later.
+pub fn helper_output(cmd: &mut std::process::Command) -> std::io::Result<std::process::Output> {
+    use std::process::Stdio;
+    use std::sync::atomic::Ordering;
+    // From before the helper exists until its id is listed: the start-up look ran in that gap.
+    STARTING.fetch_add(1, Ordering::SeqCst);
+    let child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+    let child = match child {
+        Ok(child) => child,
+        Err(e) => {
+            STARTING.fetch_sub(1, Ordering::SeqCst);
+            return Err(e);
+        }
+    };
+    let id = child.id();
+    if let Ok(mut h) = HELPERS.lock() {
+        h.push(id);
+    }
+    STARTING.fetch_sub(1, Ordering::SeqCst);
+    let out = child.wait_with_output();
+    if let Ok(mut h) = HELPERS.lock() {
+        h.retain(|&p| p != id);
+    }
+    out
+}
+
+/// Helpers being started whose id is not listed yet.
+static STARTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The game PLAY started ([`game_started`]): a child of the launcher's, yet never a helper.
+static GAME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Notes the game PLAY has just started, `id`.
+pub fn game_started(id: u32) {
+    GAME.store(id, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether a process named `larp.exe` (the game) runs; the launcher's own helpers
+/// ([`helper_output`]) are not the game. While one is being started, a `larp.exe` of the
+/// launcher's own that is not the game it started is that helper.
 pub fn game_running() -> bool {
+    use std::sync::atomic::Ordering;
+    let helpers = HELPERS.lock().map(|h| h.clone()).unwrap_or_default();
+    let starting = STARTING.load(Ordering::SeqCst) > 0;
+    let (me, game) = (std::process::id(), GAME.load(Ordering::SeqCst));
+    larp_processes()
+        .iter()
+        .any(|&(id, parent)| !helpers.contains(&id) && !(starting && parent == me && id != game))
+}
+
+/// Every process named `larp.exe`: its id and its parent's, the launcher's helpers included.
+fn larp_processes() -> Vec<(u32, u32)> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
     };
+    let mut ids = Vec::new();
     // SAFETY: a snapshot of our own, walked with a sized entry, closed at the end.
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap == INVALID_HANDLE_VALUE {
-            return false;
+            return ids;
         }
         let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        let mut found = false;
         let mut more = Process32FirstW(snap, &mut entry) != 0;
         while more {
             let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
             if String::from_utf16_lossy(&entry.szExeFile[..len]).eq_ignore_ascii_case("larp.exe") {
-                found = true;
-                break;
+                ids.push((entry.th32ProcessID, entry.th32ParentProcessID));
             }
             more = Process32NextW(snap, &mut entry) != 0;
         }
         CloseHandle(snap);
-        found
     }
+    ids
 }
 
 /// The process ids of the running `larp.exe` processes whose program is `exe` (this folder's
@@ -494,6 +548,43 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(&ini).unwrap(), "a = 3\r\n");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_launchers_own_larp_helpers_are_not_the_game() {
+        if game_running() {
+            return; // A real game runs on this PC: nothing here can be told apart.
+        }
+        let dir = std::env::temp_dir().join(format!("larp-helper-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A stand-in named larp.exe that waits about two seconds.
+        let exe = dir.join("larp.exe");
+        std::fs::copy(r"C:\Windows\System32\cmd.exe", &exe).unwrap();
+        let wait = ["/c", "ping -n 3 127.0.0.1 >nul"];
+        let helper = {
+            let exe = exe.clone();
+            std::thread::spawn(move || helper_output(std::process::Command::new(&exe).args(wait)).unwrap())
+        };
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        // Seen in the process list as a larp.exe (what the old check went by), yet not the game.
+        // A larp.exe started otherwise is not tried here: it would be the game for the other
+        // tests running at the same time.
+        let seen = HELPERS.lock().unwrap().clone();
+        assert!(seen.iter().any(|id| larp_processes().iter().any(|(p, _)| p == id)));
+        assert!(!game_running(), "a helper counted as the game");
+        assert!(helper.join().unwrap().status.success());
+        assert!(!HELPERS.lock().unwrap().iter().any(|id| seen.contains(id)));
+        // The gap between a helper's start and its id listed: a larp.exe of the launcher's own is
+        // that helper. Ended before the gap closes, so no other test meets it as a game.
+        STARTING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut early = std::process::Command::new(&exe).args(wait).spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let in_gap = game_running();
+        let _ = early.kill();
+        let _ = early.wait();
+        STARTING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(!in_gap, "a helper not yet listed counted as the game");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -97,13 +97,14 @@ pub fn report_url(crash: Option<(&Crash, &str)>, version: &str, card: &str, syst
 pub fn log_zip(layer: &Layer) -> Option<PathBuf> {
     use std::os::windows::process::CommandExt;
     let started = std::time::SystemTime::now();
-    let out = std::process::Command::new(&layer.exe)
-        .arg("zip-logs")
-        .current_dir(&layer.home)
-        .env("LARP_DATA_DIR", layer.home.join("data"))
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()
+    let out = crate::paths::helper_output(
+        std::process::Command::new(&layer.exe)
+            .arg("zip-logs")
+            .current_dir(&layer.home)
+            .env("LARP_DATA_DIR", layer.home.join("data"))
+            .creation_flags(CREATE_NO_WINDOW),
+    )
+    .ok()
         .filter(|o| o.status.success())?;
     let zip = match zip_made(&String::from_utf8_lossy(&out.stdout)) {
         Made::Zip(path) => layer.home.join(path),
@@ -246,7 +247,7 @@ pub fn clear_cache(layer: &Layer, progress: &dyn Fn(u64)) -> u64 {
 /// driver's, where no profile sets it); `None` where it cannot be asked.
 pub fn nv_heap_mb(layer: &Layer) -> Option<u32> {
     use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new(&layer.exe).arg("nv-profile").creation_flags(CREATE_NO_WINDOW).output().ok()?;
+    let out = crate::paths::helper_output(std::process::Command::new(&layer.exe).arg("nv-profile").creation_flags(CREATE_NO_WINDOW)).ok()?;
     if !out.status.success() {
         return None;
     }

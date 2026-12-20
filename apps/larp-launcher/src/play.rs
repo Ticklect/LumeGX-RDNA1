@@ -667,7 +667,7 @@ pub fn share(layer: &Layer, game_dir: &str, file: &Path, export: bool, lang: &st
     }
     // The files PLAY's run uses.
     cmd.env("LARP_DATA_DIR", &data).env("LARP_CONTROLS_INI", controls_ini(layer));
-    let out = cmd.output().map_err(|e| Some(format!("{}: {e}", layer.exe.display())))?;
+    let out = crate::paths::helper_output(&mut cmd).map_err(|e| Some(format!("{}: {e}", layer.exe.display())))?;
     let last = |bytes: &[u8]| String::from_utf8_lossy(bytes).lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or_default().to_owned();
     if out.status.success() {
         Ok(last(&out.stdout))
@@ -710,7 +710,9 @@ pub fn start(s: &Settings, layer: &Layer) -> anyhow::Result<std::process::Child>
     for (k, v) in &env {
         cmd.env(k, v);
     }
-    Ok(cmd.spawn()?)
+    let game = cmd.spawn()?;
+    crate::paths::game_started(game.id());
+    Ok(game)
 }
 
 #[cfg(test)]
