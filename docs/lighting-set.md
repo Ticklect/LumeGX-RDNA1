@@ -62,8 +62,20 @@ With the switch:
 - before `CS_LightMixer_ActivateIrradianceCache`, each of our probes marks the cell corner about it that faces the
   camera, as the title's trace did; the title gives those cells probes the same frame;
 - after our trace, every cell with a probe gets our light: the SH of the nearest probe of ours on screen inside a room
-  (its hemisphere, the other half its mean), or inside the room's mean light where the cell is off screen, behind the
-  camera or hidden. Outside the title's values stay, so the street is as before.
+  (its hemisphere, the other half its mean). Outside the title's values stay, so the street is as before.
+- one store: what a cell is given is kept in a store of ours, a slot a cell at the cell's place in the world, tagged
+  with that place, whatever probe the title gives the cell. Off screen, behind the camera or hidden, a cell takes what
+  is kept for it; seen again, its new light goes into what is kept by a tenth a frame (at 30 frames a second: about the
+  title's own resolve's 16 frames, so a frame's jittered rays do not swing it, and a light turned on shows within a
+  second). A cell never seen takes inside the mean L0 of its kept neighbours, else the room's mean light.
+- the probes' rays inside that reach nothing on screen read the same store: the last cell holding light along the ray
+  before the occupancy grid's first solid cell (up to 8 cells of the finest level), times the room's mean colour, in
+  place of the room's level. Where the store holds nothing that way, the room's level as before. The sky term, the
+  openings and the opening plane are as they were.
+
+The loop probe -> store -> probe cannot brighten the room: the store answers only rays that reached nothing on screen,
+and passes on the room's mean colour (at most 0.8) of what it holds, so each turn of the loop keeps less than it got and
+the light settles below what the hits and openings give over 1 minus that colour (a card test runs the loop).
 
 The cache's SH is the scene's radiance / 8; our probes' light is x 1/k, so a cell takes ours x k / 8. The cache's
 buffers are taken to be a pair that changes places each frame: the fill writes the pair

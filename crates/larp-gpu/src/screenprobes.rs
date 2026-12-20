@@ -439,7 +439,7 @@ fn traced(views: &Views, probes: u64, flags: &Words, means: &Words) -> Option<Tr
         depth: seen.depth,
         depth_copy: seen.depth_copy.clone(),
         lamps,
-        globals: seen.globals.clone().filter(|_| reproject() || sky::occ_wanted()),
+        globals: seen.globals.clone().filter(|_| reproject() || sky::occ_wanted() || worldcache::on()),
     })
 }
 
@@ -579,7 +579,8 @@ fn source() -> &'static str {
 
 /// The pass's text: the opening plane and its log as given, and a `#define NAME 1` line for each of `defined` before
 /// it; with none of them, the text as it is. With `WORLD_CACHE` the world cache's part is pasted at its end
-/// (`screenprobes_cache.hlsli`).
+/// (`screenprobes_cache.hlsli`), and the trace's rays that reach nothing inside read its store
+/// ([`worldcache::trace_part`]).
 fn source_with(plane: bool, log: bool, defined: &[&str]) -> String {
     let mut text = lampterm::included(&SOURCE.replace("#include \"screenprobes_sky.hlsli\"", include_str!("screenprobes_sky.hlsli")));
     if plane {
@@ -588,7 +589,13 @@ fn source_with(plane: bool, log: bool, defined: &[&str]) -> String {
     if plane && log {
         text = text.replace("static const bool OPEN_PLANE_LOG = false;", "static const bool OPEN_PLANE_LOG = true;");
     }
+    if defined.contains(&"WORLD_CACHE") {
+        text = worldcache::trace_part(&text);
+    }
     let mut head: String = defined.iter().map(|name| format!("#define {name} 1\r\n")).collect();
+    if defined.contains(&"WORLD_CACHE") {
+        head.push_str(include_str!("screenprobes_cache_trace.hlsli"));
+    }
     head.push_str(&text);
     if defined.contains(&"WORLD_CACHE") {
         head.push_str(include_str!("screenprobes_cache.hlsli"));
@@ -1477,7 +1484,8 @@ fn traced_pass(
         0,
         0,
         0,
-        0,
+        // The world cache's store (LARP_PROBE_WORLD_CACHE; 0 without the switch).
+        worldcache::trace_bits(device, t.globals.is_some()),
         0,
         0,
         hygiene,
@@ -1510,6 +1518,15 @@ fn traced_pass(
     if let Some(globals) = &t.globals {
         views.push((P_GLOBALS, globals.gpu()));
         list.hold_copy(&globals.shadow);
+    }
+    // The world cache's store, which the trace's rays that reach nothing inside read (u7, which the trace does not
+    // otherwise read) where constant 21 says so.
+    if worldcache::on()
+        && let Some(store) = worldcache::store(device)
+    {
+        // SAFETY: our live buffer.
+        views.push((worldcache::P_TARGET, unsafe { store.GetGPUVirtualAddress() }));
+        list.keep(store);
     }
     // the set's sky term, the set's openings: their constants, the occupancy grid and the openings.
     let mut g4 = sky::frame(list, device, pass, cube.is_some(), t.globals.is_some(), eye, at(8), at(9));

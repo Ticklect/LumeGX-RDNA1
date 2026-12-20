@@ -13,10 +13,28 @@
 //! - **fill**, at the end of our trace (the probes' spatial filter dispatch, after `SampleIrradianceCache` of the
 //!   same frame has read the cache): every cell of that virtual table with a probe gets our light as the probe's
 //!   L2 SH (`screenprobes_cache.hlsli`). A cell on screen near one of our probes inside a room takes that probe's
-//!   texels; one off screen, behind the camera or hidden, inside a room, the room's mean light as L0 alone; outside
-//!   the title's value is kept. The title's units: its SH is the scene's radiance / 8 (the shading writes x 1/8, the
-//!   integration reads x 8 and writes x 1/8, the emitters read x 8); ours is the scene's x 1/k, so cache = ours x k / 8
+//!   texels; one off screen, behind the camera or hidden, what the store keeps for it (below), else inside a room the
+//!   room's mean light as L0 alone; outside the title's value is kept. The title's units: its SH is the scene's
+//!   radiance / 8 (the shading writes x 1/8, the integration reads x 8 and writes x 1/8, the emitters read x 8);
+//!   ours is the scene's x 1/k, so cache = ours x k / 8
 //!   (k and 1/8 from the 16-byte buffer our trace reads).
+//!
+//! - **one store**: what our probes give a cell is kept in a store of ours, a slot for each of the title's cells at the
+//!   cell's world index wrapped and tagged with the world cell, so it stays where it is in the world whatever probe
+//!   the title gives the cell (its virtual table moves a probe with its cell as the window scrolls, and gives a freed
+//!   probe to another cell: a slot answers only for the cell it names). A cell seen again blends its new light into
+//!   what is kept (`WC_BLEND`); a cell off screen takes what is kept, else inside the mean of its kept neighbours, else
+//!   the room's mean; outside the title's value stays. The trace's rays of probes inside that reach nothing on
+//!   screen read the store along them (`wc_ray`) in place of the room's level: the last cell holding light before the
+//!   first solid cell of the occupancy grid, times the room's mean colour (what a surface there sends back of the light
+//!   reaching it). The store needs the camera's world position (the title's frame constants, kept with the switch).
+//!
+//! Why the room cannot brighten round the loop probe -> store -> probe: the store only answers rays that reached
+//! nothing on screen, and a texel it answers takes rho x the mean light at the cell, rho <= 0.8 (the room's mean
+//! colour, held as the lamps' level holds it), so each turn of the loop passes on at most rho of what it got; with m
+//! the share of a probe's rays the store answers, a cell's light L goes to (1 - m) H + m (rho L + O) (H the hits, O
+//! the openings added on top), whose fixed point (1 - m) H + m O over (1 - m rho) is bounded by H + O over 1 - rho and is
+//! reached geometrically (rate m rho) from above or below; the card test `the_store_loop_converges` runs it.
 //!
 //! The cache's buffers are taken to be a pair that changes places each frame (no frame writes the pair the emitters
 //! read, and each rebuilds the other): the emitters of the next frame then read the table and SH this frame's
@@ -35,14 +53,26 @@ pub(super) const SAMPLE_CACHE: &str = "b957ea3d24638c72";
 pub(super) const EMITTERS: &str = "6a62009bc6a4146e";
 
 /// The root parameter of u7, which the trace no longer reads: the activation or the SH written.
-const P_TARGET: u32 = 12;
+pub(super) const P_TARGET: u32 = 12;
 /// The cache's constants: as many bytes as its programs read (to 0x734).
 const CONSTS_BYTES: u64 = 0x740;
 /// A probe of the cache's SH.
 const SH_BYTES: u64 = 56;
 /// Where the log's counts are in our sky buffer (`WC_AT` of the shader), and how many bytes.
 const COUNTS_AT: u64 = 256;
-const COUNTS_BYTES: u64 = 44;
+const COUNTS_BYTES: u64 = 64;
+/// The counts set to zero each second: the words from byte 20 of them on.
+const COUNTS_ZEROED: u32 = 11;
+
+/// The store's slots (one for each of the title's 32 x 32 x 32 x 5 cells), their bytes, and the levels after them
+/// (`WC_SLOTS`, `WC_SLOT`, `WC_HEAD` of the shader).
+const STORE_SLOTS: u64 = 163_840;
+const STORE_SLOT: u64 = 64;
+const STORE_BYTES: u64 = STORE_SLOTS * STORE_SLOT + 512;
+/// The bits of the trace's constant 21 (`screenprobes_cache_trace.hlsli`): the store is bound and the camera's world
+/// position known; the log counts the rays the store answers.
+pub(super) const WC_READ: u32 = 1;
+const WC_COUNT_RAYS: u32 = 2;
 
 /// Whether `value` turns the switch on.
 fn switch_on(value: Option<&str>) -> bool {
@@ -86,6 +116,82 @@ pub(super) fn watched(hash: &str) -> bool {
 
 pub(crate) fn marks_wanted(hash: &str) -> bool {
     marks_for(on(), hash)
+}
+
+/// Our store of the cache's light (`screenprobes_cache.hlsli`), made once with the switch: zeroed, so no slot holds
+/// light until a probe of ours gives it some.
+pub(super) fn store(device: &ID3D12Device) -> Option<&'static ID3D12Resource> {
+    static STORE: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
+    STORE
+        .get_or_init(|| {
+            if !switched() {
+                return None;
+            }
+            buffer(device, STORE_BYTES)
+                .map_err(|e| tracing::warn!(error = %e, "screen probes: the world cache's store could not be made; its cells are not kept (LARP_PROBE_WORLD_CACHE)"))
+                .ok()
+        })
+        .as_ref()
+}
+
+/// The trace's constant 21: with the switch, the store bound where it was made and the camera's world position is
+/// known (`eye`, the title's frame constants), and the rays counted with the log; 0 without the switch.
+pub(super) fn trace_bits(device: &ID3D12Device, eye: bool) -> u32 {
+    if !on() {
+        return 0;
+    }
+    let read = eye && store(device).is_some();
+    (if read { WC_READ } else { 0 }) | if read && log_on() { WC_COUNT_RAYS } else { 0 }
+}
+
+/// The trace's text with its rays that reach nothing inside reading the store (`wc_ray`, declared at the text's head
+/// by `screenprobes_cache_trace.hlsli`): the group's two counts zeroed, the store's answer in place of the probe's
+/// hits' mean, then the room's level only where the store gave none, and the counts added at the probe's end. Each
+/// place is found once in the text (the test says so), else the text is left as it is; the lines are joined as the
+/// text's are.
+pub(super) fn trace_part(text: &str) -> String {
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let lines = |l: &[&str]| l.join(nl);
+    let places: [(String, String); 5] = [
+        (
+            "    if (gi == 0) probe_albedo = active && !inside && (g4_flags & G4_SKY) != 0 ? local_albedo(pixel) : 0;".to_owned(),
+            lines(&[
+                "    if (gi == 0) probe_albedo = active && !inside && (g4_flags & G4_SKY) != 0 ? local_albedo(pixel) : 0;",
+                "    if (gi == 0) { wc_rays[0] = 0; wc_rays[1] = 0; }",
+            ]),
+        ),
+        ("    if (refilled) {".to_owned(), lines(&["    bool from_cache = false;", "    if (refilled) {"])),
+        (
+            lines(&["            light = hit_mean;", "        } else if (dir.z > -0.05) {"]),
+            lines(&[
+                "            light = hit_mean;",
+                "            // The world cache's store: the light kept where the ray goes, in place of the room's level.",
+                "            [branch] if ((wc_store_bits & WC_READ) != 0) from_cache = wc_ray(origin, dir, inv_k, light);",
+                "            if ((wc_store_bits & WC_COUNT_RAYS) != 0) InterlockedAdd(wc_rays[from_cache ? 0 : 1], 1);",
+                "        } else if (dir.z > -0.05) {",
+            ]),
+        ),
+        (
+            "        if (!exited && inside) light = lamp_term_miss(light, inside, own, inv_k, ground_level);".to_owned(),
+            "        if (!exited && inside && !from_cache) light = lamp_term_miss(light, inside, own, inv_k, ground_level);".to_owned(),
+        ),
+        (
+            "        flags.InterlockedOr((p / 2) * 4, 8u << shift, old);".to_owned(),
+            lines(&[
+                "        flags.InterlockedOr((p / 2) * 4, 8u << shift, old);",
+                "        if ((wc_store_bits & WC_COUNT_RAYS) != 0) { sky.InterlockedAdd(WC_RAYS_CACHE, wc_rays[0]); sky.InterlockedAdd(WC_RAYS_OLD, wc_rays[1]); }",
+            ]),
+        ),
+    ];
+    let mut out = text.to_owned();
+    for (from, to) in &places {
+        if out.matches(from.as_str()).count() != 1 {
+            tracing::error!(place = %from.lines().next().unwrap_or_default(), "screen probes: the world cache's place in the trace is not found once; the trace does not read the store");
+            return text.to_owned();
+        }
+        out = out.replacen(from.as_str(), to, 1);
+    }
+    out
 }
 
 /// What `SampleIrradianceCache` bound this frame.
@@ -207,6 +313,14 @@ pub(super) fn fill(list: &HostList, pass: &Pass, list7: &ID3D12GraphicsCommandLi
     // our pipelines.
     unsafe {
         l.SetComputeRoot32BitConstants(P_CONSTANTS, 3, spare.as_ptr().cast(), 18);
+        // Our store at u0 (the filter's buffer before, which nothing reads after it): the trace's constant 21 says
+        // whether it is bound (`trace_bits`), and the trace bound the same store at u7.
+        if let Some(host) = crate::host::host()
+            && let Some(store) = store(&host.device)
+        {
+            l.SetComputeRootUnorderedAccessView(P_WORDS, store.GetGPUVirtualAddress());
+            list.keep(store);
+        }
         l.SetComputeRootUnorderedAccessView(P_TARGET, c.sh.gpu());
         l.SetComputeRootShaderResourceView(P_LAMPS, c.table.gpu());
         l.SetComputeRootShaderResourceView(P_COLOURS, c.consts.gpu());
@@ -260,13 +374,18 @@ fn counts(list: &HostList, pass: &Pass, list7: &ID3D12GraphicsCommandList7, zero
             }
         }
         let f = |k: usize| f32::from_bits(w[k]);
-        let written = w[7] + w[8];
+        let written = w[7] + w[8] + w[11] + w[12];
         tracing::info!(
             marked = w[5],
             found = w[6],
             from_probes = w[7],
+            from_kept = w[11],
+            from_near = w[12],
             from_room = w[8],
+            held = w[15],
             mean_l0 = if written > 0 { w[9] as f32 / 16.0 / written as f32 } else { 0.0 },
+            rays_from_store = w[13],
+            rays_as_before = w[14],
             room = format_args!("{:.3} {:.3} {:.3}", f(0), f(1), f(2)),
             inside = w[3],
             probes = w[4],
@@ -275,7 +394,9 @@ fn counts(list: &HostList, pass: &Pass, list7: &ID3D12GraphicsCommandList7, zero
             emitters_read_other = READ_OTHER.swap(0, Relaxed),
             activation_format = ACTIVATION_FORMAT.load(Relaxed) as u32,
             "screen probes: world cache (LARP_PROBE_WORLD_CACHE_LOG): probes that marked a cell, cells with a probe, \
-             cells written from a probe and with the room's mean, their mean L0 (cache units), the room's mean light, \
+             cells written from a probe (blended into the light kept), from the light kept (off screen), from their \
+             neighbours' and from the room's mean, cells whose store slot holds light, their mean L0 (cache units), \
+             rays of probes inside that reached nothing answered from the store and as before, the room's mean light, \
              probes inside and counted, k, emitter dispatches that read the SH filled and another"
         );
     }
@@ -294,8 +415,8 @@ fn counts(list: &HostList, pass: &Pass, list7: &ID3D12GraphicsCommandList7, zero
         list7.Barrier(&[group(&to_copy)]);
         l.CopyBufferRegion(back, 0, &pass.sky_mean, COUNTS_AT, COUNTS_BYTES);
         list7.Barrier(&[group(&back_again)]);
-        // The counts (the marks' to the fill's, five words) set to zero for the next second.
-        let constants = [0u32, 5];
+        // The counts (the marks', the fill's and the trace's, from byte 20 on) set to zero for the next second.
+        let constants = [0u32, COUNTS_ZEROED];
         l.SetComputeRoot32BitConstants(P_CONSTANTS, 2, constants.as_ptr().cast(), 0);
         l.SetComputeRootUnorderedAccessView(P_WORDS, pass.sky_mean.GetGPUVirtualAddress() + COUNTS_AT + 20);
         l.SetPipelineState(zero);
@@ -370,19 +491,36 @@ mod tests {
         assert!(marks_for(true, ACTIVATE_CACHE) && !marks_for(true, SAMPLE_CACHE));
         let off = super::super::source_with(false, false, &[]);
         assert!(!off.contains("cache_fill") && !off.contains("wc_target") && !off.contains("WORLD_CACHE"));
+        assert!(!off.contains("wc_ray") && !off.contains("from_cache") && !off.contains("wc_store"));
         let on = super::super::source_with(false, false, &["WORLD_CACHE"]);
         assert!(on.starts_with("#define WORLD_CACHE 1\r\n") && on.contains("void cache_fill"));
+        // Every place of the trace's part is found once: the store answers the rays, the room's level only where it
+        // did not, and the rays are counted.
+        for part in [
+            "if ((wc_store_bits & WC_READ) != 0) from_cache = wc_ray(origin, dir, inv_k, light);",
+            "if (!exited && inside && !from_cache) light = lamp_term_miss",
+            "bool from_cache = false;",
+            "wc_rays[0] = 0; wc_rays[1] = 0;",
+            "sky.InterlockedAdd(WC_RAYS_CACHE, wc_rays[0]);",
+        ] {
+            assert_eq!(on.matches(part).count(), 1, "{part}");
+        }
+        assert_eq!(on.matches("if (!exited && inside) light = lamp_term_miss").count(), 0);
+        // The same with the text's lines ended by a line feed alone.
+        let lf = trace_part(&off.replace("\r\n", "\n"));
+        assert!(lf.contains("from_cache = wc_ray(origin, dir, inv_k, light);\n"));
     }
 
-    /// With the cache's part the entries compile, and the pass's own programs are the code they were without it.
+    /// With the cache's part the entries compile, and the pass's own programs but the trace are the code they were
+    /// without it (the trace's rays that reach nothing inside read the store).
     #[test]
     fn the_cache_part_compiles_and_leaves_the_pass_alone() {
         let off = super::super::source_with(false, false, &[]);
         let on = super::super::source_with(false, false, &["WORLD_CACHE"]);
-        for entry in [s!("cache_marks"), s!("cache_room"), s!("cache_fill")] {
+        for entry in [s!("cache_marks"), s!("cache_room"), s!("cache_fill"), s!("trace")] {
             crate::host::compile(&on, entry, s!("cs_5_1")).expect("the cache's entry compiles");
         }
-        for entry in [s!("trace"), s!("filter"), s!("place"), s!("fill")] {
+        for entry in [s!("filter"), s!("place"), s!("fill"), s!("lamp_level"), s!("keep_view")] {
             let a = crate::host::compile(&off, entry, s!("cs_5_1")).expect("compiles");
             let b = crate::host::compile(&on, entry, s!("cs_5_1")).expect("compiles");
             assert_eq!(a, b, "the cache's part changed a program of the pass");
@@ -731,5 +869,558 @@ mod tests {
                 assert!(sh[probe * 28..probe * 28 + 27].iter().all(|&v| v == 0x3c00), "probe {probe} written");
             }
         }
+    }
+
+    /// A device, our pass and a list for the store's card tests, with the buffers and textures they make.
+    struct Card {
+        device: ID3D12Device,
+        pass: Pass,
+        queue: ID3D12CommandQueue,
+        alloc: ID3D12CommandAllocator,
+        list: ID3D12GraphicsCommandList,
+        fence: ID3D12Fence,
+        value: std::cell::Cell<u64>,
+    }
+
+    impl Card {
+        fn new() -> Card {
+            use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+            // SAFETY: plain creations.
+            unsafe {
+                let mut device: Option<ID3D12Device> = None;
+                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).expect("a device");
+                let device = device.expect("a device");
+                let pass = Pass::new(&device).expect("the pass");
+                let queue: ID3D12CommandQueue =
+                    device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).expect("a queue");
+                let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("an allocator");
+                let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("a list");
+                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("a fence");
+                Card { device, pass, queue, alloc, list, fence, value: std::cell::Cell::new(0) }
+            }
+        }
+
+        fn pso(&self, text: &str, entry: windows::core::PCSTR) -> ID3D12PipelineState {
+            let code = crate::host::compile(text, entry, s!("cs_5_1")).expect("compiles");
+            // SAFETY: our root signature and code.
+            unsafe {
+                self.device
+                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&self.pass.root),
+                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                        ..Default::default()
+                    })
+                    .expect("a pipeline")
+            }
+        }
+
+        fn made(&self, kind: D3D12_HEAP_TYPE, len: u64, uav: bool, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
+            let mut r: Option<ID3D12Resource> = None;
+            // SAFETY: a plain creation.
+            unsafe {
+                self.device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: len.max(256),
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            Flags: if uav { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
+                            ..Default::default()
+                        },
+                        state,
+                        None,
+                        &mut r,
+                    )
+                    .expect("a buffer");
+            }
+            r.expect("a buffer")
+        }
+
+        /// A buffer of the card's own holding `bytes` (copied in on the next run).
+        fn buffer(&self, bytes: &[u8]) -> ID3D12Resource {
+            let up = self.made(D3D12_HEAP_TYPE_UPLOAD, bytes.len() as u64, false, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let target = self.made(D3D12_HEAP_TYPE_DEFAULT, bytes.len() as u64, true, D3D12_RESOURCE_STATE_COMMON);
+            // SAFETY: an upload buffer of at least `bytes`; an open list.
+            unsafe {
+                let mut p = std::ptr::null_mut();
+                up.Map(0, None, Some(&mut p)).expect("mapped");
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.cast::<u8>(), bytes.len());
+                up.Unmap(0, None);
+                self.list.CopyBufferRegion(&target, 0, &up, 0, bytes.len() as u64);
+            }
+            self.run();
+            target
+        }
+
+        /// An upload buffer read in place (root views of inputs).
+        fn input(&self, bytes: &[u8]) -> ID3D12Resource {
+            let r = self.made(D3D12_HEAP_TYPE_UPLOAD, bytes.len() as u64, false, D3D12_RESOURCE_STATE_GENERIC_READ);
+            // SAFETY: an upload buffer of at least `bytes`.
+            unsafe {
+                let mut p = std::ptr::null_mut();
+                r.Map(0, None, Some(&mut p)).expect("mapped");
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.cast::<u8>(), bytes.len());
+                r.Unmap(0, None);
+            }
+            r
+        }
+
+        /// A 2D texture of `format` holding `texels` (`pixel` bytes each), readable by shaders, or written by them.
+        fn texture(&self, w: u32, h: u32, format: DXGI_FORMAT, pixel: u32, texels: &[u8], uav: bool) -> ID3D12Resource {
+            let mut r: Option<ID3D12Resource> = None;
+            // SAFETY: plain creations and a copy on an open list.
+            unsafe {
+                self.device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            Width: u64::from(w),
+                            Height: h,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            Format: format,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Flags: if uav { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        None,
+                        &mut r,
+                    )
+                    .expect("a texture");
+                let t = r.expect("a texture");
+                let pitch = (w * pixel).div_ceil(256) * 256;
+                let mut rows = vec![0u8; (pitch * h) as usize];
+                for y in 0..h as usize {
+                    let n = (w * pixel) as usize;
+                    rows[y * pitch as usize..y * pitch as usize + n].copy_from_slice(&texels[y * n..y * n + n]);
+                }
+                let up = self.input(&rows);
+                let dst = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&t),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let src = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&up),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: w, Height: h, Depth: 1, RowPitch: pitch },
+                        },
+                    },
+                };
+                self.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                let after = if uav { D3D12_RESOURCE_STATE_UNORDERED_ACCESS } else { D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE };
+                self.list.ResourceBarrier(&[crate::host::transition(&t, D3D12_RESOURCE_STATE_COPY_DEST, after)]);
+                self.run();
+                drop(up);
+                t
+            }
+        }
+
+        fn run(&self) {
+            // SAFETY: our list, queue and fence; waited for.
+            unsafe {
+                self.list.Close().expect("closed");
+                self.queue.ExecuteCommandLists(&[Some(self.list.cast().expect("a list"))]);
+                let value = self.value.get() + 1;
+                self.value.set(value);
+                self.queue.Signal(&self.fence, value).expect("signalled");
+                while self.fence.GetCompletedValue() < value {
+                    assert!(self.device.GetDeviceRemovedReason().is_ok(), "the device stays");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                self.alloc.Reset().expect("reset");
+                self.list.Reset(&self.alloc, None).expect("reset");
+            }
+        }
+
+        /// `n` bytes of `b` from byte `at`, read back.
+        fn read(&self, b: &ID3D12Resource, at: u64, n: u64) -> Vec<u8> {
+            let back = self.made(D3D12_HEAP_TYPE_READBACK, n, false, D3D12_RESOURCE_STATE_COPY_DEST);
+            // SAFETY: an open list; buffers of at least the bytes copied; mapped after the run.
+            unsafe {
+                self.list.CopyBufferRegion(&back, 0, b, at, n);
+                self.run();
+                let mut p = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut p)).expect("mapped");
+                let v = std::slice::from_raw_parts(p.cast::<u8>(), n as usize).to_vec();
+                back.Unmap(0, None);
+                v
+            }
+        }
+
+        fn uav_barrier(&self) {
+            // SAFETY: an open list.
+            unsafe {
+                self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }) },
+                }]);
+            }
+        }
+
+        /// Binds our pass with `views` and `c`, and dispatches `pso` over `groups`, then a barrier.
+        fn go(&self, table: u64, views: &[(u32, u64)], c: &[u32], pso: &ID3D12PipelineState, groups: u32) {
+            // SAFETY: an open list; our heap, root signature and live buffers.
+            unsafe {
+                bind(&self.list, &self.pass, table, views);
+                self.list.SetComputeRoot32BitConstants(P_CONSTANTS, CONSTANTS, c.as_ptr().cast(), 0);
+                self.list.SetPipelineState(pso);
+                self.list.Dispatch(groups, 1, 1);
+            }
+            self.uav_barrier();
+        }
+    }
+
+    fn bytes32(w: &[u32]) -> Vec<u8> {
+        w.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+    fn halves(b: &[u8]) -> Vec<f32> {
+        b.chunks_exact(2).map(|c| half_to(u16::from_le_bytes([c[0], c[1]]))).collect()
+    }
+    /// The camera's world position the store's tests put in the frame constants, and those constants.
+    const EYE: [f32; 3] = [100.3, -40.6, 2.1];
+    fn globals() -> Vec<u8> {
+        let mut g = vec![0u8; 1024];
+        for (i, v) in EYE.iter().enumerate() {
+            g[944 + 4 * i..948 + 4 * i].copy_from_slice(&v.to_bits().to_le_bytes());
+        }
+        g
+    }
+    fn camera_of(rows: [[f32; 3]; 3], depth_terms: [f32; 2]) -> Vec<u8> {
+        let mut camera = vec![0u32; 72];
+        camera[2] = depth_terms[0].to_bits();
+        camera[3] = depth_terms[1].to_bits();
+        for (i, v) in rows.iter().flatten().enumerate() {
+            camera[4 + i] = v.to_bits();
+        }
+        camera[17] = (W as f32).to_bits();
+        camera[18] = (H as f32).to_bits();
+        bytes32(&camera)
+    }
+    /// The base probes at the tiles' centres at depth `z`, normal `normal` (bytes), the other sets none.
+    fn base_records(z: f32, normal: u32) -> (Vec<u32>, u32, u32) {
+        let across = W.div_ceil(32);
+        let tiles = across * H.div_ceil(32);
+        let probes = tiles * SETS as u32;
+        let mut records = vec![0u32; (probes * 3) as usize];
+        for p in 0..probes {
+            let at = (p * 3) as usize;
+            if p < tiles {
+                records[at] = ((p % across) * 32 + 16) | (((p / across) * 32 + 16) << 13);
+                records[at + 1] = z.to_bits();
+                records[at + 2] = normal;
+            } else {
+                records[at + 1] = (-1.0f32).to_bits();
+            }
+        }
+        (records, tiles, probes)
+    }
+
+    /// On the card with synthetic data, the store keeps a cell's light off screen. A wall 3 m ahead, our probes on it
+    /// inside a room, every texel one colour; the room's mean another. Seen, a cell's light goes to its probe and its
+    /// store slot. With the camera turned away the cell keeps that light (not the room's mean), now under another
+    /// probe of the title's; the probe it had, given to a cell far off, takes the room's mean, not the old light; a
+    /// cell beside the kept one that was never seen takes the kept one's L0. Seen again in another colour, the kept
+    /// light moves a tenth of the way to it.
+    #[test]
+    #[ignore = "needs a D3D12 device: cargo test --release -p larp-gpu --lib -- --ignored worldcache"]
+    fn the_store_keeps_a_cell_off_screen() {
+        let text = super::super::source_with(false, false, &["WORLD_CACHE"]);
+        let card = Card::new();
+        let [room, fill, clear] = [s!("cache_room"), s!("cache_fill"), s!("clear")].map(|e| card.pso(&text, e));
+        let (records, tiles, probes) = base_records(3.0, 127 | (127 << 16));
+        let (k, eighth) = (2.0f32, 0.125f32);
+        let colour = [1.0f32, 0.5, 0.25];
+        let colour_word = 256u32 | 128 << 9 | 64 << 18 | 16 << 27; // (1, 0.5, 0.25)
+        let colour2 = [0.25f32, 0.5, 1.0];
+        let colour2_word = 64u32 | 128 << 9 | 256 << 18 | 16 << 27; // (0.25, 0.5, 1)
+        let grey = 0.25f32;
+        let grey_word = 64u32 | 64 << 9 | 64 << 18 | 16 << 27; // (0.25, 0.25, 0.25)
+        // The cell before the wall a probe gives light (as in the test above), its neighbour along z, and a cell far off.
+        let p = at_pixel(16.0, 16.0, 3.0);
+        let first = cell_marked(p);
+        let beside = first + 1;
+        let far = 16 + NZ * 2 + NZ * NXY * 16;
+        let to_cache = k * eighth * 4.0 * std::f32::consts::PI * 0.282095;
+        let want = |c: [f32; 3]| c.map(|v| v * to_cache);
+
+        let sh_in = vec![0u8; (SH_PROBES * 56) as usize];
+        let sh = card.buffer(&sh_in);
+        let store = card.buffer(&vec![0u8; STORE_BYTES as usize]);
+        let records_d = card.buffer(&bytes32(&records));
+        let means_d = card.buffer(&bytes32(&vec![grey_word; probes as usize]));
+        let sky_d = card.buffer(&vec![0u8; SKY_BYTES as usize]);
+        let stencil: Vec<u8> = bytes32(&(0..W * H).flat_map(|_| [0u32, INTERIOR_BITS]).collect::<Vec<u32>>());
+        let stencil_t = card.texture(W, H, DXGI_FORMAT_R32G32_UINT, 8, &stencil, false);
+        let image_w = 256u32;
+        let image_h = (probes / (image_w / 8)) * 8;
+        let image_t = card.texture(image_w, image_h, DXGI_FORMAT_R32_UINT, 4, &vec![0u8; (image_w * image_h * 4) as usize], true);
+        let k_b = card.input(&bytes32(&[k.to_bits(), (1.0 / k).to_bits(), 8.0f32.to_bits(), eighth.to_bits()]));
+        let consts_b = card.input(&consts());
+        let globals_b = card.input(&globals());
+        let forward = card.input(&camera_of(rows(), [0.0, 0.0]));
+        let back_rows = [[-0.7, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 0.4, 0.0]];
+        let turned = card.input(&camera_of(back_rows, [0.0, 0.0]));
+        let (cpu, table) = card.pass.table(&card.device);
+        let at = |k: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + (k * card.pass.step) as usize };
+        // SAFETY: slots of our heap; live textures.
+        unsafe {
+            card.device.CreateShaderResourceView(&stencil_t, Some(&srv(DXGI_FORMAT_R32G32_UINT, 0)), at(1));
+            card.device.CreateUnorderedAccessView(&image_t, None::<&ID3D12Resource>, Some(&uav(DXGI_FORMAT_R32_UINT)), at(3));
+        }
+        let mut c = [0u32; CONSTANTS as usize];
+        c[2] = W;
+        c[3] = H;
+        c[4] = probes;
+        c[5] = tiles;
+        c[7] = 1;
+        c[12] = INTERIOR_BITS;
+        c[18] = CELLS;
+        c[19] = SH_PROBES;
+        c[21] = WC_READ;
+        // SAFETY: live buffers.
+        let gpu = |r: &ID3D12Resource| unsafe { r.GetGPUVirtualAddress() };
+        // One frame: the image one colour, the room's mean, the fill, with `camera` and the virtual table `vt`.
+        let frame = |camera: &ID3D12Resource, vt: &[u32], word: u32| {
+            let vt_b = card.input(&bytes32(vt));
+            let views = [
+                (P_CAMERA, gpu(camera)),
+                (P_K_NOW, gpu(&k_b)),
+                (P_RECORDS, gpu(&records_d)),
+                (P_MEANS, gpu(&means_d)),
+                (P_SKY, gpu(&sky_d)),
+                (P_LAMPS, gpu(&vt_b)),
+                (P_COLOURS, gpu(&consts_b)),
+                (P_GLOBALS, gpu(&globals_b)),
+                (P_WORDS, gpu(&store)),
+                (P_TARGET, gpu(&sh)),
+            ];
+            let mut cc = c;
+            cc[0] = word;
+            cc[2] = image_w;
+            cc[3] = image_h;
+            // SAFETY: as `go`'s; the image's own size for the clear, in two dimensions.
+            unsafe {
+                bind(&card.list, &card.pass, table, &views);
+                card.list.SetComputeRoot32BitConstants(P_CONSTANTS, CONSTANTS, cc.as_ptr().cast(), 0);
+                card.list.SetPipelineState(&clear);
+                card.list.Dispatch(image_w.div_ceil(8), image_h.div_ceil(8), 1);
+            }
+            card.uav_barrier();
+            card.go(table, &views, &c, &room, 1);
+            card.go(table, &views, &c, &fill, CELLS.div_ceil(64));
+            card.run();
+            let got = halves(&card.read(&sh, 0, u64::from(SH_PROBES) * 56));
+            drop(vt_b);
+            got
+        };
+        let l0 = |sh: &[f32], probe: usize| [sh[probe * 28], sh[probe * 28 + 1], sh[probe * 28 + 2]];
+        let near = |a: [f32; 3], b: [f32; 3], tol: f32| (0..3).all(|i| (a[i] - b[i]).abs() <= tol * b[i].abs().max(1e-3));
+        let mut vt = vec![u32::MAX; CELLS as usize];
+
+        // Seen: the cell's light from its probe, kept.
+        vt[first as usize] = 7;
+        let one = frame(&forward, &vt, colour_word);
+        println!("seen: probe 7 L00 {:?}, want {:?}", l0(&one, 7), want(colour));
+        assert!(near(l0(&one, 7), want(colour), 0.01), "seen: {:?}", l0(&one, 7));
+
+        // Turned away: the cell under probe 9 keeps that light; probe 7 at a cell far off takes the room's mean; the
+        // cell beside the kept one takes its L0.
+        vt[first as usize] = 9;
+        vt[far as usize] = 7;
+        vt[beside as usize] = 13;
+        let two = frame(&turned, &vt, colour2_word);
+        println!("off screen: kept {:?}, moved probe {:?}, beside {:?}", l0(&two, 9), l0(&two, 7), l0(&two, 13));
+        assert!(near(l0(&two, 9), want(colour), 0.01), "kept: {:?}", l0(&two, 9));
+        assert!(near(l0(&two, 7), want([grey; 3]), 0.02), "the moved probe: {:?}", l0(&two, 7));
+        assert!((3..27).all(|i| two[7 * 28 + i] == 0.0), "the moved probe holds L0 alone");
+        assert!(near(l0(&two, 13), want(colour), 0.01), "beside: {:?}", l0(&two, 13));
+        assert!((3..27).all(|i| two[13 * 28 + i] == 0.0), "beside holds L0 alone");
+
+        // Seen again in another colour: a tenth of the way.
+        let three = frame(&forward, &vt, colour2_word);
+        let blended: [f32; 3] = std::array::from_fn(|i| 0.9 * want(colour)[i] + 0.1 * want(colour2)[i]);
+        println!("seen again: {:?}, want {:?}", l0(&three, 9), blended);
+        assert!(near(l0(&three, 9), blended, 0.01), "blended: {:?}", l0(&three, 9));
+    }
+
+    /// On the card with synthetic data, the loop probe -> store -> probe converges and brightens nothing: a wall 3 m
+    /// ahead lit one colour (last frame's light), our probes 1.5 m ahead facing it inside a room, so some of their rays
+    /// reach the wall and the rest leave the screen and are answered from the store. Frame after frame the stored light
+    /// settles: from above (the first frame takes the probes' hits' mean for every ray) it falls, never past where it
+    /// started, by smaller and smaller steps, to a level under the wall's; lit four times as bright it rises to about four
+    /// times that level and never past the wall's light.
+    #[test]
+    #[ignore = "needs a D3D12 device: cargo test --release -p larp-gpu --lib -- --ignored worldcache"]
+    fn the_store_loop_converges() {
+        let text = super::super::source_with(false, false, &["WORLD_CACHE"]);
+        let card = Card::new();
+        let [trace_p, room, fill] = [s!("trace"), s!("cache_room"), s!("cache_fill")].map(|e| card.pso(&text, e));
+        // Probes 1.5 m ahead, normal +y (away from the camera, toward the wall).
+        let (records, tiles, probes) = base_records(1.5, 127 | (255 << 8) | (127 << 16));
+        let (k, eighth) = (2.0f32, 0.125f32);
+        let cells0 = NXY * NXY * NZ;
+        let sh_probes = cells0;
+        let sh = card.buffer(&vec![0u8; (sh_probes * 56) as usize]);
+        let store = card.buffer(&vec![0u8; STORE_BYTES as usize]);
+        let records_d = card.buffer(&bytes32(&records));
+        let means_d = card.buffer(&vec![0u8; (probes * 4) as usize]);
+        let flags_d = card.buffer(&vec![0u8; (probes * 4) as usize]);
+        let sky_d = card.buffer(&vec![0u8; SKY_BYTES as usize]);
+        let stencil: Vec<u8> = bytes32(&(0..W * H).flat_map(|_| [0u32, INTERIOR_BITS]).collect::<Vec<u32>>());
+        let stencil_t = card.texture(W, H, DXGI_FORMAT_R32G32_UINT, 8, &stencil, false);
+        // The wall: depth 0.5 everywhere, 3 m with depth terms (1.5, 0).
+        let depth: Vec<u8> = (0..W * H).flat_map(|_| 0.5f32.to_le_bytes()).collect();
+        let depth_t = card.texture(W, H, DXGI_FORMAT_R32_FLOAT, 4, &depth, false);
+        let image_w = 256u32;
+        let image_h = (probes / (image_w / 8)) * 8;
+        let image_t = card.texture(image_w, image_h, DXGI_FORMAT_R32_UINT, 4, &vec![0u8; (image_w * image_h * 4) as usize], true);
+        let (hw, hh) = (W / 2, H / 2);
+        let lit = |c: f32| -> ID3D12Resource {
+            let h = |v: f32| half_bits(v).to_le_bytes();
+            let texel: Vec<u8> = [h(c), h(0.8 * c), h(0.6 * c), h(1.0)].concat();
+            card.texture(hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT, 8, &texel.repeat((hw * hh) as usize), true)
+        };
+        let k_b = card.input(&bytes32(&[k.to_bits(), (1.0 / k).to_bits(), 8.0f32.to_bits(), eighth.to_bits()]));
+        let consts_b = card.input(&consts());
+        let globals_b = card.input(&globals());
+        let camera_b = card.input(&camera_of(rows(), [1.5, 0.0]));
+        // Every cell of the finest level has a probe of the title's.
+        let mut vt = vec![u32::MAX; CELLS as usize];
+        for (cell, v) in vt.iter_mut().enumerate().take(cells0 as usize) {
+            *v = cell as u32;
+        }
+        let vt_b = card.input(&bytes32(&vt));
+        let (cpu, table) = card.pass.table(&card.device);
+        let at = |k: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + (k * card.pass.step) as usize };
+        let mut history = lit(1.0);
+        // SAFETY: slots of our heap; live textures.
+        let views_of = |history: &ID3D12Resource| unsafe {
+            card.device.CreateShaderResourceView(&depth_t, Some(&srv(DXGI_FORMAT_R32_FLOAT, 0)), at(0));
+            card.device.CreateShaderResourceView(&stencil_t, Some(&srv(DXGI_FORMAT_R32G32_UINT, 0)), at(1));
+            card.device.CreateUnorderedAccessView(&image_t, None::<&ID3D12Resource>, Some(&uav(DXGI_FORMAT_R32_UINT)), at(3));
+            card.device.CreateUnorderedAccessView(history, None::<&ID3D12Resource>, Some(&uav(DXGI_FORMAT_R16G16B16A16_FLOAT)), at(4));
+        };
+        views_of(&history);
+        let mut c = [0u32; CONSTANTS as usize];
+        c[2] = W;
+        c[3] = H;
+        c[4] = probes;
+        c[5] = tiles;
+        c[6] = 1;
+        c[7] = 1;
+        c[8] = 16;
+        c[9] = 6.0f32.to_bits();
+        c[10] = hw;
+        c[11] = hh;
+        c[12] = INTERIOR_BITS;
+        c[18] = CELLS;
+        c[19] = sh_probes;
+        c[21] = WC_READ;
+        // SAFETY: live buffers.
+        let gpu = |r: &ID3D12Resource| unsafe { r.GetGPUVirtualAddress() };
+        let common = [
+            (P_CAMERA, gpu(&camera_b)),
+            (P_K_NOW, gpu(&k_b)),
+            (P_K_BEFORE, gpu(&k_b)),
+            (P_RECORDS, gpu(&records_d)),
+            (P_MEANS, gpu(&means_d)),
+            (P_FLAGS, gpu(&flags_d)),
+            (P_SKY, gpu(&sky_d)),
+            (P_LAMPS, gpu(&vt_b)),
+            (P_COLOURS, gpu(&consts_b)),
+            (P_GLOBALS, gpu(&globals_b)),
+        ];
+        let mut traced = common.to_vec();
+        traced.push((P_TARGET, gpu(&store)));
+        let mut filled = common.to_vec();
+        filled.push((P_WORDS, gpu(&store)));
+        filled.push((P_TARGET, gpu(&sh)));
+        // The store's light: the mean luminance of the L00 of the slots that hold light, and the largest.
+        let level = || -> (f32, f32, usize) {
+            let b = card.read(&store, 0, u64::from(cells0) * STORE_SLOT);
+            let (mut sum, mut most, mut n) = (0f32, 0f32, 0usize);
+            for slot in b.chunks_exact(STORE_SLOT as usize) {
+                if (u32::from_le_bytes([slot[60], slot[61], slot[62], slot[63]]) >> 16) & 1 == 0 {
+                    continue;
+                }
+                let h = halves(&slot[..6]);
+                let l = 0.2126 * h[0] + 0.7152 * h[1] + 0.0722 * h[2];
+                sum += l;
+                most = most.max(l);
+                n += 1;
+            }
+            (if n > 0 { sum / n as f32 } else { 0.0 }, most, n)
+        };
+        let frames = |n: u32| {
+            for _ in 0..n {
+                card.go(table, &traced, &c, &trace_p, probes);
+                card.go(table, &filled, &c, &room, 1);
+                card.go(table, &filled, &c, &fill, CELLS.div_ceil(64));
+            }
+            card.run();
+        };
+        // The wall's light in the cache's units (L00 of a constant radiance of the wall's luminance).
+        let wall = |c: f32| (0.2126 + 0.7152 * 0.8 + 0.0722 * 0.6) * c * k * eighth * 4.0 * std::f32::consts::PI * 0.282095;
+        let mut seen = Vec::new();
+        frames(1);
+        seen.push(level());
+        for _ in 0..15 {
+            frames(20);
+            seen.push(level());
+        }
+        println!("from above, every 20 frames (mean, largest, slots): {seen:?}; the wall's {}", wall(1.0));
+        let start = seen[0].0;
+        assert!(seen[0].2 > 0, "slots hold light");
+        for w in seen.windows(2) {
+            assert!(w[1].0 <= w[0].0 * 1.002, "it rose: {w:?}");
+            assert!(w[1].1 <= seen[0].1 * 1.002, "a slot passed the start: {w:?}");
+        }
+        let steps: Vec<f32> = seen.windows(2).map(|w| (w[0].0 - w[1].0).abs()).collect();
+        assert!(steps[steps.len() - 1] <= 0.25 * steps[0] + 1e-4, "it does not settle: {steps:?}");
+        assert!(steps[steps.len() - 1] <= 0.01 * seen[seen.len() - 1].0 + 1e-4, "not settled: {steps:?}");
+        let settled = seen[seen.len() - 1].0;
+        assert!(settled < start && settled <= wall(1.0) * 1.01, "settled at {settled}, the wall's {}", wall(1.0));
+
+        // Lit four times as bright: it rises to about four times, never past the wall's.
+        history = lit(4.0);
+        views_of(&history);
+        let mut up = vec![level()];
+        for _ in 0..15 {
+            frames(20);
+            up.push(level());
+        }
+        println!("from below, every 20 frames: {up:?}; the wall's {}", wall(4.0));
+        for w in up.windows(2) {
+            assert!(w[1].0 >= w[0].0 * 0.998, "it fell: {w:?}");
+            assert!(w[1].1 <= wall(4.0) * 1.01, "past the wall's light: {w:?}");
+        }
+        let high = up[up.len() - 1].0;
+        assert!((high / settled - 4.0).abs() <= 0.1, "four times: {high} against {settled}");
+    }
+
+    /// A float as a half's bits (for the test's textures; values well inside the half's range).
+    fn half_bits(v: f32) -> u16 {
+        let b = v.to_bits();
+        let sign = ((b >> 16) & 0x8000) as u16;
+        let e = ((b >> 23) & 0xff) as i32 - 127 + 15;
+        if v == 0.0 {
+            return sign;
+        }
+        let m = ((b >> 13) & 0x3ff) as u16;
+        sign | ((e as u16) << 10) | m
     }
 }
