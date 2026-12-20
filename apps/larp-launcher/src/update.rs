@@ -294,6 +294,7 @@ pub fn old_path(exe: &Path) -> PathBuf {
 pub fn tidy(root: &Root) {
     let me = root.dir.join(LAUNCHER_EXE);
     let _ = std::fs::remove_file(old_path(&me));
+    crate::recovery::tidy(root);
     if root.packaged && me.is_file() {
         for leftover in ["launcher.ps1", "install-deps.ps1", "install-deps.cmd"] {
             let _ = std::fs::remove_file(root.dir.join(leftover));
