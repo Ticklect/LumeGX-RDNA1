@@ -49,8 +49,9 @@ mod fake;
 
 use ops::{Op, Ops};
 
-/// `auto` is on from this many processors.
-const AUTO_FROM: usize = 12;
+/// `auto` is on from this many processors. (On 12, six cores of two, the two threads it leaves
+/// for recording the lists were slower than the title's own recording: about 1 ms a frame.)
+const AUTO_FROM: usize = 16;
 
 fn processors() -> usize {
     std::thread::available_parallelism().map_or(1, usize::from)
