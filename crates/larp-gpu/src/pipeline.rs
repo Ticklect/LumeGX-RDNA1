@@ -450,13 +450,21 @@ fn translate(container: &[u8], quad_masked: bool, stage: &str) -> Result<Transla
     Ok(Translated::of(host, facts))
 }
 
+static MESH_RECORDS_ON: OnceLock<bool> = OnceLock::new();
+
+/// Sets [`mesh_records_on`] without asking the host device, which is never made then: for the
+/// shader cache's check tool, whose profiles are hosts other than this PC's.
+#[cfg(test)]
+pub(crate) fn set_mesh_records_on(on: bool) {
+    assert_eq!(*MESH_RECORDS_ON.get_or_init(|| on), on, "mesh records already decided otherwise");
+}
+
 /// Whether mesh programs run as records on this host: a compute program that writes what a mesh
 /// program outputs into memory, drawn by a vertex shader of ours (`larp_shader::emit::mesh_records`,
 /// `host::MeshRecords`). So on a host without mesh shaders (D3D12 mesh shader tier 0: AMD RDNA 1,
 /// NVIDIA before Turing), or with `LARP_MESH_RECORDS=1`. Said once.
 pub(crate) fn mesh_records_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
+    *MESH_RECORDS_ON.get_or_init(|| {
         let asked = std::env::var("LARP_MESH_RECORDS").is_ok_and(|v| v == "1");
         let without = crate::host::host().is_some_and(|h| !h.mesh_shaders());
         let on = asked || without;

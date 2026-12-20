@@ -366,10 +366,6 @@ fn translation_profile() {
         for (key, value) in host.env {
             std::env::set_var(key, value);
         }
-        // (the host's lack of mesh shaders, as the layer reads it without a device)
-        if host.records {
-            std::env::set_var("LARP_MESH_RECORDS", "1");
-        }
     }
     larp_shader::emit::set_host_amd(host.amd);
     larp_shader::emit::set_host_rdna2(host.rdna2);
@@ -382,10 +378,14 @@ fn translation_profile() {
     let (heap, title) = crate::descriptor::host::portable_view_limits();
     larp_shader::emit::set_view_heap_limit(heap);
     larp_shader::emit::set_view_title_limit(title);
+    // Decided here: asked, the layer would make this PC's host device, whose card would set
+    // its own facts over the profile's.
+    crate::pipeline::set_mesh_records_on(host.records);
     let corpus = corpus(&corpus_file);
-    assert_eq!(crate::pipeline::mesh_records_on(), host.records, "{name}: mesh records as the profile says");
+    assert_settings(host);
     let began = std::time::Instant::now();
     let programs = translate_all(&corpus, crate::pipeline::mesh_records_on());
+    assert_settings(host);
     let results = Results {
         signature: super::shader_cache::host_signature(),
         revisions: larp_shader::emit::key::revisions_digest(),
@@ -396,6 +396,34 @@ fn translation_profile() {
     };
     write_results(&out, &results);
     eprintln!("{name}: {} programs in {:.0} s", corpus.len(), began.elapsed().as_secs_f64());
+}
+
+/// Fails unless the translator's settings are the profile's `host` (a host device made in the
+/// profile's process would have set this PC's card's instead).
+fn assert_settings(host: &Host) {
+    use larp_shader::emit as e;
+    let first_lane = host.env.iter().find(|(k, _)| *k == "LARP_PS_NONUNIFORM_FIRST_LANE").map_or(host.rdna1, |(_, v)| *v == "1");
+    let got = (
+        e::host_is_amd_now(),
+        e::host_max_wave(),
+        e::host_native_half(),
+        e::host_barycentrics(),
+        e::host_ray_queries(),
+        e::amd_split_joins(),
+        e::ps_nonuniform_first_lane(),
+        crate::pipeline::mesh_records_on(),
+    );
+    let want = (
+        host.amd,
+        host.max_wave,
+        host.native_half,
+        host.barycentrics,
+        host.ray_queries,
+        host.amd && !host.rdna1,
+        first_lane,
+        host.records,
+    );
+    assert_eq!(got, want, "{}: the translator's settings are not the profile's", host.name);
 }
 
 /// The check tool (module docs): every profile in a process of its own,
