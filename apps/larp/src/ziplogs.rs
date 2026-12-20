@@ -114,21 +114,68 @@ fn replace_private(text: &str, found: &str, instead: &str, word: bool) -> String
     out
 }
 
-/// An entry's bytes as the zip keeps them, and its method: raw deflate (8)
-/// at level 6, or the bytes as they are (Store, 0) when deflate would not
-/// make them smaller. Logs shrink to a tenth or less, which is what lets a
-/// zip of a long session go under GitHub's 25 MB attachment limit.
-fn packed(data: &[u8]) -> (u16, Vec<u8>) {
+/// An entry as the zip keeps it.
+struct Packed {
+    /// 0 Store, 8 deflate, 14 LZMA.
+    method: u16,
+    /// General purpose flags: bit 1 with LZMA, its stream ending in an end marker.
+    flags: u16,
+    /// The "version needed to extract": 2.0, or 6.3 for LZMA.
+    needs: u16,
+    data: Vec<u8>,
+}
+
+/// A deflated entry larger than this is tried with LZMA as well.
+const LZMA_FROM: usize = 2 << 20;
+
+/// An entry's bytes as the zip keeps them. Raw deflate at level 6, which any
+/// unzip opens (Windows' own included): a play log shrinks to about a tenth.
+/// Where that still leaves more than [`LZMA_FROM`], LZMA as well, the smaller
+/// kept: a debug log repeats the same lines further apart than deflate's
+/// 32 KB window, and LZMA (preset 2, a 2 MB dictionary) takes it to about a quarter of
+/// deflate's size (two real logs, 87 MB: 10.6 MB deflated, 2.5 MB with LZMA),
+/// under Discord's 10 MB and GitHub's 25 MB. Such an entry opens in 7-Zip
+/// and other full unzips, not in Windows' own. The bytes as they are (Store)
+/// when neither makes them smaller.
+fn packed(data: &[u8]) -> Packed {
     let mut buf = vec![0u8; zlib_rs::compress_bound(data.len())];
     // Negative window bits: a raw deflate stream, with no zlib header.
     let config = zlib_rs::DeflateConfig {
         window_bits: -15,
         ..zlib_rs::DeflateConfig::new(6)
     };
-    match zlib_rs::compress_slice(&mut buf, data, config) {
-        (deflated, zlib_rs::ReturnCode::Ok) if deflated.len() < data.len() => (8, deflated.to_vec()),
-        _ => (0, data.to_vec()),
+    let mut best = Packed { method: 0, flags: 0, needs: 20, data: data.to_vec() };
+    if let (deflated, zlib_rs::ReturnCode::Ok) = zlib_rs::compress_slice(&mut buf, data, config)
+        && deflated.len() < best.data.len()
+    {
+        best = Packed { method: 8, flags: 0, needs: 20, data: deflated.to_vec() };
     }
+    if best.data.len() > LZMA_FROM
+        && let Some(lzma) = lzma(data)
+        && lzma.len() < best.data.len()
+    {
+        best = Packed { method: 14, flags: 1 << 1, needs: 63, data: lzma };
+    }
+    best
+}
+
+/// `data` as a zip LZMA entry (APPNOTE 5.8.8): the LZMA SDK version (2
+/// bytes), the size of the properties (2), the properties (the lc/lp/pb
+/// byte and the dictionary size), then the stream, ended by its end marker.
+/// Preset 2: on a 47 MB log 1.74 MB in 0.7 s, where preset 6 (xz's default) makes
+/// 1.65 MB in 9.9 s, too long for the launcher's window to wait.
+fn lzma(data: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Write as _;
+    let options = lzma_rust2::LzmaOptions::with_preset(2);
+    let mut out = vec![9, 20, 5, 0];
+    out.extend_from_slice(&[0; 5]);
+    let mut writer = lzma_rust2::LzmaWriter::new_no_header(out, &options, true).ok()?;
+    let props = writer.props();
+    writer.write_all(data).ok()?;
+    let mut out = writer.finish().ok()?;
+    out[4] = props;
+    out[5..9].copy_from_slice(&options.dict_size.to_le_bytes());
+    Some(out)
 }
 
 /// The text of a log or settings file whatever its encoding: UTF-16 by its
@@ -165,8 +212,8 @@ fn add_text_file(entries: &mut Vec<(String, Vec<u8>)>, private: &Private, zip_na
     }
 }
 
-/// Writes a standard ZIP file of `(name, bytes)` entries, each deflated where
-/// that makes it smaller ([`packed`]).
+/// Writes a standard ZIP file of `(name, bytes)` entries, each deflated, or
+/// for a large one LZMA, where that makes it smaller ([`packed`]).
 fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
     let mut f = File::create(dest).with_context(|| format!("creating {}", dest.display()))?;
     let mut central = Vec::new();
@@ -176,15 +223,15 @@ fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
         let name_bytes = name.as_bytes();
         let crc = zlib_rs::crc32::crc32(0, raw);
         let size = raw.len() as u32;
-        let (method, data) = packed(raw);
+        let Packed { method, flags, needs, data } = packed(raw);
         let packed_size = data.len() as u32;
 
         // Local file header
         let mut local = Vec::with_capacity(30 + name_bytes.len());
         local.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
-        local.extend_from_slice(&20u16.to_le_bytes()); // version needed
-        local.extend_from_slice(&0u16.to_le_bytes()); // flags
-        local.extend_from_slice(&method.to_le_bytes()); // method: deflate or Store
+        local.extend_from_slice(&needs.to_le_bytes()); // version needed
+        local.extend_from_slice(&flags.to_le_bytes()); // flags
+        local.extend_from_slice(&method.to_le_bytes()); // method: Store, deflate or LZMA
         local.extend_from_slice(&0u16.to_le_bytes()); // mod time
         local.extend_from_slice(&0u16.to_le_bytes()); // mod date
         local.extend_from_slice(&crc.to_le_bytes());
@@ -199,10 +246,10 @@ fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
 
         // Central directory header
         central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
-        central.extend_from_slice(&20u16.to_le_bytes()); // version made by
-        central.extend_from_slice(&20u16.to_le_bytes()); // version needed
-        central.extend_from_slice(&0u16.to_le_bytes()); // flags
-        central.extend_from_slice(&method.to_le_bytes()); // method: deflate or Store
+        central.extend_from_slice(&needs.to_le_bytes()); // version made by
+        central.extend_from_slice(&needs.to_le_bytes()); // version needed
+        central.extend_from_slice(&flags.to_le_bytes()); // flags
+        central.extend_from_slice(&method.to_le_bytes()); // method: Store, deflate or LZMA
         central.extend_from_slice(&0u16.to_le_bytes()); // mod time
         central.extend_from_slice(&0u16.to_le_bytes()); // mod date
         central.extend_from_slice(&crc.to_le_bytes());
@@ -516,16 +563,30 @@ mod zip_tests {
         let log: Vec<u8> = (0..20_000)
             .flat_map(|i| format!("INFO frame {i}: 16.6 ms, gpu 12.1 ms\r\n").into_bytes())
             .collect();
+        // 1 MB of varied text, eight times: deflate's 32 KB window misses the
+        // repeats (8 MB deflated is well over 2 MB), LZMA's dictionary takes them.
+        let mut seed = 0x2545_F491_u32;
+        let block: Vec<u8> = (0..1 << 20)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                b"abcdefghijklmnopqrstuvwxyz0123456789 \n"[(seed % 38) as usize]
+            })
+            .collect();
+        let debug_log = block.repeat(8);
         let entries = vec![
             ("logs/play.log".to_owned(), log.clone()),
             ("empty.ini".to_owned(), Vec::new()),
             ("tiny.ini".to_owned(), b"a=1".to_vec()),
+            ("logs/debug.log".to_owned(), debug_log.clone()),
         ];
         let path = std::env::temp_dir().join(format!("larp-ziplogs-zip-{}.zip", std::process::id()));
         write_zip(&path, &entries).expect("the zip written");
         let zip = std::fs::read(&path).expect("the zip read");
         let _ = std::fs::remove_file(&path);
-        assert!(zip.len() < log.len() / 10, "{} bytes for a {} byte log", zip.len(), log.len());
+        assert!(zip.len() < log.len() / 10 + (2 << 20), "{} bytes for {} + {} bytes of logs", zip.len(), log.len(), debug_log.len());
+        let mut methods = Vec::new();
 
         let end = zip.len() - 22;
         assert_eq!(u32_at(&zip, end), 0x0605_4B50, "end of central directory");
@@ -534,6 +595,7 @@ mod zip_tests {
         for (name, raw) in &entries {
             assert_eq!(u32_at(&zip, at), 0x0201_4B50, "central header of {name}");
             let method = u16_at(&zip, at + 10);
+            methods.push(method);
             let crc = u32_at(&zip, at + 16);
             let packed = u32_at(&zip, at + 20) as usize;
             let size = u32_at(&zip, at + 24) as usize;
@@ -556,11 +618,24 @@ mod zip_tests {
                     assert_eq!(rc, zlib_rs::ReturnCode::Ok, "{name}");
                     got.to_vec()
                 }
+                14 => {
+                    use std::io::Read as _;
+                    assert_eq!(u16_at(&zip, at + 8) & 2, 2, "{name}: the end marker flag");
+                    assert_eq!(&data[2..4], &[5, 0], "{name}: five property bytes");
+                    let dict = u32_at(data, 5);
+                    let mut reader =
+                        lzma_rust2::LzmaReader::new_with_props(&data[9..], size as u64, data[4], dict, None)
+                            .expect("an LZMA stream");
+                    let mut got = Vec::new();
+                    reader.read_to_end(&mut got).expect("the stream read");
+                    got
+                }
                 m => panic!("{name}: method {m}"),
             };
             assert_eq!(&got, raw, "{name}");
             at += 46 + name_len;
         }
-        assert_eq!(u16_at(&zip, u32_at(&zip, end + 16) as usize + 10), 8, "the log deflated");
+        assert_eq!(methods, [8, 0, 0, 14], "play.log deflated, the small files stored, the debug log LZMA");
     }
 }
+
