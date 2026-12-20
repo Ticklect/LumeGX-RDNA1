@@ -152,6 +152,29 @@ pub fn title_id(game_dir: &str) -> Option<String> {
     (id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit())).then(|| id.to_ascii_uppercase())
 }
 
+/// `bytes` as the whole of `path`, never half of it: written to a file beside it, flushed to the
+/// disk, then put in its place, so a crash or a power cut mid-write leaves the old file or the
+/// new one, not an empty one (a choices file written in place could be lost so). Where it cannot
+/// be put in place (another program holds the file without letting it be replaced), it is
+/// written in place as before.
+pub fn write_whole(path: &Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
+    use std::io::Write;
+    let bytes = bytes.as_ref();
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.tmp", std::process::id()));
+    let temp = path.with_file_name(name);
+    let staged = (|| {
+        let mut f = std::fs::File::create(&temp)?;
+        f.write_all(bytes)?;
+        f.sync_all()
+    })();
+    if staged.is_ok() && std::fs::rename(&temp, path).is_ok() {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(&temp);
+    std::fs::write(path, bytes)
+}
+
 /// The size of a folder's files, in MB (rounded).
 pub fn folder_mb(dir: &Path) -> u64 {
     fn walk(d: &Path) -> u64 {
@@ -453,6 +476,27 @@ mod tests {
         assert_eq!(game_exe(&d), GameExe::Empty(4));
         std::fs::write(dir.join("MicrosoftGame.config"), "<Game><TitleId> 7952987a </TitleId></Game>").unwrap();
         assert_eq!(title_id(&d).as_deref(), Some("7952987A"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_whole_write_replaces_the_file_and_leaves_nothing_beside_it() {
+        let dir = std::env::temp_dir().join(format!("larp-write-whole-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ini = dir.join("launcher.ini");
+        write_whole(&ini, "a = 1\r\n").unwrap();
+        write_whole(&ini, "a = 2\r\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&ini).unwrap(), "a = 2\r\n");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        // Held open without leave to replace it (as an editor may): written in place.
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _held = std::fs::OpenOptions::new().read(true).share_mode(1 | 2).open(&ini).unwrap();
+            write_whole(&ini, "a = 3\r\n").unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&ini).unwrap(), "a = 3\r\n");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

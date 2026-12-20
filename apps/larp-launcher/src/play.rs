@@ -266,7 +266,7 @@ pub fn apply_keyboard(s: &Settings, layer: &Layer) -> std::io::Result<bool> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(&path, out)?;
+    crate::paths::write_whole(&path, out)?;
     set_ini_values(&path, &vec![("profile", profile.to_owned())])?;
     Ok(true)
 }
@@ -423,7 +423,7 @@ pub fn set_ini_values(path: &Path, values: &Values) -> std::io::Result<()> {
     }
     let mut text = lines.join("\r\n");
     text.push_str("\r\n");
-    std::fs::write(path, text)
+    crate::paths::write_whole(path, text)
 }
 
 /// The environment `larp.exe` starts with, in order (a later name replaces an earlier one, the

@@ -154,7 +154,7 @@ impl Settings {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        std::fs::write(path, output)
+        crate::paths::write_whole(path, output)
     }
 
     /// The choices back to their defaults, but the game folder (`game_dir`) and what
