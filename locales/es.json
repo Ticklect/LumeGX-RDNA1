@@ -420,6 +420,7 @@
     "status.exposure_active": "Activa: {0} EV ({1}x de brillo lineal).",
     "status.fg_dlss_active": "DLSS genera {0} por fotograma ({1}x).",
     "status.fg_fsr_active": "FSR genera {0} por fotograma ({1}x), con {2}.",
+    "status.fg_mvfg_active": "MVFG genera {0} por fotograma ({1}x).",
     "status.fg_most": "Su máximo es {0}x.",
     "status.fg_needs_upscaler": "Necesita el escalador de la capa (DLSS o FSR) activado.",
     "status.fg_next_present": "{0}: se aplica en la próxima presentación del juego.",

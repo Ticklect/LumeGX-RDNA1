@@ -522,6 +522,7 @@
     "status.exposure_active": "Active: {0} EV ({1}x linear brightness).",
     "status.fg_dlss_active": "DLSS generates {0} to each frame ({1}x).",
     "status.fg_fsr_active": "FSR generates {0} to each frame ({1}x), by {2}.",
+    "status.fg_mvfg_active": "MVFG generates {0} to each frame ({1}x).",
     "status.fg_most": "Its most is {0}x.",
     "status.fg_needs_upscaler": "Needs the layer's upscaler (DLSS or FSR) on.",
     "status.fg_next_present": "{0}: taken at the title's next present.",

@@ -420,6 +420,7 @@
     "status.exposure_active": "Etkin: {0} EV ({1}x doğrusal parlaklık).",
     "status.fg_dlss_active": "DLSS her kare için {0} kare üretiyor ({1}x).",
     "status.fg_fsr_active": "FSR her kare için {0} kare üretiyor ({1}x), {2} ile.",
+    "status.fg_mvfg_active": "MVFG her kareye {0} kare üretiyor ({1}x).",
     "status.fg_most": "En fazla {0}x.",
     "status.fg_needs_upscaler": "Katman ölçekleyicisi (DLSS veya FSR) açık olmalı.",
     "status.fg_next_present": "{0}: sonraki sunumda etkinleşecek.",
