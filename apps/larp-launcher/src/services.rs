@@ -85,23 +85,67 @@ pub fn report_url(crash: Option<(&Crash, &str)>, version: &str, card: &str, syst
     url
 }
 
-/// The logs' zip (`larp.exe zip-logs`), the newest in `logs`; shown in Explorer.
+/// The logs' zip that `larp.exe zip-logs` makes now, shown in Explorer; none when it made none.
+///
+/// It says where it put the zip (`Logs zipped (… KB, …): <path>`), which is `logs` or, with no
+/// `logs` folder, the game folder itself; with no logs at all it makes an empty zip and says
+/// "No log files found yet.". The zip is taken from that line, so that a failed run, or one with
+/// nothing to zip, does not hand an older zip from `logs` to a new report. An older `larp.exe`
+/// that says nothing: the newest zip in `logs`, if made by this run.
 pub fn log_zip(layer: &Layer) -> Option<PathBuf> {
     use std::os::windows::process::CommandExt;
-    let _ = std::process::Command::new(&layer.exe)
+    let started = std::time::SystemTime::now();
+    let out = std::process::Command::new(&layer.exe)
         .arg("zip-logs")
         .current_dir(&layer.home)
         .env("LARP_DATA_DIR", layer.home.join("data"))
         .creation_flags(CREATE_NO_WINDOW)
-        .status();
-    let zip = std::fs::read_dir(layer.home.join("logs"))
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let zip = match zip_made(&String::from_utf8_lossy(&out.stdout)) {
+        Made::Zip(path) => layer.home.join(path),
+        Made::Empty => return None,
+        Made::Unsaid => newest_zip_since(&layer.home.join("logs"), started)?,
+    };
+    if !zip.is_file() {
+        return None;
+    }
+    crate::paths::show_in_folder(&zip);
+    Some(zip)
+}
+
+/// What `larp.exe zip-logs` said it made.
+#[derive(Debug, PartialEq, Eq)]
+enum Made {
+    Zip(PathBuf),
+    /// A zip with nothing in it: there were no logs.
+    Empty,
+    /// Neither (an older `larp.exe`).
+    Unsaid,
+}
+
+fn zip_made(said: &str) -> Made {
+    if said.lines().any(|l| l.trim() == "No log files found yet.") {
+        return Made::Empty;
+    }
+    said.lines()
+        .filter_map(|l| l.trim().strip_prefix("Logs zipped (")?.split_once("): ").map(|(_, path)| path.trim()))
+        .rfind(|path| !path.is_empty())
+        .map_or(Made::Unsaid, |path| Made::Zip(PathBuf::from(path)))
+}
+
+/// The newest zip in `dir` written at `since` or later (a second's slack for the file times).
+fn newest_zip_since(dir: &Path, since: std::time::SystemTime) -> Option<PathBuf> {
+    let since = since.checked_sub(std::time::Duration::from_secs(1)).unwrap_or(since);
+    std::fs::read_dir(dir)
         .ok()?
         .flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("zip")))
-        .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())?
-        .path();
-    crate::paths::show_in_folder(&zip);
-    Some(zip)
+        .filter_map(|e| Some((e.metadata().and_then(|m| m.modified()).ok()?, e.path())))
+        .filter(|(when, _)| *when >= since)
+        .max_by_key(|(when, _)| *when)
+        .map(|(_, path)| path)
 }
 
 /// The save files under `data\<title>\saves`, and the newest one's time.
@@ -207,6 +251,29 @@ pub fn is_gpu_crash(what: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_zip_is_the_one_zip_logs_says_it_made() {
+        let said = "in the zip: logs/play.log\nLogs zipped (12 KB, Windows username stripped): C:\\Games\\LumeGX\\logs\\larp-logs-5.zip\n";
+        assert_eq!(zip_made(said), Made::Zip(PathBuf::from("C:\\Games\\LumeGX\\logs\\larp-logs-5.zip")));
+        // No logs: an empty zip is made, and it is no report's zip.
+        let said = "No log files found yet.\nLogs zipped (1 KB, Windows username stripped): C:\\x\\larp-logs-6.zip\n";
+        assert_eq!(zip_made(said), Made::Empty);
+        assert_eq!(zip_made(""), Made::Unsaid);
+    }
+
+    #[test]
+    fn an_older_zip_is_not_taken_for_a_new_one() {
+        let dir = std::env::temp_dir().join(format!("vista-zip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("larp-logs-1.zip"), b"old").unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        assert_eq!(newest_zip_since(&dir, later), None);
+        let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        assert_eq!(newest_zip_since(&dir, earlier), Some(dir.join("larp-logs-1.zip")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn the_newest_crash_of_a_log() {
