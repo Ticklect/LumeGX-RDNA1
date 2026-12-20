@@ -285,6 +285,15 @@ mod tests {
     use super::{Lowered, lowered};
 
     #[test]
+    fn the_daylight_preset_is_off_whatever_the_launch_sets() {
+        // `LARP_AMBIENT_DAYLIGHT=1` (the launcher's interior lighting before) asked for a preset made for the old
+        // fill; with the screen-probe light's fill it stays off, so a launch with it, without it or bare gives the
+        // same exposure.
+        assert!(!crate::ambient::uses_default_fill());
+        assert!(!super::daylight());
+    }
+
+    #[test]
     fn daylight_matches_the_room_and_fades_back_to_the_normal_cap() {
         use super::{DAYLIGHT_CAP, daylight_cap};
         let curve = [7.9596, -4.0712];

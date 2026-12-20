@@ -524,10 +524,12 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if s.get("pipeline_wait") != "off" {
         set(&mut e, "LARP_PIPELINE_WAIT_MS", s.get("pipeline_wait").into());
     }
-    // Mesh records gathered into batches (`LARP_MESH_RECORDS_BATCH`). The first choice, kept as
-    // "32", sends nothing: the layer's own, 128 now.
-    if matches!(s.get("mesh_batch"), "64" | "128") {
-        set(&mut e, "LARP_MESH_RECORDS_BATCH", s.get("mesh_batch").into());
+    // Mesh records gathered into batches (`LARP_MESH_RECORDS_BATCH`). 128 is the layer's own and
+    // sends nothing.
+    match s.get("mesh_batch") {
+        "032" => set(&mut e, "LARP_MESH_RECORDS_BATCH", "32".into()),
+        "64" => set(&mut e, "LARP_MESH_RECORDS_BATCH", "64".into()),
+        _ => {}
     }
     if s.on("cpu_reuse") {
         set(&mut e, "LARP_MESH_REUSE_ARGS", "1".into());
@@ -536,12 +538,13 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if s.on("mesh_defer") {
         set(&mut e, "LARP_MESH_DEFER_PIPELINE", "1".into());
     }
-    if s.on("interior_light") {
-        set(&mut e, "LARP_AMBIENT_DAYLIGHT", "1".into());
-        set(&mut e, "LARP_AMBIENT_ROOMS", "1".into());
+    // The probes lit softly by the light on screen in place of their trace, on cards without ray tracing.
+    if s.on("simple_light") {
+        set(&mut e, "LARP_SCREEN_PROBES_LIGHT", "simple".into());
     }
-    if s.get("cpu_workers") == "5" {
-        set(&mut e, "LARP_SUBRENDER_WORKERS", "5".into());
+    // The title's recording threads: the layer takes five (the game's own) to eight.
+    if let Ok(n @ 5..=8) = s.get("cpu_workers").parse::<u8>() {
+        set(&mut e, "LARP_SUBRENDER_WORKERS", n.to_string());
     }
     for piece in s.get("extra").split(';') {
         let Some((name, value)) = piece.split_once('=') else { continue };
@@ -565,7 +568,8 @@ pub fn arguments(s: &Settings) -> Vec<String> {
         "--console".to_owned(),
         s.get("console").to_owned(),
     ];
-    if matches!(s.get("stream_budget"), "3000" | "2500" | "2000") {
+    // `auto`: the layer's budget by the card's memory; a number the user picked wins.
+    if matches!(s.get("stream_budget"), "auto" | "3500" | "3000" | "2500" | "2000") {
         a.push("--stream-budget".to_owned());
         a.push(s.get("stream_budget").to_owned());
     }
@@ -825,7 +829,7 @@ mod tests {
             assert!(file.contains(&(pair.0, pair.1.into())));
         }
         let env = environment(&s, &layer, true, "");
-        for key in ["LARP_AMBIENT_ROOMS", "LARP_AMBIENT_DAYLIGHT", "LARP_MESH_REUSE_ARGS", "LARP_MESH_SKIP_BINDS"] {
+        for key in ["LARP_MESH_REUSE_ARGS", "LARP_MESH_SKIP_BINDS"] {
             assert!(env.contains(&(key.into(), "1".into())));
         }
         assert!(env.contains(&("LARP_SUBRENDER_WORKERS".into(), "5".into())));
@@ -834,8 +838,7 @@ mod tests {
         s.set("mesh_defer", "off");
         assert!(!environment(&s, &layer, true, "").iter().any(|(k, _)| k == "LARP_MESH_DEFER_PIPELINE"));
         s.set("cpu_reuse", "off");
-        s.set("interior_light", "off");
-        assert!(!environment(&s, &layer, true, "").iter().any(|(k, _)| k.starts_with("LARP_AMBIENT") || k == "LARP_MESH_REUSE_ARGS" || k == "LARP_MESH_SKIP_BINDS"));
+        assert!(!environment(&s, &layer, true, "").iter().any(|(k, _)| k == "LARP_MESH_REUSE_ARGS" || k == "LARP_MESH_SKIP_BINDS"));
     }
 
     #[test]
@@ -860,27 +863,48 @@ mod tests {
         let file = menu_choices(&reference, Some(&layer)).0;
         for (key, value) in [("upscaler", "dlss"), ("upscaler_mode", "balanced"), ("frame_generation", "off"),
             ("texture_detail", "1 level down"), ("frame_rate", "30"), ("lod_scale", "0.5"),
-            ("upscaler_sharpening", "0.6"), ("borderless", "on")] {
+            ("upscaler_sharpening", "0.2"), ("borderless", "on")] {
             assert!(file.contains(&(key, value.into())), "{key}");
         }
         let env = environment(&reference, &layer, true, "");
         assert!(env.contains(&("LARP_PIPELINE_HOLD".into(), "all".into())));
         assert!(env.contains(&("LARP_SUBRENDER_WORKERS".into(), "5".into())));
-        assert!(arguments(&reference).ends_with(&["--stream-budget".into(), "2500".into()]));
+        // A new profile asks for the budget by the card's memory; a saved one keeps its number.
+        assert!(arguments(&reference).ends_with(&["--stream-budget".into(), "auto".into()]));
+        assert_eq!(fresh.get("stream_budget"), "auto");
+        assert!(arguments(&fresh).ends_with(&["--stream-budget".into(), "auto".into()]));
+        assert!(arguments(&Settings::parse("stream_budget = 2500\n")).ends_with(&["--stream-budget".into(), "2500".into()]));
         let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
-    fn upgrade_from_107_enables_indoor_light_but_respects_an_explicit_opt_out() {
-        let d = scratch("lighting-upgrade");
+    fn simple_lighting_is_off_by_default_and_asks_for_the_simple_light() {
+        let d = scratch("simple-light");
         let layer = layer_in(&d, true, false);
-        for (ini, enabled) in [("exposure = 0\nstream_budget = 3000\n", true), ("interior_light = off\n", false)] {
-            let s = Settings::parse(ini);
-            let env = environment(&s, &layer, true, "");
-            for key in ["LARP_AMBIENT_ROOMS", "LARP_AMBIENT_DAYLIGHT"] {
-                assert_eq!(env.contains(&(key.into(), "1".into())), enabled);
-            }
+        for (ini, on) in [("", false), ("simple_light = on\n", true)] {
+            let env = environment(&Settings::parse(ini), &layer, true, "");
+            assert_eq!(env.contains(&("LARP_SCREEN_PROBES_LIGHT".into(), "simple".into())), on, "{ini}");
+            assert!(!env.iter().any(|(k, _)| k == "LARP_SCREEN_PROBES_TRACE" || k == "LARP_LIST_THIN"), "{ini}");
         }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn recording_threads_batch_and_sharpening_defaults_and_choices() {
+        let d = scratch("sliders");
+        let layer = layer_in(&d, true, false);
+        let of = |ini: &str, key: &str| {
+            let env = environment(&Settings::parse(ini), &layer, true, "");
+            env.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+        };
+        assert_eq!(Settings::default().get("sharpening"), "0.2");
+        assert_eq!(of("", "LARP_SUBRENDER_WORKERS").as_deref(), Some("5"));
+        assert_eq!(of("cpu_workers = 8\n", "LARP_SUBRENDER_WORKERS").as_deref(), Some("8"));
+        assert_eq!(of("cpu_workers = 12\n", "LARP_SUBRENDER_WORKERS"), None);
+        for (ini, sent) in [("", None), ("mesh_batch = 32\n", None), ("mesh_batch = 032\n", Some("32")), ("mesh_batch = 64\n", Some("64"))] {
+            assert_eq!(of(ini, "LARP_MESH_RECORDS_BATCH").as_deref(), sent, "{ini}");
+        }
+        assert_eq!(of("", "LARP_LIST_THIN"), None);
         let _ = std::fs::remove_dir_all(d);
     }
 

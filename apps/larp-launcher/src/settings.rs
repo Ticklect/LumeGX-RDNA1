@@ -20,10 +20,10 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("upscaler", "fsr balanced"),
     ("fsr_version", "newest"),
     ("dlss_model", "e"),
-    ("sharpening", "1"),
+    ("sharpening", "0.2"),
     ("frame_generation", "off"),
     ("texture_detail", "full"),
-    ("stream_budget", "2500"),
+    ("stream_budget", "auto"),
     ("input", "auto"),
     ("keyboard", "classic"),
     ("darner_mouse", "off"),
@@ -37,11 +37,11 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("metrics", "off"),
     ("pipelines_all", "off"),
     ("pipeline_wait", "off"),
-    ("mesh_batch", "32"),
+    ("mesh_batch", "128"),
     ("cpu_reuse", "on"),
     ("mesh_defer", "on"),
-    ("interior_light", "on"),
-    ("cpu_workers", "auto"),
+    ("simple_light", "off"),
+    ("cpu_workers", "5"),
     ("world_lod", "keep"),
     ("extra", ""),
     ("close_on_play", "on"),
@@ -83,11 +83,11 @@ impl Settings {
     pub fn apply_16gb(&mut self, dlss: bool) {
         let mode = if dlss { "dlss balanced" } else { "fsr balanced" };
         for (key, value) in [
-            ("console", "series-s"), ("stream_budget", "2500"), ("upscaler", mode),
-            ("world_lod", "0.5"), ("frame_generation", "off"), ("mesh_batch", "32"),
-            ("cpu_workers", "5"), ("cpu_reuse", "on"), ("interior_light", "on"),
+            ("console", "series-s"), ("stream_budget", "auto"), ("upscaler", mode),
+            ("world_lod", "0.5"), ("frame_generation", "off"), ("mesh_batch", "128"),
+            ("cpu_workers", "5"), ("cpu_reuse", "on"),
             ("mesh_defer", "on"), ("pipelines_all", "on"), ("pipeline_wait", "off"),
-            ("texture_detail", "1 level down"), ("sharpening", "0.6"), ("frame_rate", "30"),
+            ("texture_detail", "1 level down"), ("sharpening", "0.2"), ("frame_rate", "30"),
             ("window_mode", "borderless"), ("dlss_model", "e"), ("fsr_version", "3.1"),
         ] {
             self.set(key, value);
@@ -115,6 +115,10 @@ impl Settings {
         // A file from before the keyboard's scheme was chosen: Darner's where its switch was on.
         if !keyboard && !text.trim().is_empty() {
             s.set("keyboard", if s.on("darner_mouse") { "darner" } else { "classic" });
+        }
+        // Older files keep "32" for the batch's first choice, the layer's own 128; 32 itself is kept as "032".
+        if s.get("mesh_batch") == "32" {
+            s.set("mesh_batch", "128");
         }
         s
     }

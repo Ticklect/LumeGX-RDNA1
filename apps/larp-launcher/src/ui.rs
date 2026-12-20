@@ -744,7 +744,7 @@ impl App {
                 v
             }
             "texture_detail" => vec![("full".into(), t("v_full")), ("1 level down".into(), t("v_1down")), ("2 levels down".into(), t("v_2down"))],
-            "stream_budget" => vec![("default".into(), t("v_default")), ("3000".into(), "3000 MB".into()), ("2500".into(), "2500 MB".into()), ("2000".into(), "2000 MB".into())],
+            "stream_budget" => vec![("auto".into(), t("v_auto")), ("default".into(), t("v_default")), ("3500".into(), "3500 MB".into()), ("3000".into(), "3000 MB".into()), ("2500".into(), "2500 MB".into()), ("2000".into(), "2000 MB".into())],
             "input" => vec![("auto".into(), t("v_auto")), ("mnk".into(), t("v_mnk")), ("pad".into(), t("v_pad"))],
             "keyboard" => vec![
                 ("classic".into(), t("v_kb_classic")),
@@ -757,9 +757,8 @@ impl App {
                 .map(|v| ((*v).to_owned(), if *v == "1.0" { format!("{} ({})", self.num(v), t("v_sens_default")) } else { self.num(v) }))
                 .collect(),
             "audio_lock" => vec![("auto".into(), t("v_auto")), ("on".into(), t("v_on")), ("off".into(), t("v_off"))],
-            "cpu_workers" => vec![("auto".into(), t("v_default")), ("5".into(), "5".into())],
             "world_lod" => vec![("keep".into(), t("beta_keep")), ("default".into(), t("v_default")), ("0.5".into(), "0.5".into())],
-            "mesh_batch" => vec![("32".into(), format!("128 ({})", t("v_default"))), ("64".into(), "64".into()), ("128".into(), "128".into())],
+            "mesh_batch" => vec![("032".into(), "32".into()), ("64".into(), "64".into()), ("128".into(), format!("128 ({})", t("v_default")))],
             "pipeline_wait" => vec![("off".into(), t("v_off_f")), ("4".into(), "4 ms".into()), ("8".into(), "8 ms".into()), ("16".into(), "16 ms".into())],
             _ => Vec::new(),
         };

@@ -390,6 +390,36 @@ impl App {
             });
         }
     }
+    /// A whole number between `min` and `max`, dragged or stepped with the arrow keys.
+    fn count(&mut self, ui: &egui::Ui, r: Rect, key: &str, (label, note): (&str, &str), (min, max): (u8, u8)) {
+        let tone = self.color();
+        let span = f32::from(max - min);
+        let bar = area(r.left() + 16., r.bottom() - 19., r.width() - 32., 5.);
+        let res = ui
+            .interact(bar.expand2(vec2(9., 14.)), ui.scope_id().with(("count", key)), Sense::click_and_drag())
+            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+            .on_hover_text(self.t(note));
+        let old = self.s.get(key).parse::<u8>().unwrap_or(min).clamp(min, max);
+        let mut value = old;
+        if (res.clicked() || res.dragged()) && let Some(pt) = res.interact_pointer_pos() {
+            value = min + (((pt.x - bar.left()) / bar.width()).clamp(0., 1.) * span).round() as u8;
+        }
+        if res.has_focus() {
+            let step = ui.input(|i| i.key_pressed(egui::Key::ArrowRight) as i8 - i.key_pressed(egui::Key::ArrowLeft) as i8);
+            value = value.saturating_add_signed(step).clamp(min, max);
+        }
+        if value != old {
+            self.s.set(key, value.to_string());
+        }
+        let p = ui.painter();
+        panel(p, r, tone, false, res.hovered());
+        fit(p, area(r.left() + 16., r.top() + 8., r.width() - 70., 18.), Align2::LEFT_CENTER, self.t(label), face("semibold", 12.5), c::SUB);
+        fit(p, area(r.right() - 46., r.top() + 8., 30., 18.), Align2::RIGHT_CENTER, &value.to_string(), face("head", 16.), c::WHITE);
+        let f = f32::from(value - min) / span;
+        p.rect_filled(bar, 3., c::FIELD_LINE);
+        p.rect_filled(area(bar.left(), bar.top(), bar.width() * f, bar.height()), 3., tone);
+        p.circle_filled(pos2(bar.left() + bar.width() * f, bar.center().y), 7., c::WHITE);
+    }
     fn switch(&mut self, ui: &egui::Ui, r: Rect, key: &str, title: &str, note: &str, gl: &str) {
         let p = ui.painter();
         let a = self.color();
@@ -1259,11 +1289,11 @@ impl App {
             if res.clicked() && fsr {
                 self.s.set("upscaler", v);
                 self.s.set("fsr_version", "newest");
-                self.s.set("sharpening", "default");
+                self.s.set("sharpening", "0.2");
             }
             let sel = self.s.get("upscaler") == v
                 && self.s.get("fsr_version") == "newest"
-                && self.s.get("sharpening") == "default";
+                && self.s.get("sharpening") == "0.2";
             let p = ui.painter();
             panel(p, r, tone, sel, fsr && res.hovered());
             let col = if fsr { tone } else { c::DIM };
@@ -1342,11 +1372,12 @@ impl App {
         self.switch(
             ui,
             cell(row, 0, 2),
-            "interior_light",
-            "beta_light",
-            "beta_light_note",
+            "simple_light",
+            "simple_light",
+            "simple_light_note",
             "\u{e706}",
         );
+        let row = slot(ui, 64.);
         self.choose(
             ui,
             cell(row, 1, 2),
@@ -1478,7 +1509,7 @@ impl App {
             ui,
             "mesh_batch",
             &[
-                ("32", "32", "\u{e8a9}"),
+                ("032", "32", "\u{e8a9}"),
                 ("64", "64", "\u{e80a}"),
                 ("128", "128", "\u{e91b}"),
             ],
@@ -1493,15 +1524,7 @@ impl App {
             "beta_reuse_note",
             "\u{e895}",
         );
-        self.choose(
-            ui,
-            cell(row, 1, 2),
-            "cpu_workers",
-            ("beta_workers",
-            "beta_workers_note"),
-            "\u{e950}",
-            true,
-        );
+        self.count(ui, cell(row, 1, 2), "cpu_workers", ("beta_workers", "beta_workers_note"), (5, 8));
         self.pad(ui);
         self.group(ui, self.t("grp_pipelines"));
         let defer = slot(ui, 64.);
