@@ -240,7 +240,7 @@ pub fn apply_keyboard(s: &Settings, layer: &Layer) -> std::io::Result<bool> {
         _ => return Ok(false),
     };
     let path = controls_ini(layer);
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let (text, encoding) = read_ini(&path)?;
     let values = ini_values(&path);
     if values.get("profile").map(String::as_str) == Some(profile) {
         return Ok(false);
@@ -255,7 +255,7 @@ pub fn apply_keyboard(s: &Settings, layer: &Layer) -> std::io::Result<bool> {
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     if profile != "custom" && lines.iter().any(|l| is_key(l)) {
         if let Some(dir) = path.parent() {
-            let _ = std::fs::write(dir.join(format!("controls.before-{profile}.ini")), &text);
+            let _ = std::fs::copy(&path, dir.join(format!("controls.before-{profile}.ini")));
         }
         lines.retain(|l| !is_key(l));
     }
@@ -266,16 +266,61 @@ pub fn apply_keyboard(s: &Settings, layer: &Layer) -> std::io::Result<bool> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    crate::paths::write_whole(&path, out)?;
+    crate::paths::write_whole(&path, encode_ini(&out, encoding))?;
     set_ini_values(&path, &vec![("profile", profile.to_owned())])?;
     Ok(true)
+}
+
+/// How an ini file's text is stored, to be written back the same way.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum IniEncoding {
+    Utf8,
+    /// UTF-16 by its byte-order mark, little or big end first.
+    Utf16Le,
+    Utf16Be,
+    /// Neither: a Windows code page's letters (Notepad's "ANSI"). Each byte is kept as the char
+    /// of the same number and written back as that byte, so nothing changes but the lines edited.
+    CodePage,
+}
+
+/// An ini file's text as the game reads it (`decode_controls` in larp's built-in keyboard:
+/// UTF-16 by its mark, else UTF-8; keys and values are ASCII), and how to write it back. A file
+/// that is not there is empty; one that cannot be read is an error, never taken as empty: that
+/// rewrote it with the launcher's lines alone, and a controls.ini lost every key.
+fn read_ini(path: &Path) -> std::io::Result<(String, IniEncoding)> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((String::new(), IniEncoding::Utf8)),
+        Err(e) => return Err(e),
+    };
+    let utf16 = |rest: &[u8], word: fn([u8; 2]) -> u16| -> String {
+        char::decode_utf16(rest.as_chunks::<2>().0.iter().map(|&c| word(c))).map(|c| c.unwrap_or('\u{FFFD}')).collect()
+    };
+    Ok(match bytes.as_slice() {
+        [0xFF, 0xFE, rest @ ..] => (utf16(rest, u16::from_le_bytes), IniEncoding::Utf16Le),
+        [0xFE, 0xFF, rest @ ..] => (utf16(rest, u16::from_be_bytes), IniEncoding::Utf16Be),
+        _ => match String::from_utf8(bytes) {
+            Ok(text) => (text, IniEncoding::Utf8),
+            Err(e) => (e.into_bytes().iter().map(|&b| char::from(b)).collect(), IniEncoding::CodePage),
+        },
+    })
+}
+
+/// `text` stored as `encoding` (UTF-16 with its mark).
+fn encode_ini(text: &str, encoding: IniEncoding) -> Vec<u8> {
+    match encoding {
+        IniEncoding::Utf8 => text.as_bytes().to_vec(),
+        IniEncoding::Utf16Le => [0xFF, 0xFE].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect(),
+        IniEncoding::Utf16Be => [0xFE, 0xFF].into_iter().chain(text.encode_utf16().flat_map(u16::to_be_bytes)).collect(),
+        IniEncoding::CodePage => text.chars().map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?')).collect(),
+    }
 }
 
 /// The values of an ini file by key (lower case; the last line of a key wins; comments,
 /// sections and a byte-order mark skipped); none without the file.
 fn ini_values(path: &Path) -> std::collections::HashMap<String, String> {
     let mut out = std::collections::HashMap::new();
-    let Ok(text) = std::fs::read_to_string(path) else { return out };
+    let Ok((text, _)) = read_ini(path) else { return out };
     for line in text.trim_start_matches('\u{FEFF}').lines() {
         let l = line.trim();
         if l.is_empty() || l.starts_with(';') || l.starts_with('#') || l.starts_with('[') {
@@ -404,9 +449,11 @@ pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static s
 }
 
 /// `values` set in the ini file at `path`, every other line kept: the last line of a key
-/// replaced (case ignored), a key with none appended. UTF-8 with no byte-order mark.
+/// replaced (case ignored), a key with none appended. Written back as it was stored (see
+/// [`read_ini`]); a new file in UTF-8 with no byte-order mark.
 pub fn set_ini_values(path: &Path, values: &Values) -> std::io::Result<()> {
-    let mut lines: Vec<String> = std::fs::read_to_string(path).map(|t| t.lines().map(str::to_owned).collect()).unwrap_or_default();
+    let (text, encoding) = read_ini(path)?;
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     for (k, v) in values {
         let line = format!("{k} = {v}");
         let at = lines.iter().rposition(|l| {
@@ -424,7 +471,7 @@ pub fn set_ini_values(path: &Path, values: &Values) -> std::io::Result<()> {
     }
     let mut text = lines.join("\r\n");
     text.push_str("\r\n");
-    crate::paths::write_whole(path, text)
+    crate::paths::write_whole(path, encode_ini(&text, encoding))
 }
 
 /// The environment `larp.exe` starts with, in order (a later name replaces an earlier one, the
@@ -1110,6 +1157,36 @@ mod tests {
         let e = environment(&s, &layer, true, "x");
         assert!(e.iter().any(|(n, v)| n == "LARP_MNK" && v == "1"));
         assert!(e.iter().any(|(n, v)| n == "LARP_CONTROLS_INI" && *v == path.display().to_string()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_custom_controls_file_in_ansi_or_utf16_keeps_its_keys() {
+        let d = scratch("keyboard-encodings");
+        let layer = layer_in(&d, true, false);
+        let path = controls_ini(&layer);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut s = Settings::default();
+        s.set("keyboard", "custom");
+        // Notepad's "ANSI": "ñ" is the one byte 0xF1, not UTF-8.
+        let ansi = b"; teclas de Mu\xF1oz\r\njump = J\r\nflashlight = L\r\nprofile = classic\r\n";
+        std::fs::write(&path, ansi).unwrap();
+        assert!(apply_keyboard(&s, &layer).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"; teclas de Mu\xF1oz\r\njump = J\r\nflashlight = L\r\nprofile = custom\r\n");
+        // UTF-16 with its mark (Notepad's "Unicode"): kept so, keys and comment as they were.
+        let text = "; Configuração\r\njump = J\r\nprofile = classic\r\n";
+        let utf16: Vec<u8> = [0xFF, 0xFE].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        std::fs::write(&path, &utf16).unwrap();
+        assert!(apply_keyboard(&s, &layer).unwrap());
+        let back = std::fs::read(&path).unwrap();
+        assert_eq!(read_ini(&path).unwrap(), ("; Configuração\r\njump = J\r\nprofile = custom\r\n".to_owned(), IniEncoding::Utf16Le));
+        assert_eq!(&back[..2], &[0xFF, 0xFE]);
+        // A file that cannot be read is an error, and nothing is written over it.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(apply_keyboard(&s, &layer).is_err());
+        assert!(set_ini_values(&path, &vec![("profile", "custom".into())]).is_err());
+        assert!(path.is_dir());
         let _ = std::fs::remove_dir_all(&d);
     }
 
