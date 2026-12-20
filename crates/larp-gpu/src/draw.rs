@@ -5964,6 +5964,7 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => unsafe { crate::drawcalls::timed(crate::drawcalls::Call::Dispatch, || list.list().Dispatch(x, y, z)) },
         }
+        order_after_dispatch(list, p);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -10187,6 +10188,9 @@ impl State {
             }
         };
         laps.lap(crate::census::STEP_CALL);
+        if kind == DISPATCH {
+            order_after_dispatch(list, p);
+        }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -10257,6 +10261,17 @@ mod dispatch_limit_tests {
         assert_eq!(clamp_direct_dispatch([131_072, MAX + 1, 2], true), ([131_072, MAX, 2], true));
         assert_eq!(crate::indirect::PART, MAX, "the limit is D3D12's");
     }
+}
+
+/// After a dispatch, direct or indirect, of `p`: the wait of ours its
+/// program's writes need before later work reads them, if it needs one
+/// (`crate::barriers::after_dispatch`).
+fn order_after_dispatch(list: &HostList, p: &HostPipeline) {
+    let Some(wait) = p.stages.first().and_then(|s| crate::barriers::after_dispatch(&s.shader.hash)) else {
+        return;
+    };
+    crate::barriers::wait(list, wait);
+    once!("distant windows: a global barrier after their culling dispatch, before the draws that read it");
 }
 
 /// The thread groups that hold `threads` threads in each dimension of a

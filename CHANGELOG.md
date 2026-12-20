@@ -81,6 +81,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 #### Fixed
 - **Ray-traced replacement shaders read a hit only once they know there is one:** thirteen of our ray query replacements read the committed hit's instance, geometry, primitive, face and barycentrics before testing for a hit, and dropped a miss's values afterwards; D3D12 leaves those reads undefined on a miss, and a card may remove the device on one. The reads now sit in a branch on the hit, with the miss's values set before it, so the picture is unchanged. Only hosts with ray queries run these programs.
+- **Distant windows at night flickering or missing:** the compute pass that culls the distant windows' lit cards writes the visibility list and the draw arguments the window draws read, and nothing ordered those writes before the draws. Each of its dispatches, direct or indirect, is now followed by a barrier from its writes to everything after (one a culling dispatch).
 
 ## [1.0.9-beta1] - 2026-12-18
 
