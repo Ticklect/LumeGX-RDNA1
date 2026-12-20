@@ -18,6 +18,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 #### Fixed
 - **Commit refused at the commit limit** (`LARP_COMMIT_RETRY`, `0` leaves it out): a commit Windows refuses while the page file grows is asked again (up to 12 asks in 10 s) before the title sees a failure.
+- **Runs ended at the commit limit while the layer still held caches** (`LARP_COMMIT_PRESSURE`, `auto`; `0` leaves the caches as they were): with under 2 GiB of Windows' commit left, kept mip textures are held to 256 MB, empty heaps of placed buffers are released, host copies of title memory go after 2 s idle and idle upload memory goes at once; under 1 GiB no mip texture is kept. The critical cut lifts over 1.5 GiB left, the others over 3 GiB. Not under Wine by default.
 - **DirectStorage read refused for system resources** (error 1450): the read is halved, then retried after short waits, within 500 ms; any other error fails at once, as before.
 - **A panic on a DirectStorage worker or the texture thread** fails that request or texture alone, instead of leaving its queue waiting forever.
 - **Direct dispatches** are cut to D3D12's 65,535 groups a dimension (said once).

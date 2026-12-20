@@ -421,6 +421,7 @@ pub(crate) fn second() {
         crate::cardmem::reserve_second(own);
     }
     crate::poolheap::let_go_stale();
+    crate::commitmem::second();
     if passed || now >= CARD_WRITTEN.load(Ordering::Relaxed) + CARD_EVERY.as_millis() as u64 {
         CARD_WRITTEN.store(now, Ordering::Relaxed);
         card_line(groups, passed);

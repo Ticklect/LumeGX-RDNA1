@@ -50,6 +50,7 @@ mod made;
 mod heaps;
 mod sparse;
 pub mod cardmem;
+mod commitmem;
 mod hostmem;
 mod poolheap;
 mod ownedslab;

@@ -348,13 +348,47 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             None
         }
     };
-    // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
-        let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, h.size);
-        COUNT[3].fetch_add(1, Ordering::Relaxed);
-        drop(h);
+        release(kind, h);
     }
+}
+
+/// A heap taken out of its pool, released by the host (counted): called with
+/// no lock held.
+fn release(kind: usize, h: Heap) {
+    let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
+    crate::hostmem::heap_of_pieces_gone(place, h.size);
+    COUNT[3].fetch_add(1, Ordering::Relaxed);
+    drop(h);
+}
+
+/// Every empty heap released now, the spare of each kind too, while
+/// Windows' commit left is low (`crate::commitmem`): the heaps and their
+/// bytes. As safe as [`put_back`]'s release: an empty heap has no piece
+/// taken, so no buffer and no [`Tiles`] lies in it. The next piece wanted
+/// makes a heap again.
+pub(crate) fn let_go_empty() -> [u64; 2] {
+    let gone: Vec<(usize, Heap)> = {
+        let mut pools = pools();
+        let mut gone = Vec::new();
+        for (kind, pool) in pools.iter_mut().enumerate() {
+            for slot in &mut pool.heaps {
+                if slot.as_ref().is_some_and(Heap::empty)
+                    && let Some(h) = slot.take()
+                {
+                    gone.push((kind, h));
+                }
+            }
+        }
+        gone
+    };
+    let bytes = gone.iter().map(|(_, h)| h.size).sum();
+    let heaps = gone.len() as u64;
+    // Released outside the lock.
+    for (kind, h) in gone {
+        release(kind, h);
+    }
+    [heaps, bytes]
 }
 
 /// The piece a placed buffer lies in, given back when the host destroys the

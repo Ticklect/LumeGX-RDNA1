@@ -1704,8 +1704,11 @@ impl Store {
         // `LARP_KEPT_MIPS_MB`, or on a small card (or a launch's
         // `--card-budget` as small) its default: no more than that kept,
         // whatever the heaps' free space says (it counts every pool's holes,
-        // which a texture of another size does not fit: #889).
-        if let Some(cap) = kept_cap().or_else(|| small_card_kept_cap(f.budget)) {
+        // which a texture of another size does not fit: #889). With
+        // Windows' commit left low, the lower of that and the pressure's
+        // (`crate::commitmem`), until it eases.
+        let pressure = crate::commitmem::kept_cap_at(crate::commitmem::level());
+        if let Some(cap) = [kept_cap().or_else(|| small_card_kept_cap(f.budget)), pressure].into_iter().flatten().min() {
             while self.kept_bytes > cap {
                 if self.drop_oldest(frame).is_none() {
                     break;

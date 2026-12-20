@@ -24,9 +24,10 @@
 //! An arena that nothing waits in, whose submissions have finished and that
 //! was not cut from for [`IDLE_FRAMES`] frames is let go ([`Staging::trim`],
 //! asked by the user where a submission takes its pieces), but for the one
-//! freed last; with the card past its target, after [`IDLE_PRESSED`] frames
-//! and that one too. Only such arenas: what a submission still reads, what
-//! waits and the arena cut from now are never among them, and a cut that
+//! freed last; with the card past its target (or Windows' commit left low,
+//! `crate::commitmem`), after [`IDLE_PRESSED`] frames and that one too.
+//! Only such arenas: what a submission still reads, what waits and the
+//! arena cut from now are never among them, and a cut that
 //! then lacks an arena has one made, as the first cut has.
 //!
 //! What the users keep for it: a piece's bytes are read and its copy queued
@@ -253,7 +254,7 @@ impl Staging {
         if self.arenas.len() < 2 {
             return Vec::new();
         }
-        let pressed = crate::cardmem::room().1 == Some(0);
+        let pressed = crate::cardmem::room().1 == Some(0) || crate::commitmem::tight();
         self.trim(crate::host::finished(), crate::frame::current(), pressed)
     }
 }
@@ -408,7 +409,7 @@ mod big {
     pub(super) fn made(len: u64, made_note: fn(bool, u64)) -> Option<Made> {
         let host = crate::host::host()?;
         let now = crate::frame::current();
-        let pressed = crate::cardmem::room().1 == Some(0);
+        let pressed = crate::cardmem::room().1 == Some(0) || crate::commitmem::tight();
         let mut gone = Vec::new();
         {
             let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
