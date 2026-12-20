@@ -1368,10 +1368,21 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+/// Commands recorded directly on the host list must follow pending mesh
+/// draws. Keep host_list itself lazy for setters and mesh dispatches.
+fn ordered_host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    let list = host_list(this)?;
+    // SAFETY: host_list settled the calls on this title list before we take its state lock.
+    let state = unsafe { &(*this.cast::<List>()).state };
+    crate::meshsteps::reason(crate::meshsteps::Ctr::R_COMMAND);
+    state.lock().unwrap_or_else(|e| e.into_inner()).flush_mesh(list);
+    Some(list)
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = larp_tracy::zone_fine!("list: barrier");
-    if let Some(list) = host_list(this)
+    if let Some(list) = ordered_host_list(this)
         && !barriers.is_null()
     {
         // SAFETY: the title passes `count` barriers.
@@ -1540,7 +1551,7 @@ extern "system" fn copy_buffer_region(
     len: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
-    if let Some(list) = host_list(this)
+    if let Some(list) = ordered_host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
         && !crate::rt::size_copied(list, to as usize, from as usize, len)
@@ -1566,7 +1577,7 @@ fn unlike(dst: This, src: This) -> bool {
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let _zone = larp_tracy::zone_fine!("list: copy resource");
-    let Some(list) = host_list(this) else {
+    let Some(list) = ordered_host_list(this) else {
         return;
     };
     if let (Some(to), Some(from)) = (
@@ -1629,7 +1640,7 @@ extern "system" fn copy_texture_region(
     use windows::core::Interface;
     const FOOTPRINT: u32 = 1;
     // SAFETY: the title passes both locations (null is tolerated).
-    let (Some(list), Some(&dst), Some(&src)) = (host_list(this), unsafe { dst.as_ref() }, unsafe {
+    let (Some(list), Some(&dst), Some(&src)) = (ordered_host_list(this), unsafe { dst.as_ref() }, unsafe {
         src.as_ref()
     }) else {
         return;
@@ -1974,7 +1985,7 @@ extern "system" fn resolve(
     format: u32,
 ) {
     let _zone = larp_tracy::zone_fine!("list: resolve");
-    if let Some(list) = host_list(this)
+    if let Some(list) = ordered_host_list(this)
         && let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
             crate::resource::host_resource(src),
@@ -2043,7 +2054,7 @@ extern "system" fn clear_rtv(
     rects: *const Rect,
 ) {
     let _zone = larp_tracy::zone_fine!("list: clear");
-    let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
+    let (Some(list), Some(record)) = (ordered_host_list(this), crate::descriptor::rtv_record(handle))
     else {
         return;
     };
@@ -2094,7 +2105,7 @@ extern "system" fn clear_dsv(
 ) {
     let _zone = larp_tracy::zone_fine!("list: clear");
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
-    let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
+    let (Some(list), Some(record)) = (ordered_host_list(this), crate::descriptor::dsv_record(handle))
     else {
         return;
     };
@@ -2328,7 +2339,7 @@ extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64
         // SAFETY: the title passes one of our lists.
         unsafe { &(*place(this)).syncs }.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    if let Some(list) = host_list(this) {
+    if let Some(list) = ordered_host_list(this) {
         #[cfg(feature = "diagnostics")]
         crate::barriers::sync_seen(list, false, flags, control, "a global barrier ALL>ALL access COMMON>COMMON");
         crate::barriers::sync_wait(list);
@@ -2913,7 +2924,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
     }
     if count > 0
-        && let Some(list) = host_list(this)
+        && let Some(list) = ordered_host_list(this)
     {
         let _orders = crate::barriers::title_groups(list, count, groups);
         #[cfg(feature = "diagnostics")]

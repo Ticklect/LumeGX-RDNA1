@@ -52,6 +52,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Lighting without ray tracing
 
 #### Fixed
+- **Shadows flashing for a frame on cards without mesh shaders** (20/12/2026): mesh draws gathered into a batch could be overtaken by a barrier, clear, copy or resolve the title recorded after them, so a shadow map could be copied or read before its draws had run and a dark shadow crossed walls and floors for one frame. Commands recorded straight to the host list now send the gathered mesh draws first.
 - **A curtained room by day** (`LARP_PROBE_OPENING_PLANE`, `0` leaves it out): a window or door the occupancy grid shows covered at its own plane (most of 3 x 3 points over its face solid just inside it: a curtain, a blind, a shut door) no longer lights the room as an open opening; half covered or less, it stays open. Openings under 1 m across are not tested. `LARP_PROBE_OPENING_LOG=1` says each opening's points shut in the log.
 
 #### Added
