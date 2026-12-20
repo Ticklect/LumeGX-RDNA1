@@ -90,7 +90,7 @@ x k / 8.
 
 In place of the trace and the rest of the set, each probe is lit softly by a coarse grid (32 x 18) of last frame's
 colour on screen, with the sky the camera saw for the upward directions outside rooms. Diffuse light only; the
-launcher's **Simple lighting** switch sets it.
+launcher's **Simple lighting** switch sets it (with ray queries the variable does nothing).
 
 The light store stays on with it. Simple lighting writes every probe's texels and mean as the trace does, so after it
 the store takes the probes' light on screen inside a room, keeps it off screen, and gives the adaptive emitters (the

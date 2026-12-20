@@ -402,16 +402,6 @@ pub fn set_ini_values(path: &Path, values: &Values) -> std::io::Result<()> {
     std::fs::write(path, text)
 }
 
-/// The storage workers (`LARP_DSTORAGE_WORKERS`) asked for on a PC with `logical` processors,
-/// where the launcher's choice differs from the layer's own (one worker per logical processor).
-/// On an i3-10105 (4 cores, 8 threads), 4 workers served the same bytes as 8 in half the workers'
-/// time, with shorter waits for a worker and fewer slow frames (run ds1, 11/12/2026, measured
-/// with `LARP_DSTORAGE_WORKERS_ALTERNATE`); VODKA runs 4 on PCs with 16 GB or less. A bigger
-/// processor keeps the layer's choice: nothing was measured there. `extra` still overrides it.
-fn storage_workers(logical: usize) -> Option<usize> {
-    (5..=8).contains(&logical).then_some(4)
-}
-
 /// The environment `larp.exe` starts with, in order (a later name replaces an earlier one, the
 /// case of names ignored).
 pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str) -> Vec<(String, String)> {
@@ -422,7 +412,6 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     };
     let bin = &layer.bin;
     set(&mut e, "LARP_GAME_DIR", s.get("game_dir").trim().to_owned());
-    set(&mut e, "LARP_SKIP_INTRO", if s.on("skip_intro") { "1" } else { "0" }.into());
     set(&mut e, "LARP_DATA_DIR", layer.home.join("data").display().to_string());
     set(&mut e, "LARP_CACHE_DIR", layer.home.join("cache").display().to_string());
     if let Some(r) = &layer.replace {
@@ -513,14 +502,10 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         _ => {}
     }
     let _ = stamp;
-    // The pipelines (`play-rx5700xt.cmd`): the menu waits for the ones earlier runs drew, and two
-    // workers make the rest beside the game (more take the cores a 4-core CPU's game needs); or
-    // the menu waits for every one of them.
+    // The pipelines: the menu waits for every one of them (the default), or only for the ones
+    // earlier runs drew while the layer's background workers make the rest beside the game. The
+    // storage workers and the background workers are the layer's own choice.
     set(&mut e, "LARP_PIPELINE_HOLD", if s.on("pipelines_all") { "all" } else { "drawn" }.into());
-    set(&mut e, "LARP_PIPELINE_BACKGROUND_THREADS", "2".into());
-    if let Some(n) = storage_workers(std::thread::available_parallelism().map_or(0, |n| n.get())) {
-        set(&mut e, "LARP_DSTORAGE_WORKERS", n.to_string());
-    }
     if s.get("pipeline_wait") != "off" {
         set(&mut e, "LARP_PIPELINE_WAIT_MS", s.get("pipeline_wait").into());
     }
@@ -531,14 +516,15 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         "64" => set(&mut e, "LARP_MESH_RECORDS_BATCH", "64".into()),
         _ => {}
     }
-    if s.on("cpu_reuse") {
-        set(&mut e, "LARP_MESH_REUSE_ARGS", "1".into());
-        set(&mut e, "LARP_MESH_SKIP_BINDS", "1".into());
+    // Both are on in the layer unless `0`: on sends nothing, off turns them off.
+    if !s.on("cpu_reuse") {
+        set(&mut e, "LARP_MESH_SKIP_BINDS", "0".into());
     }
-    if s.on("mesh_defer") {
-        set(&mut e, "LARP_MESH_DEFER_PIPELINE", "1".into());
+    if !s.on("mesh_defer") {
+        set(&mut e, "LARP_MESH_DEFER_PIPELINE", "0".into());
     }
-    // The probes lit softly by the light on screen in place of their trace, on cards without ray tracing.
+    // The probes lit softly by the light on screen in place of their trace, on cards running without
+    // ray tracing; the layer ignores it where ray tracing is used.
     if s.on("simple_light") {
         set(&mut e, "LARP_SCREEN_PROBES_LIGHT", "simple".into());
     }
@@ -829,16 +815,21 @@ mod tests {
             assert!(file.contains(&(pair.0, pair.1.into())));
         }
         let env = environment(&s, &layer, true, "");
-        for key in ["LARP_MESH_REUSE_ARGS", "LARP_MESH_SKIP_BINDS"] {
-            assert!(env.contains(&(key.into(), "1".into())));
+        // On is the layer's own: nothing sent.
+        for key in ["LARP_MESH_REUSE_ARGS", "LARP_MESH_SKIP_BINDS", "LARP_MESH_DEFER_PIPELINE"] {
+            assert!(!env.iter().any(|(k, _)| k == key), "{key}");
         }
         assert!(env.contains(&("LARP_SUBRENDER_WORKERS".into(), "5".into())));
         assert!(!env.iter().any(|(k, v)| k.contains("ALTERNATE") || v == "alternate"));
-        assert!(env.contains(&("LARP_MESH_DEFER_PIPELINE".into(), "1".into())));
+        // Off turns each off in the layer.
         s.set("mesh_defer", "off");
-        assert!(!environment(&s, &layer, true, "").iter().any(|(k, _)| k == "LARP_MESH_DEFER_PIPELINE"));
+        let env = environment(&s, &layer, true, "");
+        assert!(env.contains(&("LARP_MESH_DEFER_PIPELINE".into(), "0".into())));
+        assert!(!env.iter().any(|(k, _)| k == "LARP_MESH_SKIP_BINDS"));
         s.set("cpu_reuse", "off");
-        assert!(!environment(&s, &layer, true, "").iter().any(|(k, _)| k == "LARP_MESH_REUSE_ARGS" || k == "LARP_MESH_SKIP_BINDS"));
+        let env = environment(&s, &layer, true, "");
+        assert!(env.contains(&("LARP_MESH_SKIP_BINDS".into(), "0".into())));
+        assert!(!env.iter().any(|(k, _)| k == "LARP_MESH_REUSE_ARGS"));
     }
 
     #[test]
@@ -909,37 +900,33 @@ mod tests {
     }
 
     #[test]
-    fn four_storage_workers_on_five_to_eight_logical_processors() {
-        assert_eq!(storage_workers(8), Some(4));
-        assert_eq!(storage_workers(5), Some(4));
-        // As many as the layer's own, or more processors than were measured: the layer's choice.
-        assert_eq!(storage_workers(4), None);
-        assert_eq!(storage_workers(12), None);
-        assert_eq!(storage_workers(0), None);
+    fn worker_counts_are_the_layers_own_unless_extra_names_them() {
+        let dir = scratch("workers");
+        let layer = layer_in(&dir, false, false);
+        let mut s = Settings::default();
+        // An older file's switch for the intro movie, which nothing reads: not sent.
+        let old = Settings::parse("skip_intro = on\r\n");
+        for files_written in [false, true] {
+            for env in [environment(&s, &layer, files_written, ""), environment(&old, &layer, files_written, "")] {
+                for key in ["LARP_DSTORAGE_WORKERS", "LARP_PIPELINE_BACKGROUND_THREADS", "LARP_SKIP_INTRO"] {
+                    assert!(!env.iter().any(|(k, _)| k == key), "{key}");
+                }
+            }
+        }
+        s.set("extra", "LARP_DSTORAGE_WORKERS=4; LARP_PIPELINE_BACKGROUND_THREADS=3");
+        let env = environment(&s, &layer, true, "");
+        assert!(env.contains(&("LARP_DSTORAGE_WORKERS".into(), "4".into())));
+        assert!(env.contains(&("LARP_PIPELINE_BACKGROUND_THREADS".into(), "3".into())));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn intro_defaults_off_and_respects_user_overrides() {
-        let dir = scratch("skip-intro");
+    fn every_pipeline_is_made_at_the_menu_unless_turned_off() {
+        let dir = scratch("hold");
         let layer = layer_in(&dir, false, false);
-        let mut s = Settings::default();
-        assert!(!s.on("skip_intro"));
-        for files_written in [false, true] {
-            for (setting, extra, expected) in [
-                ("off", "", "0"), ("on", "", "1"),
-                ("on", "LARP_SKIP_INTRO=0", "0"),
-                ("off", "LARP_SKIP_INTRO=1", "1"),
-                ("on", "ABCDé=0; LARP_SKIP_INTRO=0", "0"),
-            ] {
-                s.set("skip_intro", setting);
-                s.set("extra", extra);
-                let env = environment(&s, &layer, files_written, "20261214-000000");
-                let values: Vec<_> = env.iter().filter(|(k, _)| k == "LARP_SKIP_INTRO").map(|(_, v)| v.as_str()).collect();
-                assert_eq!(values, vec![expected]);
-            }
-        }
-        s.save(&dir.join("launcher.ini")).unwrap();
-        assert!(Settings::load(&dir.join("launcher.ini")).on("skip_intro"));
+        let hold = |s: &Settings| environment(s, &layer, true, "").into_iter().find(|(k, _)| k == "LARP_PIPELINE_HOLD").map(|(_, v)| v);
+        assert_eq!(hold(&Settings::default()).as_deref(), Some("all"));
+        assert_eq!(hold(&Settings::parse("pipelines_all = off\n")).as_deref(), Some("drawn"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

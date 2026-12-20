@@ -6,16 +6,12 @@ use std::path::Path;
 
 /// Every key with its default, in the order they are written.
 pub const DEFAULTS: &[(&str, &str)] = &[
-    ("ui_language", ""),
     ("game_dir", ""),
     ("console", "series-s"),
     ("language", "auto"),
-    ("skip_intro", "off"),
     ("window_mode", "windowed"),
     ("resolution", "default"),
-    ("screen_size", "on"),
     ("frame_rate", "40"),
-    ("hdr", "off"),
     ("exposure", "0"),
     ("upscaler", "fsr balanced"),
     ("fsr_version", "newest"),
@@ -34,8 +30,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("first_person", "off"),
     ("perf_panel", "off"),
     ("audio_lock", "auto"),
-    ("metrics", "off"),
-    ("pipelines_all", "off"),
+    ("pipelines_all", "on"),
     ("pipeline_wait", "off"),
     ("mesh_batch", "128"),
     ("cpu_reuse", "on"),
@@ -45,7 +40,6 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("world_lod", "keep"),
     ("extra", ""),
     ("close_on_play", "on"),
-    ("last_tab", "game"),
     ("nv_heap", "ask"),
     ("nv_heap_crash", "0"),
     ("update_check", "on"),
@@ -54,8 +48,12 @@ pub const DEFAULTS: &[(&str, &str)] = &[
 ];
 
 /// The keys a Reset puts back to their defaults: every choice of the pages (the game folder is
-/// kept by the caller); the language of the launcher and the hidden keys are not touched.
-pub const RESET_KEEPS: &[&str] = &["ui_language", "game_dir", "last_tab", "nv_heap", "nv_heap_crash", "update_check", "saves_import", "crash_seen"];
+/// kept by the caller); the hidden keys are not touched.
+pub const RESET_KEEPS: &[&str] = &["game_dir", "nv_heap", "nv_heap_crash", "update_check", "saves_import", "crash_seen"];
+
+/// Keys of earlier launchers that nothing reads any more: a file that has them loads as without
+/// them, and the next save leaves them out (they are not kept as another launcher's options).
+pub const RETIRED: &[&str] = &["ui_language", "skip_intro", "screen_size", "hdr", "metrics", "last_tab"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -147,7 +145,7 @@ impl Settings {
                     let Some((key,_)) = line.trim_start_matches('\u{feff}').split_once('=') else {continue};
                     let key = key.trim();
                     if !key.is_empty() && key.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-                        && !DEFAULTS.iter().any(|(known,_)| *known == key) {
+                        && !DEFAULTS.iter().any(|(known,_)| *known == key) && !RETIRED.contains(&key) {
                         output.push_str(line);
                         output.push_str("\r\n");
                     }
@@ -191,12 +189,41 @@ mod tests {
         let mut s = Settings::default();
         s.set("upscaler", "game taa");
         s.set("crash_seen", "42");
-        s.set("ui_language", "pt");
+        s.set("nv_heap", "2048");
+        s.set("pipelines_all", "off");
         s.reset("C:\\g");
         assert_eq!(s.get("upscaler"), "fsr balanced");
         assert_eq!(s.get("crash_seen"), "42");
-        assert_eq!(s.get("ui_language"), "pt");
+        assert_eq!(s.get("nv_heap"), "2048");
         assert_eq!(s.get("game_dir"), "C:\\g");
+        // A Reset gives what a new install's profile gives: every pipeline made at the menu.
+        assert!(s.on("pipelines_all"));
+        let mut fresh = Settings::default();
+        fresh.apply_16gb(false);
+        assert_eq!(fresh.get("pipelines_all"), Settings::default().get("pipelines_all"));
+    }
+
+    #[test]
+    fn retired_keys_load_as_if_absent_and_are_not_written_back() {
+        let path = std::env::temp_dir().join(format!("vista-retired-{}.ini", std::process::id()));
+        let old = "ui_language = pt\r\nskip_intro = on\r\nscreen_size = off\r\nhdr = on\r\nmetrics = on\r\nlast_tab = advanced\r\n\
+                   upscaler = fsr quality\r\nfuture_3 = kept\r\n";
+        std::fs::write(&path, old).unwrap();
+        let s = Settings::load(&path);
+        assert_eq!(s.get("upscaler"), "fsr quality");
+        for key in RETIRED {
+            assert_eq!(s.get(key), "", "{key}");
+            assert!(!DEFAULTS.iter().any(|(k, _)| k == key), "{key}");
+        }
+        s.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        for key in RETIRED {
+            assert!(!text.lines().any(|l| l.split('=').next().is_some_and(|k| k.trim() == *key)), "{key}: {text}");
+        }
+        // Another launcher's option is still kept.
+        assert_eq!(text.matches("future_3 = kept").count(), 1);
+        assert_eq!(Settings::parse(&text), s);
+        std::fs::remove_file(path).unwrap();
     }
 }
 

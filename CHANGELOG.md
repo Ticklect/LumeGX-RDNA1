@@ -67,6 +67,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 #### Changed
 - **Recording threads** are a slider from 5 to 8 (`LARP_SUBRENDER_WORKERS`, 5 by default, 8 for CPUs that can take it); **mesh batch** 128 by default (the layer's own, nothing sent); the **streaming budget** is `auto` for new profiles (`--stream-budget auto`, by the card's memory; a saved choice is kept), with a 3500 MB choice; **sharpening** 0.2 by default. The **Simple lighting** switch takes the place of the interior lighting one; the variables it set (`LARP_AMBIENT_DAYLIGHT`, `LARP_AMBIENT_ROOMS`) had no effect on this layer, so the light and exposure are as before.
+- **Make every pipeline at the menu** is on by default and on a Reset, as in the one-click profile (`LARP_PIPELINE_HOLD=all`); off makes only the pipelines earlier runs drew at the menu (`drawn`).
+- **Simple lighting** says it is for cards running without ray tracing; with ray queries `LARP_SCREEN_PROBES_LIGHT` now does nothing in the layer.
+- The storage workers and the pipeline background workers are the layer's own choice: `LARP_DSTORAGE_WORKERS` and `LARP_PIPELINE_BACKGROUND_THREADS` are no longer sent (the extra variables still set them).
+
+#### Fixed
+- **Reuse mesh state** and **Defer mesh pipelines** off now turn their feature off (`LARP_MESH_SKIP_BINDS=0`, `LARP_MESH_DEFER_PIPELINE=0`); before, off sent nothing and the layer kept both on. The Lab's plain baseline is now really plain.
+- The audio note says what **Automatic** does: off.
+
+#### Removed
+- The **Skip the intro movie** switch (`LARP_SKIP_INTRO`: nothing in the layer read it), the `LARP_MESH_REUSE_ARGS` the mesh switch also sent (no reader), the unused keys `hdr`, `screen_size`, `metrics`, `ui_language`, `last_tab` (an older `launcher.ini` with them loads as before, and they are left out at the next save), 24 unused launcher texts, three unused menu texts in every locale, and the rows of 28 variables nothing reads from the variables reference.
 
 ### Lighting without ray tracing
 

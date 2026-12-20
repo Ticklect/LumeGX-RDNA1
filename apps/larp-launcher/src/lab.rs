@@ -189,7 +189,8 @@ pub fn trial(root: &Root, s: &Settings) -> Result<(Layer, Settings)> {
     let mut opts = s.clone();
     // Never inherit manual path overrides that could point back at the official saves.
     opts.set("extra", "LARP_RECORDS_CORNER_WEIGHTS=1");
-    for key in ["cpu_reuse", "mesh_defer", "skip_intro"] {
+    // Off sends `LARP_MESH_SKIP_BINDS=0` and `LARP_MESH_DEFER_PIPELINE=0`: the plain mesh path.
+    for key in ["cpu_reuse", "mesh_defer"] {
         opts.set(key, "off");
     }
     opts.set("cpu_workers", "5");

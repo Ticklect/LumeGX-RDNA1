@@ -720,9 +720,6 @@ impl App {
             true,
         );
         self.pad(ui);
-        let intro = slot(ui, 62.);
-        self.switch(ui, intro, "skip_intro", "skip_intro", "skip_intro_note", "\u{e893}");
-        self.pad(ui);
         self.group(ui, self.t("game_folder"));
         let mut dir = self.s.get("game_dir").to_owned();
         let row = slot(ui, 48.);
@@ -1368,6 +1365,7 @@ impl App {
             "\u{e9d9}",
             uses_fsr,
         );
+        // Simple lighting: the layer ignores it where ray tracing is used.
         let row = slot(ui, 64.);
         self.switch(
             ui,
@@ -1377,7 +1375,6 @@ impl App {
             "simple_light_note",
             "\u{e706}",
         );
-        let row = slot(ui, 64.);
         self.choose(
             ui,
             cell(row, 1, 2),
@@ -1762,7 +1759,7 @@ mod paste_tests {
         assert!(requested);
         assert!(app.highlights.find(4, "extra").is_some());
         let mut input = egui::RawInput::default();
-        let data = "LARP_SKIP_INTRO=0; LARP_MESH_RECORDS_BATCH=128";
+        let data = "LARP_MESH_SKIP_BINDS=0; LARP_MESH_RECORDS_BATCH=128";
         input.events.push(egui::Event::Paste(data.to_owned()));
         let _ = ctx.run_ui(input, |ui| app.extra_field(ui, row));
         assert_eq!(app.s.get("extra"), data);
