@@ -9,6 +9,8 @@
 //! cargo test -p larp-gpu --release --lib shader_manifest::translation_manifest -- --ignored --nocapture
 //! ```
 //!
+//! `LARP_CHECK_THREADS=<n>` translates on fewer threads than processors, where memory is short.
+//!
 //! Each program is translated in every form a host of the profile asks for
 //! (`shader_cache::Form::asked`: a pixel program's quad mask variant, a mesh
 //! program's records and their vertex shaders where the host has no mesh
@@ -182,7 +184,13 @@ fn form_bytes(form: Form, container: &[u8], facts: &Result<Facts, String>) -> Ve
 fn translate_all(corpus: &BTreeMap<String, Vec<u8>>, records: bool) -> BTreeMap<String, Made> {
     let work: Vec<(&String, &Vec<u8>)> = corpus.iter().collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    // `LARP_CHECK_THREADS`: fewer threads where memory is short (a profile with the records
+    // forms ran out of commit on 32 threads).
+    let threads = std::env::var("LARP_CHECK_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     let made = std::sync::Mutex::new(BTreeMap::new());
     std::thread::scope(|scope| {
         for _ in 0..threads {
