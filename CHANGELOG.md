@@ -77,6 +77,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **The phone screen's gain rule is gone** (`LARP_PHONE_SCREEN`, 1.0.8): the screen path of `909d7b7af414d9e0` (the phone's and the TV's program) is the title's code again; the store above gives the phone its brightness. With the store off there is no phone correction at all.
 - **A light score in the log** (`LARP_LIGHT_SCORE=1`, off when not set), with ray tracing or without: once a second the luminance medians of the lit scene and of the final gather's diffuse light (left third and whole frame), the exposure texel, k, and each adaptive emitter's selector, base, W and the light the store gave it, read from the title's own programs, to set beside the ray-traced picture's numbers without a capture.
 
+### Rendering
+
+#### Fixed
+- **Ray-traced replacement shaders read a hit only once they know there is one:** thirteen of our ray query replacements read the committed hit's instance, geometry, primitive, face and barycentrics before testing for a hit, and dropped a miss's values afterwards; D3D12 leaves those reads undefined on a miss, and a card may remove the device on one. The reads now sit in a branch on the hit, with the miss's values set before it, so the picture is unchanged. Only hosts with ray queries run these programs.
+
 ## [1.0.9-beta1] - 2026-12-18
 
 ### RX 5700 XT (SonicRaT)

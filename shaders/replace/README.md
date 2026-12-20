@@ -195,6 +195,10 @@ RayQuery<RAY_FLAG_NONE> q; q.TraceRayInline(scene, flags, mask, ray); ...
   the walk tests, with the walk's comparison (a dword the program loads from its constants, or a literal in
   its code), ends the query with `Abort()` there, and gives the code after it the count and the cap flag the
   walk leaves. Each file's header has its sites' caps and the console addresses of their compares.
+- A committed hit's instance, geometry, primitive, face, barycentrics and object-space values are read only
+  inside a `[branch]` on that query's hit (`CommittedStatus()`), the miss's values set before it: D3D12 leaves
+  them undefined on a miss, and a card may remove the device on such a read. A read the compiler can move ahead
+  of a select is not behind the test (`shader_replace.rs` tests the sources).
 
 ### The hit triangle's positions
 

@@ -844,3 +844,116 @@ pub(crate) fn report() {
          programs that do not translate"
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    /// A ray query's getters that D3D12 defines only for a committed hit.
+    const HIT_ONLY: [&str; 11] = [
+        "CommittedInstanceIndex",
+        "CommittedInstanceID",
+        "CommittedInstanceContributionToHitGroupIndex",
+        "CommittedGeometryIndex",
+        "CommittedPrimitiveIndex",
+        "CommittedTriangleFrontFace",
+        "CommittedTriangleBarycentrics",
+        "CommittedObjectRayOrigin",
+        "CommittedObjectRayDirection",
+        "CommittedObjectToWorld",
+        "CommittedWorldToObject",
+    ];
+
+    /// `code` with its comments blanked, newlines kept.
+    fn uncommented(code: &str) -> String {
+        let mut out = String::with_capacity(code.len());
+        let mut rest = code;
+        while !rest.is_empty() {
+            if let Some(after) = rest.strip_prefix("//") {
+                let end = after.find('\n').unwrap_or(after.len());
+                rest = &after[end..];
+            } else if let Some(after) = rest.strip_prefix("/*") {
+                let end = after.find("*/").map_or(after.len(), |e| e + 2);
+                out.extend(after[..end].chars().filter(|&c| c == '\n'));
+                rest = &after[end..];
+            } else {
+                let c = rest.chars().next().unwrap();
+                out.push(c);
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+        out
+    }
+
+    fn names(text: &str) -> impl Iterator<Item = &str> {
+        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty())
+    }
+
+    /// The lines of `code` that read a committed hit with no enclosing block an `if` on the hit
+    /// opens: on `COMMITTED_TRIANGLE_HIT`, `CommittedStatus()`, or a name set from either.
+    fn unguarded(code: &str) -> Vec<usize> {
+        let hit_names: HashSet<&str> = code
+            .split(';')
+            .filter(|s| s.contains(".CommittedStatus()"))
+            .filter_map(|s| names(s.split_once('=')?.0).last())
+            .collect();
+        let tests_hit = |head: &str| {
+            names(head).any(|w| w == "if")
+                && (head.contains("COMMITTED_TRIANGLE_HIT")
+                    || head.contains("CommittedStatus()")
+                    || names(head).any(|w| hit_names.contains(w)))
+        };
+        let (mut heads, mut from, mut found) = (Vec::new(), 0, Vec::new());
+        for (at, c) in code.char_indices() {
+            match c {
+                '{' => {
+                    heads.push(tests_hit(&code[from..at]));
+                    from = at + 1;
+                }
+                '}' => {
+                    heads.pop();
+                    from = at + 1;
+                }
+                ';' => from = at + 1,
+                '.' if HIT_ONLY.iter().any(|g| code[at + 1..].starts_with(g)) && !heads.contains(&true) => {
+                    found.push(code[..at].matches('\n').count() + 1)
+                }
+                _ => {}
+            }
+        }
+        found
+    }
+
+    /// D3D12 leaves a committed hit's instance, geometry, primitive, face and barycentrics
+    /// undefined on a miss, and a card may remove the device on such a read: every replacement
+    /// reads them only inside a branch on its query's hit (`shaders/replace/README.md`,
+    /// "Ray tracing"). A source check; the compiled code keeps the branch where it is `[branch]`.
+    #[test]
+    fn replacements_read_a_committed_hit_only_behind_its_test() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let (mut reads, mut found) = (0, Vec::new());
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if !path.extension().is_some_and(|e| e == "hlsl" || e == "hlsli") {
+                continue;
+            }
+            let code = uncommented(&std::fs::read_to_string(&path).unwrap());
+            reads += HIT_ONLY.iter().map(|g| code.matches(&format!(".{g}(")).count()).sum::<usize>();
+            found.extend(unguarded(&code).into_iter().map(|line| format!("{}:{line}", path.display())));
+        }
+        assert!(reads > 100, "{reads} committed-hit reads found under {}", dir.display());
+        assert!(found.is_empty(), "committed-hit reads outside a hit test:\n{}", found.join("\n"));
+    }
+
+    #[test]
+    fn a_read_before_the_hit_test_is_found() {
+        let code = "bool hit = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;\n\
+                    uint g = q.CommittedGeometryIndex(); // read on a miss too\n\
+                    /* q.CommittedPrimitiveIndex() */\n\
+                    [branch]\nif (hit)\n{\n    uint p = q.CommittedPrimitiveIndex();\n    if (p > 2u) { g = q.CommittedInstanceIndex(); }\n}\n\
+                    uint s = q.CommittedStatus();\nif (s == 1u) { g = q.CommittedTriangleFrontFace() ? 1u : 0u; }\n\
+                    if (g > 0u) { g = q.CommittedInstanceID(); }\n\
+                    uint i = hit ? q.CommittedInstanceIndex() : 0u;\n";
+        assert_eq!(unguarded(&uncommented(code)), [2, 12, 13]);
+    }
+}
