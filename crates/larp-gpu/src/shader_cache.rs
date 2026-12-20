@@ -162,7 +162,7 @@ fn host_values(hash: &mut blake3::Hasher) {
         hash.update(b"LARP_SAME_LOADS=1");
     }
     // Branches on a negation made branches on the condition: nothing where it is off (the
-    // switch unset, or a host other than AMD), so those keys stay as they were.
+    // switch at 0, or a host other than AMD), so those keys stay as they were.
     if larp_shader::emit::amd_branches() {
         hash.update(b"LARP_AMD_BRANCHES=1");
     }

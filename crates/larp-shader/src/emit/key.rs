@@ -62,7 +62,7 @@ pub const REVISIONS: &[(&str, u32)] = &[
     ("same_loads", 1),
     // Joins shared with code outside a branch's region split (`LARP_STRUCTURED_EXITS`).
     ("structured_exits", 1),
-    // Branches on a negation made branches on the condition, on AMD (`LARP_AMD_BRANCHES=1`).
+    // Branches on a negation made branches on the condition, on AMD (on unless `LARP_AMD_BRANCHES=0`).
     ("amd_branches", 1),
 ];
 

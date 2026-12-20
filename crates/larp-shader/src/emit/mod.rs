@@ -265,11 +265,11 @@ pub fn load_x4() -> bool {
 /// Branches on a negated condition (`select c, false, true` or `xor c, true`) branch on the
 /// condition itself with their two destinations exchanged (`bitcode::opt`), on an AMD host:
 /// AMD's Windows driver compiler (`amdxc64`) can take the wrong side of a branch on a negation.
-/// Off unless `LARP_AMD_BRANCHES=1`; the host's vendor is read at each call (`set_host_amd`).
+/// On unless `LARP_AMD_BRANCHES=0`; the host's vendor is read at each call (`set_host_amd`).
 /// The shader cache keys on it.
 pub fn amd_branches() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    lower::host_is_amd() && *ON.get_or_init(|| std::env::var("LARP_AMD_BRANCHES").is_ok_and(|v| v.trim() == "1"))
+    lower::host_is_amd() && *ON.get_or_init(|| !std::env::var("LARP_AMD_BRANCHES").is_ok_and(|v| v.trim() == "0"))
 }
 
 /// Every `v_mul_legacy_f32` as a plain multiply: faster, but `0 * inf` gives NaN where the

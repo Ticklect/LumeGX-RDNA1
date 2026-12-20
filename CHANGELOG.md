@@ -51,7 +51,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### AMD shader compiler
 
 #### Added
-- **Branches on a negated condition** can be rewritten on AMD cards (`LARP_AMD_BRANCHES=1`, off): a branch on `not c` branches on `c` with its two destinations exchanged, since AMD's Windows driver compiler can take the wrong side of such a branch. Every translated shader on an AMD host; other hosts and the switch unset translate as before. Part of the shader cache key, so turning it on translates the shaders again once.
+- **Branches on a negated condition** are rewritten on AMD cards (`LARP_AMD_BRANCHES=0` turns it off): a branch on `not c` branches on `c` with its two destinations exchanged, since AMD's Windows driver compiler can take the wrong side of such a branch. Every translated shader on an AMD host; other hosts translate as before. Part of the shader cache key, so AMD hosts translate the shaders again once.
 ### Upscaling and frame generation
 
 #### Added
