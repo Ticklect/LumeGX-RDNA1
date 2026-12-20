@@ -2415,6 +2415,8 @@ fn create() -> windows::core::Result<Host> {
         // (`larp_shader::emit::host_ray_queries`), not queries the host refuses.
         let ray_queries = caps.ray_queries();
         larp_shader::emit::set_host_ray_queries(ray_queries);
+        // The ray-tracing scene pass's `auto` can be decided from here on (`crate::scenepass`).
+        crate::scenepass::host_known();
         if !larp_shader::emit::host_ray_queries() {
             tracing::info!(
                 supported = ray_queries,

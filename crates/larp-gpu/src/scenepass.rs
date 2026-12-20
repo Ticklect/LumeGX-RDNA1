@@ -20,14 +20,16 @@
 //! read by itself and by the scene's set-up, which takes a null address as its first one. Its
 //! callers do not read what it returns.
 //!
-//! - `LARP_RT_PHASE=run` (default): the pass runs.
-//! - `auto`: left out exactly when the host builds no structures: its ray queries are off (no ray
-//!   tracing tier 1.1, or `LARP_RAY_QUERIES=0`) and `LARP_RT_STRUCTURES` does not ask for them.
+//! - `LARP_RT_PHASE=auto` (default, also when unset): left out exactly when the host builds no
+//!   structures (`crate::rt::structures_wanted`): its ray queries are off (no ray tracing tier 1.1
+//!   in the device's caps, or `LARP_RAY_QUERIES=0`) and `LARP_RT_STRUCTURES` does not ask for them.
+//!   A host that builds them runs the pass as before.
+//! - `run`: the pass runs.
 //! - `skip`: left out always. With host ray tracing on, the traced picture then uses structures
 //!   built from vertices not skinned this frame: a switch for measurement.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 /// What `LARP_RT_PHASE` asks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,16 +50,17 @@ impl Mode {
     }
 }
 
-/// The mode from the variable's value: `auto` and `skip` by name, anything else runs the pass.
+/// The mode from the variable's value: `run` and `skip` by name, anything else (unset included)
+/// is `auto`.
 fn mode_from(value: Option<&str>) -> Mode {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("auto") => Mode::Auto,
+        Some("run") => Mode::Run,
         Some("skip") => Mode::Skip,
-        _ => Mode::Run,
+        _ => Mode::Auto,
     }
 }
 
-/// `LARP_RT_PHASE` (`run` unless set).
+/// `LARP_RT_PHASE` (`auto` unless set).
 pub fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| mode_from(std::env::var("LARP_RT_PHASE").ok().as_deref()))
@@ -72,6 +75,15 @@ fn leaves_out(mode: Mode, structures: bool) -> bool {
     }
 }
 
+/// Set once the host device is made and has told the translator whether it runs ray queries
+/// (`crate::host`), the input of [`crate::rt::structures_wanted`].
+static HOST_KNOWN: AtomicBool = AtomicBool::new(false);
+
+/// Called by the host device's set-up right after the host's ray queries are known.
+pub(crate) fn host_known() {
+    HOST_KNOWN.store(true, std::sync::atomic::Ordering::Release);
+}
+
 /// Whether the pass is left out now. Decided once, at the first call after the host device is
 /// made (it says whether the host has ray queries); until then, and without a host device, the
 /// pass runs.
@@ -84,7 +96,7 @@ pub fn left_out() -> bool {
     if mode == Mode::Run {
         return *DECIDED.get_or_init(|| false);
     }
-    if crate::host::host().is_none() {
+    if !HOST_KNOWN.load(std::sync::atomic::Ordering::Acquire) {
         return false;
     }
     let structures = crate::rt::structures_wanted();
@@ -102,7 +114,8 @@ pub fn left_out() -> bool {
                  picture uses structures built from vertices not skinned this frame"
             ),
             (false, _) => tracing::info!(
-                "ray-tracing scene pass: runs (LARP_RT_PHASE={}): the host builds ray-tracing structures from it",
+                "ray-tracing scene pass: runs (LARP_RT_PHASE={}): the host builds ray-tracing structures from it, \
+                 as without the switch",
                 mode.name()
             ),
         }
@@ -143,13 +156,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_variable_names_three_modes_and_runs_otherwise() {
-        assert_eq!(mode_from(None), Mode::Run);
+    fn the_variable_names_three_modes_and_is_auto_otherwise() {
         assert_eq!(mode_from(Some("run")), Mode::Run);
+        assert_eq!(mode_from(Some(" Run ")), Mode::Run);
         assert_eq!(mode_from(Some(" Auto ")), Mode::Auto);
         assert_eq!(mode_from(Some("skip")), Mode::Skip);
-        assert_eq!(mode_from(Some("1")), Mode::Run);
-        assert_eq!(mode_from(Some("")), Mode::Run);
+        assert_eq!(mode_from(Some("1")), Mode::Auto);
+        assert_eq!(mode_from(Some("")), Mode::Auto);
+    }
+
+    /// Unset is `auto`: a host that builds structures runs the pass, one that builds none leaves
+    /// it out.
+    #[test]
+    fn unset_is_auto_and_follows_the_structures() {
+        let unset = mode_from(None);
+        assert_eq!(unset, Mode::Auto);
+        assert!(!leaves_out(unset, true));
+        assert!(leaves_out(unset, false));
     }
 
     #[test]

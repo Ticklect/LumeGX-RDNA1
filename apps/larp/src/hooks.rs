@@ -1987,11 +1987,13 @@ extern "system" fn scene_filled(context: u64, a: u64, b: u64, c: u64, d: u64) ->
 }
 
 /// Detours the ray-tracing scene's GPU pass in the image at `base` (`larp_gpu::scenepass`), with
-/// `LARP_RT_PHASE` `auto` or `skip` and a build we have it for, its entry and both calls compared
-/// first. Call before the title runs.
+/// `LARP_RT_PHASE` `auto` (the default) or `skip` and a build we have it for, its entry and both
+/// calls compared first. Call before the title runs. The hook is inert (the pass runs) until the
+/// host device has said whether it builds ray-tracing structures; the decision's line comes then.
 pub fn rt_scene_pass(blake3_hex: &str, base: usize) {
     let mode = larp_hle::scenepass::mode();
     if mode == larp_hle::scenepass::Mode::Run {
+        tracing::info!("ray-tracing scene pass: runs (LARP_RT_PHASE=run): asked; the title's pass as before");
         return;
     }
     let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.rt_scene_pass) else {
@@ -2011,7 +2013,7 @@ pub fn rt_scene_pass(blake3_hex: &str, base: usize) {
     // SAFETY: the table is for this exact image (its hash), mapped at `base`, its entry and
     // calls compared above, and no title code runs yet.
     match unsafe { larp_loader::detour(base + p.fill.rva, p.fill.entry, p.fill.rip_relative, scene_filled as *const () as usize, &SCENE_FILL) } {
-        Ok(()) => tracing::info!(
+        Ok(()) => tracing::debug!(
             "ray-tracing scene pass at title+{:#x} (LARP_RT_PHASE={}): the skinning, instance rotation and top \
              level of render phase 78 are left out {}; the phase's bookkeeping, wait and signal run",
             p.fill.rva,
