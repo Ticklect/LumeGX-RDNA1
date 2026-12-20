@@ -2462,6 +2462,7 @@ fn create() -> windows::core::Result<Host> {
         caps.say();
         features.say();
         say_features(&caps, native_half && half_math, rdna2);
+        crate::heaps::settle(crate::cardmem::layer_budget(caps.local_budget));
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,

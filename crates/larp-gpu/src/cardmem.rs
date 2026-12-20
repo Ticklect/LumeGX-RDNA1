@@ -105,6 +105,19 @@ pub fn ask(budget: Option<u64>) {
     }
 }
 
+/// Under this budget of the card's memory the layer takes a card for a small
+/// one (`crate::heaps`' card heaps): the 4 to 8 GB cards
+/// and a 10 GB card, whose budget is about 9 GiB; not 12 GB and larger.
+pub(crate) const SMALL_CARD: u64 = 10 << 30;
+
+/// The layer's budget of the card's memory from the system's `system` (0:
+/// not known): the launch's (`--card-budget`, [`ask`]) where it is lower or
+/// the system's is not known.
+pub(crate) fn layer_budget(system: u64) -> u64 {
+    let asked = ASKED.load(Relaxed);
+    if asked != 0 && (system == 0 || asked < system) { asked } else { system }
+}
+
 /// The card's memory as the layer goes by it, in bytes.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Figures {

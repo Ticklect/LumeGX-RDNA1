@@ -63,6 +63,69 @@ const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 
+/// The size of the card's heaps on a small card ([`card_heap_for`]). A heap
+/// goes back only once every piece in it is free, so a few long-lived pieces
+/// (ray tracing's structures, positions' pool, a buffer the title keeps)
+/// hold a whole heap: in heaps of 32 MiB they hold a quarter of what they
+/// hold in heaps of 128. The price is four times the heaps for the same
+/// pieces, each a kernel allocation made and released at a boundary; the
+/// spare kept empty ("Heaps go back") is a quarter as large too. Still the
+/// largest piece, so a buffer that was placed before is placed now.
+const SMALL_HEAP: u64 = 32 << 20;
+const _: () = assert!(SMALL_HEAP >= MOST && SMALL_HEAP.is_multiple_of(STEP) && HEAP.is_multiple_of(STEP));
+
+/// The size of the card's heaps made from now on ([`settle`]): [`HEAP`]
+/// until the host's budget is known. The heaps in the PC's memory stay at
+/// [`HEAP`]: the card's budget does not bound them, and upload memory is
+/// taken by the frame in large runs.
+static CARD_HEAP: AtomicU64 = AtomicU64::new(HEAP);
+
+/// The card's heaps' size for `LARP_SMALL_HEAPS` `switch` and the layer's
+/// budget of the card's memory at the start, `budget` bytes (0: not known):
+/// `auto` takes [`SMALL_HEAP`] under `crate::cardmem::SMALL_CARD`, `1` on
+/// any card, `0` never (every heap [`HEAP`], as before).
+fn card_heap_for(switch: crate::caps::Switch, budget: u64) -> u64 {
+    use crate::caps::Switch;
+    match switch {
+        Switch::Off => HEAP,
+        Switch::On => SMALL_HEAP,
+        Switch::Auto if budget != 0 && budget < crate::cardmem::SMALL_CARD => SMALL_HEAP,
+        Switch::Auto => HEAP,
+    }
+}
+
+/// Whether a piece of `len` bytes (whole steps) is cut from a heap of ours:
+/// at most [`MOST`], which every heap holds; a larger buffer is committed.
+fn placed(len: u64) -> bool {
+    len <= MOST
+}
+
+/// The size of a heap of `kind` made for a piece of `len` bytes, the card's
+/// heaps being `card` bytes: never smaller than the piece.
+fn heap_for(kind: Kind, len: u64, card: u64) -> u64 {
+    if kind == Kind::Card { card } else { HEAP }.max(len)
+}
+
+/// Settles the card's heaps' size by the layer's budget of the card's
+/// memory at the start (`budget`, the lower of the system's and the
+/// launch's), once the host's device is made; said in the host's block.
+pub(crate) fn settle(budget: u64) {
+    let switch = crate::caps::Switch::from_env_or("LARP_SMALL_HEAPS", crate::caps::Switch::Auto);
+    let size = card_heap_for(switch, budget);
+    CARD_HEAP.store(size, Ordering::Relaxed);
+    crate::caps::said(
+        "card heaps of placed buffers of 32 MB, not 128 (LARP_SMALL_HEAPS)",
+        "LARP_SMALL_HEAPS",
+        size == SMALL_HEAP,
+        &format!(
+            "a budget of {} MB, {} {} MB",
+            budget >> 20,
+            if budget != 0 && budget < crate::cardmem::SMALL_CARD { "under" } else { "not under" },
+            crate::cardmem::SMALL_CARD >> 20
+        ),
+    );
+}
+
 /// Where a buffer's memory is and how it is reached.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
@@ -87,6 +150,8 @@ impl Kind {
 
 struct Heap {
     heap: ID3D12Heap,
+    /// Its bytes ([`heap_for`]): heaps of two sizes may live together.
+    size: u64,
     /// Free pieces: offset to length, none touching another.
     free: BTreeMap<u64, u64>,
     /// Their bytes.
@@ -95,7 +160,7 @@ struct Heap {
 
 impl Heap {
     fn empty(&self) -> bool {
-        self.free_bytes == HEAP
+        self.free_bytes == self.size
     }
 }
 
@@ -127,8 +192,8 @@ static POOLS: Mutex<[Pool; 4]> = Mutex::new([
 ]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
-/// private data), heaps released.
-static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// private data), heaps released, heaps made.
+static COUNT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
@@ -182,8 +247,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             pool.retry_at = None;
         }
     }
+    let size = heap_for(kind, len, CARD_HEAP.load(Ordering::Relaxed));
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: size,
         Properties: match kind {
             Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -224,14 +290,15 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
-    crate::made::at("heap of placed buffers", HEAP);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::made::at("heap of placed buffers", size);
+    crate::hostmem::heap_of_pieces(kind.place(), size);
+    COUNT[4].fetch_add(1, Ordering::Relaxed);
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let mut free = BTreeMap::new();
-    if HEAP > len {
-        free.insert(len, HEAP - len);
+    if size > len {
+        free.insert(len, size - len);
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
+    let made = Heap { heap: heap.clone(), size, free, free_bytes: size - len };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -284,7 +351,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
+        crate::hostmem::heap_of_pieces_gone(place, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
@@ -366,7 +433,7 @@ pub(crate) fn buffer(
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
     let len = size.max(1).next_multiple_of(STEP);
-    if len > MOST {
+    if !placed(len) {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
@@ -469,7 +536,7 @@ impl Drop for Tiles {
 /// of a heap of `kind` for `pool`, with no buffer in it; `None` where it is larger or no heap
 /// has room and none can be made.
 pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Option<Tiles> {
-    if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
+    if len == 0 || !len.is_multiple_of(STEP) || !placed(len) {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
@@ -488,4 +555,74 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+/// For the card's memory line (`crate::hostmem`): the heaps of placed
+/// buffers held, their bytes on the card, the card's heaps' size, and the
+/// heaps made and released since the start.
+pub(crate) fn line() -> String {
+    let (held, card) = {
+        let pools = pools();
+        let held = pools.iter().map(|p| p.heaps.iter().flatten().count()).sum::<usize>();
+        let card = pools[Kind::Card as usize].heaps.iter().flatten().map(|h| h.size).sum::<u64>();
+        (held, card)
+    };
+    format!(
+        "heaps of placed buffers {held} ({} MB on the card, card heaps of {} MB), {} made and {} released since the start",
+        card >> 20,
+        CARD_HEAP.load(Ordering::Relaxed) >> 20,
+        COUNT[4].load(Ordering::Relaxed),
+        COUNT[3].load(Ordering::Relaxed),
+    )
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+    use crate::caps::Switch;
+
+    const MB: u64 = 1 << 20;
+
+    #[test]
+    fn small_cards_get_card_heaps_of_32_mb_by_default() {
+        // An RX 5700 XT's budget (8 GB), a 6 GB card, a 10 GB card's (about 9 GB), a launch's 7 GB.
+        for budget in [7_300 * MB, 5_800 * MB, 9_300 * MB, 7_168 * MB] {
+            assert_eq!(card_heap_for(Switch::Auto, budget), SMALL_HEAP, "{} MB", budget >> 20);
+        }
+        // 10 GiB and over (12, 16, 32 GB cards), or no budget known: as before.
+        for budget in [10 << 30, 11_200 * MB, 15_000 * MB, 31_000 * MB, 0] {
+            assert_eq!(card_heap_for(Switch::Auto, budget), HEAP, "{} MB", budget >> 20);
+        }
+    }
+
+    #[test]
+    fn the_switch_forces_either_size() {
+        assert_eq!(card_heap_for(Switch::Off, 7_300 * MB), HEAP);
+        assert_eq!(card_heap_for(Switch::Off, 0), HEAP);
+        assert_eq!(card_heap_for(Switch::On, 31_000 * MB), SMALL_HEAP);
+        assert_eq!(card_heap_for(Switch::On, 0), SMALL_HEAP);
+    }
+
+    #[test]
+    fn only_the_cards_heaps_are_smaller() {
+        for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
+            assert_eq!(heap_for(kind, STEP, SMALL_HEAP), HEAP);
+        }
+        assert_eq!(heap_for(Kind::Card, STEP, SMALL_HEAP), SMALL_HEAP);
+        assert_eq!(heap_for(Kind::Card, STEP, HEAP), HEAP);
+    }
+
+    #[test]
+    fn the_largest_piece_still_gets_a_heap_and_larger_ones_are_committed() {
+        // The largest piece fills a small heap whole.
+        assert_eq!(heap_for(Kind::Card, MOST, SMALL_HEAP), SMALL_HEAP);
+        assert!(placed(MOST));
+        // A heap is never smaller than the piece it is made for.
+        assert_eq!(heap_for(Kind::Card, 64 * MB, SMALL_HEAP), 64 * MB);
+        // Past the largest piece nothing is cut from a heap, whatever its size: the caller
+        // commits the buffer, as before (`buffer`, `tiles` refuse it before any heap is asked).
+        assert!(!placed(MOST + STEP));
+        assert!(!placed(128 * MB));
+        assert!(placed(STEP));
+    }
 }

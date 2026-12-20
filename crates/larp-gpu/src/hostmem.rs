@@ -462,7 +462,7 @@ fn card_line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
     tracing::info!(
         "card memory{}: the card's own {} MB in use of a budget of {} MB; the PC's shared with the card {} MB in use; \
          the layer's account on the card {} MB, largest: {pools}; committed of 64 KiB or more {}, rounded to 256 KiB \
-         steps about {} MB more ({rounded}); free in the layer's heaps {} MB (of it streamed textures' {}){}{}",
+         steps about {} MB more ({rounded}); free in the layer's heaps {} MB (of it streamed textures' {}); {}{}{}",
         if passed { ", as its use passes the budget" } else { "" },
         mb(own[1]),
         mb(own[0]),
@@ -472,6 +472,7 @@ fn card_line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         mb(ROUNDED[1].load(Ordering::Relaxed)),
         mb(a.free[Place::Card as usize]),
         mb(a.streamed_free),
+        crate::heaps::line(),
         crate::poolheap::earlier_alive().map_or(String::new(), |s| format!("; {s}")),
         crate::uppack::counts().map_or(String::new(), |[n, live, backing, fallbacks]| format!(
             "; uploaded copies packed {n}, {} MB in {} MB of heaps, {fallbacks} committed instead",

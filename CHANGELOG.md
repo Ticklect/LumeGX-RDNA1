@@ -44,6 +44,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Kept texture mip levels:** 512 MB at most on cards with a budget of 8.5 GB or less, the system's or a lower `--card-budget` (`LARP_KEPT_MIPS_MB` still sets any cap); said once when it applies.
 - **Worker counts by processor** (pipeline and DirectStorage workers) go by the processors the process may run on, its affinity mask, not the machine's: a launch bound to 8 of 32 processors started 32 storage and 24 pipeline workers on those 8.
 - **In the world, a frame's wait for compute pipelines not made yet** can be capped (`LARP_LASTING_LIVE_WAIT_MS`, off): for AMD cards whose compiler froze the world 0.5 to 4.5 s on some programs; culling and lighting programs keep the full wait.
+- **Smaller card heaps for placed buffers on small cards** (`LARP_SMALL_HEAPS`, `auto`): 32 MB instead of 128 MB where the card's budget is under 10 GiB, so a heap held by a few long-lived buffers strands less of the card; `0` keeps 128 MB, `1` takes 32 MB on any card. The `card memory:` line counts the heaps made and released.
 
 ### AMD shader compiler
 
