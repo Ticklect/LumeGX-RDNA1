@@ -271,7 +271,14 @@ pub struct App {
     /// while the launcher is open, what its F10 menu changed is taken back.
     game_was_running: bool,
     game_checked: Option<std::time::Instant>,
+    /// The game the launcher started, while it runs: a thread waits on its process and says
+    /// when it ends (see [`App::watch_game`]). Meanwhile nothing else is looked at.
+    game_rx: Option<Receiver<()>>,
 }
+
+/// How often the launcher looks for a game it did not start itself (one started from
+/// elsewhere, or running when the launcher opened). A game it started tells it when it ends.
+const GAME_LOOK: std::time::Duration = std::time::Duration::from_secs(15);
 
 impl App {
     pub fn new(root: Root, lang_arg: Option<String>, page_arg: Option<usize>) -> App {
@@ -298,6 +305,7 @@ impl App {
             saved: s.clone(),
             game_was_running: false,
             game_checked: None,
+            game_rx: None,
             s,
             lang,
             has_nvidia: system::has_nvidia(),
@@ -836,9 +844,11 @@ impl App {
         let _ = self.s.save(&self.root.ini());
         self.saved = self.s.clone();
         match play::start(&self.s, &layer) {
-            Ok(()) => {
+            Ok(game) => {
                 if self.s.on("close_on_play") {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                } else {
+                    self.watch_game(game, ctx);
                 }
             }
             Err(e) => {
@@ -958,9 +968,32 @@ impl App {
         self.task = Some(Task { work, progress, done: rx });
     }
 
+    /// Waits on `game`, the process the launcher just started, on a thread of its own, which
+    /// wakes the window once when it ends.
+    fn watch_game(&mut self, mut game: std::process::Child, ctx: &egui::Context) {
+        let (tx, rx) = channel();
+        let wake = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = game.wait();
+            let _ = tx.send(());
+            wake.request_repaint();
+        });
+        self.game_rx = Some(rx);
+        self.game_was_running = true;
+    }
+
     fn poll(&mut self, ctx: &egui::Context) {
-        // Every two seconds: the game ended since the last look? Then its F10 menu's changes.
-        if self.game_checked.is_none_or(|t| t.elapsed().as_secs() >= 2) {
+        // The game ended since the last look? Then its F10 menu's changes are taken back. A game
+        // the launcher started says so itself; any other is looked for every GAME_LOOK.
+        if let Some(rx) = &self.game_rx {
+            if !matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                self.game_rx = None;
+                play::sync_from_game(&mut self.s, self.root.layer.as_ref());
+                // Another copy, started from elsewhere, may still run.
+                self.game_was_running = paths::game_running();
+                self.game_checked = Some(std::time::Instant::now());
+            }
+        } else if self.game_checked.is_none_or(|t| t.elapsed() >= GAME_LOOK) {
             self.game_checked = Some(std::time::Instant::now());
             let running = paths::game_running();
             if self.game_was_running && !running {
@@ -968,7 +1001,10 @@ impl App {
             }
             self.game_was_running = running;
         }
-        ctx.request_repaint_after(std::time::Duration::from_secs(2));
+        // While its own game runs the window sleeps: the end of the game wakes it.
+        if self.game_rx.is_none() {
+            ctx.request_repaint_after(GAME_LOOK);
+        }
         if let Some(rx) = &self.hw_rx
             && let Ok(hw) = rx.try_recv()
         {
@@ -1167,6 +1203,33 @@ impl eframe::App for App {
 pub fn window_icon()->egui::IconData {
     let im=image::load_from_memory(include_bytes!("../assets/vista.png")).expect("embedded icon").into_rgba8();
     egui::IconData{width:im.width(),height:im.height(),rgba:im.into_raw()}
+}
+
+#[cfg(test)]
+mod game_watch {
+    use super::*;
+
+    #[test]
+    fn a_game_the_launcher_started_says_when_it_ends() {
+        let dir = std::env::temp_dir().join(format!("larp-game-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new(Root::at(&dir), Some("en".into()), None);
+        let ctx = egui::Context::default();
+        // A process standing in for larp.exe, ending at once.
+        let game = std::process::Command::new("cmd").args(["/c", "exit"]).stdin(std::process::Stdio::null()).spawn().unwrap();
+        app.watch_game(game, &ctx);
+        assert!(app.game_was_running && app.game_rx.is_some());
+        let start = std::time::Instant::now();
+        while app.game_rx.is_some() && start.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.poll(&ctx);
+        }
+        assert!(app.game_rx.is_none(), "the end of the game did not reach the window");
+        // What runs now is looked at once (a larp.exe started elsewhere may run on this PC).
+        assert_eq!(app.game_was_running, paths::game_running());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 include!("vista.rs");
 include!("news.rs");

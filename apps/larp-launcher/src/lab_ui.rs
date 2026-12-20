@@ -284,10 +284,10 @@ impl App {
         let result = lab::trial(&self.root, &self.s).and_then(|(layer, s)| play::start(&s, &layer));
         match result {
             Err(e) => self.say(fmt(self.t("m_failed"), &[&e.to_string()]), Kind::Error),
-            Ok(()) if self.s.on("close_on_play") => {
+            Ok(_) if self.s.on("close_on_play") => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close)
             }
-            Ok(()) => {}
+            Ok(game) => self.watch_game(game, ctx),
         }
     }
 }

@@ -631,7 +631,9 @@ pub fn share(layer: &Layer, game_dir: &str, file: &Path, export: bool, lang: &st
 
 /// Writes the game's files (where the title id is known) and starts `larp.exe` with the
 /// environment, its output into `logs\play.log` and `logs\play-out.log`, no console window.
-pub fn start(s: &Settings, layer: &Layer) -> anyhow::Result<()> {
+/// The game's process: `larp.exe` is the game itself (it starts no other), so it ends when the
+/// game does.
+pub fn start(s: &Settings, layer: &Layer) -> anyhow::Result<std::process::Child> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     for d in ["data", "cache", "logs"] {
@@ -660,8 +662,7 @@ pub fn start(s: &Settings, layer: &Layer) -> anyhow::Result<()> {
     for (k, v) in &env {
         cmd.env(k, v);
     }
-    cmd.spawn()?;
-    Ok(())
+    Ok(cmd.spawn()?)
 }
 
 #[cfg(test)]
