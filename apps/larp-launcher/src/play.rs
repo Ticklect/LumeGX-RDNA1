@@ -337,6 +337,10 @@ pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static s
         (Some(n @ ("2x" | "3x" | "4x")), Some(g @ ("fsr" | "dlss" | "mvfg"))) if g == "mvfg" || n == "2x" => {
             put(s, "frame_generation", format!("{g} {n}"));
         }
+        // FSR makes one picture to each frame whatever the factor (the F10 row's own note), so
+        // the menu's FSR 3× or 4× is the launcher's FSR 2×. Left out, the launcher's older choice
+        // stayed and was written over the menu's at the next start.
+        (Some("3x" | "4x"), Some("fsr")) => put(s, "frame_generation", "fsr 2x".to_owned()),
         _ => {}
     }
     if let Some(v) = get(&file, "exposure") {
@@ -1059,6 +1063,12 @@ mod tests {
         s.set("frame_generation", "xess 2x");
         sync_from_game(&mut s, Some(&layer));
         assert_eq!(s.get("frame_generation"), "xess 2x");
+        // FSR at 3× or 4× in the menu: FSR 2×, what it makes, not the launcher's older choice.
+        s.set("frame_generation", "mvfg 3x");
+        set_ini_values(&data.join("settings.ini"), &vec![("frame_generator", "fsr".into()), ("frame_generation", "4x".into())])
+            .unwrap();
+        sync_from_game(&mut s, Some(&layer));
+        assert_eq!(s.get("frame_generation"), "fsr 2x");
         let _ = std::fs::remove_dir_all(&d);
     }
 
