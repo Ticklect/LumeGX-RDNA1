@@ -15727,8 +15727,9 @@ impl Host {
         // said at once, with what was in use at the last look, so the log
         // has the moment. (It fell from 11,242 MB to some 10,300 MB with
         // the first world frame in seven runs, and the memory line,
-        // seconds later, was the first to show it. We reserve nothing
-        // and make the swap chain once, at the start.)
+        // seconds later, was the first to show it, with nothing reserved; a
+        // small card now reserves its budget, `crate::cardmem::reserve_second`.
+        // The swap chain is made once, at the start.)
         static LAST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
         let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
         let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
@@ -15789,7 +15790,7 @@ impl Host {
     /// Both of the system's memory groups for this process, in bytes: for
     /// the card's own memory and then for the PC's memory shared with the
     /// card, the budget, the use, what could still be reserved and what
-    /// is reserved (the layer reserves none).
+    /// is reserved (on a small card, `crate::cardmem::reserve_second`).
     pub(crate) fn video_memory_groups(&self) -> Option<[[u64; 4]; 2]> {
         let adapter = self.adapter.as_ref()?;
         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
@@ -15807,6 +15808,17 @@ impl Host {
             [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation]
         };
         Some([all(&own), all(&shared)])
+    }
+
+    /// Asks the system to keep `bytes` of the card's own memory for this
+    /// process (`IDXGIAdapter3::SetVideoMemoryReservation`, the first node,
+    /// `crate::cardmem::reserve_second`); 0 gives it back.
+    pub(crate) fn reserve_video_memory(&self, bytes: u64) -> windows::core::Result<()> {
+        let Some(adapter) = self.adapter.as_ref() else {
+            return Err(windows::Win32::Foundation::E_NOINTERFACE.into());
+        };
+        // SAFETY: a plain call on a live adapter.
+        unsafe { adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, bytes) }
     }
 
     /// Logs [`Self::video_memory_groups`], with `when` it is said.

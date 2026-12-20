@@ -106,7 +106,7 @@ pub fn ask(budget: Option<u64>) {
 }
 
 /// Under this budget of the card's memory the layer takes a card for a small
-/// one (`crate::heaps`' card heaps): the 4 to 8 GB cards
+/// one (`crate::heaps`' card heaps, [`reserve_second`]): the 4 to 8 GB cards
 /// and a 10 GB card, whose budget is about 9 GiB; not 12 GB and larger.
 pub(crate) const SMALL_CARD: u64 = 10 << 30;
 
@@ -114,8 +114,134 @@ pub(crate) const SMALL_CARD: u64 = 10 << 30;
 /// not known): the launch's (`--card-budget`, [`ask`]) where it is lower or
 /// the system's is not known.
 pub(crate) fn layer_budget(system: u64) -> u64 {
-    let asked = ASKED.load(Relaxed);
+    budget_of(system, ASKED.load(Relaxed))
+}
+
+/// The lower of the system's budget `system` and the launch's `asked`, 0 being neither.
+fn budget_of(system: u64, asked: u64) -> u64 {
     if asked != 0 && (system == 0 || asked < system) { asked } else { system }
+}
+
+/// Whether the card's memory is reserved for the process ([`reserve_second`]) with
+/// `LARP_VRAM_RESERVE` `switch`, on a host whose card memory is the PC's (`uma`: never) and
+/// with the layer's budget at the start `budget` (0: not known): `auto` on a small card
+/// ([`SMALL_CARD`]), `1` on any card of its own memory, `0` never (as before).
+fn reserve_for(switch: crate::caps::Switch, uma: bool, budget: u64) -> bool {
+    use crate::caps::Switch;
+    match switch {
+        _ if uma => false,
+        Switch::Off => false,
+        Switch::On => true,
+        Switch::Auto => budget != 0 && budget < SMALL_CARD,
+    }
+}
+
+/// What to reserve: the layer's `budget`, at most what the system says can still be reserved
+/// (`available`) or holds for the process already (`current`, ours to keep: should the system
+/// count what can be reserved net of it, the next look does not take it down).
+fn reserve_target(available: u64, current: u64, budget: u64) -> u64 {
+    available.max(current).min(budget)
+}
+
+/// A change of the reservation's target this large, or the system holding this much less than
+/// it, sets it again ([`reserve_due`]): the budget moves by tens of MB a second while the title
+/// streams, and a set is a call into the system's video memory manager.
+const RESERVE_STEP: u64 = 64 << 20;
+/// Refusals in a row after which the reservation is not asked again.
+const RESERVE_TRIES: u32 = 3;
+
+/// Whether the reservation is set again for `target`: none set yet (`set`), the target moved by
+/// [`RESERVE_STEP`] since it was set, or the system holds that much less (`current`). A target
+/// of 0 (nothing can be reserved) leaves what is held.
+fn reserve_due(target: u64, set: Option<u64>, current: u64) -> bool {
+    target != 0 && set.is_none_or(|s| s.abs_diff(target) >= RESERVE_STEP || current.saturating_add(RESERVE_STEP) <= target)
+}
+
+/// The reservation's state: whether it is made (`None` until the first look), what was last
+/// set, refusals in a row.
+struct Reservation {
+    on: Option<bool>,
+    set: Option<u64>,
+    refused: u32,
+}
+
+static RESERVATION: Mutex<Reservation> = Mutex::new(Reservation { on: None, set: None, refused: 0 });
+
+/// Once a second (`crate::hostmem` `second`), with the system's figures of the card's own memory
+/// for the process, `own` (budget, use, can still be reserved, reserved): on a small card the
+/// layer's budget is reserved as the process's own (`IDXGIAdapter3::SetVideoMemoryReservation`).
+/// The system's budget for the process does not go under its reservation, and memory under it is
+/// the last the system moves to the PC's when others want the card: a spike past the budget no
+/// longer leaves part of the layer's memory in the PC's after the use is back under it. Set again
+/// when the target moves ([`reserve_due`]); a refusal is said once and the run goes on, and after
+/// [`RESERVE_TRIES`] in a row it is not asked again. `LARP_VRAM_RESERVE=0`: nothing is asked.
+pub(crate) fn reserve_second(own: [u64; 4]) {
+    let Some(host) = crate::host::host() else { return };
+    let mut r = RESERVATION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let on = *r.on.get_or_insert_with(|| {
+        let budget = layer_budget(host.caps.local_budget);
+        let switch = crate::caps::Switch::from_env_or("LARP_VRAM_RESERVE", crate::caps::Switch::Auto);
+        let on = reserve_for(switch, host.caps.uma, budget);
+        crate::caps::said(
+            "the card's memory reserved for this process (LARP_VRAM_RESERVE)",
+            "LARP_VRAM_RESERVE",
+            on,
+            &if host.caps.uma {
+                "the card's memory is the PC's".to_owned()
+            } else {
+                format!(
+                    "a budget of {} MB, {} {} MB",
+                    budget >> 20,
+                    if budget != 0 && budget < SMALL_CARD { "under" } else { "not under" },
+                    SMALL_CARD >> 20
+                )
+            },
+        );
+        on
+    });
+    if !on || r.refused >= RESERVE_TRIES {
+        return;
+    }
+    let [system, _, available, current] = own;
+    let budget = layer_budget(system);
+    let target = reserve_target(available, current, budget);
+    if !reserve_due(target, r.set, current) {
+        return;
+    }
+    match host.reserve_video_memory(target) {
+        Ok(()) => {
+            let held = host.video_memory_groups().map_or(target, |[own, _]| own[3]);
+            let line = format!(
+                "card memory: {} MB of the card's own reserved for this process (LARP_VRAM_RESERVE): asked {} MB, the system \
+                 could reserve {} MB, the budget {} MB (the system's {} MB), held before {} MB",
+                held >> 20,
+                target >> 20,
+                available >> 20,
+                budget >> 20,
+                system >> 20,
+                current >> 20
+            );
+            if r.set.is_none() {
+                tracing::info!("{line}");
+            } else {
+                tracing::debug!("{line}");
+            }
+            (r.set, r.refused) = (Some(target), 0);
+        }
+        Err(e) => {
+            r.refused += 1;
+            if r.refused == 1 || r.refused == RESERVE_TRIES {
+                tracing::warn!(
+                    "card memory: the system refused to reserve {} MB of the card's own for this process ({e}; it could \
+                     reserve {} MB, {} MB held){}",
+                    target >> 20,
+                    available >> 20,
+                    current >> 20,
+                    if r.refused == RESERVE_TRIES { "; not asked again" } else { "; the run goes on" }
+                );
+            }
+        }
+    }
 }
 
 /// The card's memory as the layer goes by it, in bytes.
@@ -1403,5 +1529,73 @@ mod placement_budget_tests {
         assert!(!growth_fits(f, u64::MAX, 0, 1));
         assert!(!growth_fits(f, 0, u64::MAX, 1));
         assert!(!growth_fits(figures(u64::MAX, u64::MAX), 0, 0, 1));
+    }
+}
+
+#[cfg(test)]
+mod reserve_tests {
+    use super::*;
+    use crate::caps::Switch;
+
+    const MB: u64 = 1 << 20;
+
+    #[test]
+    fn small_cards_reserve_by_default_and_larger_ones_do_not() {
+        // An RX 5700 XT's budget, a 6 GB card's, a 10 GB card's (about 9 GiB), a launch's 7 GB.
+        for budget in [7_300 * MB, 5_800 * MB, 9_300 * MB, 7_168 * MB] {
+            assert!(reserve_for(Switch::Auto, false, budget), "{} MB", budget >> 20);
+        }
+        for budget in [10 << 30, 11_200 * MB, 31_000 * MB, 0] {
+            assert!(!reserve_for(Switch::Auto, false, budget), "{} MB", budget >> 20);
+        }
+    }
+
+    #[test]
+    fn the_switch_turns_it_off_or_on_and_never_on_shared_memory() {
+        assert!(!reserve_for(Switch::Off, false, 7_300 * MB));
+        assert!(reserve_for(Switch::On, false, 31_000 * MB));
+        assert!(reserve_for(Switch::On, false, 0));
+        // A card whose memory is the PC's: never, whatever is asked.
+        assert!(!reserve_for(Switch::Auto, true, 2_000 * MB));
+        assert!(!reserve_for(Switch::On, true, 2_000 * MB));
+    }
+
+    #[test]
+    fn the_target_is_the_budget_at_most_what_can_be_reserved() {
+        assert_eq!(reserve_target(7_300 * MB, 0, 7_300 * MB), 7_300 * MB);
+        assert_eq!(reserve_target(3_600 * MB, 0, 7_300 * MB), 3_600 * MB);
+        // A launch's budget under the system's.
+        assert_eq!(reserve_target(15_000 * MB, 0, 7_168 * MB), 7_168 * MB);
+        // What is held already is not taken down by room counted net of it; still at most the budget.
+        assert_eq!(reserve_target(100 * MB, 3_600 * MB, 7_300 * MB), 3_600 * MB);
+        assert_eq!(reserve_target(100 * MB, 7_300 * MB, 7_000 * MB), 7_000 * MB);
+        assert_eq!(reserve_target(0, 0, 7_300 * MB), 0);
+    }
+
+    #[test]
+    fn it_is_set_again_on_a_change_of_64_mb_or_when_the_system_holds_less() {
+        assert!(reserve_due(7_000 * MB, None, 0));
+        // Nothing can be reserved: what is held stays.
+        assert!(!reserve_due(0, None, 0));
+        assert!(!reserve_due(0, Some(7_000 * MB), 7_000 * MB));
+        // Small moves either way.
+        assert!(!reserve_due(7_000 * MB, Some(7_000 * MB), 7_000 * MB));
+        assert!(!reserve_due(7_063 * MB, Some(7_000 * MB), 7_000 * MB));
+        assert!(!reserve_due(6_937 * MB, Some(7_000 * MB), 7_000 * MB));
+        // 64 MB or more.
+        assert!(reserve_due(7_064 * MB, Some(7_000 * MB), 7_000 * MB));
+        assert!(reserve_due(6_936 * MB, Some(7_000 * MB), 7_000 * MB));
+        // The system holds 64 MB less than the target.
+        assert!(reserve_due(7_000 * MB, Some(7_000 * MB), 6_936 * MB));
+        assert!(!reserve_due(7_000 * MB, Some(7_000 * MB), 6_937 * MB));
+    }
+
+    #[test]
+    fn the_layers_budget_is_the_launchs_where_lower() {
+        assert_eq!(budget_of(7_300 * MB, 0), 7_300 * MB);
+        assert_eq!(budget_of(31_000 * MB, 7_168 * MB), 7_168 * MB);
+        assert_eq!(budget_of(7_300 * MB, 12_000 * MB), 7_300 * MB);
+        assert_eq!(budget_of(0, 7_168 * MB), 7_168 * MB);
+        assert_eq!(budget_of(0, 0), 0);
     }
 }
