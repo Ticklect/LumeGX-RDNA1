@@ -60,9 +60,9 @@ const CONSTS_BYTES: u64 = 0x740;
 const SH_BYTES: u64 = 56;
 /// Where the log's counts are in our sky buffer (`WC_AT` of the shader), and how many bytes.
 const COUNTS_AT: u64 = 256;
-const COUNTS_BYTES: u64 = 64;
+const COUNTS_BYTES: u64 = 68;
 /// The counts set to zero each second: the words from byte 20 of them on.
-const COUNTS_ZEROED: u32 = 11;
+const COUNTS_ZEROED: u32 = 12;
 
 /// The store's slots (one for each of the title's 32 x 32 x 32 x 5 cells), their bytes, and the levels after them
 /// (`WC_SLOTS`, `WC_SLOT`, `WC_HEAD` of the shader).
@@ -240,6 +240,73 @@ pub(super) fn noted(hash: &str, views: &Views) {
     };
 }
 
+/// Whether the store is written into the cache before a dispatch of `hash`, for `on`.
+fn sampled_for(on: bool, hash: &str) -> bool {
+    on && hash == SAMPLE_CACHE
+}
+
+pub(crate) fn sampled_wanted(hash: &str) -> bool {
+    sampled_for(on(), hash)
+}
+
+/// Before a dispatch of `CS_LightMixer_SampleIrradianceCache` ([`sampled_wanted`]): every cell of its virtual table
+/// whose store slot holds light, or inside a room every other cell (its kept neighbours, else the room's mean), is
+/// written into the probes' SH it is about to read (t0+8, which the title's spatial filter has just rewritten), so the
+/// records it makes, which the emitters of the record form read (the phone), carry our light. Whether anything was
+/// recorded (the caller then sets the title's pipeline and roots again).
+pub(crate) fn sampled(list: &HostList, views: &Views) -> bool {
+    let Some(globals) = SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|s| s.globals.clone()) else {
+        return false;
+    };
+    let Some(table) = words(views, 0, 22, false).filter(|w| w.len >= 4 && w.len % 4 == 0) else { return false };
+    let Some(sh) = words(views, 0, 8, false).filter(|w| {
+        w.len >= SH_BYTES && w.len % SH_BYTES == 0 && w.shadow.host_shape().1.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0
+    }) else {
+        return false;
+    };
+    let Some(consts) = words(views, 0, 20, false).filter(|w| w.len >= CONSTS_BYTES) else { return false };
+    let Some(host) = crate::host::host() else { return false };
+    let Some(pass) = pass(&host.device) else { return false };
+    let Some(cache) = pass.cache.as_ref() else { return false };
+    let Some(store) = store(&host.device) else { return false };
+    let Ok(list7) = list.list().cast::<ID3D12GraphicsCommandList7>() else { return false };
+    let cells = (table.len / 4) as u32;
+    let mut constants = [0u32; CONSTANTS as usize];
+    constants[18] = cells;
+    constants[19] = (sh.len / SH_BYTES) as u32;
+    constants[20] = u32::from(log_on());
+    constants[21] = WC_READ;
+    let (_, t) = pass.table(&host.device);
+    crate::cardzones::own(list, "layer: screen probes, world cache before its sampling");
+    barrier(&list7, D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+    // SAFETY: our live buffers.
+    let (sky, store_at) = unsafe { (pass.sky_mean.GetGPUVirtualAddress(), store.GetGPUVirtualAddress()) };
+    let l = &list.list();
+    // SAFETY: an open list; slots of our heap; live buffers the list holds; our heap, root signature and pipeline.
+    unsafe {
+        bind(
+            l,
+            pass,
+            t,
+            &[(P_LAMPS, table.gpu()), (P_COLOURS, consts.gpu()), (P_GLOBALS, globals.gpu()), (P_TARGET, sh.gpu()), (P_WORDS, store_at), (P_SKY, sky)],
+        );
+        l.SetComputeRoot32BitConstants(P_CONSTANTS, CONSTANTS, constants.as_ptr().cast(), 0);
+        l.SetPipelineState(&cache[4]);
+        l.Dispatch(cells.div_ceil(64), 1, 1);
+    }
+    barrier(&list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING);
+    sh.shadow.gpu_writes(list, sh.address, sh.len);
+    for w in [&table, &sh, &consts, &globals] {
+        list.hold_copy(&w.shadow);
+    }
+    list.keep(store);
+    list.keep(&pass.spare);
+    list.keep(&pass.sky_mean);
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!(cells, "screen probes: the store written into the world cache before its sampling (LARP_PROBE_WORLD_CACHE)"));
+    true
+}
+
 /// Before a dispatch of `CS_LightMixer_ActivateIrradianceCache` ([`marks_wanted`]): our marks recorded into `list`;
 /// whether they were (the caller then sets the title's pipeline and roots again).
 pub(crate) fn marked(list: &HostList, views: &Views) -> bool {
@@ -383,6 +450,7 @@ fn counts(list: &HostList, pass: &Pass, list7: &ID3D12GraphicsCommandList7, zero
             from_near = w[12],
             from_room = w[8],
             held = w[15],
+            before_sampling = w[16],
             mean_l0 = if written > 0 { w[9] as f32 / 16.0 / written as f32 } else { 0.0 },
             rays_from_store = w[13],
             rays_as_before = w[14],
@@ -395,7 +463,8 @@ fn counts(list: &HostList, pass: &Pass, list7: &ID3D12GraphicsCommandList7, zero
             activation_format = ACTIVATION_FORMAT.load(Relaxed) as u32,
             "screen probes: world cache (LARP_PROBE_WORLD_CACHE_LOG): probes that marked a cell, cells with a probe, \
              cells written from a probe (blended into the light kept), from the light kept (off screen), from their \
-             neighbours' and from the room's mean, cells whose store slot holds light, their mean L0 (cache units), \
+             neighbours' and from the room's mean, cells whose store slot holds light, cells written before the title's \
+             sampling (its records, the record form's input), their mean L0 (cache units), \
              rays of probes inside that reached nothing answered from the store and as before, the room's mean light, \
              probes inside and counted, k, emitter dispatches that read the SH filled and another"
         );
@@ -455,15 +524,15 @@ fn readback(device: &ID3D12Device) -> Option<ID3D12Resource> {
 
 /// The pipelines of the marks, the room's mean, the fill and the log's zeroing, from the pass's text with the cache's
 /// part (made only with the switch).
-pub(super) fn pipelines(device: &ID3D12Device, root: &ID3D12RootSignature, root_bytes: &[u8]) -> Option<[ID3D12PipelineState; 4]> {
+pub(super) fn pipelines(device: &ID3D12Device, root: &ID3D12RootSignature, root_bytes: &[u8]) -> Option<[ID3D12PipelineState; 5]> {
     use windows::core::s;
     if !switched() {
         return None;
     }
-    let made = || -> windows::core::Result<[ID3D12PipelineState; 4]> {
-        let codes = crate::ours::codes(source(), &[s!("cache_marks"), s!("cache_room"), s!("cache_fill"), s!("fill")], s!("cs_5_1"))?;
+    let made = || -> windows::core::Result<[ID3D12PipelineState; 5]> {
+        let codes = crate::ours::codes(source(), &[s!("cache_marks"), s!("cache_room"), s!("cache_fill"), s!("fill"), s!("cache_sampled")], s!("cs_5_1"))?;
         let made = |code: &[u8]| crate::pipeline::ours_compute(device, root, root_bytes, code);
-        Ok([made(&codes[0])?, made(&codes[1])?, made(&codes[2])?, made(&codes[3])?])
+        Ok([made(&codes[0])?, made(&codes[1])?, made(&codes[2])?, made(&codes[3])?, made(&codes[4])?])
     };
     made().map_err(|e| tracing::error!("screen probes: the world cache's programs could not be made ({e}); not fed")).ok()
 }
@@ -486,6 +555,7 @@ mod tests {
                 assert!(!wanted(false, log, hash), "{hash} watched while off");
             }
             assert!(!marks_for(false, hash), "{hash} hooked while off");
+            assert!(!sampled_for(false, hash), "{hash} written before while off");
         }
         assert!(wanted(true, false, SAMPLE_CACHE) && !wanted(true, false, EMITTERS) && wanted(true, true, EMITTERS));
         assert!(marks_for(true, ACTIVATE_CACHE) && !marks_for(true, SAMPLE_CACHE));
@@ -517,7 +587,7 @@ mod tests {
     fn the_cache_part_compiles_and_leaves_the_pass_alone() {
         let off = super::super::source_with(false, false, &[]);
         let on = super::super::source_with(false, false, &["WORLD_CACHE"]);
-        for entry in [s!("cache_marks"), s!("cache_room"), s!("cache_fill"), s!("trace")] {
+        for entry in [s!("cache_marks"), s!("cache_room"), s!("cache_fill"), s!("cache_sampled"), s!("trace")] {
             crate::host::compile(&on, entry, s!("cs_5_1")).expect("the cache's entry compiles");
         }
         for entry in [s!("filter"), s!("place"), s!("fill"), s!("lamp_level"), s!("keep_view")] {
@@ -1249,6 +1319,30 @@ mod tests {
         assert!((3..27).all(|i| two[7 * 28 + i] == 0.0), "the moved probe holds L0 alone");
         assert!(near(l0(&two, 13), want(colour), 0.01), "beside: {:?}", l0(&two, 13));
         assert!((3..27).all(|i| two[13 * 28 + i] == 0.0), "beside holds L0 alone");
+
+        // Before the title's sampling (its SH rewritten by its own filter: zeros here), the same cells get the same
+        // light from the store alone: kept, from the neighbour, the room's mean.
+        {
+            let sampled = card.pso(&text, s!("cache_sampled"));
+            let zero = card.buffer(&vec![0u8; (SH_PROBES * 56) as usize]);
+            let vt_b = card.input(&bytes32(&vt));
+            let views = [
+                (P_SKY, gpu(&sky_d)),
+                (P_LAMPS, gpu(&vt_b)),
+                (P_COLOURS, gpu(&consts_b)),
+                (P_GLOBALS, gpu(&globals_b)),
+                (P_WORDS, gpu(&store)),
+                (P_TARGET, gpu(&zero)),
+            ];
+            card.go(table, &views, &c, &sampled, CELLS.div_ceil(64));
+            card.run();
+            let s = halves(&card.read(&zero, 0, u64::from(SH_PROBES) * 56));
+            println!("before sampling: kept {:?}, moved probe {:?}, beside {:?}", l0(&s, 9), l0(&s, 7), l0(&s, 13));
+            assert!(near(l0(&s, 9), want(colour), 0.01), "kept: {:?}", l0(&s, 9));
+            assert!(near(l0(&s, 7), want([grey; 3]), 0.02), "the moved probe: {:?}", l0(&s, 7));
+            assert!(near(l0(&s, 13), want(colour), 0.01), "beside: {:?}", l0(&s, 13));
+            assert!(s[0..7 * 28].iter().all(|v| *v == 0.0), "a probe no cell gives was written");
+        }
 
         // Seen again in another colour: a tenth of the way.
         let three = frame(&forward, &vt, colour2_word);

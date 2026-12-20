@@ -41,6 +41,10 @@ static const uint WC_K = WC_AT + 40;
 static const uint WC_KEPT = WC_AT + 44;
 static const uint WC_NEAR = WC_AT + 48;
 static const uint WC_HELD = WC_AT + 60;
+// Cells written before the title's sampling (`cache_sampled`).
+static const uint WC_SAMPLED = WC_AT + 64;
+// The last k the room's mean was made with, past the counts the log sets to zero.
+static const uint WC_K_KEPT = WC_AT + 72;
 static const float WC_PI = 3.14159265;
 // The store's slots (the title's 32 x 32 x 32 x 5 cells), their bytes, and where the levels are after them.
 static const uint WC_SLOTS = 163840;
@@ -207,6 +211,7 @@ void cache_room(uint gi : SV_GroupIndex)
         sky.Store4(WC_AT, uint4(asuint(t.w > 0 ? t.rgb / t.w : 0), uint(t.w)));
         sky.Store(WC_AT + 16, wc_counts[0]);
         sky.Store(WC_K, k_now.Load(0));
+        sky.Store(WC_K_KEPT, k_now.Load(0));
     }
 }
 
@@ -369,6 +374,70 @@ void cache_fill(uint3 id : SV_DispatchThreadID)
         }
     }
     if (wc_counting != 0) sky.InterlockedAdd(WC_L0, uint(clamp(dot(sh[0], float3(0.2126, 0.7152, 0.0722)) * 16, 0, 65535)));
+    uint at = probe * 56;
+    uint kept = wc_target.Load(at + 52) & 0xffff0000u;
+    wc_save(wc_target, at, sh, kept);
+}
+
+// Before the title's sampling of the cache (`CS_LightMixer_SampleIrradianceCache`, whose records the record-form
+// emitters read: the phone's screen): a thread a cell of its virtual table. A cell whose store slot holds light is
+// written that light; inside a room (by the room's mean last made) any other cell the mean L0 of its kept neighbours,
+// else the room's mean; outside a cell the store does not hold keeps the title's value. The store is bound at u0,
+// the probes' SH the sampling reads at u7.
+[numthreads(64, 1, 1)]
+void cache_sampled(uint3 id : SV_DispatchThreadID)
+{
+    uint cell = id.x;
+    if (cell >= wc_limit) return;
+    uint e = wc_table.Load(cell * 4);
+    if (e == 0xffffffffu || ((e >> 29) & 1u) != 0) return;
+    uint probe = e & 0x1ffffu;
+    if (probe >= wc_probes_most) return;
+    uint2 n = wc_consts.Load2(0x58c);
+    uint per = n.x * n.x * n.y;
+    uint levels = wc_consts.Load(0x730);
+    if (per == 0 || cell / per >= levels || per * levels > WC_SLOTS) return;
+    uint level = cell / per, rest = cell % per;
+    uint3 c = uint3(rest / (n.y * n.x), (rest / n.y) % n.x, rest % n.y);
+    float4 box = asfloat(wc_consts.Load4(0x594 + 16 * level));
+    float half_z = asfloat(wc_consts.Load(0x5e4 + 16 * level + 12));
+    float3 u = (float3(c) + 0.5) / float3(n.x, n.x, n.y) * 2 - 1;
+    float3 centre = box.xyz + float3(box.w * u.x, box.w * u.y, half_z * u.z);
+    float3 cell_size = float3(2 * box.w / n.x, 2 * box.w / n.x, 2 * half_z / n.y);
+    if (!all(cell_size > 0)) return;
+    float3 at_eye = eye();
+    uint slot;
+    uint2 tag;
+    wc_world(centre, at_eye, cell_size, n, level, slot, tag);
+    if (slot >= WC_SLOTS) return;
+    float3 sh[9];
+    [unroll] for (uint i = 0; i < 9; i++) sh[i] = 0;
+    if (all(wc_store.Load2(slot * WC_SLOT + 56) == tag)) {
+        wc_load(wc_store, slot * WC_SLOT, sh);
+    } else {
+        uint4 room = sky.Load4(WC_AT);
+        uint counted = sky.Load(WC_AT + 16);
+        if (room.w == 0 || room.w * 2 < counted) return;
+        float3 near_sum = 0;
+        float near_n = 0;
+        for (uint f = 0; f < 6; f++) {
+            float3 o = 0;
+            o[f / 2] = (f & 1) != 0 ? 1 : -1;
+            uint s2;
+            uint2 t2;
+            wc_world(centre + o * cell_size, at_eye, cell_size, n, level, s2, t2);
+            if (s2 < WC_SLOTS && all(wc_store.Load2(s2 * WC_SLOT + 56) == t2)) {
+                near_sum += wc_safe(wc_l00(wc_store, s2 * WC_SLOT));
+                near_n += 1;
+            }
+        }
+        float k = asfloat(sky.Load(WC_K_KEPT));
+        float to_cache = k > 0 && k < 1e20 ? k * 0.125 : 0;
+        if (near_n > 0) sh[0] = near_sum / near_n;
+        else if (to_cache > 0) sh[0] = wc_safe(asfloat(room.xyz)) * (to_cache * 4 * WC_PI * 0.282095);
+        else return;
+    }
+    if (wc_counting != 0) sky.InterlockedAdd(WC_SAMPLED, 1);
     uint at = probe * 56;
     uint kept = wc_target.Load(at + 52) & 0xffff0000u;
     wc_save(wc_target, at, sh, kept);

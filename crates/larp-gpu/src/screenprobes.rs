@@ -89,12 +89,13 @@ const SETS: u64 = 4;
 
 mod lampterm;
 mod score;
+mod terms;
 mod worldcache;
 pub(crate) use score::{
     LIT_PROGRAM as SCORE_LIT_PROGRAM, after_wanted as score_after, dispatched as score_dispatched, drawn as score_drawn, on as score_on,
     upscaled as score_upscaled,
 };
-pub(crate) use worldcache::{marked as cache_marked, marks_wanted as cache_marks_wanted};
+pub(crate) use worldcache::{marked as cache_marked, marks_wanted as cache_marks_wanted, sampled as cache_sampled, sampled_wanted as cache_sampled_wanted};
 
 static TAKEN: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
@@ -508,7 +509,7 @@ struct Pass {
     filtered: Option<ID3D12Resource>,
     /// The world cache's marks, room mean, fill and the log's zeroing, made with `LARP_PROBE_WORLD_CACHE=1`
     /// ([`worldcache`]).
-    cache: Option<[ID3D12PipelineState; 4]>,
+    cache: Option<[ID3D12PipelineState; 5]>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -569,7 +570,7 @@ const SOURCE: &str = include_str!("screenprobes.hlsl");
 fn source() -> &'static str {
     static S: OnceLock<String> = OnceLock::new();
     S.get_or_init(|| {
-        let defined: Vec<&str> = [(exit_first(), "EXIT_FIRST"), (worldcache::switched(), "WORLD_CACHE")]
+        let defined: Vec<&str> = [(exit_first(), "EXIT_FIRST"), (worldcache::switched(), "WORLD_CACHE"), (terms::on(), "PROBE_TERMS")]
             .into_iter()
             .filter_map(|(on, name)| on.then_some(name))
             .collect();
@@ -592,9 +593,15 @@ fn source_with(plane: bool, log: bool, defined: &[&str]) -> String {
     if defined.contains(&"WORLD_CACHE") {
         text = worldcache::trace_part(&text);
     }
+    if defined.contains(&"PROBE_TERMS") {
+        text = terms::trace_part(&text);
+    }
     let mut head: String = defined.iter().map(|name| format!("#define {name} 1\r\n")).collect();
     if defined.contains(&"WORLD_CACHE") {
         head.push_str(include_str!("screenprobes_cache_trace.hlsli"));
+    }
+    if defined.contains(&"PROBE_TERMS") {
+        head.push_str(include_str!("screenprobes_terms.hlsli"));
     }
     head.push_str(&text);
     if defined.contains(&"WORLD_CACHE") {
@@ -1486,7 +1493,8 @@ fn traced_pass(
         0,
         // The world cache's store (LARP_PROBE_WORLD_CACHE; 0 without the switch).
         worldcache::trace_bits(device, t.globals.is_some()),
-        0,
+        // The probes' light by term counted this trace (LARP_PROBE_TERMS_LOG; 0 without the switch).
+        terms::bit(),
         0,
         hygiene,
         mean_expire(),
@@ -1608,6 +1616,11 @@ fn traced_pass(
             l.SetPipelineState(&pass.filter);
             l.Dispatch(probes as u32, 1, 1);
         }
+    }
+    // The probes' light by term (LARP_PROBE_TERMS_LOG), on the trace that counted: copied back and set to zero.
+    if constants[22] != 0 {
+        barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+        terms::after(list, pass, list7, constants[0]);
     }
     if reproject() && history.is_some() && !hold {
         // This frame's view and depth kept for the next frame's reprojection (after the trace has read last frame's).

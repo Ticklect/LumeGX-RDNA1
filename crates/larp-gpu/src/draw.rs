@@ -5932,6 +5932,18 @@ impl State {
                 return;
             }
         }
+        // Our store written into the title's world cache before its sampling reads it (`crate::screenprobes`,
+        // LARP_PROBE_WORLD_CACHE): the title's pipeline and roots are set again after it.
+        if let Some(stage) = p.stages.first()
+            && crate::screenprobes::cache_sampled_wanted(&stage.shader.hash)
+            && crate::screenprobes::cache_sampled(list, &self.table_views(p, true))
+        {
+            self.after_foreign(list);
+            if !self.bind(list, p, true) {
+                list.counts.dropped();
+                return;
+            }
+        }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
