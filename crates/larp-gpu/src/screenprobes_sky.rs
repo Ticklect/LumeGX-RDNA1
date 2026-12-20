@@ -504,7 +504,7 @@ mod tests {
     fn a_curtain_at_the_opening_shuts_it() {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         let entry = "\nRWByteAddressBuffer plane_out : register(u9);\n[numthreads(1, 1, 1)]\nvoid plane_check(uint3 id : SV_DispatchThreadID)\n{\n    float4 c0 = asfloat(portals.Load4(id.x * 64)), c1 = asfloat(portals.Load4(id.x * 64 + 16));\n    float4 c2 = asfloat(portals.Load4(id.x * 64 + 32)), c3 = asfloat(portals.Load4(id.x * 64 + 48));\n    float3 probe = asfloat(uint3(g4_unused0, g4_unused1, g4_unused2));\n    int3 origin = int3(floor(probe / occ_cell)) - int(occ_cells / 2);\n    uint shut, total;\n    float open = opening_plane_open(c0.xyz, c1.xyz, c2.xyz, c3.xyz, c0.w >= 4, probe, origin, shut, total);\n    plane_out.Store3(id.x * 12, uint3(asuint(open), shut, total));\n}\n";
-        let text = format!("{}{entry}", super::super::source_with(false, false));
+        let text = format!("{}{entry}", super::super::source_with(false, false, &[]));
         let code = crate::host::compile(&text, s!("plane_check"), s!("cs_5_1")).expect("the check compiles");
         let probe = [2.0f32, 2.0, 1.5];
         let quad = |y: [f32; 2], z: [f32; 2]| -> [f32; 16] {

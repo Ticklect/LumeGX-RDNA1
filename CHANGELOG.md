@@ -11,6 +11,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Card memory the CPU maps is used again where the host has it** (Resizable BAR on, a recent driver): `LARP_GPU_UPLOAD_HEAPS` and `LARP_FED_MAPPED` are `auto` when not set, as in 1.0.8; `0` keeps the copies through the copy queue. On an RX 5700 XT with a six-core CPU: 39.5 to 35.9 ms a frame in a city scene.
 - **Written-down command lists start at 16 processors** (`LARP_LIST_THIN`, `auto`; from 12 before): on a six-core CPU of 12 threads the title's own recording was faster, about 1 ms a frame in a city scene (2 ms where the view is still). `LARP_LIST_THIN=1` keeps them.
 
+#### Added
+- **Mirror rays stop looking for openings once one is crossed** (`LARP_MIRROR_EXIT_FIRST=1`, off when not set): in the reflections' exits of our screen-probe pass, a ray that has crossed an opening makes no more frame searches, and still looks for the hit that would undo the crossing; the exits are the same.
+
 ### Stability on weaker PCs
 
 #### Fixed

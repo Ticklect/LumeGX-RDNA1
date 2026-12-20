@@ -549,13 +549,22 @@ const HY_RESET: u32 = 1;
 
 const SOURCE: &str = include_str!("screenprobes.hlsl");
 /// The pass's source with `screenprobes_sky.hlsli` and the lamps' level pasted where they are named (the compiler
-/// is given no files), and the set's opening plane and its log turned on in the text where their switches are (a text
-/// of its own: our passes' cache keeps another entry for it).
+/// is given no files), the set's opening plane and its log turned on in the text where their switches are, and with
+/// [`exit_first`] its definition in front: each a text of its own, so our passes' cache keeps another entry for it.
 fn source() -> &'static str {
     static S: OnceLock<String> = OnceLock::new();
-    S.get_or_init(|| source_with(sky::opening_plane(), sky::opening_plane_log()))
+    S.get_or_init(|| {
+        let defined: Vec<&str> = [(exit_first(), "EXIT_FIRST")]
+            .into_iter()
+            .filter_map(|(on, name)| on.then_some(name))
+            .collect();
+        source_with(sky::opening_plane(), sky::opening_plane_log(), &defined)
+    })
 }
-fn source_with(plane: bool, log: bool) -> String {
+
+/// The pass's text: the opening plane and its log as given, and a `#define NAME 1` line for each of `defined` before
+/// it; with none of them, the text as it is.
+fn source_with(plane: bool, log: bool, defined: &[&str]) -> String {
     let mut text = lampterm::included(&SOURCE.replace("#include \"screenprobes_sky.hlsli\"", include_str!("screenprobes_sky.hlsli")));
     if plane {
         text = text.replace("static const bool OPEN_PLANE = false;", "static const bool OPEN_PLANE = true;");
@@ -563,7 +572,23 @@ fn source_with(plane: bool, log: bool) -> String {
     if plane && log {
         text = text.replace("static const bool OPEN_PLANE_LOG = false;", "static const bool OPEN_PLANE_LOG = true;");
     }
-    text
+    let mut head: String = defined.iter().map(|name| format!("#define {name} 1\r\n")).collect();
+    head.push_str(&text);
+    head
+}
+
+/// Whether a mirror ray that has crossed an opening looks for no other opening's frame on its way
+/// (`LARP_MIRROR_EXIT_FIRST=1`; off when not set). Its word is the same either way: only a hit after the crossing
+/// undoes it, and the ray still looks for hits.
+fn exit_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_MIRROR_EXIT_FIRST").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("screen probes: a mirror ray that crossed an opening looks for no other (LARP_MIRROR_EXIT_FIRST)");
+        }
+        on
+    })
 }
 
 /// The exits' buffer: a word a cell of 2 x 2 pixels, for a scene of up to 3840 x 2176.
@@ -1726,7 +1751,7 @@ mod tests {
     /// without the test at all (the text's switch leaves no code behind).
     #[test]
     fn the_opening_plane_compiles_and_leaves_no_code_when_off() {
-        let off = super::source_with(false, false).replace("\r\n", "\n");
+        let off = super::source_with(false, false, &[]).replace("\r\n", "\n");
         let call = off.find("                if (OPEN_PLANE) {").expect("the test's call");
         let end = call + off[call..].find("\n                }\n").expect("its end") + "\n                }\n".len();
         let without = format!("{}{}", &off[..call], &off[end..]);
@@ -1735,12 +1760,44 @@ mod tests {
         let trace = |text: &str| crate::host::compile(text, s!("trace"), s!("cs_5_1")).expect("the trace compiles");
         assert_eq!(trace(&off), trace(&without), "with the opening plane off the trace is its code without the test");
         for (plane, log) in [(true, false), (true, true)] {
-            let text = super::source_with(plane, log);
+            let text = super::source_with(plane, log, &[]);
             assert!(text.contains("static const bool OPEN_PLANE = true;"));
             assert_eq!(text.contains("static const bool OPEN_PLANE_LOG = true;"), log);
             assert_ne!(trace(&text), trace(&off), "plane {plane} log {log}: the test is in the code");
             for entry in [s!("occ_scroll"), s!("occ_carve"), s!("occ_solid"), s!("reflection_fill"), s!("sky_mean"), s!("place")] {
                 crate::host::compile(&text, entry, s!("cs_5_1")).expect("the entry compiles");
+            }
+        }
+    }
+
+    /// Without the marches' definition the pass's text is the file's with its parts pasted, no line added (so the
+    /// programs, and the names they are kept under, are those of before); each definition adds only its line.
+    #[test]
+    fn the_march_switches_leave_the_text_alone_when_off() {
+        let pasted = super::lampterm::included(
+            &super::SOURCE.replace("#include \"screenprobes_sky.hlsli\"", include_str!("screenprobes_sky.hlsli")),
+        );
+        assert_eq!(super::source_with(false, false, &[]), pasted);
+        assert!(!pasted.contains("#define EXIT_FIRST"));
+        assert_eq!(super::source_with(false, false, &["EXIT_FIRST"]), format!("#define EXIT_FIRST 1\r\n{pasted}"));
+    }
+
+    /// The march definition compiles, to other code, in the programs it changes, and leaves the others' code alone.
+    #[test]
+    fn the_march_switches_compile_both_ways() {
+        let off = super::source_with(false, false, &[]);
+        for (name, entries) in [("EXIT_FIRST", &["reflect_exits"][..])] {
+            let on = super::source_with(false, false, &[name]);
+            for entry in [s!("trace"), s!("filter"), s!("reflect_exits"), s!("place")] {
+                // SAFETY: a static string.
+                let label = unsafe { entry.to_string() }.unwrap_or_default();
+                let a = crate::host::compile(&off, entry, s!("cs_5_1")).unwrap_or_else(|e| panic!("{label} without {name}: {e}"));
+                let b = crate::host::compile(&on, entry, s!("cs_5_1")).unwrap_or_else(|e| panic!("{label} with {name}: {e}"));
+                if entries.contains(&label.as_str()) {
+                    assert_ne!(a, b, "{label}: {name} changed nothing");
+                } else {
+                    assert_eq!(a, b, "{label}: {name} changed it");
+                }
             }
         }
     }
