@@ -103,7 +103,7 @@ mod bitcode;
 #[cfg(test)]
 mod buffer_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{cascade_point, code_key, rules_for};
+pub use by_hash::{cascade_point, code_identity, code_key, rules_for, rules_for_code};
 pub mod sites;
 mod container;
 mod counted;
@@ -673,6 +673,12 @@ fn learned(hash: u64) -> bool {
 /// Whether the host device is an AMD card (`set_host_amd`, when it is made).
 pub fn host_is_amd_now() -> bool {
     lower::host_is_amd()
+}
+
+/// Whether descriptors joined after a per-lane branch are kept per lane on this host (AMD after
+/// RDNA 1, `set_host_rdna1`): a setting the translation reads, for the shader cache's key.
+pub fn amd_split_joins() -> bool {
+    lower::amd_keeps_split_joins()
 }
 
 pub fn learned_takes(container: &[u8]) -> bool {

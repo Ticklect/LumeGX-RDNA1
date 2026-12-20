@@ -61,7 +61,11 @@ const S_NOP: u32 = 0xBF80_0000;
 /// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
 /// order: a program may have several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
-    let (len, fnv) = (code.len(), code_key(code));
+    code_rules_of((code.len(), code_key(code)))
+}
+
+/// [`code_rules`] of the code whose length and key are `(len, fnv)`.
+fn code_rules_of((len, fnv): (usize, u64)) -> impl Iterator<Item = &'static Code> {
     CODE.iter()
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
@@ -544,6 +548,22 @@ pub const NO_RULES: [u8; 32] = [0; 32];
 /// entry edited, added or removed changes the key of the programs it applies to and of no
 /// other. What an entry's fields mean is this file's and the lowering's code, which are.
 pub fn rules_for(container: &[u8]) -> [u8; 32] {
+    rules_for_code(container, code_identity(container))
+}
+
+/// The length and key ([`code_key`]) of the code of the program `translate` builds from, which
+/// the rules of [`CODE`] are found by; none for a container without one. Decodes the
+/// container's programs: a cache keeps it with what it made, for [`rules_for_code`].
+pub fn code_identity(container: &[u8]) -> Option<(usize, u64)> {
+    let c = Container::parse(container).ok()?;
+    let p = super::translated_program(&c).ok()?;
+    Some((p.code.len(), code_key(&p.code)))
+}
+
+/// [`rules_for`] of a container whose program's code is `code` ([`code_identity`]), without
+/// decoding its programs. With `None`, the digest of the rules that are found by the
+/// container's hashes alone, every rule but those of [`CODE`] and the phone's.
+pub fn rules_for_code(container: &[u8], code: Option<(usize, u64)>) -> [u8; 32] {
     let Ok(c) = Container::parse(container) else {
         return NO_RULES;
     };
@@ -552,9 +572,8 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let mut any = false;
     // [`CODE`], by the code of the program `translate` builds from
     // (`NativeProgram::patched_code`), on this host
-    let program = super::translated_program(&c).ok();
-    if let (Some(k), Some(p)) = (phone_screen(), program.as_ref()) {
-        if is_phone(&p.code) {
+    if let (Some(k), Some((len, fnv))) = (phone_screen(), code) {
+        if len == PHONE_LEN && fnv == PHONE_FNV {
             for (at, words) in phone_rules(k) {
                 f.u64(4);
                 f.usize(at);
@@ -563,7 +582,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
             any = true;
         }
     }
-    for rule in program.iter().flat_map(|p| code_rules(&p.code)) {
+    for rule in code.into_iter().flat_map(code_rules_of) {
         let Code { len, fnv, from, to, words, every_host } = rule;
         f.u64(1);
         f.usize(*len);

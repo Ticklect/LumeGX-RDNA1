@@ -145,7 +145,7 @@ impl Shader {
             &self.translated,
             || {
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false);
+                let mut done = translate(&self.container, false, self.stage);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -280,11 +280,13 @@ impl Shader {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true);
+                let done = translate(&self.container, true, self.stage);
                 drop(zone);
                 match done {
                     Ok(t) => {
-                        let first = depth_first(&self.container);
+                        // (decoded only for the trace and the diagnostics' counts)
+                        let first = (cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::TRACE))
+                            && depth_first(&self.container);
                         let stores = t.stores || t.stores_images;
                         tracing::trace!(
                             hash = %self.hash,
@@ -396,39 +398,62 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
     use larp_shader::HwStage;
     let native = programs.iter().find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))?;
     let host = crate::shader_replace::without_translation(hash, stage, native)?;
-    Some(native_half(host, programs))
+    Some(Translated::of(host, crate::shader_cache::Facts::of(&programs)))
 }
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
-/// (`larp_shader::emit::translate_quad_masked`).
-fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
-    use larp_shader::{Container, FourCC};
+/// (`larp_shader::emit::translate_quad_masked`), for a stage the title made it as (`stage`):
+/// the kept form the host asks for (`shader_cache::Form::kept_for`) and the facts of its console
+/// programs. With `LARP_SHADER_CACHE_FACTS=1` the form is chosen by the stage and the facts are
+/// the entry's on a hit (nothing decoded); a container whose programs say otherwise is
+/// translated again in their form. Off, they are decoded first, as before, and compared with
+/// the entry's.
+fn translate(container: &[u8], quad_masked: bool, stage: &str) -> Result<Translated, String> {
+    use crate::shader_cache::{Facts, Form, compare_facts, facts_kept, native_programs, translation};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
-    let c = Container::parse(container).map_err(|e| e.to_string())?;
-    let programs = match c.part(FourCC::DXIL) {
-        Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
-        None => Vec::new(),
-    };
-    let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
-    } else if mesh_records(&programs) {
-        crate::shader_cache::host_shader_mesh_records(container)?
-    } else {
-        crate::shader_cache::host_shader(container)?
-    };
-    Ok(native_half(host, programs))
+    let records = mesh_records_on();
+    let decoded = if facts_kept() { None } else { Some(Facts::of(&native_programs(container)?)) };
+    let mesh = decoded.as_ref().map_or(stage == "mesh", |f| f.mesh);
+    let form = Form::kept_for(quad_masked, records && mesh);
+    let first = translation(form, container, decoded.clone());
+    if decoded.is_none() {
+        // The stage chose the form: the programs' facts (the entry's, or decoded when there is
+        // no translation) confirm it, or the programs' own form is made.
+        let mesh = match &first {
+            Ok((_, facts, _)) => facts.mesh,
+            Err(_) => Facts::of(&native_programs(container)?).mesh,
+        };
+        let asked = Form::kept_for(quad_masked, records && mesh);
+        if asked != form {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!(
+                    stage,
+                    form = ?form,
+                    asked = ?asked,
+                    "shader cache: a program's stage is not the one its programs say; translated in their form \
+                     (said once)"
+                );
+            }
+            let (host, facts, _) = translation(asked, container, None)?;
+            return Ok(Translated::of(host, facts));
+        }
+    }
+    let (host, facts, hit) = first?;
+    if let Some(decoded) = decoded {
+        if hit {
+            compare_facts(&decoded, &facts, container);
+        }
+        return Ok(Translated::of(host, decoded));
+    }
+    Ok(Translated::of(host, facts))
 }
 
-/// Whether a container of these programs is a mesh program the host runs as records: a compute
-/// program that writes what it outputs into memory, drawn by a vertex shader of ours
-/// (`larp_shader::emit::mesh_records`, `host::MeshRecords`). So on a host without mesh shaders
-/// (D3D12 mesh shader tier 0: AMD RDNA 1, NVIDIA before Turing), or with `LARP_MESH_RECORDS=1`.
-pub(crate) fn mesh_records(programs: &[larp_shader::NativeProgram]) -> bool {
-    programs.iter().any(|p| p.stage == larp_shader::HwStage::Ms) && mesh_records_on()
-}
-
-/// Whether mesh programs run as records on this host ([`mesh_records`]); said once.
+/// Whether mesh programs run as records on this host: a compute program that writes what a mesh
+/// program outputs into memory, drawn by a vertex shader of ours (`larp_shader::emit::mesh_records`,
+/// `host::MeshRecords`). So on a host without mesh shaders (D3D12 mesh shader tier 0: AMD RDNA 1,
+/// NVIDIA before Turing), or with `LARP_MESH_RECORDS=1`. Said once.
 pub(crate) fn mesh_records_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -445,27 +470,12 @@ pub(crate) fn mesh_records_on() -> bool {
     })
 }
 
-/// [`Translated`] of `host` and the console programs of its container.
-fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::NativeProgram>) -> Translated {
-    use larp_shader::HwStage;
-    let stores = programs.is_empty() || programs.iter().any(stores);
-    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
-    let stores_images = programs.is_empty() || programs.iter().any(stores_images);
-    let threads = programs.iter().find_map(|p| match p.io {
-        larp_shader::native::StageIo::Cs(cs) => Some(cs.threads),
-        _ => None,
-    });
-    let used = programs
-        .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
-            )
-        })
-        .map(|p| p.used)
-        .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+impl Translated {
+    /// The translation `host` with the facts of its container's console programs.
+    pub(crate) fn of(host: larp_shader::emit::HostShader, facts: crate::shader_cache::Facts) -> Translated {
+        let crate::shader_cache::Facts { used, stores, stores_by_address, stores_images, threads, .. } = facts;
+        Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+    }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -491,69 +501,6 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
 /// Whether the title's pipeline `this` is one of the structure builder's.
 pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
-}
-
-/// Whether a console program can store to buffer memory: it has a buffer,
-/// typed-buffer, scalar-memory, flat or global store or atomic, or code
-/// that is not all known (an instruction of those kinds outside our table,
-/// an indirect jump, code that does not decode). Stores to textures
-/// (image instructions) and to the program's own scratch memory do not
-/// count: neither reaches a buffer's host copy. After upstream #413,
-/// which leaves scalar-memory stores out and counts image stores.
-fn stores(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Mubuf
-            | Encoding::Mtbuf
-            | Encoding::Smem
-            | Encoding::Flat
-            | Encoding::Global => name.is_none_or(|n| {
-                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-            }),
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
-        }
-    })
-}
-
-/// Whether a console program can store to a texture through unordered
-/// access: an image store or atomic, or code that does not decode. With
-/// [`stores`] these are all of a program's unordered-access writes.
-fn stores_images(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        matches!(i.encoding, Encoding::Mimg) && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
-    })
-}
-
-/// Whether a console program can store through a raw address (title
-/// memory by address, `memory.rs`): a flat, global or scalar-memory store
-/// or atomic, or code that is not all known. A program that reads by
-/// address and stores only through its views writes no copy of title
-/// memory by address.
-fn stores_by_address(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Smem | Encoding::Flat | Encoding::Global => {
-                name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
-            }
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
-        }
-    })
 }
 
 #[repr(C)]

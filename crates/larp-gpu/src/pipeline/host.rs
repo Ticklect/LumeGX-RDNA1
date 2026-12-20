@@ -824,7 +824,7 @@ impl HostPipeline {
             .any(|s| s.root_uavs.iter().any(|&(slot, _)| slot == larp_shader::emit::SLOT_MESH_INDICES));
         let ps_dxil = ps_code.map(|t| &t.host.dxil[..]);
         let indexed_vs = if writes_indices && crate::meshrecords::indexed_on() {
-            match larp_shader::emit::mesh_records_vs_indexed(&layout, ps_dxil) {
+            match crate::shader_cache::records_vs(&layout, ps_dxil, crate::shader_cache::Form::RecordsVsIndexed) {
                 Ok(vs) => Some(vs),
                 Err(e) => {
                     tracing::debug!(error = %e, ?shaders, "mesh records: drawn plain, not indexed");
@@ -851,7 +851,7 @@ impl HostPipeline {
                 );
             }
         }
-        let vs = match indexed_vs.map_or_else(|| larp_shader::emit::mesh_records_vs(&layout, ps_dxil), Ok) {
+        let vs = match indexed_vs.map_or_else(|| crate::shader_cache::records_vs(&layout, ps_dxil, crate::shader_cache::Form::RecordsVs), Ok) {
             Ok(vs) => vs,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "mesh records: no vertex shader, the pipeline's draws are dropped");
