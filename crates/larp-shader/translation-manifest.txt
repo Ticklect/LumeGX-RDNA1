@@ -1,8 +1,8 @@
 # The shader cache's translation manifest (larp-shader emit::key). Written by the check tool
 # (cargo test -p larp-gpu --release --lib shader_manifest::translation_manifest -- --ignored --nocapture),
 # never by hand: an edit makes the cache key on the sources again.
-sources 6578773502bd4dc3511370e0a5a3eeb813fc1d14c210986489d22fff39e01bf9
-cache_source 7793d268c0e121f467b279f4c7e487dd877aa3f2e72fe79ba1fd4fccdd2e38d5
+sources 85af1cacdfcf3a276210d8d733fc32d0aebcaca5e205d001167489cc4a6a986c
+cache_source ab459a546b692eb50a7dd78b9def2f03a129a5c4d383a8dfb9e0846edc9576c7
 corpus e5adacaa890c9994e305d2743882b988 19098
 profile rdna4 signature ec56e427df1f9b75ff4416e7d452c45c45d72ba1a6225af47fe5cad0256bd43a revisions 64a05b94b17dcb336b238f737096423d44743d155e99c3f2464e68839fa3c3ac outputs f7c343b442ce31d31a2297134ce5d6f20e5f36e765cda66d373ba3af8d9dc033
 profile rdna4-bench signature d55f3365839167174ce2a7fe1f483f03e4c77252a2b844369abfd2c890512c7f revisions 89722002ef44207c28b2200df788d5491cdbd50e4c2e802a5b3ce7ecdf9ccfac outputs e1779d3c167c23034aa4ee05f25f76a7f36865773fca2a1fb3b7debe088a22ce
