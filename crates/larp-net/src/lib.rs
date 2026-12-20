@@ -65,7 +65,29 @@ struct Answer {
     status: u32,
 }
 
-fn ask(url: &str, verb: &str, follow: bool) -> Result<Answer> {
+/// How long, in milliseconds, a request may wait on each step before it fails: finding the host,
+/// connecting, sending, the answer's start, and each read of its body. WinHTTP's own defaults
+/// are no limit for the first and 60, 30, 90 and 30 seconds for the others, so an update check on
+/// a bad connection could sit for minutes. A limit on each read, not on the whole, lets a slow
+/// download that still moves go on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Limits {
+    resolve: i32,
+    connect: i32,
+    send: i32,
+    answer: u32,
+    read: i32,
+}
+
+/// For the small requests (a check, a checksum, a redirect): short.
+const CHECK: Limits = Limits { resolve: 10_000, connect: 10_000, send: 10_000, answer: 15_000, read: 15_000 };
+/// For downloads: longer, a server slow to start a large file being no failure.
+const DOWNLOAD: Limits = Limits { resolve: 15_000, connect: 15_000, send: 30_000, answer: 60_000, read: 60_000 };
+// Checks are held shorter than downloads; none is 0, which WinHTTP takes as no limit.
+const _: () = assert!(CHECK.answer < DOWNLOAD.answer && CHECK.read < DOWNLOAD.read);
+const _: () = assert!(CHECK.resolve > 0 && CHECK.connect > 0 && CHECK.send > 0 && DOWNLOAD.resolve > 0);
+
+fn ask(url: &str, verb: &str, follow: bool, limits: Limits) -> Result<Answer> {
     let (host, port, path) = split(url)?;
     let agent = wide(concat!("LumeGX/", env!("CARGO_PKG_VERSION")));
     // SAFETY: terminated strings that outlive each call; handles kept in `Handle`s.
@@ -74,6 +96,11 @@ fn ask(url: &str, verb: &str, follow: bool) -> Result<Answer> {
         if session.0.is_null() {
             return Err(last_error("WinHttpOpen"));
         }
+        // On the session, so that its request takes them.
+        if WinHttpSetTimeouts(session.0, limits.resolve, limits.connect, limits.send, limits.read) == 0 {
+            return Err(last_error("WinHttpSetTimeouts"));
+        }
+        WinHttpSetOption(session.0, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, (&raw const limits.answer).cast(), size_of::<u32>() as u32);
         let host_w = wide(&host);
         let connection = Handle(WinHttpConnect(session.0, host_w.as_ptr(), port, 0));
         if connection.0.is_null() {
@@ -127,13 +154,13 @@ fn text_header(request: &Handle, which: u32) -> Option<String> {
 
 /// Where `url` redirects to, without following it (a release page's latest version).
 pub fn location(url: &str) -> Result<String> {
-    let answer = ask(url, "GET", false)?;
+    let answer = ask(url, "GET", false, CHECK)?;
     text_header(&answer.request, WINHTTP_QUERY_LOCATION).with_context(|| format!("{url} answered {} without a redirect", answer.status))
 }
 
 /// The length a `HEAD` of `url` gives.
 pub fn size(url: &str) -> Result<u64> {
-    let answer = ask(url, "HEAD", true)?;
+    let answer = ask(url, "HEAD", true, CHECK)?;
     if answer.status != 200 {
         bail!("{url} answered {}", answer.status);
     }
@@ -144,7 +171,7 @@ pub fn size(url: &str) -> Result<u64> {
 /// `url` into `out` (made as `<out>.part`, renamed when complete); `progress` is told the bytes
 /// so far and the length the answer gave.
 pub fn download(url: &str, out: &Path, mut progress: impl FnMut(u64, Option<u64>)) -> Result<()> {
-    let answer = ask(url, "GET", true)?;
+    let answer = ask(url, "GET", true, DOWNLOAD)?;
     if answer.status != 200 {
         bail!("{url} answered {}", answer.status);
     }
@@ -176,7 +203,7 @@ pub fn download(url: &str, out: &Path, mut progress: impl FnMut(u64, Option<u64>
 
 /// The small text at `url` (a checksum file, a release's JSON).
 pub fn text(url: &str) -> Result<String> {
-    let answer = ask(url, "GET", true)?;
+    let answer = ask(url, "GET", true, CHECK)?;
     if answer.status != 200 {
         bail!("{url} answered {}", answer.status);
     }
@@ -339,6 +366,20 @@ mod tests {
         std::fs::write(&f, b"abc").unwrap();
         assert_eq!(sha256_file(&f).unwrap(), "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_server_that_never_answers_fails_within_the_limits() {
+        // Takes the connection and says nothing: WinHTTP's own limits would wait 30 s or more.
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let hold = std::thread::spawn(move || server.accept().map(|(s, _)| s));
+        let quick = Limits { resolve: 1_000, connect: 1_000, send: 1_000, answer: 1_000, read: 1_000 };
+        let start = std::time::Instant::now();
+        let result = ask(&format!("https://127.0.0.1:{port}/"), "GET", true, quick);
+        assert!(result.is_err());
+        assert!(start.elapsed().as_secs() < 8, "took {:?}", start.elapsed());
+        drop(hold.join());
     }
 
     #[test]
