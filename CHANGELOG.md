@@ -31,6 +31,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Ray tracing's stand-in top level** holds one instance no ray reaches instead of none (`LARP_RT_EMPTY_TOP`, `0` for the old one): a top level of no instances hung RDNA 2 cards on the way into the world.
 - **Readback uploads** can be taken as one snapshot no landing ran through (`LARP_READBACK_SNAPSHOT=1`, off), and the depth planes' view slots held by their lists (`LARP_PLANE_VIEWS_HELD=1`, off); the ring's writes into a slot still in use are said in the log.
 - **Stutter with the streamed memory pool full:** a thread refused more than 16 times in a row, with nothing given back in between, yields its core after each try instead of retrying at full speed; a placement heap let go, and the zeroing of a mip read, happen after the locks other threads wait on.
+- **Audio threads beside the raised recording threads** (`LARP_AUDIO_WITH_RECORDERS=1`, off): where `LARP_FRAME_THREADS=record` raises recording threads to highest (12 logical processors or more), the XMA decoder, above normal until now, and the title's mixer go to at least highest with them; for audio jitter on six-core CPUs since 1.0.9-beta1.
 - **A wait that a release wakes** after more than 64 refused streamed-memory hand-outs in a row (`LARP_STREAM_REFUSAL_WAIT=1`, off): the thread waits until a map is given back, at most 1 ms, out of the pager's lock, instead of taking it again at once.
 
 #### Changed

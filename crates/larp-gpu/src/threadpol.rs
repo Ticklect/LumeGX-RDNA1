@@ -26,6 +26,10 @@
 //! - `frame+bg+audio`: also the audio emulation threads (the title's mixer,
 //!   which runs the layer's DSP, and the XMA decoder) at most below normal.
 //!
+//! `LARP_AUDIO_WITH_RECORDERS=1` (off when not set): with `record` or
+//! `record+all`, where some recording thread is raised, those audio threads
+//! go at least to highest with them ([`audio_up`]).
+//!
 //! Never above highest (`record`; the others normal's next step) and never real-time or time-critical. A
 //! thread's priority when it is first tagged (the title's own, which reaches
 //! Windows unchanged: the layer hooks only affinity and `CreateThread`) is its
@@ -111,6 +115,10 @@ struct Policy {
     frame: bool,
     bg: bool,
     audio: bool,
+    /// With `record`, where recording threads are raised: the audio threads
+    /// (the title's mixer, the XMA decoder) at least at their level
+    /// (`LARP_AUDIO_WITH_RECORDERS=1`).
+    audio_up: bool,
 }
 
 impl Policy {
@@ -131,6 +139,7 @@ impl Policy {
                 }
             }
             Class::Frame if self.frame => base.max(1),
+            Class::Audio if self.audio_up => base.max(2),
             Class::Background if self.bg => base.min(-1),
             Class::Audio if self.audio => base.min(-1),
             _ => base,
@@ -142,7 +151,7 @@ fn policy() -> Policy {
     static POLICY: OnceLock<Policy> = OnceLock::new();
     *POLICY.get_or_init(|| {
         let text = std::env::var("LARP_FRAME_THREADS").unwrap_or_default();
-        let policy = match text.trim() {
+        let mut policy = match text.trim() {
             "off" => Policy::default(),
             "" | "record" => Policy { record: true, ..Policy::default() },
             "record+all" => Policy { record: true, all: true, ..Policy::default() },
@@ -156,6 +165,8 @@ fn policy() -> Policy {
                 Policy::default()
             }
         };
+        let audio_asked = std::env::var("LARP_AUDIO_WITH_RECORDERS").is_ok_and(|v| v.trim() == "1");
+        policy.audio_up = audio_up(policy, audio_asked, processors());
         if policy.any() {
             tracing::info!(
                 record = policy.record,
@@ -163,12 +174,24 @@ fn policy() -> Policy {
                 frame = policy.frame,
                 bg = policy.bg,
                 audio = policy.audio,
+                audio_with_recorders = policy.audio_up,
                 alternate_s = alternate().unwrap_or(0),
                 "frame threads: scheduling priorities by role (LARP_FRAME_THREADS)"
             );
         }
         policy
     })
+}
+
+/// Whether the audio threads go up with the recording threads
+/// (`LARP_AUDIO_WITH_RECORDERS=1`, `asked`): only under `record`, and only on a
+/// host of `logical` processors where some recording thread is raised. With
+/// the title's eight task workers and the raised recorders at highest, the XMA
+/// decoder at above normal shares what is left with the layer's helpers at
+/// above normal (two processors on twelve, four before recorders were raised),
+/// and the title's mixer reads the rings it fills.
+fn audio_up(policy: Policy, asked: bool, logical: usize) -> bool {
+    asked && policy.record && (policy.all || record_room(logical) > 0)
 }
 
 /// The policy `LARP_FRAME_THREADS` came to, by its name (for the log's
@@ -444,5 +467,25 @@ mod tests {
         assert_eq!(p.priority(Role::Record, 0, false), 2);
         // Beside eight task workers, with two processors left free.
         assert_eq!([8, 12, 16, 20, 32].map(record_room), [0, 2, 6, 10, 22]);
+    }
+
+    #[test]
+    fn audio_goes_up_with_the_recorders_only_when_asked_and_they_are_raised() {
+        let record = Policy { record: true, ..Policy::default() };
+        // Asked, on 12 processors (two recorders raised): the decoder from above
+        // normal and the mixer from the title's time-critical, both at least highest.
+        let p = Policy { audio_up: audio_up(record, true, 12), ..record };
+        assert!(p.audio_up);
+        assert_eq!([(Role::Audio, 1), (Role::TitleAudio, 15), (Role::Audio, -1)].map(|(r, b)| p.priority(r, b, false)), [2, 15, 2]);
+        assert_eq!(p.priority(Role::Record, 0, true), 2);
+        assert_eq!(p.priority(Role::Background, 0, false), 0);
+        // Not asked, or no recorder raised (8 processors), or not `record`: as before.
+        assert!(!audio_up(record, false, 12));
+        assert!(!audio_up(record, true, 8));
+        assert!(audio_up(Policy { all: true, ..record }, true, 8));
+        let frame = Policy { frame: true, bg: true, audio: true, ..Policy::default() };
+        assert!(!audio_up(frame, true, 32));
+        assert_eq!(record.priority(Role::Audio, 1, false), 1);
+        assert_eq!(frame.priority(Role::Audio, 1, false), -1);
     }
 }
