@@ -681,6 +681,7 @@ mod sampler {
                 }
                 _ if crate::xefg::presents() => ("XeSS (waiting)".to_owned(), Tone::Dim),
                 Some(crate::dlssfg::Generator::Dlss) if each > 0 => (format!("DLSS {}x", each + 1), Tone::Rgb(GENERATED)),
+                Some(crate::dlssfg::Generator::Mvfg) if each > 0 => (format!("MVFG {}x", each + 1), Tone::Rgb(GENERATED)),
                 Some(crate::dlssfg::Generator::Fsr) if each > 0 => {
                     (format!("{} {}x", fsr(crate::dlssfg::fsr_version_made()), each + 1), Tone::Rgb(GENERATED))
                 }

@@ -76,6 +76,8 @@ fn mode_of(upscaler: &str, prefix: &str) -> Option<&'static str> {
 fn frame_generation(file: &mut Values, choice: &str) {
     let (generator, factor) = match choice {
         "dlss 2x" => ("dlss", "2x"),
+        "dlss 3x" => ("dlss", "3x"),
+        "dlss 4x" => ("dlss", "4x"),
         "fsr 2x" => ("fsr", "2x"),
         "mvfg 2x" => ("mvfg", "2x"),
         "mvfg 3x" => ("mvfg", "3x"),
@@ -992,5 +994,27 @@ mod tests {
         assert_eq!(Settings::parse("darner_mouse = on\r\n").get("keyboard"), "darner");
         assert_eq!(Settings::parse("darner_mouse = off\r\n").get("keyboard"), "classic");
         assert_eq!(Settings::parse("darner_mouse = on\r\nkeyboard = modern\r\n").get("keyboard"), "modern");
+    }
+}
+
+#[cfg(test)]
+mod frame_generation_tests {
+    use super::{Values, frame_generation};
+
+    #[test]
+    fn every_picker_choice_names_its_generator_and_factor() {
+        for generator in ["dlss", "mvfg", "fsr"] {
+            let factors: &[&str] = if generator == "fsr" { &["2x"] } else { &["2x", "3x", "4x"] };
+            for factor in factors {
+                let mut file = Values::new();
+                frame_generation(&mut file, &format!("{generator} {factor}"));
+                assert_eq!(file, [("frame_generator", generator.to_owned()), ("frame_generation", (*factor).to_owned())]);
+            }
+        }
+        for choice in ["off", "xess 2x", "anything"] {
+            let mut file = Values::new();
+            frame_generation(&mut file, choice);
+            assert_eq!(file, [("frame_generation", "off".to_owned())], "{choice}");
+        }
     }
 }

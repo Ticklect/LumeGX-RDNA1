@@ -719,7 +719,10 @@ impl App {
                     ("mvfg 4x".to_owned(), "MVFG 4×".to_owned()),
                 ];
                 if self.has_nvidia {
-                    v.push(("dlss 2x".into(), "DLSS 2×".into()));
+                    // What the card does not reach, the layer lowers and says.
+                    for n in ["2", "3", "4"] {
+                        v.push((format!("dlss {n}x"), format!("DLSS {n}×")));
+                    }
                 }
                 if play::has_xess(self.root.layer.as_ref()) {
                     for n in ["2", "3", "4"] {
