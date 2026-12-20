@@ -3068,7 +3068,9 @@ pub fn substituted(c: &crate::Container, native: &crate::NativeProgram, p: &Prog
                 None
             }
             Ok(q) => {
-                note(hash, &format!("{} sites as host ray queries, {}", plan.len(), plan.mode()));
+                // (a host without ray queries gets misses in their place, `rayquery::synthetic`)
+                let what = if super::host_ray_queries() { "host ray queries" } else { "misses" };
+                note(hash, &format!("{} sites as {what}, {}", plan.len(), plan.mode()));
                 Some(q)
             }
             Err(e) => {
