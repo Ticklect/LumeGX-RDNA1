@@ -15,16 +15,23 @@ const ENTRIES: [windows::core::PCSTR; 3] = [windows::core::s!("simple_grid"), wi
 /// The grid's cells (the shader's `SIMPLE_CELLS`).
 const CELLS: u32 = 32 * 18;
 
-/// Whether the probes are lit this way.
+/// Whether the probes are lit this way: only where our pass runs in place of the title's rays (no ray queries,
+/// [`super::fast`]). With ray queries the variable does nothing, so the lighting set's parts that other passes
+/// read (the openings, the robustness rules, the exits) stay as without it.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = asked(std::env::var("LARP_SCREEN_PROBES_LIGHT").ok().as_deref()) && super::trace();
+        let on = wanted(std::env::var("LARP_SCREEN_PROBES_LIGHT").ok().as_deref(), super::fast(), super::trace());
         if on {
             tracing::info!("screen probes: the simple light in place of the trace and the lighting set (LARP_SCREEN_PROBES_LIGHT)");
         }
         on
     })
+}
+
+/// The simple light for a value of the variable, with our pass on (`fast`) and tracing (`trace`).
+fn wanted(value: Option<&str>, fast: bool, trace: bool) -> bool {
+    asked(value) && fast && trace
 }
 
 fn asked(value: Option<&str>) -> bool {
@@ -91,6 +98,15 @@ mod tests {
     fn only_the_word_simple_asks_for_it() {
         assert!(super::asked(Some("simple")) && super::asked(Some(" Simple ")));
         assert!(!super::asked(None) && !super::asked(Some("0")) && !super::asked(Some("trace")));
+    }
+
+    /// With ray queries (our pass off) or without the trace, asking for it does nothing.
+    #[test]
+    fn it_is_only_for_our_pass_without_ray_queries() {
+        assert!(super::wanted(Some("simple"), true, true));
+        assert!(!super::wanted(Some("simple"), false, true), "ray queries on");
+        assert!(!super::wanted(Some("simple"), true, false), "no trace");
+        assert!(!super::wanted(None, true, true));
     }
 
     /// Without it the pass's text is the pass's own (none of the simple light's is in it, so the default programs are
