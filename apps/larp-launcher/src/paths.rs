@@ -274,7 +274,15 @@ pub fn open(target: &str) {
 
 /// An Explorer window with `file` selected.
 pub fn show_in_folder(file: &Path) {
-    let _ = std::process::Command::new("explorer.exe").arg(format!("/select,{}", file.display())).spawn();
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("explorer.exe").raw_arg(select_arg(file)).spawn();
+}
+
+/// Explorer's `/select,"<file>"`, written as is. Passed as an ordinary argument, a path with a
+/// space gets the whole of it quoted (`"/select,C:\a b\x.zip"`), which Explorer does not take: it
+/// opens Documents with nothing selected. A Windows path holds no `"`.
+fn select_arg(file: &Path) -> String {
+    format!("/select,\"{}\"", file.display())
 }
 
 /// The buttons of a message box.
@@ -446,5 +454,10 @@ mod tests {
         std::fs::write(dir.join("MicrosoftGame.config"), "<Game><TitleId> 7952987a </TitleId></Game>").unwrap();
         assert_eq!(title_id(&d).as_deref(), Some("7952987A"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explorer_is_given_the_path_quoted_after_select() {
+        assert_eq!(select_arg(Path::new("C:\\Games\\LumeGX 1.0.9\\logs\\larp-logs-5.zip")), "/select,\"C:\\Games\\LumeGX 1.0.9\\logs\\larp-logs-5.zip\"");
     }
 }
