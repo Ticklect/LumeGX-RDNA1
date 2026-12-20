@@ -10,7 +10,7 @@ $dest=Join-Path (Resolve-Path -LiteralPath $Build).Path 'target\release'
 if (!(Test-Path "$dest\larp.exe") -or (Test-Path "$dest\launcher.ini") -or
     !(Test-Path "$dest\..\shader-replace\fd46520032208bed.compute.dxil") -or
     (Test-Path "$dest\..\shader-replace\191ecaed66eea3b1.compute.dxil")) {throw 'Expected a fresh, isolated release with the new shaders.'}
-foreach ($item in 'larp-launcher.exe','controls.ini','D3D12','fsr','fsr4-rdna1','helixsr','xess') {
+foreach ($item in 'larp-launcher.exe','controls.ini','D3D12','fsr','fsr4-rdna1','helixsr','helixsr-fsr','xess') {
     if (Test-Path -LiteralPath "$src\$item") {
         Copy-Item -LiteralPath "$src\$item" -Destination $dest -Recurse
     }
