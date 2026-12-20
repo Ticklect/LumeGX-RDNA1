@@ -5920,6 +5920,18 @@ impl State {
                 return;
             }
         }
+        // Our marks in the title's world cache, before its own (`crate::screenprobes`, LARP_PROBE_WORLD_CACHE): the
+        // title's pipeline and roots are set again after them.
+        if let Some(stage) = p.stages.first()
+            && crate::screenprobes::cache_marks_wanted(&stage.shader.hash)
+            && crate::screenprobes::cache_marked(list, &self.table_views(p, true))
+        {
+            self.after_foreign(list);
+            if !self.bind(list, p, true) {
+                list.counts.dropped();
+                return;
+            }
+        }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]

@@ -88,6 +88,8 @@ const AGES: u32 = 0x1010_1010;
 const SETS: u64 = 4;
 
 mod lampterm;
+mod worldcache;
+pub(crate) use worldcache::{marked as cache_marked, marks_wanted as cache_marks_wanted};
 
 static TAKEN: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
@@ -134,7 +136,8 @@ pub(crate) fn watched(hash: &str) -> bool {
             || (lamp_term() && hash == LAMPS)
             || ((loop_share() > 0.0 || sky::refl_share() > 0.0 || lamp_term()) && (hash == GATHER || hash == RESOLVE))
             || ((sky_cube() || sky::wants_cube()) && hash == RAY_MISS)
-            || lampterm::watched(hash))
+            || lampterm::watched(hash)
+            || worldcache::watched(hash))
 }
 
 /// `CS_FinalGather_1_1_1_0`: reads the G-buffer's colour (its one view of an RGBA8 typeless texture, sRGB).
@@ -316,6 +319,10 @@ pub(crate) fn noted(hash: &str, views: &Views) {
     if lampterm::noted(hash, views) {
         return;
     }
+    if worldcache::watched(hash) {
+        worldcache::noted(hash, views);
+        return;
+    }
     if hash == LAMPS {
         let records = words(views, 0, 27, false);
         let colours = words(views, 0, 30, false).filter(|w| w.len >= u64::from(LAMPS_MOST) * 16);
@@ -494,6 +501,9 @@ struct Pass {
     exits: ID3D12Resource,
     /// The filter's working buffer ([`FILTER_PROBES`] probes' texels), made where the filter is on.
     filtered: Option<ID3D12Resource>,
+    /// The world cache's marks, room mean, fill and the log's zeroing, made with `LARP_PROBE_WORLD_CACHE=1`
+    /// ([`worldcache`]).
+    cache: Option<[ID3D12PipelineState; 4]>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -554,7 +564,7 @@ const SOURCE: &str = include_str!("screenprobes.hlsl");
 fn source() -> &'static str {
     static S: OnceLock<String> = OnceLock::new();
     S.get_or_init(|| {
-        let defined: Vec<&str> = [(exit_first(), "EXIT_FIRST")]
+        let defined: Vec<&str> = [(exit_first(), "EXIT_FIRST"), (worldcache::switched(), "WORLD_CACHE")]
             .into_iter()
             .filter_map(|(on, name)| on.then_some(name))
             .collect();
@@ -563,7 +573,8 @@ fn source() -> &'static str {
 }
 
 /// The pass's text: the opening plane and its log as given, and a `#define NAME 1` line for each of `defined` before
-/// it; with none of them, the text as it is.
+/// it; with none of them, the text as it is. With `WORLD_CACHE` the world cache's part is pasted at its end
+/// (`screenprobes_cache.hlsli`).
 fn source_with(plane: bool, log: bool, defined: &[&str]) -> String {
     let mut text = lampterm::included(&SOURCE.replace("#include \"screenprobes_sky.hlsli\"", include_str!("screenprobes_sky.hlsli")));
     if plane {
@@ -574,6 +585,9 @@ fn source_with(plane: bool, log: bool, defined: &[&str]) -> String {
     }
     let mut head: String = defined.iter().map(|name| format!("#define {name} 1\r\n")).collect();
     head.push_str(&text);
+    if defined.contains(&"WORLD_CACHE") {
+        head.push_str(include_str!("screenprobes_cache.hlsli"));
+    }
     head
 }
 
@@ -1099,7 +1113,8 @@ impl Pass {
             let sky_mean = buffer(device, SKY_BYTES)?;
             let exits = buffer(device, EXITS_BYTES)?;
             let filtered = if filter_on() { Some(buffer(device, FILTER_PROBES * 64 * 8)?) } else { None };
-            Ok(Pass { root, root_bytes, fill, clear, lit, sky, place, trace, reflect, keep_view, lamp_level, filter, views, cpu, gpu, step, spare, sky_mean, exits, filtered })
+            let cache = worldcache::pipelines(device, &root, &root_bytes);
+            Ok(Pass { root, root_bytes, fill, clear, lit, sky, place, trace, reflect, keep_view, lamp_level, filter, views, cpu, gpu, step, spare, sky_mean, exits, filtered, cache })
         }
     }
 
@@ -1596,6 +1611,10 @@ fn traced_pass(
     }
     // The opening plane's log: the openings' words the trace wrote.
     sky::plane_log(&g4, list, list7, constants[0]);
+    // The title's world cache from this trace's probes (LARP_PROBE_WORLD_CACHE), with the views above still bound.
+    if !hold {
+        worldcache::fill(list, pass, list7);
+    }
     for w in [&t.camera, &t.k_now, &t.k_before, &t.records, &t.means, &t.flags] {
         list.hold_copy(&w.shadow);
     }

@@ -54,6 +54,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 #### Fixed
 - **A curtained room by day** (`LARP_PROBE_OPENING_PLANE`, `0` leaves it out): a window or door the occupancy grid shows covered at its own plane (most of 3 x 3 points over its face solid just inside it: a curtain, a blind, a shut door) no longer lights the room as an open opening; half covered or less, it stays open. Openings under 1 m across are not tested. `LARP_PROBE_OPENING_LOG=1` says each opening's points shut in the log.
 
+#### Added
+- **The title's world light cache fed from our probes** (`LARP_PROBE_WORLD_CACHE=1`, off when not set): without ray queries the cache held only a few sky-lit probes, so emitters that read it at their own place (the phone's screen indoors) fell to their floor. Our probes now mark the cells about them for the title to give probes, and after our trace those probes are written our light as L2 SH: from the nearest probe of ours on screen inside a room, from the room's mean light off screen inside; outside the title's values stay. `LARP_PROBE_WORLD_CACHE_LOG=1` says once a second what was marked and written.
+
 ## [1.0.9-beta1] - 2026-12-18
 
 ### RX 5700 XT (SonicRaT)
