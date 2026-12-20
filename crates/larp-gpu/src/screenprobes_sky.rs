@@ -7,7 +7,7 @@
 //! - the set's openings: a probe inside a room takes the room's openings (`crate::portals`, uploaded each frame,
 //!   the 256 nearest) as area lights: the sky cube through the opening where the grid shows sky beyond, else the
 //!   ground's level, over the opening's solid angle; openings behind a solid cell are left out, and with the opening
-//!   plane (`LARP_PROBE_OPENING_PLANE=1`, off) those the grid shows covered at their own plane (a curtain);
+//!   plane (`LARP_PROBE_OPENING_PLANE`, on; `0` leaves it out) those the grid shows covered at their own plane (a curtain);
 //! - the reflections' fill (`1` whole): the reflections' misses inside a room take the probes' resolved diffuse
 //!   light (times the share) in place of the scaled sky, by daylight only.
 //!
@@ -28,7 +28,7 @@ fn openings() -> bool {
     *ON.get_or_init(|| switch("openings", "1").is_some_and(|v| v.trim() == "1"))
 }
 
-/// Whether an opening the grid shows covered at its own plane gives no light (`LARP_PROBE_OPENING_PLANE=1`, off; with the
+/// Whether an opening the grid shows covered at its own plane gives no light (`LARP_PROBE_OPENING_PLANE`, on; `0` leaves it out; with the
 /// set's openings): a curtain, a blind or a shut door hangs where the ways to the opening, which stop a cell and a half
 /// short of it, never reach, so a curtained room took the daylight of its windows whole. The shader's
 /// `opening_plane_open`: most of 3 x 3 points over the opening's face solid just inside it, the opening shut; half or
@@ -36,7 +36,7 @@ fn openings() -> bool {
 pub(super) fn opening_plane() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = openings() && std::env::var("LARP_PROBE_OPENING_PLANE").is_ok_and(|v| v.trim() == "1");
+        let on = openings() && !std::env::var("LARP_PROBE_OPENING_PLANE").is_ok_and(|v| matches!(v.trim(), "0" | "off"));
         if on {
             tracing::info!("screen probes: openings covered at their own plane give no light (LARP_PROBE_OPENING_PLANE)");
         }

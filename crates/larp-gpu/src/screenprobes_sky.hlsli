@@ -221,7 +221,7 @@ float opening_way(float3 from, float3 v, int3 origin) {
     }
     return 1;
 }
-// The set's opening plane (`LARP_PROBE_OPENING_PLANE=1`) and its log: set true in the text the pass is compiled from
+// The set's opening plane (`LARP_PROBE_OPENING_PLANE`, `0` leaves it out) and its log: set true in the text the pass is compiled from
 // (`crate::screenprobes::source`), so with the switch off the pass is the code it was.
 static const bool OPEN_PLANE = false;
 static const bool OPEN_PLANE_LOG = false;

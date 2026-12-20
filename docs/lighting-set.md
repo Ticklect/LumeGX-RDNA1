@@ -21,7 +21,7 @@ used and the set does nothing.
 | `LARP_LIGHT_SET` | on | `0` turns the whole set off. |
 | `LARP_RAY_QUERIES=0` | (card) | The title's rays all miss and the set traces in their place. Needs a restart to switch. |
 | `LARP_SCREEN_PROBES=title` | | Keeps the title's own probe filters; the set's pass is not run. |
-| `LARP_PROBE_OPENING_PLANE=1` | off | An opening covered at its own plane (a curtain, a blind, a shut door: most of 3 x 3 points over its face solid in the occupancy grid) gives no light. `LARP_PROBE_OPENING_LOG=1` logs each opening's points. |
+| `LARP_PROBE_OPENING_PLANE=0` | on | An opening covered at its own plane (a curtain, a blind, a shut door: most of 3 x 3 points over its face solid in the occupancy grid) gives no light. `LARP_PROBE_OPENING_LOG=1` logs each opening's points. |
 
 The set is made of these parts:
 - the probe pass's hygiene: cut reset, kept means expiring, sun clamp, non-finite scrub, true
@@ -29,7 +29,7 @@ The set is made of these parts:
 - the loop break inside;
 - the sky cube and the sky term;
 - the lamps' level;
-- the openings and their solid-angle fill; with `LARP_PROBE_OPENING_PLANE=1`, openings covered at their own plane left out;
+- the openings and their solid-angle fill; openings covered at their own plane left out;
 - the reflections' fill and the reflections through openings;
 - the probe filter;
 - the fill for rejected hits;
