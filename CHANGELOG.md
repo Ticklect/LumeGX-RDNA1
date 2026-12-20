@@ -33,6 +33,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Stutter with the streamed memory pool full:** a thread refused more than 16 times in a row, with nothing given back in between, yields its core after each try instead of retrying at full speed; a placement heap let go, and the zeroing of a mip read, happen after the locks other threads wait on.
 
 #### Changed
+- **Stream budget by the card's memory** (`--stream-budget auto`, what `play-rx5700xt.cmd` passes when `LARP_STREAM_BUDGET` is not set): 3000 MB on a card of 8 GB or more, as before, 2000 on 6 GB, 1500 below; said once in the log. A number on the command line or in the settings menu wins.
 - **Pipeline workers** are capped by installed memory: 4 at 16 GB, 6 at 24 GB, 12 at 32 GB (`LARP_PRELOAD_THREADS` still sets any count).
 - **DirectStorage workers:** 4 at most on 12 logical processors or fewer, also without the launcher (`LARP_DSTORAGE_WORKERS` still sets any count).
 - **Kept texture mip levels:** 512 MB at most on cards with a budget of 8.5 GB or less, the system's or a lower `--card-budget` (`LARP_KEPT_MIPS_MB` still sets any cap); said once when it applies.

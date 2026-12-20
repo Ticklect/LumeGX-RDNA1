@@ -237,6 +237,53 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
     ASKED.store(budget.unwrap_or(0), Relaxed);
 }
 
+/// The budget [`install`] takes for `--stream-budget auto`: resolved when the
+/// pager opens ([`lower_budget`]) by the dedicated memory of the host's adapter
+/// ([`auto_budget_mb`]).
+pub const AUTO_BUDGET: u64 = u64::MAX;
+
+/// The streamed-memory budget in MB for `--stream-budget auto` on a card of
+/// `dedicated_mb` MB of its own memory (`DXGI_ADAPTER_DESC1::DedicatedVideoMemory`,
+/// as the log's `host device: selected high-performance adapter ... vram_mb`
+/// says it), with what the tier stands on. Cards are classed by the size they
+/// are sold as: an 8 GB card reports a little under 8192 (8150 on an RX 5700
+/// XT), a 6 GB one a little under 6144.
+/// - 7 GiB and up: 3000, the launch script's budget for its 8 GB card since
+///   1.0.9 (at 2500 the title's pool stayed full outdoors and its texture loads
+///   waited for seconds). Larger cards keep it too: nothing measured says more.
+/// - 5 to 7 GiB (6 GB cards): 2000, the script's own fallback "if VRAM runs
+///   out" and the budget the docs give 6 GB cards; a third of the card's
+///   memory, which other builds take on cards under 10 GiB, comes to the same.
+/// - under 5 GiB (4 GB cards): 1500, the budget the docs give a 4 GB card.
+/// - not known (0): 3000, as before.
+pub fn auto_budget_mb(dedicated_mb: u64) -> (u64, &'static str) {
+    match dedicated_mb {
+        0 => (3000, "the card's memory is not known: the budget of an 8 GB card"),
+        mb if mb >= 7 * 1024 => (3000, "a card of 8 GB or more"),
+        mb if mb >= 5 * 1024 => (2000, "a card of 6 GB"),
+        _ => (1500, "a card of 4 GB or less"),
+    }
+}
+
+/// The pool budget in bytes [`ASKED`] stands for: [`AUTO_BUDGET`] resolved by
+/// the host's adapter ([`auto_budget_mb`]; said once), anything else as asked.
+fn asked_budget() -> u64 {
+    let asked = ASKED.load(Relaxed);
+    if asked != AUTO_BUDGET {
+        return asked;
+    }
+    // The host device is normally made before the title's graphics init opens
+    // the pager; this makes it here otherwise, as its first use would.
+    let dedicated_mb = crate::host::host().map_or(0, |h| h.caps.dedicated_memory >> 20);
+    let (mb, why) = auto_budget_mb(dedicated_mb);
+    tracing::info!(
+        dedicated_mb,
+        budget_mb = mb,
+        "streamed memory: budget auto (--stream-budget auto): {why}"
+    );
+    mb << 20
+}
+
 /// The budget the launch asked for (`larp run --stream-budget`) takes
 /// the place of the title's, with the category budgets lowered in its
 /// ratio.
@@ -259,7 +306,7 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
 fn lower_budget() {
-    let asked = ASKED.load(Relaxed) & !0xFFFF;
+    let asked = asked_budget() & !0xFFFF;
     if asked == 0 {
         return;
     }
@@ -1486,6 +1533,28 @@ fn loan_past_room() -> bool {
             });
             !off
         })
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::auto_budget_mb;
+
+    #[test]
+    fn auto_budget_by_the_cards_own_memory() {
+        let mb = |dedicated| auto_budget_mb(dedicated).0;
+        // The RX 5700 XT's 8150 MB, and other 8 GB cards: today's 3000.
+        assert_eq!(mb(8150), 3000);
+        assert_eq!(mb(8192), 3000);
+        assert_eq!(mb(7 * 1024), 3000);
+        // Larger cards keep it (the R9700's 32573 MB).
+        assert_eq!([12 * 1024, 16 * 1024, 32573].map(mb), [3000; 3]);
+        // 6 GB cards.
+        assert_eq!([7 * 1024 - 1, 6144, 6128, 5 * 1024].map(mb), [2000; 4]);
+        // 4 GB cards and below.
+        assert_eq!([5 * 1024 - 1, 4096, 2048, 1].map(mb), [1500; 4]);
+        // Not known: as before.
+        assert_eq!(mb(0), 3000);
     }
 }
 

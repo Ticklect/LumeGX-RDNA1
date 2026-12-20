@@ -148,9 +148,10 @@ enum Command {
         /// The title's budget for streamed memory (texture levels and
         /// geometry) in MB, in place of the one it sets for the console it
         /// sees: for a card with less memory than that console. Lower
-        /// only; the title drops levels to fit.
-        #[arg(long, value_name = "MB")]
-        stream_budget: Option<u64>,
+        /// only; the title drops levels to fit. `auto`: chosen by the
+        /// dedicated memory of the card the layer runs on.
+        #[arg(long, value_name = "MB|auto", value_parser = run::stream_budget_arg)]
+        stream_budget: Option<run::StreamBudget>,
         /// The budget of the card's memory the layer goes by, in MB, in
         /// place of the system's where it is lower: for a card other
         /// programs share, or to run as a smaller card.
