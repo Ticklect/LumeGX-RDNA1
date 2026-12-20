@@ -329,9 +329,6 @@ pub enum Kind {
 pub fn pick_ini(title: &str, name: &str, save: bool) -> Option<PathBuf> {
     pick_file(title,name,save,"ini","Settings (*.ini)\0*.ini\0All files (*.*)\0*.*\0\0")
 }
-pub fn pick_zip(title: &str) -> Option<PathBuf> {
-    pick_file(title,"",false,"zip","Vista Lab (*.zip)\0*.zip\0\0")
-}
 fn pick_file(title:&str,name:&str,save:bool,extension:&str,pattern:&str)->Option<PathBuf>{
     use windows_sys::Win32::UI::Controls::Dialogs::{
         GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,

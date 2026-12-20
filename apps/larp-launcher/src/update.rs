@@ -60,7 +60,6 @@ pub struct Release {
     pub body: String,
     pub bytes: u64,
     pub ready: bool,
-    pub lab_package: bool,
 }
 impl Release {
     pub fn version_text(&self) -> String {
@@ -104,7 +103,6 @@ pub fn from_tag(tag: &str) -> Option<Release> {
         body: String::new(),
         bytes: 0,
         ready: true,
-        lab_package: false,
     })
 }
 pub fn release_of_tag(tag: &str) -> Option<Release> {
@@ -150,9 +148,6 @@ fn decode(json: &str, vista: bool) -> anyhow::Result<Catalog> {
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
-        item.lab_package = vista && item.tag == crate::lab::TAG && assets.iter().any(|a| {
-            a["name"] == crate::lab::PACK && a["size"].as_u64() == Some(crate::lab::ZIP_BYTES)
-        });
         let name = item.name();
         item.bytes = assets
             .iter()
@@ -166,7 +161,7 @@ fn decode(json: &str, vista: bool) -> anyhow::Result<Catalog> {
         let other_channel = assets.iter().any(|a| {
             a["name"].as_str().is_some_and(|n| n.starts_with("LumeGX-Vista-") && n.ends_with(".exe"))
         });
-        if item.bytes == 0 && !item.lab_package && (vista || other_channel) {
+        if item.bytes == 0 && (vista || other_channel) {
             continue;
         }
         history.push(item);
@@ -307,12 +302,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn experiment_is_only_offered_for_the_pinned_vista_release() {
-        let json=serde_json::json!([{"tag_name":crate::lab::TAG,"assets":[{"name":crate::lab::PACK,"size":crate::lab::ZIP_BYTES}]}]).to_string();
-        assert!(decode(&json,true).unwrap().candidate(false).unwrap().lab_package);
-        assert!(!decode(&json,false).unwrap().candidate(false).unwrap().lab_package);
-        // Another tag with only that package carries no Vista exe: not listed at all.
-        assert!(decode(&json.replace(crate::lab::TAG,"v3.2.0"),true).is_err());
+    fn a_vista_release_with_only_the_old_lab_zip_is_not_listed() {
+        // The Lab is retired: its zip no longer makes a release worth listing, whatever the tag.
+        let json=serde_json::json!([{"tag_name":"v3.1.0","assets":[{"name":"Vista-Lab-SonicRaT-2d0f590.zip","size":21244130}]}]).to_string();
+        assert!(decode(&json,true).is_err());
     }
     #[test]
     fn shared_repository_keeps_each_channel_apart() {

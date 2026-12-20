@@ -184,7 +184,6 @@ enum Check {
 }
 
 enum Work {
-    Lab { mods: bool, online: bool },
     Deps(Vec<deps::Set>),
     Update(Release),
     /// The shader cache deleted (half a minute or more for a full one).
@@ -199,8 +198,6 @@ struct Task {
 
 /// What an answer leads to.
 enum Then {
-    LabInstall { mods: bool, online: bool },
-    LabPlay,
     LabProgress(Box<lab::progress::Plan>),
     ShowCenter(Vec<Release>),
     ReviewUpdate(Release),
@@ -301,7 +298,7 @@ impl App {
         App {
             highlights: Highlights::load(&root.dir),
             hub: Hub::new(&root),
-            news: News { tab: if page_arg == Some(8) {5} else {0}, ..News::default() },
+            news: News::default(),
             gallery: None,
             scene: None,
             saved: s.clone(),
@@ -436,7 +433,7 @@ impl App {
             return Some(Then::ReviewUpdate(release));
         }
         if answer.is_none() {
-            let enter = !matches!(d.yes,Then::Update(_) | Then::LabInstall { .. } | Then::LabPlay | Then::LabProgress(_)) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+            let enter = !matches!(d.yes,Then::Update(_) | Then::LabProgress(_)) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
             if enter {
                 answer = Some(true);
             } else if shown.should_close() && !shown.backdrop_response.clicked() {
@@ -452,8 +449,6 @@ impl App {
     /// What an answer leads to.
     fn run(&mut self, then: Then, ctx: &egui::Context) {
         match then {
-            Then::LabInstall { mods,online } => self.start_task(Work::Lab { mods,online }),
-            Then::LabPlay => self.launch_lab(ctx),
             Then::LabProgress(plan) => self.apply_progress(&plan),
             Then::ShowCenter(_) => {self.page=5;self.hub.jump=true;}
             Then::ReviewUpdate(release) => self.confirm_release(release),
@@ -798,7 +793,7 @@ impl App {
     /// Yes goes on from the next check.
     fn play(&mut self, ctx: &egui::Context, from: u8) {
         
-        if self.updating() || matches!(self.task.as_ref().map(|t| &t.work),Some(Work::Lab { .. })){return}
+        if self.updating() {return}
         let Some(layer) = self.root.layer.clone() else { return };
         if from == 0 {
             match self.game_state() {
@@ -928,18 +923,6 @@ impl App {
         let p = progress.clone();
         let root = self.root.clone();
         match &work {
-            Work::Lab { mods,online } => {
-                let (mods,online) = (*mods,*online);
-                let title = self.tr("Selecciona el ZIP de SonicRaT","Selecione o ZIP do SonicRaT","Choose the SonicRaT ZIP");
-                std::thread::spawn(move || {
-                    let file = root.dir.join(lab::PACK);
-                    let selected = if online { None } else if file.is_file() { Some(file) } else { paths::pick_zip(title) };
-                    let result = if online || selected.is_some() {
-                        lab::install(&root, selected.as_deref(), mods).map(|()| vec![lab::REV.into()]).map_err(|e|format!("{e:#}"))
-                    } else { Ok(Vec::new()) };
-                    let _=tx.send(result);
-                });
-            }
             Work::Deps(sets) => {
                 let sets = sets.clone();
                 std::thread::spawn(move || {
@@ -1048,15 +1031,6 @@ impl App {
         if let Some(result) = finished {
             let task = self.task.take();
             match (task.map(|t| t.work), result) {
-                (Some(Work::Lab { .. }), Ok(lines)) => {
-                    if !lines.is_empty() {
-                        self.say(self.tr("SonicRaT instalado en Vista-Lab. Usa Jugar con SonicRaT para probarlo.","SonicRaT instalado em Vista-Lab. Use Jogar com SonicRaT para testar.","SonicRaT installed in Vista-Lab. Select Play with SonicRaT to try it."), Kind::Info);
-                    }
-                }
-                (Some(Work::Lab { .. }), Err(e)) => {
-                    let msg = self.tr("No se pudo instalar la prueba. Comprueba el ZIP y la carpeta de destino.","Falha ao instalar o teste. Verifique o ZIP e a pasta de destino.","Trial installation failed. Check the ZIP and destination folder.");
-                    self.say(format!("{msg}\n\n{e}"), Kind::Warning);
-                }
                 (Some(Work::Update(rel)), Ok(_)) => {
                     let msg=if rel.vista{format!("Vista {} · {}",rel.version_text(),self.tr("Se reiniciará Vista.","O Vista será reiniciado.","Vista will restart."))}else{fmt(self.t("m_update_done"), &[&rel.version_text()])};self.say_then(msg, Kind::Info, Then::Relaunch);
                 }
@@ -1125,7 +1099,6 @@ impl App {
         ctx.input(|i| {
             if i.modifiers.ctrl && !i.modifiers.alt {
                 if i.key_pressed(egui::Key::Num7){self.page=7;}
-                if i.key_pressed(egui::Key::Num8){self.page=7;self.news.tab=5;self.news.reset();}
                 if i.key_pressed(egui::Key::Num0) {self.page=6;}
                 let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6];
                 for (n, k) in keys.iter().enumerate() {
@@ -1196,7 +1169,7 @@ impl eframe::App for App {
         self.poll(&ctx);
         let enter = self.keys(&ctx);
         self.shell(ui,&ctx);
-        if (self.updating() || matches!(self.task.as_ref().map(|t|&t.work),Some(Work::Lab { .. }))) && ctx.input(|i|i.viewport().close_requested()){ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);}
+        if self.updating() && ctx.input(|i|i.viewport().close_requested()){ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);}
         if enter && self.page!=7 && self.page!=5 && self.root.layer.is_some() {
             self.play(&ctx, 0);
         }

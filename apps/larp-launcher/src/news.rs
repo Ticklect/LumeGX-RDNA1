@@ -2,7 +2,6 @@
 use crate::community::{self as feed, Item, Snapshot};
 #[derive(Default)]
 struct News {
-    lab_mods: bool,
     art: Option<egui::TextureHandle>,
     data: Snapshot,
     busy: Option<Receiver<Option<Snapshot>>>,
@@ -408,24 +407,21 @@ impl App {
             self.news.manual = true;
             self.news.fetch(ui.ctx());
         }
-        let lab_btn=area(refresh.left()-174.,refresh.top(),162.,40.);
-        let lr=hit(ui,lab_btn,"open-lab");
-        gradient_btn(p,lab_btn,if lr.hovered(){CORAL}else{PINK},Color32::from_rgb(157,67,211));
-        center(p,lab_btn.left_center()+vec2(21.,0.),"\u{e950}",icon(14.),c::WHITE);
-        center(p,lab_btn.center()+vec2(9.,0.),self.lab_title(),face("head",14.),c::WHITE);
-        let novelty=Feature{page:7,key:"community_lab",revision:"3.1.0",kind:ChangeKind::New};
-        if self.highlights.pending(&novelty) {
-            let gold=ChangeKind::New.color();
-            for (grow,alpha) in [(0.,1.),(2.,0.22),(4.,0.09)]{
-                p.rect_stroke(lab_btn.expand(grow),10.,Stroke::new(1.5,gold.gamma_multiply(alpha)),StrokeKind::Outside);
-            }
-            let badge=area(lab_btn.right()-58.,lab_btn.top()-9.,54.,16.);
-            p.rect_filled(badge,8.,gold);
-            center(p,badge.center(),ChangeKind::New.label(self.lang),face("head",10.),c::BASE);
+        // The Lab is retired: its button is there only for a player with a Lab save to bring home.
+        let lab_left = lab::left(&self.root);
+        if !lab_left && self.news.tab == 5 {
+            self.news.tab = 0;
         }
-        if lr.on_hover_text("Ctrl+8").clicked(){
-            self.news.tab=5;self.news.reset();
-            if self.highlights.pending(&novelty) {let _=self.highlights.dismiss(&self.root.dir,novelty);}
+        if lab_left {
+            let lab_btn=area(refresh.left()-174.,refresh.top(),162.,40.);
+            let lr=hit(ui,lab_btn,"open-lab");
+            p.rect_filled(lab_btn,9.,if lr.hovered(){c::FIELD}else{c::CARD});
+            p.rect_stroke(lab_btn,9.,Stroke::new(1.,if self.news.tab==5{CORAL}else{c::FIELD_LINE}),StrokeKind::Inside);
+            center(p,lab_btn.left_center()+vec2(21.,0.),"\u{e74e}",icon(14.),CORAL);
+            center(p,lab_btn.center()+vec2(9.,0.),self.lab_title(),face("head",14.),c::WHITE);
+            if lr.clicked(){
+                self.news.tab=5;self.news.reset();
+            }
         }
         let nav = area(left, banner.bottom() + 9., right - left, 42.);
         let names = [
@@ -877,7 +873,6 @@ impl App {
                 };
                 source_button(ui, cell(link, 1, 2), alt, related, false);
             }
-            let mut visit_lab=false;
             let bodyrect = area(
                 inside.left(),
                 inside.top(),
@@ -929,11 +924,7 @@ impl App {
                         ui.separator();
                         ui.add_space(4.);
                         if item.group==3 {
-                            if item.by.eq_ignore_ascii_case("SonicRaT") && item.title=="rat-speed" {
-                                if ui.link(self.lab_title()).clicked(){ visit_lab=true; }
-                            } else {
-                                ui.small(self.tr("Solo consulta · Sin paquete verificado","Só consulta · Sem pacote verificado","Read only · No verified package"));
-                            }
+                            ui.small(self.tr("Solo consulta · Sin paquete verificado","Só consulta · Sem pacote verificado","Read only · No verified package"));
                         }
                         let note = self.news_note(item);
                         if !note.is_empty() {
@@ -983,7 +974,6 @@ impl App {
                         }
                     });
             });
-            if visit_lab { self.news.tab=5; self.news.reset(); }
             if let Some(n) = open_topic {
                 self.news.topic = n;
                 self.news.rev += 1;

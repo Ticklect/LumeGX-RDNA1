@@ -145,6 +145,7 @@ pub fn report_line(swaps: &[(Set, Swap)]) -> String {
                 Set::Xess => "XeSS",
                 Set::Helixsr => "HelixSR",
                 Set::PresetK => "Preset K",
+                Set::HelixFsr => "HelixSR FSR",
             };
             let what = if w.publisher { "another version from its maker" } else { "another build" };
             format!("{name}: {} ({what})", w.files.join(", "))

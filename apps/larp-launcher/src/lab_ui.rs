@@ -1,188 +1,52 @@
-// The news feed is advisory. Only the pinned revision can enter the local installer.
+// The Lab, retired (see lab.rs). What is left of it: a card on Community, only where a Lab save
+// is, to bring that progress into the official saves or restore the backup made first.
 impl App {
     fn lab_title(&self) -> &'static str {
-        self.tr("Laboratorio", "Laboratório", "Lab")
+        self.tr("Partida del Lab", "Save do Lab", "Lab save")
     }
     fn lab_home(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let dir = lab::home(&self.root);
-        let installed = dir.join("revision").is_file();
-        let valid = lab::compatible(&self.root);
-        // The package comes from dgm21's release, pinned by its SHA-256.
-        let online = !self.root.dir.join(lab::PACK).is_file();
+        let save = dir.join("revision").is_file();
+        let backups = lab::progress::backups(&self.root);
         let idle = self.task.is_none() && !self.game_was_running && self.share_rx.is_none();
-        let progress = matches!(self.task.as_ref().map(|t| &t.work), Some(Work::Lab { .. }));
-        let head = self
-            .news
-            .data
-            .items
-            .iter()
-            .find(|x| {
-                x.group == 3 && x.by.eq_ignore_ascii_case("SonicRaT") && x.title == "rat-speed"
-            })
-            .and_then(|row| {
-                row.related
-                    .strip_prefix("https://github.com/SonicRaT/LumeGX-RDNA1/tree/")
-            })
-            .filter(|v| v.len() == 40 && v.bytes().all(|c| c.is_ascii_hexdigit()))
-            .map(str::to_owned);
         let lang = self.lang;
         let tr = |a: &'static str, b: &'static str, c: &'static str| match lang {
             Lang::Es => a,
             Lang::Pt => b,
             Lang::En => c,
         };
-        let mut action = None;
         let mut transfer = None;
-        let mut go = None;
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect),|ui|{
             ui.set_clip_rect(rect);
-            egui::ScrollArea::vertical().id_salt("lab-scroll").auto_shrink([false,false]).show(ui,|ui|{
-                ui.set_width(rect.width()-12.);
-                let purple=Color32::from_rgb(196,145,255);
-                let card=|accent|egui::Frame::new().inner_margin(17).corner_radius(12.).fill(c::CARD).stroke(Stroke::new(1.,accent));
-                card(purple.gamma_multiply(0.6)).show(ui,|ui|{
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y=3.;
-                    ui.horizontal(|ui|{
-                        ui.label(RichText::new("EXPERIMENTAL").font(face("head",12.)).color(purple));
-                        ui.label(RichText::new("   /   RDNA 1    ·    RX 5700 XT    ·    2d0f590").font(strong()).color(c::SUB));
-                        ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
-                            let (label,col)=if !valid {(tr("Revisa la instalación","Verifique a instalação","Check installation"),GOLD)}
-                            else if installed {(tr("Copia instalada","Cópia instalada","Copy installed"),c::GOOD)}
-                            else {(tr("Base compatible","Base compatível","Compatible base"),c::GOOD)};
-                            ui.label(RichText::new(label).color(col).font(strong()));
-                        });
-                    });
-                    ui.add_space(4.);
-                    ui.horizontal(|ui|{
-                        ui.label(RichText::new("SonicRaT").font(head_font(24.)).color(c::WHITE));
-                        ui.label(RichText::new("/  rat-speed").font(head_font(19.)).color(purple));
-
-                    ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
-                        ui.add_enabled_ui(idle && valid,|ui|{
-                            let caption=if installed{tr("Jugar con SonicRaT","Jogar com SonicRaT","Play with SonicRaT")}else{tr("Instalar mejora","Instalar melhoria","Install experiment")};
-                            if button(ui,caption,true,174.,36.).clicked(){
-                                action=Some(if installed{Then::LabPlay}else{Then::LabInstall { mods:self.news.lab_mods,online }});
-                            }
-                        });
-                        if button(ui,tr("Volver al oficial","Voltar ao oficial","Back to official"),false,145.,36.).clicked(){go=Some(6)}
-                        if installed && ui.link(tr("Abrir carpeta","Abrir pasta","Open folder")).clicked(){paths::open(&dir.display().to_string())}
-                    });
-                    });
-                    ui.add_space(3.);
-                    ui.label(RichText::new(tr(
-                        "Iluminación sin RT, nuevos cálculos de sombras y exposición, y optimizaciones de mallas. La iluminación puede cambiar. La primera carga recompila shaders.",
-                        "Iluminação sem RT, novos cálculos de sombras e exposição e otimizações de malhas. A iluminação pode mudar. A primeira carga recompila shaders.",
-                        "Lighting without RT, revised shadows and exposure, and mesh optimizations. Lighting may change. The first launch recompiles shaders."
-                    )).font(body()).color(c::TEXT));
-                    ui.add_space(3.);
+            egui::Frame::new().inner_margin(17).corner_radius(12.).fill(c::CARD).stroke(Stroke::new(1.,c::CARD_LINE)).show(ui,|ui|{
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y=6.;
+                ui.label(RichText::new(tr("LABORATORIO · RETIRADO","LABORATÓRIO · ENCERRADO","LAB · RETIRED")).font(face("head",12.)).color(CORAL));
+                ui.label(RichText::new(tr(
+                    "El Laboratorio ya no instala ni inicia la versión experimental de SonicRaT: era una versión fija (2d0f590) para LumeGX 1.0.7 y 1.0.8 que ya no se mantiene. Tu partida del Laboratorio sigue en su carpeta y puedes pasarla al juego oficial.",
+                    "O Laboratório não instala nem inicia mais a versão experimental do SonicRaT: era uma versão fixa (2d0f590) para o LumeGX 1.0.7 e 1.0.8 que não é mais mantida. Seu save do Laboratório continua na pasta dele e você pode passá-lo para o jogo oficial.",
+                    "The Lab no longer installs or starts SonicRaT's experimental build: it was a fixed build (2d0f590) for LumeGX 1.0.7 and 1.0.8 that is no longer maintained. Your Lab save is still in its folder, and you can bring it into the official game."
+                )).font(body()).color(c::TEXT));
+                ui.add_space(4.);
+                if self.game_was_running {
+                    ui.colored_label(GOLD,self.t("m_close_game"));
+                }
+                ui.add_enabled_ui(idle,|ui|{
                     ui.horizontal_wrapped(|ui|{
-                        if ui.link(tr("Ver cambios","Ver mudanças","View changes")).clicked(){
-                            paths::open(&format!("https://github.com/SonicRaT/LumeGX-RDNA1/blob/{}/CHANGELOG.md",lab::REV))
+                        if save && button(ui,tr("Transferir progreso al port oficial","Transferir progresso para o port oficial","Transfer progress to official port"),false,234.,32.).clicked(){transfer=Some(false);}
+                        if backups.is_dir() {
+                            if button(ui,tr("Restaurar última copia","Restaurar último backup","Restore latest backup"),false,166.,32.).clicked(){transfer=Some(true);}
+                            if ui.link(tr("Ver copias","Ver backups","Show backups")).clicked(){paths::open(&backups.display().to_string())}
+                        } else {
+                            ui.colored_label(c::SUB,tr("Con confirmación y copia de seguridad","Com confirmação e backup","With confirmation and backup"));
                         }
-                        ui.separator();
-                        if ui.link(tr("Pruebas del autor","Testes do autor","Author’s tests")).clicked(){
-                            paths::open("https://github.com/gabztoo/LumeGX-RDNA1/issues/28#issuecomment-7655574661")
-                        }
-                        ui.separator();
-                        if ui.link(tr("Experiencias","Experiências","Reports")).clicked(){go=Some(4)}
-                        ui.separator();
-                        if ui.link(tr("Explorar forks","Explorar forks","Explore forks")).clicked(){go=Some(3)}
+                        if save && ui.link(tr("Abrir carpeta","Abrir pasta","Open folder")).clicked(){paths::open(&dir.display().to_string())}
                     });
-                    if let Some(head)=head && head!=lab::REV {
-                        ui.colored_label(GOLD,format!("{} · {}",tr("Otra revisión en GitHub. Este paquete sigue en 2d0f590","Outra revisão no GitHub. Este pacote continua em 2d0f590","Different revision on GitHub. This package stays on 2d0f590"),&head[..7]));
-                    }
-                    ui.add_space(7.);
-                    ui.separator();
-                    ui.add_space(6.);
-                    if !valid {
-                        ui.colored_label(GOLD,tr("Requiere LumeGX 1.0.7 o 1.0.8 Beta 1/2 con D3D12, FSR y las DLL de Visual C++.","Exige LumeGX 1.0.7 ou 1.0.8 Beta 1/2 com D3D12, FSR e as DLLs do Visual C++.","Requires LumeGX 1.0.7 or 1.0.8 Beta 1/2 with D3D12, FSR and Visual C++ DLLs."));
-                    } else if self.game_was_running {
-                        ui.colored_label(GOLD,self.t("m_close_game"));
-                    } else if progress {
-                        ui.horizontal(|ui|{ui.spinner(); ui.label(tr("Seleccionando o verificando el ZIP…","Selecionando ou verificando o ZIP…","Selecting or verifying ZIP…"));});
-                    } else if !installed {
-                        ui.label(RichText::new(tr("Se copiarán tu partida y los controles una sola vez. El progreso de la prueba queda separado.","O jogo salvo e os controles serão copiados uma vez. O progresso do teste fica separado.","Your saves and controls are copied once. Trial progress stays separate.")).font(body()));
-                        ui.checkbox(&mut self.news.lab_mods,tr("Copiar también mis mods locales","Copiar também meus mods locais","Also copy my local mods"));
-                    } else {
-                        ui.label(tr("Esta prueba usa sus propias partidas y caché. Los ajustes manuales extra se omiten. DLSS pasa a FSR.","Este teste usa seus próprios jogos salvos e cache. Variáveis extras são ignoradas. DLSS passa para FSR.","This trial uses its own saves and cache. Extra variables are ignored. DLSS falls back to FSR."));
-                        ui.add_space(6.);
-                        ui.add_enabled_ui(idle,|ui|{
-                            ui.horizontal_wrapped(|ui|{
-                                if button(ui,tr("Transferir progreso al port oficial","Transferir progresso para o port oficial","Transfer progress to official port"),false,234.,32.).clicked(){transfer=Some(false);}
-                                let folder=lab::progress::backups(&self.root);
-                                if folder.is_dir() {
-                                    if button(ui,tr("Restaurar última copia","Restaurar último backup","Restore latest backup"),false,166.,32.).clicked(){transfer=Some(true);}
-                                    if ui.link(tr("Ver copias","Ver backups","Show backups")).clicked(){paths::open(&folder.display().to_string())}
-                                } else {
-                                    ui.colored_label(c::SUB,tr("Con confirmación y copia de seguridad","Com confirmação e backup","With confirmation and backup"));
-                                }
-                            });
-                        });
-                    }
-                });
-                ui.add_space(10.);
-                card(c::CARD_LINE).show(ui,|ui|{
-                    ui.set_width(ui.available_width());
-                    ui.label(RichText::new(tr("Paquete independiente","Pacote separado","Separate package")).font(strong()).color(c::WHITE));
-                    ui.label(RichText::new(lab::PACK).font(body()).color(purple));
-                    if online && !installed {ui.label(tr("Descarga disponible desde GitHub al confirmar.","Download disponível pelo GitHub após confirmar.","Download from GitHub is available on confirmation."));}
-                    ui.label(RichText::new(tr("Pon el ZIP junto a Vista o selecciónalo al instalar. Se comprueba su SHA-256. Jugar desde Inicio siempre usa el port original. Otros forks son solo de consulta.","Coloque o ZIP ao lado do Vista ou selecione-o ao instalar. O SHA-256 será verificado. Jogar pela tela inicial sempre usa o port original. Outros forks são apenas para consulta.","Place the ZIP next to Vista or select it when installing. Its SHA-256 is checked. Home always plays the original port. Other forks are for browsing only.")).font(body()).color(c::SUB));
-                    ui.collapsing(tr("Resultados del autor","Resultados do autor","Author results"),|ui|{
-                        ui.label(tr("SonicRaT indica un ahorro de unos 4,7 ms en sombras e iluminación en la prisión a 1440p. Es una medición de esa escena. El rendimiento total puede variar.","SonicRaT relata uma economia de cerca de 4,7 ms nas sombras e na iluminação na prisão a 1440p. O desempenho total pode variar.","SonicRaT reports about 4.7 ms saved on shadows and lighting in the prison scene at 1440p. Overall performance can vary."));
-                    });
-                    ui.collapsing("SHA-256",|ui|{ui.monospace(lab::HASH);});
                 });
             });
         });
         if let Some(restore) = transfer {
             self.review_progress(restore);
-        }
-        if let Some(to) = go {
-            if to == 6 {
-                self.page = 6;
-            } else {
-                self.news.tab = to;
-                self.news.kind = 0;
-                self.news.my_gpu = false;
-                self.news.query.clear();
-                self.news.reset();
-            }
-        }
-        if let Some(next) = action {
-            let msg = match next {
-                Then::LabPlay => tr(
-                    "¿Jugar con la partida de SonicRaT? Se guarda por separado. Cuando cierres el juego podrás transferir tu progreso al port oficial desde el Laboratorio.",
-                    "Jogar com o save do SonicRaT? O progresso fica separado. Após fechar o jogo, você poderá transferi-lo para o port oficial pelo Laboratório.",
-                    "Play with the SonicRaT save? Progress stays separate. After closing the game you can transfer your progress to the official port from the Lab.",
-                ),
-                _ => tr(
-                    "¿Instalar SonicRaT 2d0f590 en Vista-Lab? Es código experimental de terceros y se ejecutará con tus permisos solo cuando lo inicies. El port original se conserva.",
-                    "Instalar SonicRaT 2d0f590 em Vista-Lab? É código experimental de terceiros e só será executado com suas permissões quando você iniciar. O port original será mantido.",
-                    "Install SonicRaT 2d0f590 in Vista-Lab? This experimental third-party code runs with your permissions only when you start it. The original port is preserved.",
-                ),
-            };
-            let mut prompt = msg.to_owned();
-            if let Then::LabInstall { mods, online } = &next {
-                let source = if *online {
-                    tr(
-                        "Descarga desde GitHub",
-                        "Download do GitHub",
-                        "Download from GitHub",
-                    )
-                } else {
-                    tr("Archivo local", "Arquivo local", "Local file")
-                };
-                prompt.push_str(&format!("\n\n{source} · {}", lab::PACK));
-                if *mods {
-                    prompt.push_str(tr(
-                        "\nSe copiarán y cargarán tus mods locales.",
-                        "\nSeus mods locais serão copiados e carregados.",
-                        "\nLocal mods will be copied and loaded.",
-                    ));
-                }
-            }
-            self.ask(prompt, Kind::Question, next);
         }
     }
 
@@ -271,47 +135,29 @@ impl App {
             }
         }
     }
-
-    fn launch_lab(&mut self, ctx: &egui::Context) {
-        if self.task.is_some() || paths::game_running() {
-            self.say(self.t("m_close_game"), Kind::Warning);
-            return;
-        }
-        if !self.ok() || !lab::compatible(&self.root) {
-            self.say(self.t("m_folder"), Kind::Warning);
-            return;
-        }
-        let result = lab::trial(&self.root, &self.s).and_then(|(layer, s)| play::start(&s, &layer));
-        match result {
-            Err(e) => self.say(fmt(self.t("m_failed"), &[&e.to_string()]), Kind::Error),
-            Ok(_) if self.s.on("close_on_play") => {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close)
-            }
-            Ok(game) => self.watch_game(game, ctx),
-        }
-    }
 }
 
 #[cfg(test)]
 mod lab_interactions {
     use super::*;
     #[test]
-    fn install_asks_first_and_back_uses_original() -> anyhow::Result<()> {
+    fn only_a_lab_save_shows_the_lab_and_it_can_only_be_brought_home() -> anyhow::Result<()> {
         let path = std::env::temp_dir().join(format!(
-            "vista-lab-controls-{}-{}",
+            "vista-lab-retired-{}-{}",
             std::process::id(),
             paths::stamp_now()
         ));
-        std::fs::create_dir(&path)?;
+        std::fs::create_dir_all(path.join("bin"))?;
         let result = (|| -> anyhow::Result<()> {
-            for name in crate::lab::RUNTIME.iter().copied().chain(["larp.exe"]) {
-                let p = path.join("bin").join(name);
-                std::fs::create_dir_all(p.parent().unwrap())?;
-                std::fs::write(p, "fixture")?;
-            }
-            std::fs::write(path.join("VERSION"), "1.0.8-beta.2")?;
+            std::fs::write(path.join("bin").join("larp.exe"), "fixture")?;
+            std::fs::write(path.join("VERSION"), "1.0.9")?;
+            // No Lab here: nothing of it is shown, and its old page number falls back to Overview.
+            assert!(!lab::left(&Root::at(&path)));
+            lab::progress::tests::populate(&Root::at(&path))?;
+            assert!(lab::left(&Root::at(&path)));
             let mut app = App::new(Root::at(&path), Some("es".into()), Some(8));
-            assert_eq!((app.page, app.news.tab), (7, 5));
+            assert_eq!((app.page, app.news.tab), (7, 0));
+            app.news.tab = 5;
             let ctx = egui::Context::default();
             fonts(&ctx);
             style(&ctx);
@@ -332,82 +178,51 @@ mod lab_interactions {
             for _ in 0..3 {
                 frame(&mut app, vec![]);
             }
-            for label in [
-                "Instalar mejora",
-                "Transferir progreso al port oficial",
-                "Volver al oficial",
-            ] {
-                let pos = frame(&mut app, vec![])
-                    .shapes
-                    .into_iter()
-                    .find_map(|s| {
-                        if let egui::Shape::Text(t) = s.shape
-                            && t.galley.text() == label
-                        {
-                            let p = t.visual_bounding_rect().center();
-                            assert!(s.clip_rect.contains(p));
-                            return Some(p);
-                        }
-                        None
-                    })
-                    .unwrap();
-                frame(&mut app, vec![egui::Event::PointerMoved(pos)]);
-                for pressed in [true, false] {
-                    frame(
-                        &mut app,
-                        vec![egui::Event::PointerButton {
-                            pos,
-                            button: egui::PointerButton::Primary,
-                            pressed,
-                            modifiers: egui::Modifiers::NONE,
-                        }],
-                    );
-                }
-                if label == "Instalar mejora" {
-                    let d = app.dialogs.pop_front().unwrap();
-                    assert!(matches!(
-                        d.yes,
-                        Then::LabInstall {
-                            mods: false,
-                            online: true
-                        }
-                    ));
-                    assert!(matches!(d.no, Then::Nothing));
-                    assert!(app.task.is_none() && !lab::home(&app.root).exists());
-                    lab::progress::tests::populate(&app.root)?;
-                    for _ in 0..3 {
-                        frame(&mut app, vec![]);
-                    }
-                } else if label.starts_with("Transferir") {
-                    let dialog = app.dialogs.pop_front().unwrap();
-                    assert!(
-                        matches!(dialog.yes, Then::LabProgress(_)),
-                        "{}",
-                        dialog.text
-                    );
-                    assert!(dialog.text.contains("SARC0015") && dialog.text.contains("Backups"));
-                    app.run(dialog.no, &ctx);
-                    assert!(!lab::progress::backups(&app.root).exists());
-                    app.review_progress(false);
-                    let confirmed = app.dialogs.pop_front().unwrap();
-                    app.run(confirmed.yes, &ctx);
-                    assert!(
-                        app.dialogs
-                            .pop_front()
-                            .unwrap()
-                            .text
-                            .contains("Progreso transferido")
-                    );
-                    assert!(lab::progress::prepare(&app.root, false)?.unchanged());
-                    app.review_progress(true);
-                    let restore = app.dialogs.pop_front().unwrap();
-                    assert!(matches!(restore.yes, Then::LabProgress(_)));
-                    app.run(restore.yes, &ctx);
-                    assert!(!lab::progress::prepare(&app.root, false)?.unchanged());
-                }
+            let texts: Vec<String> = frame(&mut app, vec![])
+                .shapes
+                .into_iter()
+                .filter_map(|s| match s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect();
+            assert!(!texts.iter().any(|t| t.contains("Instalar") || t.contains("Jugar con SonicRaT")), "{texts:?}");
+            let label = "Transferir progreso al port oficial";
+            let pos = frame(&mut app, vec![])
+                .shapes
+                .into_iter()
+                .find_map(|s| match s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => Some(t.visual_bounding_rect().center()),
+                    _ => None,
+                })
+                .unwrap();
+            frame(&mut app, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(
+                    &mut app,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
             }
-            assert_eq!(app.page, 6);
-            assert_eq!(app.root.dir, path);
+            let dialog = app.dialogs.pop_front().unwrap();
+            assert!(matches!(dialog.yes, Then::LabProgress(_)), "{}", dialog.text);
+            assert!(dialog.text.contains("SARC0015") && dialog.text.contains("Backups"));
+            app.run(dialog.no, &ctx);
+            assert!(!lab::progress::backups(&app.root).exists());
+            app.review_progress(false);
+            let confirmed = app.dialogs.pop_front().unwrap();
+            app.run(confirmed.yes, &ctx);
+            assert!(app.dialogs.pop_front().unwrap().text.contains("Progreso transferido"));
+            assert!(lab::progress::prepare(&app.root, false)?.unchanged());
+            app.review_progress(true);
+            let restore = app.dialogs.pop_front().unwrap();
+            assert!(matches!(restore.yes, Then::LabProgress(_)));
+            app.run(restore.yes, &ctx);
+            assert!(!lab::progress::prepare(&app.root, false)?.unchanged());
             Ok(())
         })();
         std::fs::remove_dir_all(&path)?;
