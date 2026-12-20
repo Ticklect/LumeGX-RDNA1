@@ -187,6 +187,8 @@ enum Work {
     Lab { mods: bool, online: bool },
     Deps(Vec<deps::Set>),
     Update(Release),
+    /// The shader cache deleted (half a minute or more for a full one).
+    ClearCache,
 }
 
 struct Task {
@@ -219,7 +221,7 @@ enum Then {
     /// NVIDIA's shader heap: its file shown (true) or declined; then PLAY goes on.
     NvHeap(bool),
     Update(Release),
-    ClearCache(paths::Layer),
+    ClearCache,
     Reset,
     /// The new launcher opened, this one closed (after an update).
     Relaunch,
@@ -496,10 +498,7 @@ impl App {
                     self.start_task(Work::Update(rel));
                 }
             }
-            Then::ClearCache(layer) => {
-                services::clear_cache(&layer);
-                self.cache_mb = None;
-            }
+            Then::ClearCache => self.start_task(Work::ClearCache),
             Then::Profile16 => self.s.apply_16gb(play::dlss_runs(self.root.layer.as_ref())),
             Then::Reset => {
                 let dir = self.s.get("game_dir").to_owned();
@@ -958,6 +957,16 @@ impl App {
                     let _ = tx.send(Ok(lines));
                 });
             }
+            Work::ClearCache => {
+                std::thread::spawn(move || {
+                    services::clear_cache(&layer, &|n| {
+                        if let Ok(mut s) = p.lock() {
+                            *s = n.to_string();
+                        }
+                    });
+                    let _ = tx.send(Ok(Vec::new()));
+                });
+            }
             Work::Update(release) => {
                 let release = release.clone();
                 std::thread::spawn(move || {
@@ -1054,6 +1063,8 @@ impl App {
                 (Some(Work::Update(_)), Err(e)) => {
                     self.say(fmt(self.t("m_update_bad"), &[&e]), Kind::Warning);
                 }
+                // Its size on the Status row read again.
+                (Some(Work::ClearCache), _) => self.cache_mb = None,
                 (Some(Work::Deps(_)), Err(e)) => {
                     self.swaps_rx = Self::check_swaps(&self.root);
                     self.say(e, Kind::Warning);

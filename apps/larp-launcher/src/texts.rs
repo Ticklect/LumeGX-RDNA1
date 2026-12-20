@@ -8,7 +8,7 @@ pub enum Lang {
     Pt,
 }
 
-static ES: [(&str, &str); 252] = [
+static ES: [(&str, &str); 253] = [
     ("agility_missing", "Falta este componente obligatorio"),
     ("all_pipes", "Crear todas las canalizaciones en el menú"),
     ("all_pipes_note", "Activado: todas se crean en el menú antes de jugar; el primer inicio tarda más y no queda ninguna por crear durante el juego. Desactivado: solo las que usaron partidas anteriores; el resto se crea mientras juegas."),
@@ -18,6 +18,7 @@ static ES: [(&str, &str); 252] = [
     ("auto_check_note", "Consulta Vista y LumeGX mientras el juego esté cerrado. Tú confirmas cada instalación."),
     ("b_check", "Buscar ahora"),
     ("b_clear", "Vaciar…"),
+    ("b_clearing", "Vaciando… {0} archivos"),
     ("b_export", "Exportar…"),
     ("b_import", "Importar…"),
     ("b_no", "No"),
@@ -263,7 +264,7 @@ static ES: [(&str, &str); 252] = [
     ("xess_missing", "Sin instalar o incompleto. Descarga 73 MB para usar Intel XeSS (reescalado y generación de fotogramas)."),
 ];
 
-static EN: [(&str, &str); 252] = [
+static EN: [(&str, &str); 253] = [
     ("agility_missing", "missing (required)"),
     ("all_pipes", "Make every pipeline at the menu"),
     ("all_pipes_note", "On: every pipeline is made at the menu before play; a longer first start, nothing left to make while you play. Off: only those earlier runs drew; the rest are made during play"),
@@ -273,6 +274,7 @@ static EN: [(&str, &str); 252] = [
     ("auto_check_note", "Checks Vista and LumeGX while the game is closed. You confirm each installation."),
     ("b_check", "Check now"),
     ("b_clear", "Clear..."),
+    ("b_clearing", "Clearing... {0} files"),
     ("b_export", "Export..."),
     ("b_import", "Import..."),
     ("b_no", "No"),
@@ -518,7 +520,7 @@ static EN: [(&str, &str); 252] = [
     ("xess_missing", "not there or incomplete: Get it (73 MB) for the Intel XeSS upscaler and frame generation choices"),
 ];
 
-static PT: [(&str, &str); 252] = [
+static PT: [(&str, &str); 253] = [
     ("agility_missing", "faltando (obrigatório)"),
     ("all_pipes", "Criar todos os pipelines no menu"),
     ("all_pipes_note", "Ligado: todos são criados no menu antes de jogar; a primeira abertura demora mais e nenhum fica para criar durante o jogo. Desligado: só os que partidas anteriores usaram; o resto é criado enquanto você joga"),
@@ -528,6 +530,7 @@ static PT: [(&str, &str); 252] = [
     ("auto_check_note", "Verifica o Vista e o LumeGX com o jogo fechado. Você confirma cada instalação."),
     ("b_check", "Procurar agora"),
     ("b_clear", "Limpar..."),
+    ("b_clearing", "Limpando... {0} arquivos"),
     ("b_export", "Exportar..."),
     ("b_import", "Importar..."),
     ("b_no", "Não"),

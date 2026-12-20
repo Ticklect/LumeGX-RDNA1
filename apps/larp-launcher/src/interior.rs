@@ -1625,6 +1625,12 @@ impl App {
         let layer = self.root.layer.clone();
         let mut act = "";
         let sharing = self.share_rx.is_some();
+        let busy = self.task.is_some();
+        // While the cache is being cleared: the files removed so far.
+        let clearing = self.task.as_ref().filter(|t| matches!(t.work, Work::ClearCache)).map(|t| {
+            let n = t.progress.lock().map(|p| p.clone()).unwrap_or_default();
+            fmt(self.t("b_clearing"), &[if n.is_empty() { "0" } else { &n }])
+        });
         let items = [
             ("saves", "t_saves", "b_open", "\u{e74e}"),
             ("logs", "t_logs", "b_open", "\u{e8a5}"),
@@ -1646,7 +1652,7 @@ impl App {
             for (j, &(op, key, button, gl)) in pair.iter().enumerate() {
                 let r = cell(row, j, 2);
                 let note = self.t(&format!("{key}_note"));
-                let ready = i != 2 || !sharing;
+                let ready = (i != 2 || !sharing) && (op != "cache" || !busy);
                 let resp = if ready {
                     hit(ui, r, op)
                 } else {
@@ -1677,7 +1683,10 @@ impl App {
                 txt(
                     p,
                     r.left_center() + vec2(56., 12.),
-                    self.t(button).trim_end_matches(['.', '…']),
+                    match &clearing {
+                        Some(text) if op == "cache" => text.as_str(),
+                        _ => self.t(button).trim_end_matches(['.', '…']),
+                    },
                     strong(),
                     a,
                 );
@@ -1719,7 +1728,7 @@ impl App {
                             self.t("m_clear"),
                             &[&paths::folder_mb(&l.home.join("cache")).to_string()],
                         );
-                        self.ask(ask, Kind::Question, Then::ClearCache(l));
+                        self.ask(ask, Kind::Question, Then::ClearCache);
                     }
                 }
             }

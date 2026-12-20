@@ -216,14 +216,30 @@ pub fn robocopy(from: &Path, to: &Path, flags: &[&str]) -> i32 {
         .map_or(16, |s| s.code().unwrap_or(16))
 }
 
-/// Every file and folder in `cache` deleted.
-pub fn clear_cache(layer: &Layer) {
-    if let Ok(entries) = std::fs::read_dir(layer.home.join("cache")) {
+/// Every file and folder in `cache` deleted; `progress` is told the files removed so far. A
+/// game's cache holds some 150,000 files, which takes half a minute or more: the caller runs this
+/// on a thread of its own. The number of files removed.
+pub fn clear_cache(layer: &Layer, progress: &dyn Fn(u64)) -> u64 {
+    fn clear(dir: &Path, n: &mut u64, progress: &dyn Fn(u64)) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
         for e in entries.flatten() {
             let p = e.path();
-            let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+            // A link is removed itself, never followed.
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                clear(&p, n, progress);
+                let _ = std::fs::remove_dir(&p);
+            } else if std::fs::remove_file(&p).is_ok() || std::fs::remove_dir(&p).is_ok() {
+                *n += 1;
+                if n.is_multiple_of(500) {
+                    progress(*n);
+                }
+            }
         }
     }
+    let mut n = 0;
+    clear(&layer.home.join("cache"), &mut n, progress);
+    progress(n);
+    n
 }
 
 /// NVIDIA's shader heap for `larp.exe` in MiB as `larp.exe nv-profile` reads it (512, the
@@ -300,6 +316,26 @@ mod tests {
     fn a_report_without_a_crash_leaves_the_story_to_the_player() {
         let url = report_url(None, "1.0.9", "AMD Radeon RX 5700 XT, 8 GB", "", "");
         assert_eq!(url, "https://github.com/gabztoo/LumeGX-RDNA1/issues/new?template=bug_report.yml&version=1.0.9&card=AMD%20Radeon%20RX%205700%20XT%2C%208%20GB");
+    }
+
+    #[test]
+    fn the_cache_is_emptied_and_its_files_counted() {
+        let home = std::env::temp_dir().join(format!("larp-clear-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let blobs = home.join("cache").join("pipelines").join("blobs");
+        std::fs::create_dir_all(&blobs).unwrap();
+        for i in 0..1200 {
+            std::fs::write(blobs.join(format!("{i}.bin")), b"x").unwrap();
+        }
+        std::fs::write(home.join("cache").join("index"), b"x").unwrap();
+        let layer = Layer { exe: home.join("larp.exe"), bin: home.join("bin"), replace: None, home: home.clone() };
+        let told = std::cell::RefCell::new(Vec::new());
+        let n = clear_cache(&layer, &|k| told.borrow_mut().push(k));
+        assert_eq!(n, 1201);
+        assert_eq!(*told.borrow(), vec![500, 1000, 1201]);
+        assert!(home.join("cache").is_dir());
+        assert_eq!(std::fs::read_dir(home.join("cache")).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
