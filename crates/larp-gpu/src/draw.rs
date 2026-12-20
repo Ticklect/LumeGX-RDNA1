@@ -5984,6 +5984,13 @@ impl State {
         if let Some(stage) = p.stages.first() {
             crate::ambient::dispatched(list, self, &stage.shader.hash);
         }
+        // The light score's read of what the dispatch wrote (`LARP_LIGHT_SCORE`).
+        if let Some(stage) = p.stages.first()
+            && crate::screenprobes::score_after(&stage.shader.hash)
+            && crate::screenprobes::score_dispatched(list, &stage.shader.hash, &self.table_views(p, true))
+        {
+            self.after_foreign(list);
+        }
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -10196,8 +10203,19 @@ impl State {
             if let Some(stage) = p.stages.first() {
                 crate::ambient::dispatched(list, self, &stage.shader.hash);
             }
+            // The light score's read of what the dispatch wrote (`LARP_LIGHT_SCORE`): the final gather runs indirect.
+            if let Some(stage) = p.stages.first()
+                && crate::screenprobes::score_after(&stage.shader.hash)
+                && crate::screenprobes::score_dispatched(list, &stage.shader.hash, &self.table_views(p, true))
+            {
+                self.after_foreign(list);
+            }
         } else {
             list.counts.drew();
+            // The light score's lit scene: the tiled light's first target (`LARP_LIGHT_SCORE`).
+            if crate::screenprobes::score_on() && p.stages.iter().any(|s| s.shader.hash == crate::screenprobes::SCORE_LIT_PROGRAM) {
+                crate::screenprobes::score_drawn(self.targets.first().copied());
+            }
         }
         true
     }

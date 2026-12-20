@@ -23,6 +23,7 @@ used and the set does nothing.
 | `LARP_SCREEN_PROBES=title` | | Keeps the title's own probe filters; the set's pass is not run. |
 | `LARP_PROBE_OPENING_PLANE=0` | on | An opening covered at its own plane (a curtain, a blind, a shut door: most of 3 x 3 points over its face solid in the occupancy grid) gives no light. `LARP_PROBE_OPENING_LOG=1` logs each opening's points. |
 | `LARP_PROBE_WORLD_CACHE=1` | off | The title's world light cache is fed from our probes (below). `LARP_PROBE_WORLD_CACHE_LOG=1` logs what was marked and written once a second. |
+| `LARP_LIGHT_SCORE=1` | off | Once a second the room's light as numbers in the log, ray tracing on or off (below). |
 
 The set is made of these parts:
 - the probe pass's hygiene: cut reset, kept means expiring, sun clamp, non-finite scrub, true
@@ -69,6 +70,21 @@ buffers are taken to be a pair that changes places each frame: the fill writes t
 `CS_LightMixer_SampleIrradianceCache` read this frame, which the emitters then read the next (the log says whether they
 do). The title's sampled records of this frame are not changed. Next frame,
 `LightMixOutputCS_Scene_Lights` reads the filled cells too, for the lights that read the cache at their own place.
+
+## The light score (`LARP_LIGHT_SCORE=1`, off)
+
+A diagnostic that works with ray tracing on as well as off, so the set's picture and the title's traced one are read
+the same way. Once a second the log's `light score` line gives:
+- `lit_room`, `lit_all`: the luminance medians of the lit scene (the tiled light's first target, linear as stored,
+  the scene's light x 1/k), left third and whole frame, at 64 x 36 points;
+- `gather_room`, `gather_all`: the same of the final gather's diffuse light (`CS_FinalGather`'s output);
+- `exposure`, `exposure_log2`: the exposure texel the emitters read (`PS_CalculateExposure`'s target);
+- `k`: the first word of the 16-byte exposure buffer the light programs read;
+- `adaptive`: each emitter on the adaptive path (mode bit 0x100), as set and index, selector (-1: it reads the world
+  cache at its own place), base and the W the emitters' pass wrote; `none` when there is none.
+
+Reference, the hotel room at 13:00 with ray tracing, phone up indoors: lit room 0.0020, gather room 0.0087, exposure
+0.0215, the phone's W 0.25246.
 
 ## Results and cost
 

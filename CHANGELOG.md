@@ -56,6 +56,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 #### Added
 - **The title's world light cache fed from our probes** (`LARP_PROBE_WORLD_CACHE=1`, off when not set): without ray queries the cache held only a few sky-lit probes, so emitters that read it at their own place (the phone's screen indoors) fell to their floor. Our probes now mark the cells about them for the title to give probes, and after our trace those probes are written our light as L2 SH: from the nearest probe of ours on screen inside a room, from the room's mean light off screen inside; outside the title's values stay. `LARP_PROBE_WORLD_CACHE_LOG=1` says once a second what was marked and written.
+- **A light score in the log** (`LARP_LIGHT_SCORE=1`, off when not set), with ray tracing or without: once a second the luminance medians of the lit scene and of the final gather's diffuse light (left third and whole frame), the exposure texel, k, and each adaptive emitter's selector, base and W, read from the title's own programs, to set beside the ray-traced picture's numbers without a capture.
 
 ## [1.0.9-beta1] - 2026-12-18
 

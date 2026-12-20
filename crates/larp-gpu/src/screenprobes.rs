@@ -88,7 +88,12 @@ const AGES: u32 = 0x1010_1010;
 const SETS: u64 = 4;
 
 mod lampterm;
+mod score;
 mod worldcache;
+pub(crate) use score::{
+    LIT_PROGRAM as SCORE_LIT_PROGRAM, after_wanted as score_after, dispatched as score_dispatched, drawn as score_drawn, on as score_on,
+    upscaled as score_upscaled,
+};
 pub(crate) use worldcache::{marked as cache_marked, marks_wanted as cache_marks_wanted};
 
 static TAKEN: AtomicU64 = AtomicU64::new(0);
