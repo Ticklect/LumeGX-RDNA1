@@ -3,6 +3,38 @@
 //! checks before it writes, and what it moves), and what the function
 //! means to us. Offsets are for one exact executable.
 
+/// The ray-tracing scene's GPU pass (`larp_gpu::scenepass`): render phase 78's function
+/// (0x1416EF290, from 0x14093CD10 with its argument 1) calls it once a frame, after its own bookkeeping and
+/// before its tail (the structure memory freed two frames on, the frame's sets flipped), on the
+/// async queue between the phase's wait and signal when the title skins its structures there, else
+/// on the graphics queue. It records the skinning of the bottom levels' vertices, the rotation of
+/// the top level's instance records and the top level's build; neither caller reads what it
+/// returns, and it touches none of the scene's three fences.
+#[derive(Debug, Clone, Copy)]
+pub struct RtScenePass {
+    /// `rt_scene_fill(context, a, b, c, d)`, five arguments, the fifth on the stack.
+    pub fill: Function,
+    /// Offsets in the image of the two lists it works through (16-byte list heads, their count
+    /// the dword at +4): the frame's objects, then the objects of its second loop.
+    pub lists: [usize; 2],
+    /// Offsets in the image of its two calls (`call rel32`, one a queue); the instruction after
+    /// each reads no register the call returns.
+    pub calls: [usize; 2],
+}
+
+impl RtScenePass {
+    /// Whether the bytes at `calls` are each a `call rel32` to `fill`, as `read(offset, len)` gives
+    /// the image's bytes.
+    pub fn calls_hold(&self, read: impl Fn(usize, usize) -> Option<Vec<u8>>) -> bool {
+        self.calls.iter().all(|&at| {
+            read(at, 5).is_some_and(|b| {
+                let rel = i32::from_le_bytes([b[1], b[2], b[3], b[4]]) as i64;
+                b[0] == 0xE8 && at as i64 + 5 + rel == self.fill.rva as i64
+            })
+        })
+    }
+}
+
 /// A title function to detour.
 #[derive(Debug, Clone, Copy)]
 pub struct Function {
@@ -1296,6 +1328,7 @@ pub struct Hooks {
     /// Offset in the image of `g_mem_bvh_alloc_fail_count_q`: two qwords counting the title's
     /// failed allocations of structure memory (read by diagnostics builds).
     pub bvh_alloc_fail: Option<usize>,
+    pub rt_scene_pass: Option<RtScenePass>,
     /// `desc_view_pool_free(slot)`: gives a slot of the view heap's pool of
     /// single views back by storing the free list's link into the first
     /// dword of the slot's 32-byte record; no device call. The only writer
@@ -1758,6 +1791,12 @@ const HOOKS: &[Hooks] = &[Hooks {
     bvh_free: Some(Function { rva: 0xBF_AFB0, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] }),
     bvh_arena: Some(0x842_0808),
     bvh_alloc_fail: Some(0x840_DB20),
+    // Three pushes.
+    rt_scene_pass: Some(RtScenePass {
+        fill: Function { rva: 0x326_0DB0, entry: &[0x55, 0x41, 0x57, 0x41, 0x56], rip_relative: &[] },
+        lists: [0x840_6348, 0x840_6358],
+        calls: [0x16F_20DA, 0x16F_221B],
+    }),
     // mov rax, rcx; sub rax, [the pool's base], RIP-relative.
     view_pool_free: Some(Function {
         rva: 0x4FB_0580,
@@ -2208,6 +2247,37 @@ pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The bytes at `rva` of the executable `image` (a PE file), `len` of them, through its section
+    /// table; `None` outside its sections.
+    fn image_bytes(image: &[u8], rva: usize, len: usize) -> Option<Vec<u8>> {
+        let word = |at: usize| u16::from_le_bytes([image[at], image[at + 1]]) as usize;
+        let dword = |at: usize| u32::from_le_bytes(image[at..at + 4].try_into().unwrap()) as usize;
+        let pe = dword(0x3C);
+        let sections = pe + 24 + word(pe + 20);
+        (0..word(pe + 6)).find_map(|i| {
+            let s = sections + 40 * i;
+            let (size, at, raw, file) = (dword(s + 8), dword(s + 12), dword(s + 16), dword(s + 20));
+            (at <= rva && rva + len <= at + size.max(raw)).then(|| image[file + rva - at..file + rva - at + len].to_vec())
+        })
+    }
+
+    /// The ray-tracing scene pass's entry and both calls of it, against the executable when it is
+    /// there (`LARP_TITLE_EXE`, else the game's folder); the list heads are data the title fills.
+    #[test]
+    fn the_rt_scene_pass_sites_hold_in_the_executable() {
+        let path = std::env::var("LARP_TITLE_EXE").unwrap_or_else(|_| r"E:\XNW\game\game_scarlett_master.exe".to_owned());
+        let Ok(image) = std::fs::read(&path) else {
+            eprintln!("no executable at {path}: the sites are not compared");
+            return;
+        };
+        let p = HOOKS[0].rt_scene_pass.expect("the build's scene pass");
+        assert_eq!(image_bytes(&image, p.fill.rva, p.fill.entry.len()).as_deref(), Some(p.fill.entry));
+        assert!(p.calls_hold(|at, len| image_bytes(&image, at, len)));
+        // A call elsewhere, or other bytes, is refused.
+        let moved = RtScenePass { calls: [p.calls[0] + 1, p.calls[1]], ..p };
+        assert!(!moved.calls_hold(|at, len| image_bytes(&image, at, len)));
+    }
 
     /// The early return's `je` is retargeted from the plain epilogue to the
     /// unlocking exit, and nothing else about the instruction changes.

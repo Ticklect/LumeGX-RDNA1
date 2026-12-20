@@ -229,7 +229,7 @@ fn made() -> Option<&'static Ready> {
 /// then go as on a host without ray tracing: the console library's sizes, the title's own
 /// structure memory, and builds, rehydrates and copies that make nothing (`crate::bvh`). `auto`
 /// is the default; `1` builds them whatever the queries.
-fn structures_wanted() -> bool {
+pub(crate) fn structures_wanted() -> bool {
     static AUTO: OnceLock<bool> = OnceLock::new();
     let auto = *AUTO.get_or_init(|| !std::env::var("LARP_RT_STRUCTURES").is_ok_and(|v| v.trim() == "1"));
     !auto || larp_shader::emit::host_ray_queries()

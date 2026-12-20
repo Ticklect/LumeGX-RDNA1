@@ -15126,6 +15126,7 @@ impl Meter {
             crate::antilag::window();
             crate::texturesubmit::window(window_frames);
             crate::storageworkers::window();
+            crate::scenepass::window(window_frames);
             crate::timeline::window();
             let callbacks = ON_EVERY_REPORT.lock().unwrap_or_else(|e| e.into_inner()).clone();
             for report in callbacks {

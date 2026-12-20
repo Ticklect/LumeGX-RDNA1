@@ -1967,6 +1967,61 @@ pub fn bvh_memory(blake3_hex: &str, base: usize) -> bool {
     true
 }
 
+/// `rt_scene_fill` as it was, and the image's addresses of its two lists' counts.
+static SCENE_FILL: AtomicUsize = AtomicUsize::new(0);
+static SCENE_LISTS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+/// In place of `rt_scene_fill(context, a, b, c, d)`: nothing when the pass is left out
+/// (`larp_gpu::scenepass`), counted with the objects its lists hold; else the function as it was.
+/// Its two callers read nothing it returns.
+extern "system" fn scene_filled(context: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
+    if larp_hle::scenepass::left_out() {
+        // SAFETY: the dwords at +4 of two list heads in the title's mapped image.
+        let listed = SCENE_LISTS.iter().map(|at| u64::from(unsafe { ((at.load(Ordering::Relaxed) + 4) as *const u32).read_volatile() })).sum();
+        larp_hle::scenepass::counted(listed);
+        return 0;
+    }
+    // SAFETY: the function as it was, with the five arguments its callers pass.
+    let original: extern "system" fn(u64, u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(SCENE_FILL.load(Ordering::Acquire)) };
+    original(context, a, b, c, d)
+}
+
+/// Detours the ray-tracing scene's GPU pass in the image at `base` (`larp_gpu::scenepass`), with
+/// `LARP_RT_PHASE` `auto` or `skip` and a build we have it for, its entry and both calls compared
+/// first. Call before the title runs.
+pub fn rt_scene_pass(blake3_hex: &str, base: usize) {
+    let mode = larp_hle::scenepass::mode();
+    if mode == larp_hle::scenepass::Mode::Run {
+        return;
+    }
+    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.rt_scene_pass) else {
+        tracing::warn!("ray-tracing scene pass: none for this build (LARP_RT_PHASE): it runs");
+        return;
+    };
+    // SAFETY: the image is mapped at `base`, with these offsets inside it (the table is for this
+    // exact image).
+    let read = |at: usize, len: usize| Some(unsafe { std::slice::from_raw_parts((base + at) as *const u8, len) }.to_vec());
+    if read(p.fill.rva, p.fill.entry.len()).as_deref() != Some(p.fill.entry) || !p.calls_hold(read) {
+        tracing::warn!("ray-tracing scene pass at title+{:#x}: not the code the table names (LARP_RT_PHASE): it runs", p.fill.rva);
+        return;
+    }
+    for (slot, rva) in SCENE_LISTS.iter().zip(p.lists) {
+        slot.store(base + rva, Ordering::Relaxed);
+    }
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, its entry and
+    // calls compared above, and no title code runs yet.
+    match unsafe { larp_loader::detour(base + p.fill.rva, p.fill.entry, p.fill.rip_relative, scene_filled as *const () as usize, &SCENE_FILL) } {
+        Ok(()) => tracing::info!(
+            "ray-tracing scene pass at title+{:#x} (LARP_RT_PHASE={}): the skinning, instance rotation and top \
+             level of render phase 78 are left out {}; the phase's bookkeeping, wait and signal run",
+            p.fill.rva,
+            mode.name(),
+            if mode == larp_hle::scenepass::Mode::Skip { "always" } else { "once the host says it builds no ray-tracing structures" },
+        ),
+        Err(e) => tracing::warn!("ray-tracing scene pass at title+{:#x} not placed: {e} (LARP_RT_PHASE): it runs", p.fill.rva),
+    }
+}
+
 /// `desc_view_pool_free` as it was.
 static VIEW_POOL_FREE: AtomicUsize = AtomicUsize::new(0);
 
