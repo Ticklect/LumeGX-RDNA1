@@ -819,6 +819,18 @@ impl App {
         }
         let mut rows: Vec<(&str, Dot, String, String, Option<deps::Set>)> = Vec::new();
         let found = self.t("found").to_owned();
+        // A set that is there: found, or, when its DLLs are not the ones fetched (see
+        // `deps::swapped`), which files differ and a click to put the checked ones back.
+        let there = |key: &'static str, set: deps::Set, path: String| match self.swaps.iter().find(|(s, _)| *s == set) {
+            None => (key, Dot::Good, found.clone(), path, None),
+            Some((_, w)) => (
+                key,
+                Dot::Warn,
+                self.t(if w.publisher { "dll_other_version" } else { "dll_replaced" }).to_owned(),
+                format!("{}\n{path}", w.files.join(", ")),
+                Some(set),
+            ),
+        };
         match l {
             Some(layer) => rows.push((
                 "st_layer",
@@ -836,10 +848,9 @@ impl App {
             )),
         }
         if play::has_agility(l) {
-            rows.push((
+            rows.push(there(
                 "st_agility",
-                Dot::Good,
-                found.clone(),
+                deps::Set::Agility,
                 l.map(|l| {
                     l.bin
                         .join("D3D12")
@@ -848,7 +859,6 @@ impl App {
                         .to_string()
                 })
                 .unwrap_or_default(),
-                None,
             ));
         } else {
             rows.push((
@@ -860,13 +870,11 @@ impl App {
             ));
         }
         if play::has_fsr(l) {
-            rows.push((
+            rows.push(there(
                 "st_fsr",
-                Dot::Good,
-                found.clone(),
+                deps::Set::Fsr,
                 l.map(|l| l.bin.join("fsr").display().to_string())
                     .unwrap_or_default(),
-                None,
             ));
         } else {
             rows.push((
@@ -879,13 +887,11 @@ impl App {
         }
         if self.has_nvidia {
             if play::has_dlss(l) {
-                rows.push((
+                rows.push(there(
                     "st_dlss",
-                    Dot::Good,
-                    found.clone(),
+                    deps::Set::Dlss,
                     l.map(|l| l.bin.join("dlss").display().to_string())
                         .unwrap_or_default(),
-                    None,
                 ));
             } else {
                 rows.push((
@@ -948,13 +954,11 @@ impl App {
             }
         }
         if play::has_xess(l) && play::has_xess_sr(l) {
-            rows.push((
+            rows.push(there(
                 "st_xess",
-                Dot::Good,
-                found.clone(),
+                deps::Set::Xess,
                 l.map(|l| l.bin.join("xess").display().to_string())
                     .unwrap_or_default(),
-                None,
             ));
         } else {
             rows.push((
@@ -1047,6 +1051,8 @@ impl App {
                     face("semibold", 13.5),
                     c::TEXT,
                 );
+                // A set that is there but not as fetched: its state shown, a click puts it back.
+                let replaced = set.is_some_and(|s| self.swaps.iter().any(|(x, _)| *x == s)) && *dot == Dot::Warn;
                 let tipfull = if let Some(source) = set {
                     let url = match source {
                         deps::Set::Agility => paths::AGILITY_PAGE,
@@ -1058,18 +1064,24 @@ impl App {
                     if can && res.clicked() {
                         get = Some(*source);
                     }
-                    format!(
-                        "{value}\n{}\n{url}",
-                        self.t(match source {
-                            deps::Set::Helixsr => "helixsr_tip",
-                            deps::Set::PresetK => "presetk_tip",
-                            _ => "get_it_tip",
-                        })
-                    )
+                    if replaced {
+                        format!("{value}\n{tip}\n{}\n{url}", self.t("dll_swap_tip"))
+                    } else {
+                        format!(
+                            "{value}\n{}\n{url}",
+                            self.t(match source {
+                                deps::Set::Helixsr => "helixsr_tip",
+                                deps::Set::PresetK => "presetk_tip",
+                                _ => "get_it_tip",
+                            })
+                        )
+                    }
                 } else {
                     format!("{value}\n{tip}")
                 };
-                let label = if set.is_some() {
+                let label = if replaced {
+                    value.clone()
+                } else if set.is_some() {
                     format!("{}  →", self.t("get_it"))
                 } else if *key == "st_game" && *dot == Dot::Good {
                     found.clone()

@@ -255,6 +255,10 @@ pub struct App {
     check: Check,
     task: Option<Task>,
     cache_mb: Option<u64>,
+    /// DLLs in place that are not the build the launcher fetches (Status), and their check while
+    /// it runs on a thread of its own.
+    swaps: Vec<(deps::Set, deps::Swap)>,
+    swaps_rx: Option<Receiver<Vec<(deps::Set, deps::Swap)>>>,
     reco_pending_first: bool,
     /// The questions and notes waiting, the first one shown.
     dialogs: VecDeque<Dialog>,
@@ -304,12 +308,24 @@ impl App {
             check,
             task: None,
             cache_mb: None,
+            swaps: Vec::new(),
+            swaps_rx: Self::check_swaps(&root),
             reco_pending_first: first_open,
             dialogs: VecDeque::new(),
             folder_rx: None,
             share_rx: None,
             root,
         }
+    }
+
+    /// Hashes the fetched DLLs in place on a thread of its own (a few hundred MB at most).
+    fn check_swaps(root: &Root) -> Option<Receiver<Vec<(deps::Set, deps::Swap)>>> {
+        let bin = root.layer.as_ref()?.bin.clone();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(deps::all_swapped(&bin));
+        });
+        Some(rx)
     }
 
     fn lang_of(code: &str) -> Lang {
@@ -961,6 +977,12 @@ impl App {
                 self.recommend(true);
             }
         }
+        if let Some(rx) = &self.swaps_rx
+            && let Ok(swaps) = rx.try_recv()
+        {
+            self.swaps = swaps;
+            self.swaps_rx = None;
+        }
         if let Check::Checking(rx) = &self.check {
             match rx.try_recv() {
                 Ok(data) => self.on_catalog(data),
@@ -995,9 +1017,11 @@ impl App {
                     self.say(fmt(self.t("m_update_bad"), &[&e]), Kind::Warning);
                 }
                 (Some(Work::Deps(_)), Err(e)) => {
+                    self.swaps_rx = Self::check_swaps(&self.root);
                     self.say(e, Kind::Warning);
                 }
                 (Some(Work::Deps(_)), Ok(lines)) => {
+                    self.swaps_rx = Self::check_swaps(&self.root);
                     self.say(fmt(self.t("m_deps_done"), &[&lines.join("
 ")]), Kind::Info);
                 }
@@ -1033,7 +1057,7 @@ impl App {
                 self.s.set("game_dir", p.display().to_string().trim_end_matches('\\'));
             }
         }
-        if self.task.is_some() || matches!(self.check, Check::Checking(_)) || self.hw_rx.is_some() || self.folder_rx.is_some() || self.share_rx.is_some() {
+        if self.task.is_some() || matches!(self.check, Check::Checking(_)) || self.hw_rx.is_some() || self.swaps_rx.is_some() || self.folder_rx.is_some() || self.share_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }

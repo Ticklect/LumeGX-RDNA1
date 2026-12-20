@@ -89,6 +89,49 @@ fn signed_by(path: &Path, who: &str) -> bool {
     larp_net::signer(path).is_ok_and(|s| s.contains(who))
 }
 
+/// DLLs of a set that are in place but are not the build the launcher fetches: their names, and
+/// whether every one of them is still signed by the set's publisher (another of its versions) or
+/// not (another build altogether, such as HelixSR's FSR 4 in place of AMD's upscaler).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Swap {
+    pub files: Vec<&'static str>,
+    pub publisher: bool,
+}
+
+/// A set's folder under `bin`, its files with their SHA-256, and its publisher as signed.
+type Pinned = (&'static str, &'static [(&'static str, &'static str)], &'static str);
+
+/// The files of `set` the launcher checks by SHA-256, the folder under `bin` they are in and
+/// their publisher. HelixSR and Preset K have none: they are built on this PC.
+fn pinned(set: Set) -> Option<Pinned> {
+    match set {
+        Set::Agility => Some(("D3D12", &AGILITY_FILES[..], "Microsoft Corporation")),
+        Set::Fsr => Some(("fsr", &FSR_FILES[..], "Advanced Micro Devices")),
+        Set::Dlss => Some(("dlss", &DLSS_FILES[..], "NVIDIA Corporation")),
+        Set::Xess => Some(("xess", &XESS_FILES[..], "Intel Corporation")),
+        // Built on this PC, or copied there from AMD's own: no fixed checksum to compare.
+        Set::Helixsr | Set::PresetK | Set::HelixFsr => None,
+    }
+}
+
+/// The DLLs of `set` in `bin` whose SHA-256 is not the one the launcher installs. A missing file
+/// is not counted: the Status row says that already. None when every file there is the one fetched.
+pub fn swapped(bin: &Path, set: Set) -> Option<Swap> {
+    let (sub, files, who) = pinned(set)?;
+    let dir = bin.join(sub);
+    let files: Vec<&'static str> = files.iter().filter(|(n, sha)| dir.join(n).is_file() && !has_sha(&dir.join(n), sha)).map(|(n, _)| *n).collect();
+    if files.is_empty() {
+        return None;
+    }
+    let publisher = files.iter().all(|n| signed_by(&dir.join(n), who));
+    Some(Swap { files, publisher })
+}
+
+/// [`swapped`] for every set with fixed files.
+pub fn all_swapped(bin: &Path) -> Vec<(Set, Swap)> {
+    [Set::Agility, Set::Fsr, Set::Dlss, Set::Xess].into_iter().filter_map(|s| swapped(bin, s).map(|w| (s, w))).collect()
+}
+
 /// `url` into `to`, checked against `sha`; nothing left at `to` otherwise.
 fn save_checked(url: &str, to: &Path, sha: &str, say: &dyn Fn(String)) -> Result<()> {
     let name = to.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
@@ -600,6 +643,33 @@ mod tests {
         let lines = install_helixsr(&d, &|_| {}).unwrap();
         assert!(lines[0].starts_with("HelixSR: already in"));
         assert!(!d.join("helixsr-build").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_dll_that_is_not_the_one_fetched_is_named_and_a_missing_one_is_not() {
+        let d = scratch("swapped");
+        // Nothing there: nothing swapped (the Status row says missing).
+        assert_eq!(swapped(&d, Set::Fsr), None);
+        assert!(all_swapped(&d).is_empty());
+        // AMD's upscaler replaced by another, unsigned build; the loader and generator absent.
+        let fsr = d.join("fsr");
+        std::fs::create_dir_all(&fsr).unwrap();
+        std::fs::write(fsr.join("amd_fidelityfx_upscaler_dx12.dll"), b"another build").unwrap();
+        let w = swapped(&d, Set::Fsr).unwrap();
+        assert_eq!(w.files, vec!["amd_fidelityfx_upscaler_dx12.dll"]);
+        assert!(!w.publisher);
+        assert_eq!(all_swapped(&d), vec![(Set::Fsr, w)]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn helixsr_built_on_this_pc_is_never_called_swapped() {
+        let d = scratch("swaphx");
+        std::fs::create_dir_all(d.join("helixsr").join("k")).unwrap();
+        std::fs::write(d.join("helixsr").join("helixsr.dll"), b"x").unwrap();
+        assert_eq!(swapped(&d, Set::Helixsr), None);
+        assert_eq!(swapped(&d, Set::PresetK), None);
         let _ = std::fs::remove_dir_all(&d);
     }
 

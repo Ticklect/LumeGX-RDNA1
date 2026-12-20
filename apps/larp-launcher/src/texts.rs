@@ -8,7 +8,7 @@ pub enum Lang {
     Pt,
 }
 
-static ES: [(&str, &str); 249] = [
+static ES: [(&str, &str); 252] = [
     ("agility_missing", "Falta este componente obligatorio"),
     ("all_pipes", "Crear todas las canalizaciones en el menú"),
     ("all_pipes_note", "Activado: todas se crean en el menú antes de jugar; el primer inicio tarda más y no queda ninguna por crear durante el juego. Desactivado: solo las que usaron partidas anteriores; el resto se crea mientras juegas."),
@@ -48,6 +48,9 @@ static ES: [(&str, &str); 249] = [
     ("close_on_play", "Cerrar el lanzador al jugar"),
     ("console", "Consola"),
     ("console_note", "Series S reduce el consumo de memoria y el detalle gráfico."),
+    ("dll_other_version", "Otra versión de su fabricante"),
+    ("dll_replaced", "Sustituido por otra compilación"),
+    ("dll_swap_tip", "Estos archivos no son los que instala y comprueba el launcher. Haz clic para volver a poner los comprobados."),
     ("dlss_missing", "Sin instalar. Descárgalo o elige FSR."),
     ("dlss_model", "Modelo DLSS"),
     ("dlss_model_note", "El modelo K de HelixSR aporta nitidez con algo más de coste. Puede producir destellos en la vegetación."),
@@ -260,7 +263,7 @@ static ES: [(&str, &str); 249] = [
     ("xess_missing", "Sin instalar o incompleto. Descarga 73 MB para usar Intel XeSS (reescalado y generación de fotogramas)."),
 ];
 
-static EN: [(&str, &str); 249] = [
+static EN: [(&str, &str); 252] = [
     ("agility_missing", "missing (required)"),
     ("all_pipes", "Make every pipeline at the menu"),
     ("all_pipes_note", "On: every pipeline is made at the menu before play; a longer first start, nothing left to make while you play. Off: only those earlier runs drew; the rest are made during play"),
@@ -300,6 +303,9 @@ static EN: [(&str, &str); 249] = [
     ("close_on_play", "Close this window when the game starts"),
     ("console", "Console"),
     ("console_note", "Series S: less memory, lower settings"),
+    ("dll_other_version", "another version from its maker"),
+    ("dll_replaced", "replaced by another build"),
+    ("dll_swap_tip", "These files are not the ones the launcher installs and checks. Click to put the checked ones back."),
     ("dlss_missing", "not there: Get it, or the FSR choices"),
     ("dlss_model", "DLSS network"),
     ("dlss_model_note", "HelixSR. Preset K: sharper, a little slower, can sparkle on foliage"),
@@ -512,7 +518,7 @@ static EN: [(&str, &str); 249] = [
     ("xess_missing", "not there or incomplete: Get it (73 MB) for the Intel XeSS upscaler and frame generation choices"),
 ];
 
-static PT: [(&str, &str); 249] = [
+static PT: [(&str, &str); 252] = [
     ("agility_missing", "faltando (obrigatório)"),
     ("all_pipes", "Criar todos os pipelines no menu"),
     ("all_pipes_note", "Ligado: todos são criados no menu antes de jogar; a primeira abertura demora mais e nenhum fica para criar durante o jogo. Desligado: só os que partidas anteriores usaram; o resto é criado enquanto você joga"),
@@ -552,6 +558,9 @@ static PT: [(&str, &str); 249] = [
     ("close_on_play", "Fechar esta janela quando o jogo abrir"),
     ("console", "Console"),
     ("console_note", "Series S: menos memória, ajustes menores"),
+    ("dll_other_version", "outra versão do fabricante"),
+    ("dll_replaced", "substituído por outra compilação"),
+    ("dll_swap_tip", "Estes arquivos não são os que o launcher instala e confere. Clique para recolocar os conferidos."),
     ("dlss_missing", "ausente: Baixar, ou as opções de FSR"),
     ("dlss_model", "Rede do DLSS"),
     ("dlss_model_note", "HelixSR. Preset K: mais nítido, um pouco mais lento, pode cintilar na folhagem"),
