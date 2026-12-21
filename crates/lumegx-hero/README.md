@@ -8,33 +8,23 @@ The LumeGX front page, animated, for **egui 0.38 / eframe 0.38** (Rust 1.88+).
   come back. Motion on/off fades out cleanly and then stops repainting entirely.
 * **`LgxLogo`**: the LGX drawer (UME slides out from behind the L) and the eclipse-to-sun
   reveal, with the same curves and timings as the web prototypes.
-* **Two demos**: `front_page` (the title-less front page, 1140x702) and `logo_stage`.
 
-```
-cargo run --release --example front_page   # M motion, L replay logo, G GPU/CPU, E logo style
-cargo run --release --example logo_stage
-```
-
-## Dropping it into your launcher
+## Using it
 
 ```toml
 [dependencies]
-lumegx_hero = { path = "../lumegx-egui" }   # default features: wgpu + embed-assets
+lumegx_hero = { path = "../../crates/lumegx-hero" }   # default: embed-assets, CPU path
 ```
 
 ```rust
-use lumegx_hero::{fonts, HeroScene, LgxLogo, LogoStyle, GpuOptions};
+use lumegx_hero::{fonts, HeroScene, LgxLogo, LogoStyle};
 
 struct Launcher { hero: HeroScene /* ... */ }
 
 impl Launcher {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         fonts::install(&cc.egui_ctx);                       // Poppins, Anton, Inter (OFL)
-        let mut hero = HeroScene::coast().expect("hero assets");
-        if let Some(rs) = cc.wgpu_render_state.as_ref() {    // optional: per-pixel warps
-            hero.enable_wgpu(rs, GpuOptions::default());     // falls back to CPU on failure
-        }
-        Self { hero }
+        Self { hero: HeroScene::coast().expect("hero assets") }
     }
 }
 
@@ -60,7 +50,7 @@ impl eframe::App for Launcher {
 | `hero.tuning: MotionTuning` | amplitudes per effect (`palms`, `clouds`, `water`, `road`, `heat`, `smoke`, `glint`, `shadows`, `birds`), `intensity`, `fps` |
 | `hero.framing` | `Framing::FrontPage` (fit height, hug right edge, as in the mockup) or `Framing::Cover { focus }` |
 | `hero.scrims` | the left darkening, bottom fade and background colour (`Scrims::NONE` to turn them off) |
-| `hero.enable_wgpu(rs, GpuOptions)`, `hero.set_wgpu(bool)` | turn the shader path on, or switch paths at runtime |
+| `hero.enable_wgpu(rs, GpuOptions)`, `hero.set_wgpu(bool)` | with the `wgpu` feature: turn the shader path on, or switch paths at runtime |
 | `LgxLogo::new(id).style(..).font_size(..).trigger(Trigger::Hover / Manual(bool)).motion(bool).show(ui)` | the logo widget |
 | `LgxLogo::play(ctx, id, style)` | the prototype's intro: rest, open at 0.6 s, close at 3.4 s |
 | `logo::paint_sun(painter, rect, opacity, scale)` | the striped sun on its own (vector, crisp at any size) |
@@ -70,16 +60,18 @@ to `LgxLogo`; the logo then switches state without animating.
 
 ## Feature flags
 
-* `wgpu` (default): adds `enable_wgpu` and a small WGSL shader (`src/hero.wgsl`) that warps
-  the art per pixel (palms, clouds, water, road, heat) in one draw call. Without it, or if
-  you run eframe on **glow**, the CPU path does the same warps with egui meshes.
 * `embed-assets` (default): bakes the coast art, masks and fonts into the binary (about
-  3 MB). Turn it off to load from disk with `HeroAssets::from_dir` and register your own
+  1.6 MB). Turn it off to load from disk with `HeroAssets::from_dir` and register your own
   fonts (families `fonts::WORDMARK`, `fonts::TITLE`, `fonts::UI`; anything missing falls back
   to egui's default font instead of panicking).
+* `wgpu` (off by default): adds `enable_wgpu` and a small WGSL shader (`src/hero.wgsl`) that
+  warps the art per pixel (palms, clouds, water, road, heat) in one draw call. Without it,
+  which is how the launcher runs (eframe on **glow**), the CPU path does the same warps with
+  egui meshes.
 
-`GpuOptions` must match your renderer: `msaa_samples` = `NativeOptions::multisampling`
-(1 if unset) and `depth_format` = `Some(..)` only if you set `NativeOptions::depth_buffer`.
+With `wgpu`, `GpuOptions` must match your renderer: `msaa_samples` =
+`NativeOptions::multisampling` (1 if unset) and `depth_format` = `Some(..)` only if you set
+`NativeOptions::depth_buffer`.
 
 ## Performance notes
 
@@ -87,8 +79,7 @@ to `LgxLogo`; the logo then switches state without animating.
   while its rect is visible. When motion is off, or the window is hidden or scrolled away,
   it requests nothing, so an idle launcher draws nothing.
 * CPU path: about 16,500 triangles and **0.2 ms** of CPU per frame for the 1140x447 hero
-  (measured in a release build: `cargo test --release --test perf -- --ignored --nocapture`).
-  Grids are rebuilt only when the rect or DPI changes.
+  (measured in a release build). Grids are rebuilt only when the rect or DPI changes.
 * GPU path: one full-rect draw with two texture reads per pixel; the art is uploaded once
   with mipmaps (about 8 MB of VRAM), and the CPU only builds the small overlays (birds,
   smoke, glint, shadows).
@@ -96,11 +87,11 @@ to `LgxLogo`; the logo then switches state without animating.
 
 ## Assets and the layer manifest
 
-`assets/coast/` (made by `tools/make_layers.py` from the original `coast.png`):
+`assets/coast/` (cut from the original coast art):
 
 | file | what it is |
 |---|---|
-| `coast_base.png` | the art with the two painted birds removed |
+| `coast_base.jpg` | the art with the two painted birds removed |
 | `bird_1.png`, `bird_2.png` | RGBA bird cutouts; their home positions are in the manifest |
 | `mask_palms.png` | sway weight: frond tips 1, crowns less, trunks and buildings 0 |
 | `mask_clouds.png` | sky that drifts; zero on the skyline, low on the sun disc |
@@ -108,26 +99,17 @@ to `LgxLogo`; the logo then switches state without animating.
 | `mask_road.png` | wet road shimmer area; zero on the car |
 | `mask_car.png` | the car (used to cut the others) |
 | `mask_taillights.png` | taillight bars (for the optional idle pulse, off by default) |
-| `layers/*.png` | RGBA cutouts of each region, for editing in a design tool |
 | `manifest.json` | sizes, regions, bird homes, exhaust anchors `[[762,697],[1010,697]]`, sun glint, palm shadow leaves, framing |
 
 All coordinates are pixels of the 1672x941 art. Masks are half resolution. To prepare other
-art (for example Airwaves), copy the folder, edit the masks or the script's polygons, and load
-it with `HeroAssets::from_dir`.
-
-```
-python3 tools/make_layers.py coast.png assets/coast   # needs numpy and Pillow
-```
+art (for example Airwaves), copy the folder, edit the masks and the manifest, and load it
+with `HeroAssets::from_dir`.
 
 ## What was verified
 
-* `cargo build`, `cargo test` (curves, motion fields, asset loading), `cargo clippy --all-targets`
-  with no warnings, and a build with `--no-default-features` (CPU only).
-* The demo was run under a virtual display with Mesa's software Vulkan (lavapipe), and
-  frames were captured at several times on both paths (`--screenshot out.png --time 20`,
-  `--cpu`). The GPU and CPU paths match; frame differences confirmed motion only in the
-  palms, clouds, water, road, exhaust, birds and glint, with the car and skyline still.
-* Not verified: smoothness and timing on a real GPU and monitor, Windows/macOS, and the glow
-  backend (the CPU path does not depend on the backend, but it was only run on wgpu).
+* `cargo build` and `cargo test` (curves, motion fields, asset loading).
+* The CPU path inside the launcher on Windows (eframe on glow): palms, clouds, water, road,
+  exhaust, birds and glint move, with the car and skyline still.
+* Not verified: the `wgpu` path inside the launcher, which does not use it.
 
 Fonts: Poppins, Anton and Inter, SIL Open Font License 1.1 (see `assets/fonts/OFL-*.txt`).

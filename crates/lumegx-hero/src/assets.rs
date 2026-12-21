@@ -233,8 +233,7 @@ impl HeroAssets {
         Self::load(&EmbeddedCoast).map(Arc::new)
     }
 
-    /// Load a hero from a folder holding `manifest.json` and the files it names
-    /// (the layout `tools/make_layers.py` writes).
+    /// Load a hero from a folder holding `manifest.json` and the files it names.
     pub fn from_dir(dir: impl AsRef<Path>) -> Result<Arc<Self>, AssetError> {
         Self::load(&DirSource(dir.as_ref().to_path_buf())).map(Arc::new)
     }
