@@ -809,33 +809,18 @@ impl App {
         {
             self.page = 0;
         }
-        let f = face("poster", 81. * scale);
-        txt(
-            &p,
-            pos2(l - 2., y + 65. * scale),
-            "GRAND THEFT",
-            f.clone(),
-            c::WHITE,
-        );
-        let second = txt(
-            &p,
-            pos2(l - 2., y + 147. * scale),
-            "AUTO",
-            f.clone(),
-            c::WHITE,
-        );
-        let vi = pos2(second.right() + 14. * scale, second.center().y);
+        // The launcher's own name, never the game's: "LUME" in white, "GX" in the sunset's colours.
+        let f = face("poster", 134. * scale);
+        let mid = y + 106. * scale;
+        let lume = txt(&p, pos2(l - 3., mid), "LUME", f.clone(), c::WHITE);
+        let gx = pos2(lume.right() + 2. * scale, mid);
         let gradient =
             |k: f32| Color32::from_rgb(255, (145. - 112. * k) as u8, (68. + 49. * k) as u8);
+        let (tall, wide) = (160. * scale, 260. * scale);
         for i in 0..28 {
             let k = i as f32 / 28.;
-            let stripe = area(
-                vi.x - 5.,
-                vi.y + (k - 0.5) * 100. * scale,
-                135. * scale,
-                100. * scale / 28. + 0.2,
-            );
-            txt(&p.with_clip_rect(stripe), vi, "VI", f.clone(), gradient(k));
+            let stripe = area(gx.x - 5., mid + (k - 0.5) * tall, wide, tall / 28. + 0.2);
+            txt(&p.with_clip_rect(stripe), gx, "GX", f.clone(), gradient(k));
         }
         let sub = self.tr("EDICIÓN RDNA 1", "EDIÇÃO RDNA 1", "RDNA 1 EDITION");
         let subtitle = format!(
