@@ -20,6 +20,9 @@ mimalloc.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 memchr.workspace = true
+# Deflate for the zip `larp zip-logs` writes (the workspace's, already in the game crates).
+zlib-rs.workspace = true
+lzma-rust2.workspace = true
 clap.workspace = true
 walkdir.workspace = true
 larp-tracy.workspace = true

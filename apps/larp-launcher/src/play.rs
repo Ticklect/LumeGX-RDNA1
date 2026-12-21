@@ -41,9 +41,15 @@ pub fn helixsr_k_dll(layer: Option<&Layer>) -> Option<std::path::PathBuf> {
     built.then(|| k.join("helixsr.dll"))
 }
 
-/// DLSS can run: NVIDIA's DLL fetched, or HelixSR's.
+/// NVIDIA's DLSS can run: its DLL fetched and an NVIDIA card in the PC. The DLL stays in `bin\dlss`
+/// after a card change; on another card it cannot run and must not stand in HelixSR's way.
+pub fn nvidia_dlss(layer: Option<&Layer>) -> bool {
+    has_dlss(layer) && crate::system::has_nvidia()
+}
+
+/// DLSS can run: NVIDIA's (see [`nvidia_dlss`]), or HelixSR's.
 pub fn dlss_runs(layer: Option<&Layer>) -> bool {
-    has_dlss(layer) || helixsr_dll(layer).is_some()
+    nvidia_dlss(layer) || helixsr_dll(layer).is_some()
 }
 
 /// Start a fresh install on the reference profile. An existing file, even
@@ -88,15 +94,29 @@ fn mode_of(upscaler: &str, prefix: &str) -> Option<&'static str> {
 }
 
 fn frame_generation(file: &mut Values, choice: &str) {
+    frame_generation_on(file, choice, crate::system::has_nvidia());
+}
+
+/// The frame generation `choice` as the game's file takes it. DLSS's frame generation needs an
+/// NVIDIA card: without one (`nvidia` false) "DLSS 2×" runs as FSR 2× and 3× or 4× on motion vectors, and with frame generation
+/// off the generator is set to FSR, so the F10 menu's own switch does not start on a DLSS that
+/// cannot run here (it then stays off, saying only "not available").
+fn frame_generation_on(file: &mut Values, choice: &str, nvidia: bool) {
     let (generator, factor) = match choice {
-        "dlss 2x" => ("dlss", "2x"),
-        "dlss 3x" => ("dlss", "3x"),
-        "dlss 4x" => ("dlss", "4x"),
-        "fsr 2x" => ("fsr", "2x"),
+        "dlss 2x" if nvidia => ("dlss", "2x"),
+        "dlss 3x" if nvidia => ("dlss", "3x"),
+        "dlss 4x" if nvidia => ("dlss", "4x"),
+        // Without an NVIDIA card: 2x on FSR, 3x and 4x on motion vectors (any card).
+        "dlss 2x" | "fsr 2x" => ("fsr", "2x"),
+        "dlss 3x" => ("mvfg", "3x"),
+        "dlss 4x" => ("mvfg", "4x"),
         "mvfg 2x" => ("mvfg", "2x"),
         "mvfg 3x" => ("mvfg", "3x"),
         "mvfg 4x" => ("mvfg", "4x"),
         _ => {
+            if !nvidia {
+                file.push(("frame_generator", "fsr".into()));
+            }
             file.push(("frame_generation", "off".into()));
             return;
         }
@@ -220,7 +240,7 @@ pub fn apply_keyboard(s: &Settings, layer: &Layer) -> std::io::Result<bool> {
         _ => return Ok(false),
     };
     let path = controls_ini(layer);
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let (text, encoding) = read_ini(&path)?;
     let values = ini_values(&path);
     if values.get("profile").map(String::as_str) == Some(profile) {
         return Ok(false);
@@ -235,7 +255,7 @@ pub fn apply_keyboard(s: &Settings, layer: &Layer) -> std::io::Result<bool> {
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     if profile != "custom" && lines.iter().any(|l| is_key(l)) {
         if let Some(dir) = path.parent() {
-            let _ = std::fs::write(dir.join(format!("controls.before-{profile}.ini")), &text);
+            let _ = std::fs::copy(&path, dir.join(format!("controls.before-{profile}.ini")));
         }
         lines.retain(|l| !is_key(l));
     }
@@ -246,16 +266,61 @@ pub fn apply_keyboard(s: &Settings, layer: &Layer) -> std::io::Result<bool> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(&path, out)?;
+    crate::paths::write_whole(&path, encode_ini(&out, encoding))?;
     set_ini_values(&path, &vec![("profile", profile.to_owned())])?;
     Ok(true)
+}
+
+/// How an ini file's text is stored, to be written back the same way.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum IniEncoding {
+    Utf8,
+    /// UTF-16 by its byte-order mark, little or big end first.
+    Utf16Le,
+    Utf16Be,
+    /// Neither: a Windows code page's letters (Notepad's "ANSI"). Each byte is kept as the char
+    /// of the same number and written back as that byte, so nothing changes but the lines edited.
+    CodePage,
+}
+
+/// An ini file's text as the game reads it (`decode_controls` in larp's built-in keyboard:
+/// UTF-16 by its mark, else UTF-8; keys and values are ASCII), and how to write it back. A file
+/// that is not there is empty; one that cannot be read is an error, never taken as empty: that
+/// rewrote it with the launcher's lines alone, and a controls.ini lost every key.
+fn read_ini(path: &Path) -> std::io::Result<(String, IniEncoding)> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((String::new(), IniEncoding::Utf8)),
+        Err(e) => return Err(e),
+    };
+    let utf16 = |rest: &[u8], word: fn([u8; 2]) -> u16| -> String {
+        char::decode_utf16(rest.as_chunks::<2>().0.iter().map(|&c| word(c))).map(|c| c.unwrap_or('\u{FFFD}')).collect()
+    };
+    Ok(match bytes.as_slice() {
+        [0xFF, 0xFE, rest @ ..] => (utf16(rest, u16::from_le_bytes), IniEncoding::Utf16Le),
+        [0xFE, 0xFF, rest @ ..] => (utf16(rest, u16::from_be_bytes), IniEncoding::Utf16Be),
+        _ => match String::from_utf8(bytes) {
+            Ok(text) => (text, IniEncoding::Utf8),
+            Err(e) => (e.into_bytes().iter().map(|&b| char::from(b)).collect(), IniEncoding::CodePage),
+        },
+    })
+}
+
+/// `text` stored as `encoding` (UTF-16 with its mark).
+fn encode_ini(text: &str, encoding: IniEncoding) -> Vec<u8> {
+    match encoding {
+        IniEncoding::Utf8 => text.as_bytes().to_vec(),
+        IniEncoding::Utf16Le => [0xFF, 0xFE].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect(),
+        IniEncoding::Utf16Be => [0xFE, 0xFF].into_iter().chain(text.encode_utf16().flat_map(u16::to_be_bytes)).collect(),
+        IniEncoding::CodePage => text.chars().map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?')).collect(),
+    }
 }
 
 /// The values of an ini file by key (lower case; the last line of a key wins; comments,
 /// sections and a byte-order mark skipped); none without the file.
 fn ini_values(path: &Path) -> std::collections::HashMap<String, String> {
     let mut out = std::collections::HashMap::new();
-    let Ok(text) = std::fs::read_to_string(path) else { return out };
+    let Ok((text, _)) = read_ini(path) else { return out };
     for line in text.trim_start_matches('\u{FEFF}').lines() {
         let l = line.trim();
         if l.is_empty() || l.starts_with(';') || l.starts_with('#') || l.starts_with('[') {
@@ -317,6 +382,10 @@ pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static s
         (Some(n @ ("2x" | "3x" | "4x")), Some(g @ ("fsr" | "dlss" | "mvfg"))) if g == "mvfg" || n == "2x" => {
             put(s, "frame_generation", format!("{g} {n}"));
         }
+        // FSR makes one picture to each frame whatever the factor (the F10 row's own note), so
+        // the menu's FSR 3× or 4× is the launcher's FSR 2×. Left out, the launcher's older choice
+        // stayed and was written over the menu's at the next start.
+        (Some("3x" | "4x"), Some("fsr")) => put(s, "frame_generation", "fsr 2x".to_owned()),
         _ => {}
     }
     if let Some(v) = get(&file, "exposure") {
@@ -380,14 +449,17 @@ pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static s
 }
 
 /// `values` set in the ini file at `path`, every other line kept: the last line of a key
-/// replaced (case ignored), a key with none appended. UTF-8 with no byte-order mark.
+/// replaced (case ignored), a key with none appended. Written back as it was stored (see
+/// [`read_ini`]); a new file in UTF-8 with no byte-order mark.
 pub fn set_ini_values(path: &Path, values: &Values) -> std::io::Result<()> {
-    let mut lines: Vec<String> = std::fs::read_to_string(path).map(|t| t.lines().map(str::to_owned).collect()).unwrap_or_default();
+    let (text, encoding) = read_ini(path)?;
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     for (k, v) in values {
         let line = format!("{k} = {v}");
         let at = lines.iter().rposition(|l| {
             let t = l.trim_start();
-            t.len() >= k.len() && t[..k.len()].eq_ignore_ascii_case(k) && t[k.len()..].trim_start().starts_with('=')
+            // By `get`: a byte count can fall inside an accented letter, and a slice there panics.
+            t.get(..k.len()).is_some_and(|h| h.eq_ignore_ascii_case(k)) && t[k.len()..].trim_start().starts_with('=')
         });
         match at {
             Some(i) => lines[i] = line,
@@ -399,7 +471,7 @@ pub fn set_ini_values(path: &Path, values: &Values) -> std::io::Result<()> {
     }
     let mut text = lines.join("\r\n");
     text.push_str("\r\n");
-    std::fs::write(path, text)
+    crate::paths::write_whole(path, encode_ini(&text, encoding))
 }
 
 /// The environment `larp.exe` starts with, in order (a later name replaces an earlier one, the
@@ -421,7 +493,7 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if matches!(s.get("window_mode"), "borderless" | "fullscreen") {
         set(&mut e, "LARP_DISPLAY_MODE", "borderless".into());
     }
-    if has_dlss(Some(layer)) {
+    if nvidia_dlss(Some(layer)) {
         set(&mut e, "LARP_DLSS_PATH", bin.join("dlss").display().to_string());
     } else if let Some(dll) = helixsr_dll(Some(layer)) {
         // No NVIDIA DLSS here: HelixSR's DLL is NGX's core, its network built into it; Preset K's
@@ -595,7 +667,7 @@ pub fn share(layer: &Layer, game_dir: &str, file: &Path, export: bool, lang: &st
     }
     // The files PLAY's run uses.
     cmd.env("LARP_DATA_DIR", &data).env("LARP_CONTROLS_INI", controls_ini(layer));
-    let out = cmd.output().map_err(|e| Some(format!("{}: {e}", layer.exe.display())))?;
+    let out = crate::paths::helper_output(&mut cmd).map_err(|e| Some(format!("{}: {e}", layer.exe.display())))?;
     let last = |bytes: &[u8]| String::from_utf8_lossy(bytes).lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or_default().to_owned();
     if out.status.success() {
         Ok(last(&out.stdout))
@@ -607,7 +679,9 @@ pub fn share(layer: &Layer, game_dir: &str, file: &Path, export: bool, lang: &st
 
 /// Writes the game's files (where the title id is known) and starts `larp.exe` with the
 /// environment, its output into `logs\play.log` and `logs\play-out.log`, no console window.
-pub fn start(s: &Settings, layer: &Layer) -> anyhow::Result<()> {
+/// The game's process: `larp.exe` is the game itself (it starts no other), so it ends when the
+/// game does.
+pub fn start(s: &Settings, layer: &Layer) -> anyhow::Result<std::process::Child> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     for d in ["data", "cache", "logs"] {
@@ -636,8 +710,9 @@ pub fn start(s: &Settings, layer: &Layer) -> anyhow::Result<()> {
     for (k, v) in &env {
         cmd.env(k, v);
     }
-    cmd.spawn()?;
-    Ok(())
+    let game = cmd.spawn()?;
+    crate::paths::game_started(game.id());
+    Ok(game)
 }
 
 #[cfg(test)]
@@ -711,6 +786,18 @@ mod tests {
     }
 
     #[test]
+    fn a_line_with_accents_is_kept_and_does_not_stop_play() {
+        let d = scratch("ini-accents");
+        let p = d.join("settings.ini");
+        std::fs::create_dir_all(&d).unwrap();
+        // "first_person" is 12 bytes: the 12th byte of the comment falls inside "ç".
+        std::fs::write(&p, "first_person = 0\n; Configuração\n").unwrap();
+        set_ini_values(&p, &vec![("first_person", "1".into())]).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "first_person = 1\r\n; Configuração\r\n");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn f10_settings_are_shared_by_larps_own_command() {
         let ini = Path::new("H\\data\\7952987A\\settings.ini");
         let file = Path::new("C:\\x\\LumeGX-config.ini");
@@ -719,6 +806,23 @@ mod tests {
         };
         assert_eq!(words(true), ["--lang", "pt-BR", "settings", "export", "--settings", "H\\data\\7952987A\\settings.ini", "--out", "C:\\x\\LumeGX-config.ini"]);
         assert_eq!(words(false), ["--lang", "pt-BR", "settings", "import", "--settings", "H\\data\\7952987A\\settings.ini", "--file", "C:\\x\\LumeGX-config.ini"]);
+    }
+
+    #[test]
+    fn dlss_frame_generation_needs_an_nvidia_card() {
+        let written = |choice: &str, nvidia: bool| {
+            let mut file = Values::new();
+            frame_generation_on(&mut file, choice, nvidia);
+            file
+        };
+        let pair = |g: &str, n: &str| vec![("frame_generator", g.to_owned()), ("frame_generation", n.to_owned())];
+        assert_eq!(written("dlss 2x", true), pair("dlss", "2x"));
+        assert_eq!(written("dlss 2x", false), pair("fsr", "2x"));
+        assert_eq!(written("mvfg 3x", false), pair("mvfg", "3x"));
+        // Off: on an NVIDIA card the game's generator is left as it is; without one it becomes FSR.
+        assert_eq!(written("off", true), vec![("frame_generation", "off".to_owned())]);
+        assert_eq!(written("off", false), pair("fsr", "off"));
+        assert_eq!(written("xess 3x", false), pair("fsr", "off"));
     }
 
     #[test]
@@ -743,6 +847,29 @@ mod tests {
         let get = |k: &str| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("LARP_NGX_CORE"), Some(dll.display().to_string().as_str()));
         assert_eq!(get("LARP_DLSS_PATH"), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_leftover_nvidia_dll_runs_only_with_an_nvidia_card() {
+        let d = scratch("leftover-dlss");
+        let mut s = Settings::default();
+        s.set("game_dir", "D:\\G");
+        s.set("upscaler", "dlss quality");
+        // NVIDIA's DLL from a card the PC once had, and HelixSR built since.
+        let layer = layer_in(&d, true, true);
+        let dll = d.join("bin").join("helixsr").join("helixsr.dll");
+        std::fs::create_dir_all(dll.parent().unwrap()).unwrap();
+        std::fs::write(&dll, b"x").unwrap();
+        let e = environment(&s, &layer, true, "");
+        let get = |k: &str| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        if crate::system::has_nvidia() {
+            assert!(get("LARP_DLSS_PATH").is_some());
+            assert_eq!(get("LARP_NGX_CORE"), None);
+        } else {
+            assert_eq!(get("LARP_DLSS_PATH"), None);
+            assert_eq!(get("LARP_NGX_CORE"), Some(dll.display().to_string().as_str()));
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -786,7 +913,7 @@ mod tests {
         assert!(!e.iter().any(|(n, _)| n == "LARP_XESS_FG"));
         let mut file = Values::new();
         frame_generation(&mut file, s.get("frame_generation"));
-        assert_eq!(file, vec![("frame_generation", "off".to_owned())]);
+        assert!(file.contains(&("frame_generation", "off".to_owned())));
         // Got: its multiplier and its folder.
         let xess = d.join("bin").join("xess");
         std::fs::create_dir_all(&xess).unwrap();
@@ -999,6 +1126,12 @@ mod tests {
         s.set("frame_generation", "xess 2x");
         sync_from_game(&mut s, Some(&layer));
         assert_eq!(s.get("frame_generation"), "xess 2x");
+        // FSR at 3× or 4× in the menu: FSR 2×, what it makes, not the launcher's older choice.
+        s.set("frame_generation", "mvfg 3x");
+        set_ini_values(&data.join("settings.ini"), &vec![("frame_generator", "fsr".into()), ("frame_generation", "4x".into())])
+            .unwrap();
+        sync_from_game(&mut s, Some(&layer));
+        assert_eq!(s.get("frame_generation"), "fsr 2x");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1030,6 +1163,36 @@ mod tests {
     }
 
     #[test]
+    fn a_custom_controls_file_in_ansi_or_utf16_keeps_its_keys() {
+        let d = scratch("keyboard-encodings");
+        let layer = layer_in(&d, true, false);
+        let path = controls_ini(&layer);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut s = Settings::default();
+        s.set("keyboard", "custom");
+        // Notepad's "ANSI": "ñ" is the one byte 0xF1, not UTF-8.
+        let ansi = b"; teclas de Mu\xF1oz\r\njump = J\r\nflashlight = L\r\nprofile = classic\r\n";
+        std::fs::write(&path, ansi).unwrap();
+        assert!(apply_keyboard(&s, &layer).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"; teclas de Mu\xF1oz\r\njump = J\r\nflashlight = L\r\nprofile = custom\r\n");
+        // UTF-16 with its mark (Notepad's "Unicode"): kept so, keys and comment as they were.
+        let text = "; Configuração\r\njump = J\r\nprofile = classic\r\n";
+        let utf16: Vec<u8> = [0xFF, 0xFE].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        std::fs::write(&path, &utf16).unwrap();
+        assert!(apply_keyboard(&s, &layer).unwrap());
+        let back = std::fs::read(&path).unwrap();
+        assert_eq!(read_ini(&path).unwrap(), ("; Configuração\r\njump = J\r\nprofile = custom\r\n".to_owned(), IniEncoding::Utf16Le));
+        assert_eq!(&back[..2], &[0xFF, 0xFE]);
+        // A file that cannot be read is an error, and nothing is written over it.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(apply_keyboard(&s, &layer).is_err());
+        assert!(set_ini_values(&path, &vec![("profile", "custom".into())]).is_err());
+        assert!(path.is_dir());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn an_older_launcher_file_keeps_darners_scheme() {
         assert_eq!(Settings::parse("darner_mouse = on\r\n").get("keyboard"), "darner");
         assert_eq!(Settings::parse("darner_mouse = off\r\n").get("keyboard"), "classic");
@@ -1039,22 +1202,35 @@ mod tests {
 
 #[cfg(test)]
 mod frame_generation_tests {
-    use super::{Values, frame_generation};
+    use super::{Values, frame_generation_on};
 
+    /// With an NVIDIA card every choice is written as picked (this PC's own card does not
+    /// matter: `nvidia` is given).
     #[test]
     fn every_picker_choice_names_its_generator_and_factor() {
         for generator in ["dlss", "mvfg", "fsr"] {
             let factors: &[&str] = if generator == "fsr" { &["2x"] } else { &["2x", "3x", "4x"] };
             for factor in factors {
                 let mut file = Values::new();
-                frame_generation(&mut file, &format!("{generator} {factor}"));
+                frame_generation_on(&mut file, &format!("{generator} {factor}"), true);
                 assert_eq!(file, [("frame_generator", generator.to_owned()), ("frame_generation", (*factor).to_owned())]);
             }
         }
         for choice in ["off", "xess 2x", "anything"] {
             let mut file = Values::new();
-            frame_generation(&mut file, choice);
+            frame_generation_on(&mut file, choice, true);
             assert_eq!(file, [("frame_generation", "off".to_owned())], "{choice}");
+        }
+    }
+
+    /// Without one, DLSS's frame generation cannot run: 2x goes to FSR, 3x and 4x to motion
+    /// vectors, which run on any card.
+    #[test]
+    fn dlss_choices_fall_back_on_a_card_without_it() {
+        for (choice, generator, factor) in [("dlss 2x", "fsr", "2x"), ("dlss 3x", "mvfg", "3x"), ("dlss 4x", "mvfg", "4x")] {
+            let mut file = Values::new();
+            frame_generation_on(&mut file, choice, false);
+            assert_eq!(file, [("frame_generator", generator.to_owned()), ("frame_generation", factor.to_owned())], "{choice}");
         }
     }
 }

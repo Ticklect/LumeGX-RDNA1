@@ -37,19 +37,62 @@ const FEATURES: &[Feature] = &[
 #[derive(Default)]
 struct Highlights {
     seen: std::collections::BTreeMap<String, String>,
+    /// What the file holds: `seen`, and the marks of every page opened in this run. Those stay
+    /// on screen until the launcher closes, and are gone at its next start.
+    kept: std::collections::BTreeMap<String, String>,
+    /// The launcher's version: a mark shows only while it is of the series (major.minor) the
+    /// feature came in. Empty: every unseen mark shows (the tests).
+    current: String,
 }
 
 impl Highlights {
-    fn load(dir: &std::path::Path) -> Self {
-        let seen = std::fs::read(dir.join("LumeVista.seen"))
+    /// The marks for this launcher. A first open (no launcher.ini) shows none: for a new player
+    /// every control is new, so they are all taken as seen, and kept so.
+    fn load(dir: &std::path::Path, first_open: bool) -> Self {
+        Self::load_as(dir, first_open, crate::update::VISTA)
+    }
+
+    fn load_as(dir: &std::path::Path, first_open: bool, current: &str) -> Self {
+        let file = dir.join("LumeVista.seen");
+        let mut seen: std::collections::BTreeMap<String, String> = std::fs::read(&file)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        Self { seen }
+        if first_open && !file.is_file() {
+            for f in FEATURES {
+                seen.insert(f.key.into(), f.revision.into());
+            }
+            if let Ok(bytes) = serde_json::to_vec(&seen) {
+                let _ = std::fs::write(&file, bytes);
+            }
+        }
+        Self { kept: seen.clone(), seen, current: current.into() }
+    }
+
+    /// "3.0" of "3.0.4".
+    fn series(version: &str) -> &str {
+        version.match_indices('.').nth(1).map_or(version, |(i, _)| &version[..i])
+    }
+
+    /// The player opened `page`: its marks have been shown, so they are not shown at the next
+    /// start. Nothing is written when the page has none left. A failed write is tried again
+    /// at the page's next visit in a later run; the marks only show once more.
+    fn visit(&mut self, dir: &std::path::Path, page: usize) {
+        let mut changed = false;
+        for f in FEATURES.iter().filter(|f| f.page == page) {
+            if self.kept.get(f.key).map(String::as_str) != Some(f.revision) {
+                self.kept.insert(f.key.into(), f.revision.into());
+                changed = true;
+            }
+        }
+        if changed && let Ok(bytes) = serde_json::to_vec(&self.kept) {
+            let _ = std::fs::write(dir.join("LumeVista.seen"), bytes);
+        }
     }
 
     fn pending(&self, feature: &Feature) -> bool {
         self.seen.get(feature.key).map(String::as_str) != Some(feature.revision)
+            && (self.current.is_empty() || Self::series(&self.current) == Self::series(feature.revision))
     }
 
     fn find(&self, page: usize, key: &str) -> Option<Feature> {
@@ -70,7 +113,9 @@ impl Highlights {
     fn dismiss(&mut self, dir: &std::path::Path, feature: Feature) -> std::io::Result<()> {
         self.seen
             .insert(feature.key.into(), feature.revision.into());
-        std::fs::write(dir.join("LumeVista.seen"), serde_json::to_vec(&self.seen)?)
+        self.kept
+            .insert(feature.key.into(), feature.revision.into());
+        std::fs::write(dir.join("LumeVista.seen"), serde_json::to_vec(&self.kept)?)
     }
 }
 
@@ -86,10 +131,10 @@ impl ChangeKind {
         match (self, lang) {
             (Self::New, Lang::Es) => "NUEVO",
             (Self::New, Lang::Pt) => "NOVO",
-            (Self::New, Lang::En) => "NEW",
+            (Self::New, _) => "NEW",
             (Self::Improved, Lang::Es) => "MEJORA",
             (Self::Improved, Lang::Pt) => "MELHORIA",
-            (Self::Improved, Lang::En) => "UPDATED",
+            (Self::Improved, _) => "UPDATED",
         }
     }
 
@@ -182,6 +227,34 @@ mod highlight_tests {
     }
 
     #[test]
+    fn a_new_player_and_an_older_series_show_no_marks() {
+        let dir = std::env::temp_dir().join(format!("lumegx-marks-new-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fresh = Highlights::load_as(&dir, true, "");
+        assert!(FEATURES.iter().all(|f| !fresh.pending(f)), "nothing is new to a new player");
+        assert!(Highlights::load_as(&dir, false, "").find(4, "mesh_defer").is_none(), "and that is kept");
+        std::fs::remove_dir_all(&dir).unwrap();
+        let mut later = Highlights { current: "9.9.0".into(), ..Highlights::default() };
+        assert!(FEATURES.iter().all(|f| !later.pending(f)), "marks of an older series are gone");
+        later.current = format!("{}.9", Highlights::series(FEATURES[0].revision));
+        assert!(later.pending(&FEATURES[0]), "and show within their own");
+    }
+
+    #[test]
+    fn an_opened_page_keeps_its_marks_for_this_run_only() {
+        let dir = std::env::temp_dir().join(format!("lumegx-marks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut marks = Highlights::load_as(&dir, false, "");
+        marks.visit(&dir, 4);
+        assert!(marks.find(4, "mesh_defer").is_some(), "still shown in this run");
+        let next = Highlights::load_as(&dir, false, "");
+        assert!(next.find(4, "mesh_defer").is_none(), "gone at the next start");
+        assert!(next.find(4, "extra").is_none());
+        assert!(next.find(5, "update_check").is_some(), "a page never opened keeps its mark");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_new_revision_brings_back_a_seen_control() {
         let mut marks = Highlights::default();
         let original = FEATURES[0];
@@ -199,7 +272,7 @@ mod highlight_tests {
     fn badge_text_fits_each_language() {
         let ctx = egui::Context::default();
         fonts(&ctx);
-        let _ = ctx.run_ui(Default::default(), |ui| {
+        ctx.run_ui(Default::default(), |ui| {
             for f in FEATURES {
                 for lang in [Lang::Es, Lang::Pt, Lang::En] {
                     let width = f.badge(area(0., 0., 520., 64.), lang).width();
@@ -211,7 +284,7 @@ mod highlight_tests {
                     assert!(size.x + 29. <= width, "{text}: {}", size.x);
                 }
             }
-        });
+        }).textures_delta.clear();
     }
 
     #[test]
@@ -226,6 +299,8 @@ mod highlight_tests {
         ));
         std::fs::create_dir(&dir)?;
         let mut app = App::new(Root::at(&dir), Some("es".into()), Some(4));
+        // As a launcher that has run before and is of the marks' series (a first open shows none).
+        app.highlights = Highlights::default();
         let ctx = egui::Context::default();
         fonts(&ctx);
         style(&ctx);
@@ -244,7 +319,7 @@ mod highlight_tests {
                         modifiers: egui::Modifiers::NONE,
                     });
                 }
-                let _ = ctx.run_ui(input, |ui| {
+                ctx.run_ui(input, |ui| {
                     app.switch(
                         ui,
                         row,
@@ -253,7 +328,7 @@ mod highlight_tests {
                         "beta_defer_note",
                         "\u{e8b1}",
                     );
-                });
+                }).textures_delta.clear();
             }
         };
         click(&mut app, row.right_center() - vec2(34., 0.));
@@ -265,7 +340,7 @@ mod highlight_tests {
             feature.badge(row, Lang::Es).right_center() - vec2(12., 0.),
         );
         assert!(app.s == original);
-        let restored = Highlights::load(&dir);
+        let restored = Highlights::load_as(&dir, false, "");
         assert!(!restored.pending(&feature));
         assert!(restored.tab(5).is_some());
         assert!(!dir.join("launcher.ini").exists());

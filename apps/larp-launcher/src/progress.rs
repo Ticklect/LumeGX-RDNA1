@@ -1,6 +1,6 @@
 //! Manual, offline save transfer. The confirmation binds both snapshots, including
 //! every blob digest, so a change while the dialog is open invalidates the plan.
-use super::{REV, compatible, copy_file, home, plain};
+use super::{REV, copy_file, home, plain};
 use crate::paths::{self, Root};
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -186,7 +186,9 @@ impl Plan {
 }
 
 pub fn prepare(root: &Root, restore: bool) -> Result<Plan> {
-    ensure!(compatible(root) && !paths::game_running(), "LumeGX");
+    // Any packaged LumeGX: the saves are the game's own, whichever port version made them, and
+    // the Lab's game version (1.0.7 or 1.0.8) no longer has to match the one here.
+    ensure!(root.packaged && !paths::game_running(), "LumeGX");
     plain(&root.dir)?;
     plain(&root.dir.join("Vista-Lab"))?;
     let target = saves(&root.dir)?;
@@ -293,7 +295,6 @@ pub fn apply(root: &Root, plan: &Plan) -> Result<PathBuf> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::lab::RUNTIME;
 
     const PROFILE: &str = "0000000000000001/00000000-0000-0000-0000-000000000001";
     fn slot(base: &Path, id: &str, generation: u64, value: &str) -> Result<()> {
@@ -342,12 +343,10 @@ pub(crate) mod tests {
                 .as_nanos()
         ));
         fs::create_dir(&dir)?;
-        for f in RUNTIME.iter().copied().chain(["larp.exe"]) {
-            let path = dir.join("bin").join(f);
-            fs::create_dir_all(path.parent().unwrap())?;
-            fs::write(path, "fixture")?;
-        }
-        fs::write(dir.join("VERSION"), "1.0.8-beta.2")?;
+        fs::create_dir_all(dir.join("bin"))?;
+        fs::write(dir.join("bin").join("larp.exe"), "fixture")?;
+        // A version the Lab never ran on: the transfer brings its saves home all the same.
+        fs::write(dir.join("VERSION"), "1.0.9")?;
         let ex = Example(Root::at(&dir));
         populate(&ex.0)?;
         Ok(ex)

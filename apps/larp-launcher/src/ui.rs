@@ -15,7 +15,7 @@ use crate::settings::Settings;
 use crate::system::{self, Hardware, RES_SIZES};
 use crate::texts::{Lang, fmt, text};
 use crate::update::{self, Progress, Release};
-use crate::{deps, lab, play, services};
+use crate::{deps, lab, play, services, support};
 
 mod ui_colors {
     use eframe::egui::Color32;
@@ -111,6 +111,21 @@ pub fn fonts(ctx: &egui::Context) {
     ctx.set_fonts(defs);
 }
 
+/// Windows' Chinese font, behind every face the window uses: Microsoft YaHei for the simplified
+/// characters, JhengHei for the traditional, whichever is there. False when none is.
+pub fn chinese_font(ctx: &egui::Context, traditional: bool) -> bool {
+    use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
+    let dir = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts");
+    let files: &[&str] = if traditional { &["msjh.ttc", "msjh.ttf", "msyh.ttc", "mingliu.ttc"] } else { &["msyh.ttc", "msyh.ttf", "msjh.ttc", "simsun.ttc"] };
+    let Some(bytes) = files.iter().find_map(|f| std::fs::read(dir.join(f)).ok()) else { return false };
+    let families = [FontFamily::Proportional, FontFamily::Name("semibold".into()), FontFamily::Name("cond".into()), FontFamily::Name("head".into()), FontFamily::Name("poster".into()), FontFamily::Name("italic".into())]
+        .into_iter()
+        .map(|family| InsertFontFamily { family, priority: FontPriority::Lowest })
+        .collect();
+    ctx.add_font(FontInsert::new("chinese", egui::FontData::from_owned(bytes), families));
+    true
+}
+
 /// The dark style: the window's colours on egui's widgets (text fields, lists, scroll bars).
 pub fn style(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
@@ -184,9 +199,10 @@ enum Check {
 }
 
 enum Work {
-    Lab { mods: bool, online: bool },
     Deps(Vec<deps::Set>),
     Update(Release),
+    /// The shader cache deleted (half a minute or more for a full one).
+    ClearCache,
 }
 
 struct Task {
@@ -197,8 +213,6 @@ struct Task {
 
 /// What an answer leads to.
 enum Then {
-    LabInstall { mods: bool, online: bool },
-    LabPlay,
     LabProgress(Box<lab::progress::Plan>),
     ShowCenter(Vec<Release>),
     ReviewUpdate(Release),
@@ -219,7 +233,7 @@ enum Then {
     /// NVIDIA's shader heap: its file shown (true) or declined; then PLAY goes on.
     NvHeap(bool),
     Update(Release),
-    ClearCache(paths::Layer),
+    ClearCache,
     Reset,
     /// The new launcher opened, this one closed (after an update).
     Relaunch,
@@ -242,7 +256,28 @@ pub struct App {
     hub: Hub,
     news: News,
     gallery: Option<egui::TextureHandle>,
-    scene: Option<egui::TextureHandle>,
+    /// Home's coast art, alive (palms, clouds, water, birds): made at Home's first paint.
+    /// None with `hero_tried` set: its art did not load, and the still picture is shown.
+    hero: Option<lumegx_hero::HeroScene>,
+    hero_tried: bool,
+    /// The opening: when it began (set at the first frame), and whether it is over.
+    intro: Option<f64>,
+    /// A Chinese font of Windows' has been added to the window's fonts (only when asked for:
+    /// it is some 20 MB).
+    cjk: bool,
+    intro_done: bool,
+    /// The window's scale from `LumeVista.zoom` has been put back (at the first frame).
+    zoom_ready: bool,
+    /// The intro's sound and the menu songs, started with the intro.
+    audio: Option<crate::launcher_audio::LauncherAudio>,
+    /// A change of scale under way: from and to scale, from and to window size (none when
+    /// the window keeps its size), and when it began.
+    zoom_anim: Option<(f32, f32, Option<(egui::Vec2, egui::Vec2)>, f64)>,
+    /// The window's size at 100 %, kept while at 125 % so that going back ends where it began.
+    zoom_base: Option<egui::Vec2>,
+    /// The first open's suggestion, offered in a strip above the footer: the PC, the changes
+    /// as one line, and the changes themselves.
+    reco_offer: Option<(String, String, Vec<(&'static str, String)>)>,
     root: Root,
     lang: Lang,
     s: Settings,
@@ -255,6 +290,10 @@ pub struct App {
     check: Check,
     task: Option<Task>,
     cache_mb: Option<u64>,
+    /// DLLs in place that are not the build the launcher fetches (Status), and their check while
+    /// it runs on a thread of its own.
+    swaps: Vec<(deps::Set, deps::Swap)>,
+    swaps_rx: Option<Receiver<Vec<(deps::Set, deps::Swap)>>>,
     reco_pending_first: bool,
     /// The questions and notes waiting, the first one shown.
     dialogs: VecDeque<Dialog>,
@@ -267,14 +306,34 @@ pub struct App {
     /// while the launcher is open, what its F10 menu changed is taken back.
     game_was_running: bool,
     game_checked: Option<std::time::Instant>,
+    /// A logs upload on its thread: the `play.log` time sent.
+    logs_rx: Option<Receiver<Result<i64, String>>>,
+    /// Set to end that upload at once: PLAY sets it, so that nothing is sent while the game runs.
+    logs_stop: Arc<std::sync::atomic::AtomicBool>,
+    /// The card that asks the player about automated logs, while it is shown: at each open of a
+    /// build that can send them, until it is answered. Nothing is sent before a yes.
+    notice: bool,
+    /// The game the launcher started, while it runs: a thread waits on its process and says
+    /// when it ends (see [`App::watch_game`]). Meanwhile nothing else is looked at.
+    game_rx: Option<Receiver<()>>,
 }
+
+/// How often the launcher looks for a game it did not start itself (one started from
+/// elsewhere, or running when the launcher opened). A game it started tells it when it ends.
+const GAME_LOOK: std::time::Duration = std::time::Duration::from_secs(15);
 
 impl App {
     pub fn new(root: Root, lang_arg: Option<String>, page_arg: Option<usize>) -> App {
         let first_open = !root.ini().is_file();
         let loaded = play::load_settings(&root.ini(), root.layer.as_ref());
+        // Asked in a build that sends logs, until the player answers.
+        let notice = support::URL.is_some() && !support::answered(&loaded);
         // Reflect in-game choices without writing the INI until the user edits or starts.
         let mut s = loaded.clone();
+        // An earlier build's "on" that no one answered: the Tools switch shows what is so.
+        if !support::answered(&s) {
+            s.set("share_logs", "off");
+        }
         play::sync_from_game(&mut s, root.layer.as_ref());
         let pref = std::fs::read_to_string(root.dir.join("LumeVista.lang")).unwrap_or_default();
         let lang = Self::lang_of(lang_arg.as_deref().unwrap_or(pref.trim()));
@@ -286,14 +345,27 @@ impl App {
         });
         let check = if !root.packaged { Check::Dev } else { Check::Idle };
         App {
-            highlights: Highlights::load(&root.dir),
+            highlights: Highlights::load(&root.dir, first_open),
             hub: Hub::new(&root),
-            news: News { tab: if page_arg == Some(8) {5} else {0}, ..News::default() },
+            news: News::default(),
             gallery: None,
-            scene: None,
+            hero: None,
+            hero_tried: false,
+            intro: None,
+            cjk: false,
+            intro_done: false,
+            zoom_ready: false,
+            audio: None,
+            zoom_anim: None,
+            zoom_base: None,
+            reco_offer: None,
             saved: s.clone(),
             game_was_running: false,
             game_checked: None,
+            logs_rx: None,
+            logs_stop: Arc::default(),
+            notice,
+            game_rx: None,
             s,
             lang,
             has_nvidia: system::has_nvidia(),
@@ -304,6 +376,8 @@ impl App {
             check,
             task: None,
             cache_mb: None,
+            swaps: Vec::new(),
+            swaps_rx: Self::check_swaps(&root),
             reco_pending_first: first_open,
             dialogs: VecDeque::new(),
             folder_rx: None,
@@ -312,18 +386,34 @@ impl App {
         }
     }
 
+    /// Hashes the fetched DLLs in place on a thread of its own (a few hundred MB at most).
+    fn check_swaps(root: &Root) -> Option<Receiver<Vec<(deps::Set, deps::Swap)>>> {
+        let bin = root.layer.as_ref()?.bin.clone();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(deps::all_swapped(&bin));
+        });
+        Some(rx)
+    }
+
     fn lang_of(code: &str) -> Lang {
-        match code {
-            "es" => Lang::Es,
-            "pt" | "pt-BR" => Lang::Pt,
-            "en" => Lang::En,
-            _ => {
-                use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
-                // SAFETY: a plain query.
-                let id = unsafe { GetUserDefaultUILanguage() };
-                match id & 0x3ff {0x16 => Lang::Pt, 0x0a => Lang::Es, _ => Lang::En}
+        Lang::from_code(code).unwrap_or_else(|| {
+            use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
+            // SAFETY: a plain query.
+            let id = unsafe { GetUserDefaultUILanguage() };
+            match id & 0x3ff {
+                0x16 => Lang::Pt,
+                0x0a => Lang::Es,
+                0x0c => Lang::Fr,
+                0x15 => Lang::Pl,
+                0x19 => Lang::Ru,
+                0x07 => Lang::De,
+                0x1f => Lang::Tr,
+                // Chinese: Taiwan, Hong Kong and Macao write the traditional characters.
+                0x04 => if matches!(id, 0x0404 | 0x0c04 | 0x1404) { Lang::ZhTw } else { Lang::ZhCn },
+                _ => Lang::En,
             }
-        }
+        })
     }
 
     fn t(&self, key: &str) -> &'static str {
@@ -410,7 +500,7 @@ impl App {
             return Some(Then::ReviewUpdate(release));
         }
         if answer.is_none() {
-            let enter = !matches!(d.yes,Then::Update(_) | Then::LabInstall { .. } | Then::LabPlay | Then::LabProgress(_)) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+            let enter = !matches!(d.yes,Then::Update(_) | Then::LabProgress(_)) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
             if enter {
                 answer = Some(true);
             } else if shown.should_close() && !shown.backdrop_response.clicked() {
@@ -426,8 +516,6 @@ impl App {
     /// What an answer leads to.
     fn run(&mut self, then: Then, ctx: &egui::Context) {
         match then {
-            Then::LabInstall { mods,online } => self.start_task(Work::Lab { mods,online }),
-            Then::LabPlay => self.launch_lab(ctx),
             Then::LabProgress(plan) => self.apply_progress(&plan),
             Then::ShowCenter(_) => {self.page=5;self.hub.jump=true;}
             Then::ReviewUpdate(release) => self.confirm_release(release),
@@ -435,7 +523,7 @@ impl App {
             Then::Deps(sets) => self.start_task(Work::Deps(sets)),
             Then::Saves(None) => self.s.set("saves_import", "declined"),
             Then::Saves(Some(folder)) => self.import_saves(&folder),
-            Then::Report(crash, when) => self.report(&crash, &when),
+            Then::Report(crash, when) => self.report(Some((&crash, &when))),
             Then::Reco(changes) => {
                 for (k, v) in changes {
                     self.s.set(k, v);
@@ -472,10 +560,7 @@ impl App {
                     self.start_task(Work::Update(rel));
                 }
             }
-            Then::ClearCache(layer) => {
-                services::clear_cache(&layer);
-                self.cache_mb = None;
-            }
+            Then::ClearCache => self.start_task(Work::ClearCache),
             Then::Profile16 => self.s.apply_16gb(play::dlss_runs(self.root.layer.as_ref())),
             Then::Reset => {
                 let dir = self.s.get("game_dir").to_owned();
@@ -489,7 +574,7 @@ impl App {
     }
 
     fn num(&self, v: &str) -> String {
-        if self.lang != Lang::En { v.replace('.', ",") } else { v.to_owned() }
+        if self.lang != Lang::En && !self.lang.chinese() { v.replace('.', ",") } else { v.to_owned() }
     }
 
     fn game_state(&self) -> GameExe {
@@ -529,6 +614,7 @@ impl App {
         self.offer_deps();
         self.offer_saves();
         self.offer_crash();
+        self.send_logs();
         if self.s.get("update_check") == "on" {
             self.start_check();
         }
@@ -575,6 +661,54 @@ impl App {
         self.say(self.t("m_saves_copied"), Kind::Info);
     }
 
+    /// The player's answer about automated logs, from the card on Home or the Tools switch. A no
+    /// also ends an upload under way.
+    fn answer_logs(&mut self, yes: bool) {
+        self.s.set("share_logs", if yes { "on" } else { "off" });
+        self.s.set("logs_notice", support::ANSWERED);
+        self.notice = false;
+        if !yes {
+            self.logs_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Once the player has said yes to automated logs: the last session, if not sent yet and the game
+    /// is closed, zipped and sent on a thread of its own. Called when the launcher opens (the
+    /// launcher closes on PLAY by default, or the PC went down) and when it sees the game end.
+    fn send_logs(&mut self) {
+        if support::URL.is_none() || !support::may_send(&self.s) || self.logs_rx.is_some() {
+            return;
+        }
+        // Made at the first upload, kept in launcher.ini (saved with the other settings).
+        if !support::valid_id(self.s.get("install_id")) {
+            let Some(id) = support::new_install_id() else { return };
+            self.s.set("install_id", id);
+        }
+        let install = self.s.get("install_id").to_owned();
+        let Some(layer) = self.root.layer.clone() else { return };
+        let sent = self.s.get("logs_sent").parse::<i64>().unwrap_or(0);
+        let Some((log_time, reason)) = support::unsent(&layer, sent) else { return };
+        if paths::game_running() {
+            return;
+        }
+        let hw = self.hw.clone();
+        let game = self.root.version.clone();
+        let (tx, rx) = channel();
+        // A flag of its own: one PLAY set stays set for the upload it stopped.
+        self.logs_stop = Arc::default();
+        let stop = self.logs_stop.clone();
+        std::thread::spawn(move || {
+            let hw = hw.unwrap_or_else(|| system::hardware(Some(&layer)));
+            let (card, system) = system::report_lines(&hw);
+            let about = support::About { launcher: update::VISTA.to_owned(), game, card, system };
+            let done = support::send(&layer, &install, reason, &about, &stop)
+                .map(|()| log_time)
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(done);
+        });
+        self.logs_rx = Some(rx);
+    }
+
     fn offer_crash(&mut self) {
         let Some(crash) = services::last_crash(self.root.layer.as_ref()) else { return };
         if self.s.get("crash_seen").parse::<i64>().unwrap_or(0) >= crash.when {
@@ -593,15 +727,21 @@ impl App {
         self.ask(ask, Kind::Warning, Then::Report(crash, when));
     }
 
-    fn report(&mut self, crash: &services::Crash, when: &str) {
+    /// A report on GitHub: the logs' zip made and shown in Explorer, and the project's bug
+    /// report form opened, filled in with this PC and, after a crash, the crash (`crash`).
+    fn report(&mut self, crash: Option<(&services::Crash, &str)>) {
         let Some(layer) = self.root.layer.clone() else { return };
-        let zip = services::log_zip(&layer);
-        if zip.is_none() {
-            self.say(self.t("m_no_zip"), Kind::Warning);
+        // The zip on the clipboard, for the form opened below (a URL can't carry a file).
+        match services::log_zip(&layer) {
+            None => self.say(self.t("m_no_zip"), Kind::Warning),
+            Some(zip) if paths::copy_file(&zip) => self.say(self.t("m_zip_copied"), Kind::Info),
+            Some(_) => {}
         }
         let hw = self.hw.clone().unwrap_or_else(|| system::hardware(Some(&layer)));
-        let url = services::report_url(crash, &self.root.version, &hw.gpu, hw.vram_gb, hw.ram_gb, when, zip.as_deref());
-        paths::open(&url);
+        let (card, pc) = system::report_lines(&hw);
+        // The Status check's answer, or, while it still runs, the same check here.
+        let swaps = if self.swaps_rx.is_some() { deps::all_swapped(&layer.bin) } else { self.swaps.clone() };
+        paths::open(&services::report_url(crash, &self.root.version, &card, &pc, &deps::report_line(&swaps)));
     }
 
     /// The suggestion against the choices now; applied if the player says so. `first`: the
@@ -612,6 +752,12 @@ impl App {
         let mut changes = Vec::new();
         let helixsr = play::helixsr_dll(self.root.layer.as_ref()).is_some();
         for (key, want) in system::recommendation(&hw, helixsr) {
+            // No render resolution is suggested: the rule's is only the screen's size, with
+            // nothing measured behind it, and on 8 GB cards 1440p has run out of video memory
+            // (LumeGX-RDNA1 issue 6). The game's own choice stays.
+            if key == "resolution" {
+                continue;
+            }
             let now = self.s.get(key).to_owned();
             if now != want {
                 let name = match key {
@@ -624,6 +770,7 @@ impl App {
                 changes.push((key, want));
             }
         }
+        let brief = lines.join("    \u{00b7}    ").replace("  ->  ", " \u{2192} ");
         if hw.ram_gb > 0.0 && hw.ram_gb < 15.5 {
             lines.push(self.t("reco_ram").to_owned());
         }
@@ -638,8 +785,12 @@ impl App {
             }
             return;
         }
-        let key = if first { "m_reco_first" } else { "m_reco" };
-        self.ask(fmt(self.t(key), &[&pc, &lines.join("\n")]), Kind::Question, Then::Reco(changes));
+        // The first open asks nothing: a strip offers it, and the window stays in use.
+        if first {
+            self.reco_offer = Some((pc, brief, changes));
+            return;
+        }
+        self.ask(fmt(self.t("m_reco"),&[&pc, &lines.join("\n")]), Kind::Question, Then::Reco(changes));
     }
 
     /// The label a picker shows for `value` of `key`.
@@ -683,7 +834,8 @@ impl App {
                 .collect(),
             "frame_rate" => ["30", "40", "60"].iter().map(|v| ((*v).to_owned(), format!("{v} FPS"))).collect(),
             "upscaler" => {
-                let mut v = Vec::new();
+                // Off first, as in the frame generation list.
+                let mut v = vec![("game taa".to_owned(), t("v_game_taa"))];
                 // HelixSR's DLSS on cards without NVIDIA's: the same modes, marked as its.
                 let helixsr = !self.has_nvidia && play::helixsr_dll(self.root.layer.as_ref()).is_some();
                 if self.has_nvidia || helixsr {
@@ -703,7 +855,6 @@ impl App {
                         v.push((format!("xess {m}"), self.t(&key).replace("FSR", "XeSS")));
                     }
                 }
-                v.push(("game taa".into(), t("v_game_taa")));
                 v
             }
             "fsr_version" => {
@@ -772,7 +923,7 @@ impl App {
     /// Yes goes on from the next check.
     fn play(&mut self, ctx: &egui::Context, from: u8) {
         
-        if self.updating() || matches!(self.task.as_ref().map(|t| &t.work),Some(Work::Lab { .. })){return}
+        if self.updating() {return}
         let Some(layer) = self.root.layer.clone() else { return };
         if from == 0 {
             match self.game_state() {
@@ -816,10 +967,19 @@ impl App {
         }
         let _ = self.s.save(&self.root.ini());
         self.saved = self.s.clone();
+        // Nothing is sent while the game runs: an upload under way ends here, and its session
+        // is sent after this one.
+        self.logs_stop.store(true, std::sync::atomic::Ordering::Relaxed);
         match play::start(&self.s, &layer) {
-            Ok(()) => {
+            Ok(game) => {
+                // The music makes way for the game.
+                if let Some(audio) = self.audio.as_mut() {
+                    audio.fade_out_music(1.5);
+                }
                 if self.s.on("close_on_play") {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                } else {
+                    self.watch_game(game, ctx);
                 }
             }
             Err(e) => {
@@ -874,11 +1034,8 @@ impl App {
             return;
         }
         let title = self.t(if export { "t_export" } else { "t_import" });
-        let lang = match self.lang {
-            Lang::Pt => "pt-BR",
-            Lang::Es => "es",
-            Lang::En => "en",
-        };
+        let lang = self.lang.code();
+
         let (tx, rx) = channel();
         std::thread::spawn(move || {
             let done = paths::pick_ini(title, "LumeGX-config.ini", export).map(|file| {
@@ -900,18 +1057,6 @@ impl App {
         let p = progress.clone();
         let root = self.root.clone();
         match &work {
-            Work::Lab { mods,online } => {
-                let (mods,online) = (*mods,*online);
-                let title = self.tr("Selecciona el ZIP de SonicRaT","Selecione o ZIP do SonicRaT","Choose the SonicRaT ZIP");
-                std::thread::spawn(move || {
-                    let file = root.dir.join(lab::PACK);
-                    let selected = if online { None } else if file.is_file() { Some(file) } else { paths::pick_zip(title) };
-                    let result = if online || selected.is_some() {
-                        lab::install(&root, selected.as_deref(), mods).map(|()| vec![lab::REV.into()]).map_err(|e|format!("{e:#}"))
-                    } else { Ok(Vec::new()) };
-                    let _=tx.send(result);
-                });
-            }
             Work::Deps(sets) => {
                 let sets = sets.clone();
                 std::thread::spawn(move || {
@@ -929,6 +1074,16 @@ impl App {
                     let _ = tx.send(Ok(lines));
                 });
             }
+            Work::ClearCache => {
+                std::thread::spawn(move || {
+                    services::clear_cache(&layer, &|n| {
+                        if let Ok(mut s) = p.lock() {
+                            *s = n.to_string();
+                        }
+                    });
+                    let _ = tx.send(Ok(Vec::new()));
+                });
+            }
             Work::Update(release) => {
                 let release = release.clone();
                 std::thread::spawn(move || {
@@ -939,17 +1094,71 @@ impl App {
         self.task = Some(Task { work, progress, done: rx });
     }
 
+    /// Waits on `game`, the process the launcher just started, on a thread of its own, which
+    /// wakes the window once when it ends.
+    fn watch_game(&mut self, mut game: std::process::Child, ctx: &egui::Context) {
+        let (tx, rx) = channel();
+        let wake = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = game.wait();
+            let _ = tx.send(());
+            wake.request_repaint();
+        });
+        self.game_rx = Some(rx);
+        self.game_was_running = true;
+    }
+
+    /// The game is over and none runs: the music comes back, if it is on.
+    fn music_after_game(&mut self, ctx: &egui::Context) {
+        if !self.game_was_running && self.s.on("music") && let Some(audio) = self.audio.as_mut() {
+            audio.fade_in_music(2.0);
+            ctx.request_repaint();
+        }
+    }
+
     fn poll(&mut self, ctx: &egui::Context) {
-        // Every two seconds: the game ended since the last look? Then its F10 menu's changes.
-        if self.game_checked.is_none_or(|t| t.elapsed().as_secs() >= 2) {
+        // The game ended since the last look? Then its F10 menu's changes are taken back. A game
+        // the launcher started says so itself; any other is looked for every GAME_LOOK.
+        if let Some(rx) = &self.game_rx {
+            if !matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                self.game_rx = None;
+                play::sync_from_game(&mut self.s, self.root.layer.as_ref());
+                // Another copy, started from elsewhere, may still run.
+                self.game_was_running = paths::game_running();
+                self.music_after_game(ctx);
+                self.game_checked = Some(std::time::Instant::now());
+                self.send_logs();
+            }
+        } else if self.game_checked.is_none_or(|t| t.elapsed() >= GAME_LOOK) {
             self.game_checked = Some(std::time::Instant::now());
             let running = paths::game_running();
             if self.game_was_running && !running {
                 play::sync_from_game(&mut self.s, self.root.layer.as_ref());
+                self.send_logs();
             }
+            // A game started from elsewhere: the music makes way for it too.
+            if !self.game_was_running && running && let Some(audio) = self.audio.as_mut() {
+                audio.fade_out_music(1.5);
+            }
+            let ended = self.game_was_running && !running;
             self.game_was_running = running;
+            if ended {
+                self.music_after_game(ctx);
+            }
         }
-        ctx.request_repaint_after(std::time::Duration::from_secs(2));
+        if let Some(rx) = &self.logs_rx
+            && let Ok(done) = rx.try_recv()
+        {
+            self.logs_rx = None;
+            // A failed upload is tried again after the next session, quietly.
+            if let Ok(t) = done {
+                self.s.set("logs_sent", t.to_string());
+            }
+        }
+        // While its own game runs the window sleeps: the end of the game wakes it.
+        if self.game_rx.is_none() {
+            ctx.request_repaint_after(GAME_LOOK);
+        }
         if let Some(rx) = &self.hw_rx
             && let Ok(hw) = rx.try_recv()
         {
@@ -959,6 +1168,12 @@ impl App {
                 self.reco_pending_first = false;
                 self.recommend(true);
             }
+        }
+        if let Some(rx) = &self.swaps_rx
+            && let Ok(swaps) = rx.try_recv()
+        {
+            self.swaps = swaps;
+            self.swaps_rx = None;
         }
         if let Check::Checking(rx) = &self.check {
             match rx.try_recv() {
@@ -978,25 +1193,20 @@ impl App {
         if let Some(result) = finished {
             let task = self.task.take();
             match (task.map(|t| t.work), result) {
-                (Some(Work::Lab { .. }), Ok(lines)) => {
-                    if !lines.is_empty() {
-                        self.say(self.tr("SonicRaT instalado en Vista-Lab. Usa Jugar con SonicRaT para probarlo.","SonicRaT instalado em Vista-Lab. Use Jogar com SonicRaT para testar.","SonicRaT installed in Vista-Lab. Select Play with SonicRaT to try it."), Kind::Info);
-                    }
-                }
-                (Some(Work::Lab { .. }), Err(e)) => {
-                    let msg = self.tr("No se pudo instalar la prueba. Comprueba el ZIP y la carpeta de destino.","Falha ao instalar o teste. Verifique o ZIP e a pasta de destino.","Trial installation failed. Check the ZIP and destination folder.");
-                    self.say(format!("{msg}\n\n{e}"), Kind::Warning);
-                }
                 (Some(Work::Update(rel)), Ok(_)) => {
                     let msg=if rel.vista{format!("Vista {} · {}",rel.version_text(),self.tr("Se reiniciará Vista.","O Vista será reiniciado.","Vista will restart."))}else{fmt(self.t("m_update_done"), &[&rel.version_text()])};self.say_then(msg, Kind::Info, Then::Relaunch);
                 }
                 (Some(Work::Update(_)), Err(e)) => {
                     self.say(fmt(self.t("m_update_bad"), &[&e]), Kind::Warning);
                 }
+                // Its size on the Status row read again.
+                (Some(Work::ClearCache), _) => self.cache_mb = None,
                 (Some(Work::Deps(_)), Err(e)) => {
+                    self.swaps_rx = Self::check_swaps(&self.root);
                     self.say(e, Kind::Warning);
                 }
                 (Some(Work::Deps(_)), Ok(lines)) => {
+                    self.swaps_rx = Self::check_swaps(&self.root);
                     self.say(fmt(self.t("m_deps_done"), &[&lines.join("
 ")]), Kind::Info);
                 }
@@ -1032,7 +1242,7 @@ impl App {
                 self.s.set("game_dir", p.display().to_string().trim_end_matches('\\'));
             }
         }
-        if self.task.is_some() || matches!(self.check, Check::Checking(_)) || self.hw_rx.is_some() || self.folder_rx.is_some() || self.share_rx.is_some() {
+        if self.task.is_some() || matches!(self.check, Check::Checking(_)) || self.hw_rx.is_some() || self.swaps_rx.is_some() || self.folder_rx.is_some() || self.share_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }
@@ -1051,7 +1261,6 @@ impl App {
         ctx.input(|i| {
             if i.modifiers.ctrl && !i.modifiers.alt {
                 if i.key_pressed(egui::Key::Num7){self.page=7;}
-                if i.key_pressed(egui::Key::Num8){self.page=7;self.news.tab=5;self.news.reset();}
                 if i.key_pressed(egui::Key::Num0) {self.page=6;}
                 let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6];
                 for (n, k) in keys.iter().enumerate() {
@@ -1076,6 +1285,9 @@ impl App {
 // ---- widgets ----
 
 fn paint_text(ui: &egui::Ui, pos: egui::Pos2, anchor: Align2, s: &str, font: FontId, color: Color32) -> Rect {
+    if anchor == Align2::CENTER_CENTER && is_icon_font(&font) && draw_icon(ui.painter(), pos, s, font.size, color) {
+        return Rect::from_center_size(pos, vec2(font.size, font.size));
+    }
     ui.painter().text(pos, anchor, s, font, color)
 }
 
@@ -1122,9 +1334,19 @@ impl eframe::App for App {
         self.poll(&ctx);
         let enter = self.keys(&ctx);
         self.shell(ui,&ctx);
-        if (self.updating() || matches!(self.task.as_ref().map(|t|&t.work),Some(Work::Lab { .. }))) && ctx.input(|i|i.viewport().close_requested()){ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);}
+        if let Some(audio) = self.audio.as_mut()
+            && audio.tick()
+        {
+            ctx.request_repaint();
+        }
+        paint_glows(&ctx);
+        if self.updating() && ctx.input(|i|i.viewport().close_requested()){ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);}
         if enter && self.page!=7 && self.page!=5 && self.root.layer.is_some() {
             self.play(&ctx, 0);
+        }
+        // No question is put to the player over the opening: it waits for the window.
+        if self.intro(&ctx) {
+            return;
         }
         if let Some(then) = self.show_dialog(&ctx) {
             self.run(then, &ctx);
@@ -1141,7 +1363,51 @@ pub fn window_icon()->egui::IconData {
     let im=image::load_from_memory(include_bytes!("../assets/vista.png")).expect("embedded icon").into_rgba8();
     egui::IconData{width:im.width(),height:im.height(),rgba:im.into_raw()}
 }
+
+#[cfg(test)]
+mod game_watch {
+    use super::*;
+
+    #[test]
+    fn the_logs_answer_is_kept_and_closes_the_card() {
+        let dir = std::env::temp_dir().join(format!("larp-logs-answer-{}", std::process::id()));
+        let mut app = App::new(Root::at(&dir), Some("en".into()), None);
+        assert!(!support::may_send(&app.s), "off before any answer");
+        for yes in [true, false] {
+            app.notice = true;
+            app.answer_logs(yes);
+            assert!(!app.notice);
+            // As the next open reads it back.
+            let back = Settings::parse(&app.s.text());
+            assert!(support::answered(&back));
+            assert_eq!(support::may_send(&back), yes);
+        }
+    }
+
+    #[test]
+    fn a_game_the_launcher_started_says_when_it_ends() {
+        let dir = std::env::temp_dir().join(format!("larp-game-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new(Root::at(&dir), Some("en".into()), None);
+        let ctx = egui::Context::default();
+        // A process standing in for larp.exe, ending at once.
+        let game = std::process::Command::new("cmd").args(["/c", "exit"]).stdin(std::process::Stdio::null()).spawn().unwrap();
+        app.watch_game(game, &ctx);
+        assert!(app.game_was_running && app.game_rx.is_some());
+        let start = std::time::Instant::now();
+        while app.game_rx.is_some() && start.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.poll(&ctx);
+        }
+        assert!(app.game_rx.is_none(), "the end of the game did not reach the window");
+        // What runs now is looked at once (a larp.exe started elsewhere may run on this PC).
+        assert_eq!(app.game_was_running, paths::game_running());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
 include!("vista.rs");
+include!("icons.rs");
 include!("news.rs");
 include!("lab_ui.rs");
 include!("center.rs");

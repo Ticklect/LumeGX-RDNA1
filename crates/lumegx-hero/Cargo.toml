@@ -1,0 +1,24 @@
+[package]
+name = "lumegx_hero"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "Animated LumeGX front page hero (cinemagraph motion) and LGX logo widgets for egui"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[features]
+default = ["embed-assets"]
+# Per-pixel WGSL displacement for water, heat haze, road shimmer, palms and clouds.
+# Off = the CPU mesh path only, which is what the launcher (eframe on glow) uses.
+wgpu = ["dep:egui-wgpu", "dep:bytemuck"]
+# Bake the hero art, masks and fonts into the binary with include_bytes!.
+embed-assets = []
+
+[dependencies]
+egui = { version = "0.38", default-features = false, features = ["default_fonts"] }
+egui-wgpu = { version = "0.38", optional = true }
+bytemuck = { version = "1", features = ["derive"], optional = true }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -1,0 +1,347 @@
+{
+  "name": "coast",
+  "version": 1,
+  "image": "coast_base.jpg",
+  "size": [
+    1672,
+    941
+  ],
+  "mask_scale": 0.5,
+  "masks": {
+    "palms": "mask_palms.png",
+    "clouds": "mask_clouds.png",
+    "water": "mask_water.png",
+    "road": "mask_road.png",
+    "car": "mask_car.png"
+  },
+  "taillights": {
+    "mask": "mask_taillights.png",
+    "scale": 1.0
+  },
+  "regions": {
+    "palms": [
+      0,
+      0,
+      1672,
+      427
+    ],
+    "clouds": [
+      561,
+      0,
+      1672,
+      454
+    ],
+    "water": [
+      678,
+      469,
+      1672,
+      570
+    ],
+    "road": [
+      0,
+      706,
+      1672,
+      941
+    ],
+    "car": [
+      662,
+      453,
+      1609,
+      789
+    ],
+    "taillights": [
+      692,
+      562,
+      1116,
+      618
+    ]
+  },
+  "framing": {
+    "ref_size": [
+      1140,
+      447
+    ],
+    "image_rect": [
+      91,
+      -66,
+      1048,
+      590
+    ]
+  },
+  "birds": [
+    {
+      "sprite": "bird_1.png",
+      "pos": [
+        1038,
+        192
+      ],
+      "size": [
+        40,
+        20
+      ]
+    },
+    {
+      "sprite": "bird_2.png",
+      "pos": [
+        1100,
+        225
+      ],
+      "size": [
+        33,
+        13
+      ]
+    }
+  ],
+  "exhaust": [
+    [
+      762,
+      697
+    ],
+    [
+      1010,
+      697
+    ]
+  ],
+  "glint": {
+    "center": [
+      1554,
+      523
+    ],
+    "radius": [
+      72,
+      38
+    ]
+  },
+  "sun": {
+    "center": [
+      1315,
+      225
+    ],
+    "radius": 135
+  },
+  "palm_shadows": [
+    {
+      "pivot": [
+        1466.2,
+        740.3
+      ],
+      "sway_from": [
+        1500,
+        40
+      ],
+      "leaves": [
+        {
+          "center": [
+            1514.7,
+            789.3
+          ],
+          "radius": [
+            82.6,
+            5.7
+          ],
+          "angle_deg": -27.4
+        },
+        {
+          "center": [
+            1509.4,
+            796.0
+          ],
+          "radius": [
+            84.4,
+            5.7
+          ],
+          "angle_deg": -20.5
+        },
+        {
+          "center": [
+            1491.4,
+            798.7
+          ],
+          "radius": [
+            68.9,
+            5.7
+          ],
+          "angle_deg": -13.1
+        },
+        {
+          "center": [
+            1490.9,
+            805.2
+          ],
+          "radius": [
+            91.1,
+            5.7
+          ],
+          "angle_deg": -9.4
+        },
+        {
+          "center": [
+            1470.7,
+            803.3
+          ],
+          "radius": [
+            73.7,
+            5.7
+          ],
+          "angle_deg": -2.1
+        },
+        {
+          "center": [
+            1449.0,
+            803.8
+          ],
+          "radius": [
+            80.6,
+            5.7
+          ],
+          "angle_deg": 7.3
+        },
+        {
+          "center": [
+            1437.0,
+            801.1
+          ],
+          "radius": [
+            80.7,
+            5.7
+          ],
+          "angle_deg": 13.0
+        },
+        {
+          "center": [
+            1432.2,
+            795.8
+          ],
+          "radius": [
+            71.3,
+            5.7
+          ],
+          "angle_deg": 18.4
+        },
+        {
+          "center": [
+            1414.2,
+            792.6
+          ],
+          "radius": [
+            91.9,
+            5.7
+          ],
+          "angle_deg": 24.7
+        }
+      ]
+    },
+    {
+      "pivot": [
+        301.5,
+        737.1
+      ],
+      "sway_from": [
+        505,
+        95
+      ],
+      "leaves": [
+        {
+          "center": [
+            343.3,
+            785.7
+          ],
+          "radius": [
+            71.3,
+            5.7
+          ],
+          "angle_deg": -27.0
+        },
+        {
+          "center": [
+            335.5,
+            791.6
+          ],
+          "radius": [
+            69.1,
+            5.7
+          ],
+          "angle_deg": -19.3
+        },
+        {
+          "center": [
+            330.6,
+            796.9
+          ],
+          "radius": [
+            77.5,
+            5.7
+          ],
+          "angle_deg": -13.5
+        },
+        {
+          "center": [
+            323.2,
+            800.1
+          ],
+          "radius": [
+            81.5,
+            5.7
+          ],
+          "angle_deg": -9.2
+        },
+        {
+          "center": [
+            308.6,
+            801.4
+          ],
+          "radius": [
+            79.5,
+            5.7
+          ],
+          "angle_deg": -3.0
+        },
+        {
+          "center": [
+            294.4,
+            798.8
+          ],
+          "radius": [
+            69.6,
+            5.7
+          ],
+          "angle_deg": 3.4
+        },
+        {
+          "center": [
+            272.7,
+            800.9
+          ],
+          "radius": [
+            90.8,
+            5.7
+          ],
+          "angle_deg": 11.2
+        },
+        {
+          "center": [
+            269.6,
+            794.4
+          ],
+          "radius": [
+            73.4,
+            5.7
+          ],
+          "angle_deg": 16.3
+        },
+        {
+          "center": [
+            248.2,
+            789.6
+          ],
+          "radius": [
+            94.3,
+            5.7
+          ],
+          "angle_deg": 24.7
+        }
+      ]
+    }
+  ],
+  "notes": "All positions are pixels in the 1672x941 source art. Masks are 8-bit weights (white = moves)."
+}

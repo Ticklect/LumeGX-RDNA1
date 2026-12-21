@@ -345,6 +345,32 @@ pub fn install(root: &Root, r: &Release, progress: &Progress) -> Result<()> {
     result
 }
 
+/// At the start: the work folders (`tmp-*`) that earlier updates left in the backups' folder.
+/// An update ends by removing its own, but the launcher it replaced was still running then, and
+/// its file cannot be removed while it runs; the removal stops there and leaves the rest, the
+/// downloaded package and its unpacked copy included (some 80 MB). The backups themselves are
+/// kept. Nothing is removed while an update holds the lock, nor when the folder's own files are
+/// not whole (a failed update's work folder may still hold them).
+pub fn tidy(root: &Root) {
+    let store = root.dir.join(STORE);
+    if !root.packaged || plain(&store).is_err() || validate(&root.dir, &root.version).is_err() {
+        return;
+    }
+    let Ok(lock) = fs::OpenOptions::new().create(true).truncate(false).write(true).open(store.join("update.lock")) else {
+        return;
+    };
+    if lock.try_lock().is_err() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&store) else { return };
+    for e in entries.flatten() {
+        let path = e.path();
+        if e.file_name().to_string_lossy().starts_with("tmp-") && plain(&path).is_ok() && path.is_dir() {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
@@ -447,6 +473,41 @@ mod recovery_tests {
         let src = t.package("wrong", "1.0.9")?;
         assert!(port(&Root::at(&dir), &src, "1.0.8", &t.0.join("step"), None).is_err());
         validate(&dir, "1.0.7")
+    }
+    #[test]
+    fn work_folders_left_by_updates_go_and_backups_stay() -> Result<()> {
+        let t = Sandbox::new()?;
+        let dir = t.package("game", "1.0.8")?;
+        let store = dir.join(STORE);
+        let left = |name: &str| -> Result<PathBuf> {
+            let p = store.join(name);
+            fs::create_dir_all(p.join("old"))?;
+            fs::write(p.join("old").join("LumeGX Launcher.exe"), "old launcher")?;
+            fs::write(p.join("package"), "zip")?;
+            Ok(p)
+        };
+        let work = left("tmp-1-2")?;
+        let backup = store.join("1-2").join("files");
+        fs::create_dir_all(&backup)?;
+        fs::write(backup.join("VERSION"), "1.0.7")?;
+        // While an update holds the lock: kept.
+        let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(store.join("update.lock"))?;
+        lock.try_lock()?;
+        tidy(&Root::at(&dir));
+        assert!(work.exists());
+        drop(lock);
+        tidy(&Root::at(&dir));
+        assert!(!work.exists());
+        assert!(backup.join("VERSION").is_file());
+        // The folder not whole (no larp.exe): a failed update's work folder is kept.
+        let work = left("tmp-3-4")?;
+        fs::remove_file(dir.join("bin/larp.exe"))?;
+        fs::write(dir.join("bin/x"), "")?;
+        let mut root = Root::at(&dir);
+        root.packaged = true;
+        tidy(&root);
+        assert!(work.exists());
+        Ok(())
     }
     #[test]
     fn damaged_backup_is_rejected() -> Result<()> {

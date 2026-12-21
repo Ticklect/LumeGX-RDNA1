@@ -31,7 +31,10 @@ fn cell(r: Rect, i: usize, n: usize) -> Rect {
     area(r.left() + i as f32 * step, r.top(), step - 12., r.height())
 }
 fn panel(p: &egui::Painter, r: Rect, tone: Color32, sel: bool, hover: bool) {
-    p.rect_filled(r, 11., if hover { c::FIELD } else { c::CARD });
+    // The hover look fades in and out (keyed by the card's place: the same card next frame).
+    let key = egui::Id::unique(("panel_fade", r.min.x as i32, r.min.y as i32, r.max.x as i32, r.max.y as i32));
+    let h = p.ctx().animate_bool_with_time(key, hover, 0.2);
+    p.rect_filled(r, 11., c::CARD.lerp_to_gamma(c::FIELD, h));
     if sel {
         p.rect_filled(r, 11., tone.gamma_multiply(0.13));
     }
@@ -42,10 +45,8 @@ fn panel(p: &egui::Painter, r: Rect, tone: Color32, sel: bool, hover: bool) {
             if sel { 1.6 } else { 1. },
             if sel {
                 tone
-            } else if hover {
-                tone.gamma_multiply(0.8)
             } else {
-                c::CARD_LINE
+                c::CARD_LINE.lerp_to_gamma(tone.gamma_multiply(0.8), h)
             },
         ),
         StrokeKind::Inside,
@@ -174,7 +175,7 @@ impl App {
         let w = r.width();
         let a = self.color();
         let texture = self.gallery.get_or_insert_with(|| {
-            let im = image::load_from_memory(include_bytes!("../assets/districts.png"))
+            let im = image::load_from_memory(include_bytes!("../assets/districts.jpg"))
                 .expect("districts")
                 .into_rgba8();
             ui.ctx().load_texture(
@@ -720,6 +721,34 @@ impl App {
             true,
         );
         self.pad(ui);
+        // The suggestion for this PC.
+        let pair = slot(ui, 65.);
+        let note = match &self.hw {
+            Some(hw) => fmt(
+                self.t("reco_note"),
+                &[
+                    &hw.gpu,
+                    &format!("{:.0}", hw.vram_gb),
+                    &hw.screen_w.to_string(),
+                    &hw.screen_h.to_string(),
+                    &hw.hz.to_string(),
+                    &format!("{:.0}", hw.ram_gb),
+                ],
+            ),
+            None => self.t("reco_wait").to_owned(),
+        };
+        if self.action(
+            ui,
+            pair,
+            "suggest",
+            (self.t("reco"),
+            &note),
+            "\u{e945}",
+            self.hw.is_some(),
+        ) {
+            self.recommend(false);
+        }
+        self.pad(ui);
         self.group(ui, self.t("game_folder"));
         let mut dir = self.s.get("game_dir").to_owned();
         let row = slot(ui, 48.);
@@ -770,35 +799,6 @@ impl App {
         if dir != self.s.get("game_dir") {
             self.s.set("game_dir", dir.trim_end_matches('\\').replace(['\r', '\n', '\0'], ""));
         }
-        // The suggestion for this PC.
-        let note = match &self.hw {
-            Some(hw) => fmt(
-                self.t("reco_note"),
-                &[
-                    &hw.gpu,
-                    &format!("{:.0}", hw.vram_gb),
-                    &hw.screen_w.to_string(),
-                    &hw.screen_h.to_string(),
-                    &hw.hz.to_string(),
-                    &format!("{:.0}", hw.ram_gb),
-                ],
-            ),
-            None => self.t("reco_wait").to_owned(),
-        };
-
-        ui.add_space(6.);
-        let rr = slot(ui, 65.);
-        if self.action(
-            ui,
-            rr,
-            "suggest",
-            (self.t("reco"),
-            &note),
-            "\u{e945}",
-            self.hw.is_some(),
-        ) {
-            self.recommend(false);
-        }
         self.pad(ui);
         self.group(ui, self.t("grp_status"));
         self.status(ui);
@@ -819,6 +819,18 @@ impl App {
         }
         let mut rows: Vec<(&str, Dot, String, String, Option<deps::Set>)> = Vec::new();
         let found = self.t("found").to_owned();
+        // A set that is there: found, or, when its DLLs are not the ones fetched (see
+        // `deps::swapped`), which files differ and a click to put the checked ones back.
+        let there = |key: &'static str, set: deps::Set, path: String| match self.swaps.iter().find(|(s, _)| *s == set) {
+            None => (key, Dot::Good, found.clone(), path, None),
+            Some((_, w)) => (
+                key,
+                Dot::Warn,
+                self.t(if w.publisher { "dll_other_version" } else { "dll_replaced" }).to_owned(),
+                format!("{}\n{path}", w.files.join(", ")),
+                Some(set),
+            ),
+        };
         match l {
             Some(layer) => rows.push((
                 "st_layer",
@@ -836,10 +848,9 @@ impl App {
             )),
         }
         if play::has_agility(l) {
-            rows.push((
+            rows.push(there(
                 "st_agility",
-                Dot::Good,
-                found.clone(),
+                deps::Set::Agility,
                 l.map(|l| {
                     l.bin
                         .join("D3D12")
@@ -848,7 +859,6 @@ impl App {
                         .to_string()
                 })
                 .unwrap_or_default(),
-                None,
             ));
         } else {
             rows.push((
@@ -860,13 +870,11 @@ impl App {
             ));
         }
         if play::has_fsr(l) {
-            rows.push((
+            rows.push(there(
                 "st_fsr",
-                Dot::Good,
-                found.clone(),
+                deps::Set::Fsr,
                 l.map(|l| l.bin.join("fsr").display().to_string())
                     .unwrap_or_default(),
-                None,
             ));
         } else {
             rows.push((
@@ -879,13 +887,11 @@ impl App {
         }
         if self.has_nvidia {
             if play::has_dlss(l) {
-                rows.push((
+                rows.push(there(
                     "st_dlss",
-                    Dot::Good,
-                    found.clone(),
+                    deps::Set::Dlss,
                     l.map(|l| l.bin.join("dlss").display().to_string())
                         .unwrap_or_default(),
-                    None,
                 ));
             } else {
                 rows.push((
@@ -948,13 +954,11 @@ impl App {
             }
         }
         if play::has_xess(l) && play::has_xess_sr(l) {
-            rows.push((
+            rows.push(there(
                 "st_xess",
-                Dot::Good,
-                found.clone(),
+                deps::Set::Xess,
                 l.map(|l| l.bin.join("xess").display().to_string())
                     .unwrap_or_default(),
-                None,
             ));
         } else {
             rows.push((
@@ -1047,6 +1051,8 @@ impl App {
                     face("semibold", 13.5),
                     c::TEXT,
                 );
+                // A set that is there but not as fetched: its state shown, a click puts it back.
+                let replaced = set.is_some_and(|s| self.swaps.iter().any(|(x, _)| *x == s)) && *dot == Dot::Warn;
                 let tipfull = if let Some(source) = set {
                     let url = match source {
                         deps::Set::Agility => paths::AGILITY_PAGE,
@@ -1058,18 +1064,24 @@ impl App {
                     if can && res.clicked() {
                         get = Some(*source);
                     }
-                    format!(
-                        "{value}\n{}\n{url}",
-                        self.t(match source {
-                            deps::Set::Helixsr => "helixsr_tip",
-                            deps::Set::PresetK => "presetk_tip",
-                            _ => "get_it_tip",
-                        })
-                    )
+                    if replaced {
+                        format!("{value}\n{tip}\n{}\n{url}", self.t("dll_swap_tip"))
+                    } else {
+                        format!(
+                            "{value}\n{}\n{url}",
+                            self.t(match source {
+                                deps::Set::Helixsr => "helixsr_tip",
+                                deps::Set::PresetK => "presetk_tip",
+                                _ => "get_it_tip",
+                            })
+                        )
+                    }
                 } else {
                     format!("{value}\n{tip}")
                 };
-                let label = if set.is_some() {
+                let label = if replaced {
+                    value.clone()
+                } else if set.is_some() {
                     format!("{}  →", self.t("get_it"))
                 } else if *key == "st_game" && *dot == Dot::Good {
                     found.clone()
@@ -1613,6 +1625,12 @@ impl App {
         let layer = self.root.layer.clone();
         let mut act = "";
         let sharing = self.share_rx.is_some();
+        let busy = self.task.is_some();
+        // While the cache is being cleared: the files removed so far.
+        let clearing = self.task.as_ref().filter(|t| matches!(t.work, Work::ClearCache)).map(|t| {
+            let n = t.progress.lock().map(|p| p.clone()).unwrap_or_default();
+            fmt(self.t("b_clearing"), &[if n.is_empty() { "0" } else { &n }])
+        });
         let items = [
             ("saves", "t_saves", "b_open", "\u{e74e}"),
             ("logs", "t_logs", "b_open", "\u{e8a5}"),
@@ -1634,7 +1652,7 @@ impl App {
             for (j, &(op, key, button, gl)) in pair.iter().enumerate() {
                 let r = cell(row, j, 2);
                 let note = self.t(&format!("{key}_note"));
-                let ready = i != 2 || !sharing;
+                let ready = (i != 2 || !sharing) && (op != "cache" || !busy);
                 let resp = if ready {
                     hit(ui, r, op)
                 } else {
@@ -1665,7 +1683,10 @@ impl App {
                 txt(
                     p,
                     r.left_center() + vec2(56., 12.),
-                    self.t(button).trim_end_matches(['.', '…']),
+                    match &clearing {
+                        Some(text) if op == "cache" => text.as_str(),
+                        _ => self.t(button).trim_end_matches(['.', '…']),
+                    },
                     strong(),
                     a,
                 );
@@ -1679,6 +1700,18 @@ impl App {
                 if resp.on_hover_text(note).clicked() && ready {
                     act = op;
                 }
+            }
+        }
+        // Only in a build that names a log intake (LUMEGX_LOGS_URL): off until the player says yes,
+        // here or on Home's card; this switch is an answer too.
+        if crate::support::URL.is_some() {
+            self.group(ui, self.t("grp_support"));
+            let row = slot(ui, 70.);
+            let was = self.s.on("share_logs");
+            self.switch(ui, row, "share_logs", "share_logs", "share_logs_note", "\u{eb51}");
+            let now = self.s.on("share_logs");
+            if now != was {
+                self.answer_logs(now);
             }
         }
         if matches!(
@@ -1697,13 +1730,7 @@ impl App {
                     paths::open(&d.display().to_string());
                 }
             }
-            "zip" => {
-                if let Some(l) = layer
-                    && services::log_zip(&l).is_none()
-                {
-                    self.say(self.t("m_no_zip"), Kind::Warning);
-                }
-            }
+            "zip" => self.report(None),
             "cache" => {
                 if let Some(l) = layer {
                     if paths::game_running() {
@@ -1713,7 +1740,7 @@ impl App {
                             self.t("m_clear"),
                             &[&paths::folder_mb(&l.home.join("cache")).to_string()],
                         );
-                        self.ask(ask, Kind::Question, Then::ClearCache(l));
+                        self.ask(ask, Kind::Question, Then::ClearCache);
                     }
                 }
             }
@@ -1732,6 +1759,8 @@ mod paste_tests {
     fn paste_button_requests_native_paste_and_field_accepts_text() {
         let dir = std::env::temp_dir().join(format!("vista-test-paste-{}", std::process::id()));
         let mut app = App::new(Root::at(&dir), Some("es".into()), Some(4));
+        // The row's layout with its mark beside it (marks no longer show on a first open).
+        app.highlights = Highlights::default();
         let ctx = egui::Context::default();
         fonts(&ctx);
         style(&ctx);
@@ -1749,7 +1778,8 @@ mod paste_tests {
                     modifiers: egui::Modifiers::NONE,
                 });
             }
-            let out = ctx.run_ui(input, |ui| app.extra_field(ui, row));
+            let mut out = ctx.run_ui(input, |ui| app.extra_field(ui, row));
+            out.textures_delta.clear();
             requested |= out.viewport_output.values().any(|vp| {
                 vp.commands
                     .iter()
@@ -1761,7 +1791,7 @@ mod paste_tests {
         let mut input = egui::RawInput::default();
         let data = "LARP_MESH_SKIP_BINDS=0; LARP_MESH_RECORDS_BATCH=128";
         input.events.push(egui::Event::Paste(data.to_owned()));
-        let _ = ctx.run_ui(input, |ui| app.extra_field(ui, row));
+        ctx.run_ui(input, |ui| app.extra_field(ui, row)).textures_delta.clear();
         assert_eq!(app.s.get("extra"), data);
     }
 }

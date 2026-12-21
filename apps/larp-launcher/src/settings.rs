@@ -40,16 +40,28 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("world_lod", "keep"),
     ("extra", ""),
     ("close_on_play", "on"),
+    ("music", "on"),
+    ("music_volume", "60"),
+    // Hidden (no control in the window): how loud the music is at the slider's top, in percent
+    // of full. At 35 the slider's 60 % default plays at about a fifth of full.
+    ("music_cap", "35"),
     ("nv_heap", "ask"),
     ("nv_heap_crash", "0"),
     ("update_check", "on"),
     ("saves_import", "ask"),
     ("crash_seen", "0"),
+    // Off until the player says yes (see `support::may_send`).
+    ("share_logs", "off"),
+    ("install_id", ""),
+    ("logs_sent", "0"),
+    // "answered" once the player has said yes or no to automated logs (see `App::answer_logs`).
+    ("logs_notice", ""),
 ];
 
 /// The keys a Reset puts back to their defaults: every choice of the pages (the game folder is
-/// kept by the caller); the hidden keys are not touched.
-pub const RESET_KEEPS: &[&str] = &["game_dir", "nv_heap", "nv_heap_crash", "update_check", "saves_import", "crash_seen"];
+/// kept by the caller); the hidden keys are not touched. Nor is the player's answer about
+/// automated logs: a Reset must not turn them back on.
+pub const RESET_KEEPS: &[&str] = &["music", "music_volume", "music_cap", "game_dir", "nv_heap", "nv_heap_crash", "update_check", "saves_import", "crash_seen", "share_logs", "install_id", "logs_sent", "logs_notice"];
 
 /// Keys of earlier launchers that nothing reads any more: a file that has them loads as without
 /// them, and the next save leaves them out (they are not kept as another launcher's options).
@@ -154,7 +166,7 @@ impl Settings {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        std::fs::write(path, output)
+        crate::paths::write_whole(path, output)
     }
 
     /// The choices back to their defaults, but the game folder (`game_dir`) and what
@@ -191,7 +203,11 @@ mod tests {
         s.set("crash_seen", "42");
         s.set("nv_heap", "2048");
         s.set("pipelines_all", "off");
+        assert_eq!(s.get("share_logs"), "off", "automated logs are off until the player says yes");
+        s.set("logs_notice", "answered");
         s.reset("C:\\g");
+        assert_eq!(s.get("share_logs"), "off", "a Reset does not turn automated logs on");
+        assert_eq!(s.get("logs_notice"), "answered", "nor ask again");
         assert_eq!(s.get("upscaler"), "fsr balanced");
         assert_eq!(s.get("crash_seen"), "42");
         assert_eq!(s.get("nv_heap"), "2048");

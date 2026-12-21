@@ -61,10 +61,51 @@ fn adapters() -> Vec<(String, String, u64)> {
         .collect()
 }
 
-/// An NVIDIA card in this PC (`LARP_LAUNCHER_NVIDIA=1` says yes, for testing).
+/// The display devices plugged in now, as Windows names them (`PCI\VEN_10DE&DEV_2484&…`), or
+/// `None` when Windows cannot list them. Unlike the registry's class keys, which keep an entry
+/// for every card a PC has had, this holds only the devices present, laptops' render-only cards
+/// included.
+fn present_displays() -> Option<Vec<String>> {
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+        CM_GETIDLIST_FILTER_CLASS, CM_GETIDLIST_FILTER_PRESENT, CM_Get_Device_ID_List_SizeW, CM_Get_Device_ID_ListW, CR_BUFFER_SMALL,
+        CR_SUCCESS,
+    };
+    let class = wide("{4d36e968-e325-11ce-bfc1-08002be10318}");
+    let flags = CM_GETIDLIST_FILTER_CLASS | CM_GETIDLIST_FILTER_PRESENT;
+    // A device can arrive between the two calls: then the list is a little longer; ask again.
+    for _ in 0..3 {
+        let mut len = 0u32;
+        // SAFETY: a terminated class name; `len` receives the list's length in characters.
+        if unsafe { CM_Get_Device_ID_List_SizeW(&mut len, class.as_ptr(), flags) } != CR_SUCCESS {
+            return None;
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        // SAFETY: a buffer of `buf.len()` characters.
+        match unsafe { CM_Get_Device_ID_ListW(class.as_ptr(), buf.as_mut_ptr(), buf.len() as u32, flags) } {
+            CR_SUCCESS => return Some(buf.split(|&c| c == 0).filter(|s| !s.is_empty()).map(String::from_utf16_lossy).collect()),
+            CR_BUFFER_SMALL => continue,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// A device name of NVIDIA's (PCI vendor 10DE).
+fn is_nvidia_device(id: &str) -> bool {
+    id.to_ascii_uppercase().contains("VEN_10DE")
+}
+
+/// An NVIDIA card in this PC now (`LARP_LAUNCHER_NVIDIA=1` says yes, for testing). A card that
+/// was taken out does not count: its driver's registry entry stays behind, and DLSS offered on
+/// that ground hid HelixSR on AMD cards and fetched NVIDIA's DLSS for them.
 pub fn has_nvidia() -> bool {
-    std::env::var("LARP_LAUNCHER_NVIDIA").is_ok_and(|v| v.trim() == "1")
-        || adapters().iter().any(|(n, p, _)| n.to_ascii_uppercase().contains("NVIDIA") || p.to_ascii_uppercase().contains("NVIDIA"))
+    if std::env::var("LARP_LAUNCHER_NVIDIA").is_ok_and(|v| v.trim() == "1") {
+        return true;
+    }
+    match present_displays() {
+        Some(ids) => ids.iter().any(|id| is_nvidia_device(id)),
+        None => adapters().iter().any(|(n, p, _)| n.to_ascii_uppercase().contains("NVIDIA") || p.to_ascii_uppercase().contains("NVIDIA")),
+    }
 }
 
 /// The RAM in bytes, and the commit limit (RAM and page files) in bytes.
@@ -92,7 +133,7 @@ fn screen() -> (u32, u32, u32) {
 /// What `larp.exe adapter` says: the card the layer runs on (`name\tMiB\t0xVVVV`).
 fn layer_adapter(layer: &Layer) -> Option<(String, f64)> {
     use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new(&layer.exe).arg("adapter").creation_flags(0x0800_0000).output().ok()?;
+    let out = crate::paths::helper_output(std::process::Command::new(&layer.exe).arg("adapter").creation_flags(0x0800_0000)).ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     let line = text.lines().rev().find(|l| l.contains('\t'))?;
     let mut parts = line.split('\t');
@@ -113,6 +154,46 @@ pub fn hardware(layer: Option<&Layer>) -> Hardware {
     let (w, h, hz) = screen();
     let (ram, _) = memory();
     Hardware { gpu, vram_gb, screen_w: w, screen_h: h, hz, ram_gb: ram as f64 / f64::from(1u32 << 30) }
+}
+
+/// The processor's name, as Windows shows it.
+fn cpu_name() -> Option<String> {
+    let name = reg_text(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString")?;
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!name.is_empty()).then_some(name)
+}
+
+/// Windows' name, release and build: "Windows 11 Pro 24H2 (26100)".
+fn windows_name() -> Option<String> {
+    const KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+    let product = reg_text(KEY, "ProductName")?;
+    let build = reg_text(KEY, "CurrentBuild").unwrap_or_default();
+    Some(windows_text(&product, reg_text(KEY, "DisplayVersion").as_deref().unwrap_or(""), &build))
+}
+
+/// Windows 11 still names itself "Windows 10" in `ProductName`; its builds start at 22000.
+fn windows_text(product: &str, release: &str, build: &str) -> String {
+    let mut name = product.trim().to_owned();
+    if build.trim().parse::<u32>().is_ok_and(|b| b >= 22000) {
+        name = name.replacen("Windows 10", "Windows 11", 1);
+    }
+    for part in [release.trim(), &format!("({})", build.trim())] {
+        if !part.is_empty() && part != "()" {
+            name.push(' ');
+            name.push_str(part);
+        }
+    }
+    name
+}
+
+/// The bug report form's "graphics card" and "CPU, RAM and Windows" lines for `hw`:
+/// ("AMD Radeon RX 5700 XT, 8 GB", "AMD Ryzen 7 5800X, 32 GB, Windows 10 Pro 21H2 (19044)").
+/// The driver's version is left for the player: AMD's own number is not the one they know.
+pub fn report_lines(hw: &Hardware) -> (String, String) {
+    let card = if hw.vram_gb > 0.0 { format!("{}, {:.0} GB", hw.gpu, hw.vram_gb.round()) } else { hw.gpu.clone() };
+    let ram = (hw.ram_gb > 0.0).then(|| format!("{:.0} GB", hw.ram_gb.round()));
+    let system = [cpu_name(), ram, windows_name()].into_iter().flatten().collect::<Vec<_>>().join(", ");
+    (card.replace('?', "").trim().to_owned(), system)
 }
 
 /// The suggestion for `hw`: (resolution, upscaler, frame rate, texture detail). `helixsr`:
@@ -306,6 +387,38 @@ pub fn memory_warning(lang: Lang) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nvidia_by_pci_vendor_only() {
+        assert!(is_nvidia_device(r"PCI\VEN_10DE&DEV_2484&SUBSYS_146B10DE&REV_A1\4&1A2B3C4D&0&0008"));
+        assert!(is_nvidia_device(r"pci\ven_10de&dev_1f08"));
+        // AMD (an RX 5500 XT), Intel and Microsoft's basic display driver.
+        assert!(!is_nvidia_device(r"PCI\VEN_1002&DEV_7340&SUBSYS_0B0E1002&REV_C5\6&2D5F1E3&0&00000019"));
+        assert!(!is_nvidia_device(r"PCI\VEN_8086&DEV_9BC5&SUBSYS_86941043&REV_05\3&11583659&0&10"));
+        assert!(!is_nvidia_device(r"ROOT\BasicDisplay\0000"));
+    }
+
+    #[test]
+    fn present_displays_lists_this_pcs_card() {
+        // Windows always has a display device here, the basic driver at least.
+        assert!(present_displays().is_some_and(|ids| !ids.is_empty()));
+    }
+
+    #[test]
+    fn windows_is_named_by_its_build() {
+        assert_eq!(windows_text("Windows 10 Pro", "24H2", "26100"), "Windows 11 Pro 24H2 (26100)");
+        assert_eq!(windows_text("Windows 10 IoT Enterprise LTSC 2021", "21H2", "19044"), "Windows 10 IoT Enterprise LTSC 2021 21H2 (19044)");
+        assert_eq!(windows_text("Windows 10 Home", "", ""), "Windows 10 Home");
+    }
+
+    #[test]
+    fn report_lines_name_the_card_and_its_memory() {
+        let (card, system) = report_lines(&hw("AMD Radeon RX 5700 XT", 7.98, 1920, 1080, 60));
+        assert_eq!(card, "AMD Radeon RX 5700 XT, 8 GB");
+        assert!(system.contains("32 GB"), "{system}");
+        // No answer from `larp.exe adapter` and none in the registry: the player fills it in.
+        assert_eq!(report_lines(&hw("?", 0.0, 1920, 1080, 60)).0, "");
+    }
 
     fn hw(gpu: &str, vram: f64, w: u32, h: u32, hz: u32) -> Hardware {
         Hardware { gpu: gpu.into(), vram_gb: vram, screen_w: w, screen_h: h, hz, ram_gb: 32.0 }

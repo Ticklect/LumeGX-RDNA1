@@ -6,9 +6,65 @@ pub enum Lang {
     Es,
     En,
     Pt,
+    Fr,
+    Pl,
+    Ru,
+    De,
+    Tr,
+    ZhCn,
+    ZhTw,
 }
 
-static ES: [(&str, &str); 249] = [
+impl Lang {
+    /// Every language, in the picker's order.
+    pub const ALL: [Lang; 10] =
+        [Lang::En, Lang::Pt, Lang::Es, Lang::Fr, Lang::Pl, Lang::Ru, Lang::De, Lang::Tr, Lang::ZhCn, Lang::ZhTw];
+
+    /// The language's tag, as `LumeVista.lang` and `--lang` hold it.
+    pub fn code(self) -> &'static str {
+        match self {
+            Lang::Es => "es",
+            Lang::En => "en",
+            Lang::Pt => "pt-BR",
+            Lang::Fr => "fr",
+            Lang::Pl => "pl",
+            Lang::Ru => "ru",
+            Lang::De => "de",
+            Lang::Tr => "tr",
+            Lang::ZhCn => "zh-CN",
+            Lang::ZhTw => "zh-TW",
+        }
+    }
+
+    /// The language's own name for itself.
+    pub fn name(self) -> &'static str {
+        match self {
+            Lang::Es => "Español",
+            Lang::En => "English",
+            Lang::Pt => "Português (Brasil)",
+            Lang::Fr => "Français",
+            Lang::Pl => "Polski",
+            Lang::Ru => "Русский",
+            Lang::De => "Deutsch",
+            Lang::Tr => "Türkçe",
+            Lang::ZhCn => "简体中文",
+            Lang::ZhTw => "繁體中文",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Lang> {
+        if code == "pt" {
+            return Some(Lang::Pt);
+        }
+        Lang::ALL.into_iter().find(|l| l.code().eq_ignore_ascii_case(code))
+    }
+
+    pub fn chinese(self) -> bool {
+        matches!(self, Lang::ZhCn | Lang::ZhTw)
+    }
+}
+
+static ES: [(&str, &str); 263] = [
     ("agility_missing", "Falta este componente obligatorio"),
     ("all_pipes", "Crear todas las canalizaciones en el menú"),
     ("all_pipes_note", "Activado: todas se crean en el menú antes de jugar; el primer inicio tarda más y no queda ninguna por crear durante el juego. Desactivado: solo las que usaron partidas anteriores; el resto se crea mientras juegas."),
@@ -16,17 +72,20 @@ static ES: [(&str, &str); 249] = [
     ("audio_lock_note", "Reserva hasta 1 GB para evitar cortes en sesiones largas. En automático queda desactivado."),
     ("auto_check", "Buscar actualizaciones al abrir y cada hora"),
     ("auto_check_note", "Consulta Vista y LumeGX mientras el juego esté cerrado. Tú confirmas cada instalación."),
+    ("b_apply", "Aplicar"),
     ("b_check", "Buscar ahora"),
     ("b_clear", "Vaciar…"),
+    ("b_clearing", "Vaciando… {0} archivos"),
     ("b_export", "Exportar…"),
     ("b_import", "Importar…"),
     ("b_no", "No"),
     ("b_ok", "Aceptar"),
     ("b_open", "Abrir"),
+    ("b_opt_out", "No participar"),
     ("b_reset", "Restablecer…"),
     ("b_update", "Actualizar a v{0}"),
     ("b_yes", "Sí"),
-    ("b_zip", "Crear ZIP"),
+    ("b_zip", "Informar"),
     ("beta_apply", "Aplicar"),
     ("beta_defer", "Diferir la preparación de mallas"),
     ("beta_defer_note", "Aplica las canalizaciones al ejecutar cada lote. Si desaparecen objetos, desactiva esta opción y reinicia el juego."),
@@ -48,6 +107,9 @@ static ES: [(&str, &str); 249] = [
     ("close_on_play", "Cerrar el lanzador al jugar"),
     ("console", "Consola"),
     ("console_note", "Series S reduce el consumo de memoria y el detalle gráfico."),
+    ("dll_other_version", "Otra versión de su fabricante"),
+    ("dll_replaced", "Sustituido por otra compilación"),
+    ("dll_swap_tip", "Estos archivos no son los que instala y comprueba el launcher. Haz clic para volver a poner los comprobados."),
     ("dlss_missing", "Sin instalar. Descárgalo o elige FSR."),
     ("dlss_model", "Modelo DLSS"),
     ("dlss_model_note", "El modelo K de HelixSR aporta nitidez con algo más de coste. Puede producir destellos en la vegetación."),
@@ -85,6 +147,7 @@ static ES: [(&str, &str); 249] = [
     ("grp_pipelines", "Shaders y canalizaciones"),
     ("grp_share", "Configuración de F10"),
     ("grp_status", "Estado"),
+    ("grp_support", "Apóyanos"),
     ("helixfsr_missing", "Sin instalar. Obtener (descarga 281 MB) para FSR 4 en GPU sin él"),
     ("helixsr_missing", "Sin instalar. La instalación de DLSS ocupa unos 400 MB y tarda entre 10 y 20 minutos."),
     ("helixsr_tip", "Descarga HelixSR 3.4.1 de GitHub, verifica su SHA-256 y prepara la red DLSS en este PC."),
@@ -98,6 +161,8 @@ static ES: [(&str, &str); 249] = [
     ("keyboard_note", "En el clásico, Espacio salta y Mayús corre. Personaliza las teclas en F10, Controles, Teclas."),
     ("lang_tip", "Idioma del lanzador"),
     ("live_note", "F10 permite cambiar estos ajustes durante la partida. F9 muestra el panel de rendimiento."),
+    ("logs_notice", "LumeGX mejora gracias a lo que aprendemos de los jugadores. Cuanta más gente juega, más a menudo conocemos los problemas, y para entender qué pasa en distintos PC, este lanzador puede enviar registros del juego depurados (se quitan tu usuario de Windows y el nombre del equipo). ¿Te parece bien?"),
+    ("logs_thanks", "¡Gracias!"),
     ("m_agility", "Falta D3D12Core.dll en bin\\D3D12. No se podrá crear el dispositivo. ¿Intentar iniciar igualmente?"),
     ("m_clear", "¿Vaciar la caché de shaders de {0} MB? El siguiente inicio recompilará todo y puede tardar 10 minutos o más."),
     ("m_close_game", "Cierra el juego primero."),
@@ -133,9 +198,11 @@ static ES: [(&str, &str); 249] = [
     ("m_share_no_game", "Selecciona primero la carpeta en Juego. Los ajustes de F10 se guardan con los datos del juego."),
     ("m_update_bad", "No se instaló la actualización. {0}"),
     ("m_update_done", "LumeGX se actualizó a v{0}. Se volverá a abrir el lanzador."),
+    ("m_zip_copied", "El ZIP de los registros está copiado: pégalo con Ctrl+V en el formulario de GitHub o en Discord. También queda abierta la carpeta donde está."),
     ("mesh_batch", "Tamaño de lote de mallas"),
     ("mesh_batch_note", "128 es el predeterminado. 32 y 64 son para pruebas."),
     ("missing", "Revisar instalación"),
+    ("music_toggle", "Música"),
     ("no_fsr", "Faltan las DLL de FSR en bin\\fsr. Se usará el suavizado del juego. Consulta Juego."),
     ("not_found", "Sin detectar"),
     ("off", "Desactivado"),
@@ -149,7 +216,7 @@ static ES: [(&str, &str); 249] = [
     ("pre_best", "Calidad"),
     ("pre_fps", "Más FPS"),
     ("pre_tip", "Aplica {0}, la versión más reciente de FSR y nitidez 0,2. Conserva la generación de fotogramas."),
-    ("presetk_hint", "Red de DLSS (Model E o Preset K): obtén el Preset K en Herramientas, Estado"),
+    ("presetk_hint", "Red de DLSS (Model E o Preset K): obtén el Preset K en Juego, Estado"),
     ("presetk_missing", "No está: Obtener (10 a 30 minutos) para una red DLSS más nítida"),
     ("presetk_tip", "Prepara el Preset K de HelixSR (la red DLSS 4 de NVIDIA) en este PC, junto a la red que ya tienes"),
     ("presets", "Perfiles"),
@@ -162,10 +229,13 @@ static ES: [(&str, &str); 249] = [
     ("reco_helixsr", "DLSS mediante HelixSR ofrece una imagen más limpia con un rendimiento similar a FSR equilibrado. Instálalo desde Juego."),
     ("reco_note", "{0} · {1} GB de VRAM · {2} × {3} a {4} Hz · {5} GB de RAM"),
     ("reco_ram", "Con menos de 16 GB de RAM, cierra las demás aplicaciones al jugar."),
+    ("reco_strip", "Ajustes sugeridos para este equipo ({0})"),
     ("reco_wait", "Detectando el equipo…"),
     ("resolution", "Resolución"),
     ("resolution_note", "El valor predeterminado usa la del juego."),
     ("sens", "Sensibilidad del ratón"),
+    ("share_logs", "Apoyarnos con registros automáticos"),
+    ("share_logs_note", "Tras cada sesión, el mismo ZIP de «Informar de un problema» llega al equipo de LumeGX: registros, ajustes y notas de cierres, sin tu usuario ni el nombre del equipo de Windows. Nos ayuda a ver patrones entre tarjetas y ajustes. Nunca mientras juegas. Se guardan 90 días."),
     ("sharpening", "Nitidez"),
     ("sharpening_note", "Usa el ajuste de FSR."),
     ("simple_light", "Iluminación simple"),
@@ -195,8 +265,8 @@ static ES: [(&str, &str); 249] = [
     ("t_saves", "Partidas y ajustes"),
     ("t_saves_note", "Carpeta de partidas y archivo settings.ini."),
     ("t_update", "Actualizaciones"),
-    ("t_zip", "Registros para informar de un error"),
-    ("t_zip_note", "Se crea un ZIP sin tu nombre de usuario de Windows."),
+    ("t_zip", "Informar de un problema"),
+    ("t_zip_note", "Crea un ZIP de los registros, sin tu usuario de Windows, y abre el formulario en GitHub."),
     ("tab_advanced", "Avanzado"),
     ("tab_controls", "Controles"),
     ("tab_display", "Pantalla"),
@@ -229,7 +299,7 @@ static ES: [(&str, &str); 249] = [
     ("v_fsr_quality", "FSR calidad (67 %)"),
     ("v_full", "Completo"),
     ("v_fullscreen", "Pantalla completa"),
-    ("v_game_taa", "TAA del juego"),
+    ("v_game_taa", "Desactivado (TAA del juego)"),
     ("v_kb_classic", "PC clásico"),
     ("v_kb_custom", "Personalizado"),
     ("v_kb_darner", "Darner (bindings.ini)"),
@@ -260,7 +330,7 @@ static ES: [(&str, &str); 249] = [
     ("xess_missing", "Sin instalar o incompleto. Descarga 73 MB para usar Intel XeSS (reescalado y generación de fotogramas)."),
 ];
 
-static EN: [(&str, &str); 249] = [
+static EN: [(&str, &str); 263] = [
     ("agility_missing", "missing (required)"),
     ("all_pipes", "Make every pipeline at the menu"),
     ("all_pipes_note", "On: every pipeline is made at the menu before play; a longer first start, nothing left to make while you play. Off: only those earlier runs drew; the rest are made during play"),
@@ -268,17 +338,20 @@ static EN: [(&str, &str); 249] = [
     ("audio_lock_note", "For sound that crackles or stutters in long sessions; keeps up to 1 GB of RAM for it. Automatic: off"),
     ("auto_check", "Check for updates at startup and hourly"),
     ("auto_check_note", "Checks Vista and LumeGX while the game is closed. You confirm each installation."),
+    ("b_apply", "Apply"),
     ("b_check", "Check now"),
     ("b_clear", "Clear..."),
+    ("b_clearing", "Clearing... {0} files"),
     ("b_export", "Export..."),
     ("b_import", "Import..."),
     ("b_no", "No"),
     ("b_ok", "OK"),
     ("b_open", "Open"),
+    ("b_opt_out", "No"),
     ("b_reset", "Reset..."),
     ("b_update", "Update to v{0}"),
     ("b_yes", "Yes"),
-    ("b_zip", "Make zip"),
+    ("b_zip", "Report"),
     ("beta_apply", "Apply"),
     ("beta_defer", "Defer mesh pipelines"),
     ("beta_defer_note", "Sets pipelines when the batch runs. If geometry disappears, turn this off and restart the game."),
@@ -300,6 +373,9 @@ static EN: [(&str, &str); 249] = [
     ("close_on_play", "Close this window when the game starts"),
     ("console", "Console"),
     ("console_note", "Series S: less memory, lower settings"),
+    ("dll_other_version", "another version from its maker"),
+    ("dll_replaced", "replaced by another build"),
+    ("dll_swap_tip", "These files are not the ones the launcher installs and checks. Click to put the checked ones back."),
     ("dlss_missing", "not there: Get it, or the FSR choices"),
     ("dlss_model", "DLSS network"),
     ("dlss_model_note", "HelixSR. Preset K: sharper, a little slower, can sparkle on foliage"),
@@ -337,6 +413,7 @@ static EN: [(&str, &str); 249] = [
     ("grp_pipelines", "Shaders and pipelines"),
     ("grp_share", "F10 settings"),
     ("grp_status", "Status"),
+    ("grp_support", "Support us"),
     ("helixfsr_missing", "not there: Get it (281 MB download) for FSR 4 on cards without it"),
     ("helixsr_missing", "not there: Get it (about 400 MB, 10 to 20 minutes) for DLSS on this card"),
     ("helixsr_tip", "Downloads HelixSR 3.4.1 from its GitHub release (SHA-256 checked) and builds DLSS's network on this PC"),
@@ -350,6 +427,8 @@ static EN: [(&str, &str); 249] = [
     ("keyboard_note", "Classic PC: Space jumps, Shift runs (the game's own scheme). Keys can be changed in F10 > Controls > Keys"),
     ("lang_tip", "Language of this window"),
     ("live_note", "These are written into the game's settings: F10 in the game still changes them; F9 shows the performance panel."),
+    ("logs_notice", "LumeGX gets better because of what we learn from players. The more people play, the more often we hear about problems, and to understand what's happening across different PCs, this launcher can send sanitized game logs (your Windows user and computer names are removed). Is that okay?"),
+    ("logs_thanks", "Thank you!"),
     ("m_agility", "bin\\D3D12 has no D3D12Core.dll: no device can be made. Start anyway?"),
     ("m_clear", "Delete the shader cache ({0} MB)? The next start compiles every shader again (10 minutes or more)."),
     ("m_close_game", "Close the game first."),
@@ -385,9 +464,11 @@ static EN: [(&str, &str); 249] = [
     ("m_share_no_game", "Choose the game folder first (Game tab): F10's settings are kept with the game's data."),
     ("m_update_bad", "The update was not installed: {0}"),
     ("m_update_done", "LumeGX is now v{0}. The launcher opens again."),
+    ("m_zip_copied", "The logs' zip is copied: paste it with Ctrl+V into the GitHub form or into Discord. The folder holding it is open too."),
     ("mesh_batch", "Mesh draw batch"),
     ("mesh_batch_note", "128 is the default. 32 and 64 are for testing"),
     ("missing", "Something is missing: see Game"),
+    ("music_toggle", "Music"),
     ("no_fsr", "No FSR DLLs in bin\\fsr: the game's own anti-aliasing is used (see Game)."),
     ("not_found", "not found"),
     ("off", "Off"),
@@ -401,7 +482,7 @@ static EN: [(&str, &str); 249] = [
     ("pre_best", "Best picture"),
     ("pre_fps", "Most FPS"),
     ("pre_tip", "Sets {0}, the newest FSR and 0.2 sharpening. Frame generation is left as it is."),
-    ("presetk_hint", "DLSS network choice (Model E or Preset K): get Preset K in Tools, Status"),
+    ("presetk_hint", "DLSS network choice (Model E or Preset K): get Preset K in Game, Status"),
     ("presetk_missing", "not there: Get it (10 to 30 minutes) for a sharper DLSS network"),
     ("presetk_tip", "Builds HelixSR's Preset K (NVIDIA's DLSS 4 network) on this PC, beside the network already there"),
     ("presets", "Presets"),
@@ -414,10 +495,13 @@ static EN: [(&str, &str); 249] = [
     ("reco_helixsr", "DLSS by HelixSR (Game page, Status: Get it) gives a cleaner picture at the frame rate of FSR balanced."),
     ("reco_note", "For {0} ({1} GB), a {2}x{3} screen at {4} Hz and {5} GB of RAM"),
     ("reco_ram", "Under 16 GB of RAM: close other programs while playing."),
+    ("reco_strip", "Suggested settings for this PC ({0})"),
     ("reco_wait", "Reading this PC..."),
     ("resolution", "Render resolution"),
     ("resolution_note", "Default: the game's own"),
     ("sens", "Mouse sensitivity"),
+    ("share_logs", "Support us with automated logs"),
+    ("share_logs_note", "After each session, the same zip as \"Report a problem\" goes to the LumeGX team: logs, settings and crash notes, with your Windows user and computer names taken out. It helps us spot patterns across cards and settings. Never while you play. Kept 90 days."),
     ("sharpening", "Sharpening"),
     ("sharpening_note", "FSR's own"),
     ("simple_light", "Simple lighting"),
@@ -447,8 +531,8 @@ static EN: [(&str, &str); 249] = [
     ("t_saves", "Saves and settings"),
     ("t_saves_note", "The game's saves and settings.ini"),
     ("t_update", "Updates"),
-    ("t_zip", "Logs for a bug report"),
-    ("t_zip_note", "A zip of the logs; your Windows user name is taken out"),
+    ("t_zip", "Report a problem"),
+    ("t_zip_note", "Makes a zip of the logs, without your Windows user name, and opens the form on GitHub"),
     ("tab_advanced", "Advanced"),
     ("tab_controls", "Controls"),
     ("tab_display", "Display"),
@@ -481,7 +565,7 @@ static EN: [(&str, &str); 249] = [
     ("v_fsr_quality", "FSR Quality (67%)"),
     ("v_full", "Full"),
     ("v_fullscreen", "Fullscreen"),
-    ("v_game_taa", "The game's own TAA"),
+    ("v_game_taa", "Off (the game's own TAA)"),
     ("v_kb_classic", "Classic PC (default)"),
     ("v_kb_custom", "Custom (your keys)"),
     ("v_kb_darner", "Darner (its bindings.ini)"),
@@ -512,7 +596,7 @@ static EN: [(&str, &str); 249] = [
     ("xess_missing", "not there or incomplete: Get it (73 MB) for the Intel XeSS upscaler and frame generation choices"),
 ];
 
-static PT: [(&str, &str); 249] = [
+static PT: [(&str, &str); 263] = [
     ("agility_missing", "faltando (obrigatório)"),
     ("all_pipes", "Criar todos os pipelines no menu"),
     ("all_pipes_note", "Ligado: todos são criados no menu antes de jogar; a primeira abertura demora mais e nenhum fica para criar durante o jogo. Desligado: só os que partidas anteriores usaram; o resto é criado enquanto você joga"),
@@ -520,17 +604,20 @@ static PT: [(&str, &str); 249] = [
     ("audio_lock_note", "Para som que picota ou engasga em sessões longas; reserva até 1 GB de RAM para ele. Automático: desligado"),
     ("auto_check", "Buscar atualizações ao abrir e a cada hora"),
     ("auto_check_note", "Verifica o Vista e o LumeGX com o jogo fechado. Você confirma cada instalação."),
+    ("b_apply", "Aplicar"),
     ("b_check", "Procurar agora"),
     ("b_clear", "Limpar..."),
+    ("b_clearing", "Limpando... {0} arquivos"),
     ("b_export", "Exportar..."),
     ("b_import", "Importar..."),
     ("b_no", "Não"),
     ("b_ok", "OK"),
     ("b_open", "Abrir"),
+    ("b_opt_out", "Não participar"),
     ("b_reset", "Restaurar..."),
     ("b_update", "Atualizar para v{0}"),
     ("b_yes", "Sim"),
-    ("b_zip", "Gerar zip"),
+    ("b_zip", "Relatar"),
     ("beta_apply", "Aplicar"),
     ("beta_defer", "Adiar pipelines de malhas"),
     ("beta_defer_note", "Aplica os pipelines ao executar o lote. Se objetos sumirem, desative a opção e reinicie o jogo."),
@@ -552,6 +639,9 @@ static PT: [(&str, &str); 249] = [
     ("close_on_play", "Fechar esta janela quando o jogo abrir"),
     ("console", "Console"),
     ("console_note", "Series S: menos memória, ajustes menores"),
+    ("dll_other_version", "outra versão do fabricante"),
+    ("dll_replaced", "substituído por outra compilação"),
+    ("dll_swap_tip", "Estes arquivos não são os que o launcher instala e confere. Clique para recolocar os conferidos."),
     ("dlss_missing", "ausente: Baixar, ou as opções de FSR"),
     ("dlss_model", "Rede do DLSS"),
     ("dlss_model_note", "HelixSR. Preset K: mais nítido, um pouco mais lento, pode cintilar na folhagem"),
@@ -589,6 +679,7 @@ static PT: [(&str, &str); 249] = [
     ("grp_pipelines", "Shaders e pipelines"),
     ("grp_share", "Ajustes do F10"),
     ("grp_status", "Status"),
+    ("grp_support", "Apoie a gente"),
     ("helixfsr_missing", "ausente: Baixar (281 MB) para ter FSR 4 em placas sem ele"),
     ("helixsr_missing", "ausente: Baixar (uns 400 MB, 10 a 20 minutos) para ter DLSS nesta placa"),
     ("helixsr_tip", "Baixa o HelixSR 3.4.1 da release no GitHub (SHA-256 conferido) e monta a rede do DLSS neste PC"),
@@ -602,6 +693,8 @@ static PT: [(&str, &str); 249] = [
     ("keyboard_note", "PC clássico: Espaço pula, Shift corre (o esquema do próprio jogo). As teclas se trocam no F10 > Controles > Teclas"),
     ("lang_tip", "Idioma desta janela"),
     ("live_note", "Estes vão para os ajustes do jogo: no jogo, o F10 ainda os muda; o F9 mostra o painel de desempenho."),
+    ("logs_notice", "O LumeGX melhora com o que aprendemos com os jogadores. Quanto mais gente joga, mais vezes ficamos sabendo de problemas, e para entender o que acontece em PCs diferentes, este launcher pode enviar logs do jogo limpos (seu usuário do Windows e o nome do computador são removidos). Tudo bem?"),
+    ("logs_thanks", "Obrigado!"),
     ("m_agility", "bin\\D3D12 não tem o D3D12Core.dll: nenhum dispositivo pode ser criado. Abrir mesmo assim?"),
     ("m_clear", "Apagar o cache de shaders ({0} MB)? A próxima abertura compila todos os shaders de novo (10 minutos ou mais)."),
     ("m_close_game", "Feche o jogo primeiro."),
@@ -637,9 +730,11 @@ static PT: [(&str, &str); 249] = [
     ("m_share_no_game", "Escolha a pasta do jogo primeiro (aba Jogo): os ajustes do F10 ficam junto dos dados do jogo."),
     ("m_update_bad", "A atualização não foi instalada: {0}"),
     ("m_update_done", "O LumeGX agora está na v{0}. O launcher vai abrir de novo."),
+    ("m_zip_copied", "O zip dos logs foi copiado: cole com Ctrl+V no formulário do GitHub ou no Discord. A pasta onde ele está também fica aberta."),
     ("mesh_batch", "Lote de desenho de malhas"),
     ("mesh_batch_note", "128 é o padrão. 32 e 64 são para teste"),
     ("missing", "Falta algo: veja Jogo"),
+    ("music_toggle", "Música"),
     ("no_fsr", "Sem as DLLs do FSR em bin\\fsr: usa o antialiasing do próprio jogo (veja Jogo)."),
     ("not_found", "não encontrado"),
     ("off", "Desligado"),
@@ -653,7 +748,7 @@ static PT: [(&str, &str); 249] = [
     ("pre_best", "Melhor imagem"),
     ("pre_fps", "Mais FPS"),
     ("pre_tip", "Usa {0}, o FSR mais novo e nitidez 0,2. A frame generation fica como está."),
-    ("presetk_hint", "Escolha da rede do DLSS (Model E ou Preset K): baixe o Preset K em Ferramentas, Status"),
+    ("presetk_hint", "Escolha da rede do DLSS (Model E ou Preset K): baixe o Preset K em Jogo, Status"),
     ("presetk_missing", "ausente: Baixar (10 a 30 minutos) para ter uma rede de DLSS mais nítida"),
     ("presetk_tip", "Monta o Preset K do HelixSR (a rede do DLSS 4 da NVIDIA) neste PC, ao lado da rede que já existe"),
     ("presets", "Predefinições"),
@@ -666,10 +761,13 @@ static PT: [(&str, &str); 249] = [
     ("reco_helixsr", "O DLSS pelo HelixSR (página Jogo, Status: Baixar) dá uma imagem mais limpa no frame rate do FSR Equilibrado."),
     ("reco_note", "Para {0} ({1} GB), tela de {2}x{3} a {4} Hz e {5} GB de RAM"),
     ("reco_ram", "Menos de 16 GB de RAM: feche outros programas enquanto joga."),
+    ("reco_strip", "Configurações sugeridas para este PC ({0})"),
     ("reco_wait", "Lendo este PC..."),
     ("resolution", "Resolução de render"),
     ("resolution_note", "Padrão: a do próprio jogo"),
     ("sens", "Sensibilidade do mouse"),
+    ("share_logs", "Apoiar com logs automáticos"),
+    ("share_logs_note", "Depois de cada sessão, o mesmo zip de \"Relatar um problema\" vai para a equipe do LumeGX: logs, configurações e notas de falhas, sem o seu usuário e o nome do computador no Windows. Ajuda a ver padrões entre placas e configurações. Nunca durante o jogo. Ficam guardados 90 dias."),
     ("sharpening", "Nitidez"),
     ("sharpening_note", "A do próprio FSR"),
     ("simple_light", "Iluminação simples"),
@@ -699,8 +797,8 @@ static PT: [(&str, &str); 249] = [
     ("t_saves", "Saves e ajustes"),
     ("t_saves_note", "Os saves do jogo e o settings.ini"),
     ("t_update", "Atualizações"),
-    ("t_zip", "Logs para relatar um bug"),
-    ("t_zip_note", "Um zip dos logs; o seu usuário do Windows é removido"),
+    ("t_zip", "Relatar um problema"),
+    ("t_zip_note", "Gera um zip dos logs, sem o seu usuário do Windows, e abre o formulário no GitHub"),
     ("tab_advanced", "Avançado"),
     ("tab_controls", "Controles"),
     ("tab_display", "Tela"),
@@ -733,7 +831,7 @@ static PT: [(&str, &str); 249] = [
     ("v_fsr_quality", "FSR Qualidade (67%)"),
     ("v_full", "Completo"),
     ("v_fullscreen", "Tela cheia"),
-    ("v_game_taa", "TAA do próprio jogo"),
+    ("v_game_taa", "Desligado (TAA do próprio jogo)"),
     ("v_kb_classic", "PC clássico (padrão)"),
     ("v_kb_custom", "Personalizado (as suas teclas)"),
     ("v_kb_darner", "Darner (o bindings.ini dele)"),
@@ -770,12 +868,38 @@ pub fn text(lang: Lang, key: &str) -> &'static str {
         Lang::Es => &ES,
         Lang::En => &EN,
         Lang::Pt => &PT,
+        Lang::Fr => &more::FR,
+        Lang::Pl => &more::PL,
+        Lang::Ru => &more::RU,
+        Lang::De => &more::DE,
+        Lang::Tr => &more::TR,
+        Lang::ZhCn => &more::ZH_CN,
+        Lang::ZhTw => &more::ZH_TW,
     };
-    match table.binary_search_by(|e| e.0.cmp(key)) {
-        Ok(i) => table[i].1,
-        Err(_) => Box::leak(key.to_owned().into_boxed_str()),
-    }
+    let find = |table: &[(&str, &'static str)]| table.binary_search_by(|e| e.0.cmp(key)).ok().map(|i| table[i].1);
+    // A text a later language does not have yet shows in English.
+    find(table).or_else(|| find(&EN)).unwrap_or_else(|| Box::leak(key.to_owned().into_boxed_str()))
 }
+
+/// A text written in the code in Spanish, Portuguese and English, in one of the later
+/// languages: looked up by its English, which is what shows when it has no translation.
+pub fn inline(lang: Lang, en: &'static str) -> &'static str {
+    let table: &[(&str, &str)] = match lang {
+        Lang::Fr => &more::FR_INLINE,
+        Lang::Pl => &more::PL_INLINE,
+        Lang::Ru => &more::RU_INLINE,
+        Lang::De => &more::DE_INLINE,
+        Lang::Tr => &more::TR_INLINE,
+        Lang::ZhCn => &more::ZH_CN_INLINE,
+        Lang::ZhTw => &more::ZH_TW_INLINE,
+        Lang::Es | Lang::En | Lang::Pt => return en,
+    };
+    table.binary_search_by(|e| e.0.cmp(en)).map_or(en, |i| table[i].1)
+}
+
+/// The later languages' tables (French, Polish, Russian, German, Turkish, Chinese).
+#[path = "texts_more.rs"]
+mod more;
 
 /// `template` with `{n}` (and `{n:...}`) replaced by `args[n]`, already formatted by the caller.
 pub fn fmt(template: &str, args: &[&str]) -> String {
@@ -816,6 +940,25 @@ mod tests {
             assert_eq!(e.0, p.0);
         }
         assert!(EN.windows(2).all(|w| w[0].0 < w[1].0));
+    }
+
+    #[test]
+    fn the_later_languages_are_in_order_and_keep_the_placeholders() {
+        let marks = |s: &str| {
+            let mut found: Vec<String> = s.match_indices('{').filter_map(|(i, _)| s[i..].find('}').map(|j| s[i..=i + j].to_owned())).collect();
+            found.sort();
+            found
+        };
+        for lang in [Lang::Fr, Lang::Pl, Lang::Ru, Lang::De, Lang::Tr, Lang::ZhCn, Lang::ZhTw] {
+            for (key, en) in EN.iter() {
+                assert_eq!(marks(text(lang, key)), marks(en), "{lang:?} {key}");
+            }
+            assert_ne!(text(lang, "ready"), text(Lang::En, "ready"), "{lang:?} has its own texts");
+            assert_eq!(inline(lang, "no such text"), "no such text");
+        }
+        for table in [&more::FR[..], &more::FR_INLINE, &more::PL, &more::PL_INLINE, &more::RU, &more::RU_INLINE, &more::DE, &more::DE_INLINE, &more::TR, &more::TR_INLINE, &more::ZH_CN, &more::ZH_CN_INLINE, &more::ZH_TW, &more::ZH_TW_INLINE] {
+            assert!(table.windows(2).all(|w| w[0].0 < w[1].0));
+        }
     }
 
     #[test]
