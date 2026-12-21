@@ -347,7 +347,7 @@ static EN: [(&str, &str); 263] = [
     ("b_no", "No"),
     ("b_ok", "OK"),
     ("b_open", "Open"),
-    ("b_opt_out", "Opt out"),
+    ("b_opt_out", "No"),
     ("b_reset", "Reset..."),
     ("b_update", "Update to v{0}"),
     ("b_yes", "Yes"),
