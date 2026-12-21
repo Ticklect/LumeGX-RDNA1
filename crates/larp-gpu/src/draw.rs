@@ -5981,6 +5981,13 @@ impl State {
         {
             self.after_foreign(list);
         }
+        // Uncovered ground's light history, behind the screen probes' resolve (`LARP_PROBE_HISTORY_FILL`).
+        if let Some(stage) = p.stages.first()
+            && crate::screenprobes::history_fill_after(&stage.shader.hash)
+            && crate::screenprobes::history_fill_dispatched(list, &self.table_views(p, true))
+        {
+            self.after_foreign(list);
+        }
         // The light score's read of what the dispatch wrote (`LARP_LIGHT_SCORE`).
         if let Some(stage) = p.stages.first()
             && crate::screenprobes::score_after(&stage.shader.hash)
@@ -10207,6 +10214,13 @@ impl State {
             if let Some(stage) = p.stages.first()
                 && crate::screenprobes::cache_emitters_wanted(&stage.shader.hash)
                 && crate::screenprobes::cache_emitters(list, &self.table_views(p, true))
+            {
+                self.after_foreign(list);
+            }
+            // Uncovered ground's light history, behind the screen probes' resolve (`LARP_PROBE_HISTORY_FILL`).
+            if let Some(stage) = p.stages.first()
+                && crate::screenprobes::history_fill_after(&stage.shader.hash)
+                && crate::screenprobes::history_fill_dispatched(list, &self.table_views(p, true))
             {
                 self.after_foreign(list);
             }

@@ -1397,4 +1397,111 @@ mod tests {
         let m = ((b >> 13) & 0x3ff) as u16;
         sign | ((e as u16) << 10) | m
     }
+
+    /// The history fill's rounds over `w` x `h` images; what the last `fill` works out for each pixel (light,
+    /// count) and what the images hold after the last `back`.
+    fn history_filled(card: &Card, w: u32, h: u32, light: &[u8], counts: &[u8], depth: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let text = format!("{}\n{}", super::super::histfill::SOURCE, r#"
+            [numthreads(8, 8, 1)]
+            void inspect(uint3 id : SV_DispatchThreadID) {
+                if (id.x < width && id.y < height) words.Store2((id.y * width + id.x) * 8, uint2(light[id.xy], counts[id.xy]));
+            }"#);
+        let (fill, back, inspect) = (card.pso(&text, s!("fill")), card.pso(&text, s!("back")), card.pso(&text, s!("inspect")));
+        let light = card.texture(w, h, DXGI_FORMAT_R32_UINT, 4, light, true);
+        let counts = card.texture(w, h, DXGI_FORMAT_R8_UINT, 1, counts, true);
+        let depth = card.texture(w, h, DXGI_FORMAT_R16_FLOAT, 2, depth, true);
+        let bytes = (w * h * 8) as usize;
+        let (worked, after) = (card.buffer(&vec![0; bytes]), card.buffer(&vec![0; bytes]));
+        let (cpu, table) = card.pass.table(&card.device);
+        let at = |k: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + (k * card.pass.step) as usize };
+        let mut c = [0u32; CONSTANTS as usize];
+        (c[0], c[1], c[2]) = (w, h, 3);
+        // SAFETY: slots of the test's heap; textures and buffers live through the readback; an open list.
+        unsafe {
+            card.device.CreateUnorderedAccessView(&light, None::<&ID3D12Resource>, Some(&uav(DXGI_FORMAT_R32_UINT)), at(3));
+            card.device.CreateUnorderedAccessView(&counts, None::<&ID3D12Resource>, Some(&uav(DXGI_FORMAT_R8_UINT)), at(4));
+            card.device.CreateUnorderedAccessView(&depth, None::<&ID3D12Resource>, Some(&uav(DXGI_FORMAT_R16_FLOAT)), at(8));
+            let rounds = (0..super::super::histfill::ROUNDS).flat_map(|_| [(&fill, &worked), (&back, &worked)]);
+            for (pso, words) in rounds.chain([(&inspect, &after)]) {
+                bind(&card.list, &card.pass, table, &[(P_WORDS, words.GetGPUVirtualAddress())]);
+                card.list.SetComputeRoot32BitConstants(P_CONSTANTS, CONSTANTS, c.as_ptr().cast(), 0);
+                card.list.SetPipelineState(pso);
+                card.list.Dispatch(w.div_ceil(8), h.div_ceil(8), 1);
+                card.uav_barrier();
+            }
+        }
+        // The buffers leave their unordered-access use with the run, before they are copied from.
+        card.run();
+        (card.read(&worked, 0, bytes as u64), card.read(&after, 0, bytes as u64))
+    }
+
+    /// Ground a body uncovered (a short history beside a long one at the same depth) takes the long one's light
+    /// and count; settled ground, the body, ground at another depth and ground with no longer-lived neighbour stay.
+    #[test]
+    #[ignore = "needs a D3D12 device with R8_UINT and R16_FLOAT typed UAV loads"]
+    fn uncovered_ground_takes_its_neighbours_history() {
+        let card = Card::new();
+        let (w, h) = (96u32, 64u32);
+        let e5 = |v: u32| v | (v << 9) | (v << 18) | (23 << 27); // v / 2 in each channel, as the encoder writes it for v of 256..512
+        let (settled, fresh, body, far) = (e5(400), e5(300), e5(270), e5(500));
+        let near = half_bits(10.0).to_le_bytes();
+        let away = half_bits(30.0).to_le_bytes();
+        let mut light = Vec::new();
+        let mut counts = Vec::new();
+        let mut depth = Vec::new();
+        // Columns 0..64: ground at 10 with a body (class bits set) at 20..30 x 20..40 and the strip it uncovered
+        // at 30..40. Columns 64..96: ground at 30, all of it with a short history.
+        let kind = |x: u32, y: u32| -> (u32, u8, [u8; 2]) {
+            if x >= 64 {
+                (far, 2, away)
+            } else if (20..30).contains(&x) && (20..40).contains(&y) {
+                (body, 0x40 | 15, near)
+            } else if (30..40).contains(&x) && (20..40).contains(&y) || (20..64).contains(&x) && y >= 44 {
+                // (and a strip wider than one reach, along the bottom)
+                (fresh, 2, near)
+            } else {
+                (settled, 0x20 | 15, near)
+            }
+        };
+        for y in 0..h {
+            for x in 0..w {
+                let (l, c, d) = kind(x, y);
+                light.extend_from_slice(&l.to_le_bytes());
+                counts.push(c);
+                depth.extend_from_slice(&d);
+            }
+        }
+        let (worked, after) = history_filled(&card, w, h, &light, &counts, &depth);
+        assert_eq!(worked, after, "what the fill works out is what the images hold");
+        let word = |x: u32, y: u32, k: usize| {
+            let i = ((y * w + x) * 8) as usize + 4 * k;
+            u32::from_le_bytes(after[i..i + 4].try_into().unwrap())
+        };
+        for y in 0..h {
+            for x in 0..w {
+                let (l, c, _) = kind(x, y);
+                if c == 2 && x < 64 {
+                    assert_eq!((word(x, y, 0), word(x, y, 1)), (settled, 15), "uncovered ground at {x},{y}");
+                } else {
+                    assert_eq!((word(x, y, 0), word(x, y, 1)), (l, u32::from(c)), "left as it was at {x},{y}");
+                }
+            }
+        }
+    }
+
+    /// The fill on recorded images of a resolve, for a comparison outside: `LARP_TEST_HISTORY_FILL` names a folder
+    /// with `light.bin` (32 bits a pixel), `counts.bin` (8) and `depth.bin` (16), 1920 x 1072; `filled.bin` is
+    /// written there (light and count, 32 bits each).
+    #[test]
+    #[ignore = "needs a D3D12 device and recorded images"]
+    fn history_fill_on_recorded_images() {
+        let Ok(folder) = std::env::var("LARP_TEST_HISTORY_FILL") else { return };
+        let folder = std::path::Path::new(&folder);
+        let read = |name: &str| std::fs::read(folder.join(name)).expect("an image");
+        let (w, h) = (1920u32, 1072u32);
+        let card = Card::new();
+        let (worked, after) = history_filled(&card, w, h, &read("light.bin"), &read("counts.bin"), &read("depth.bin"));
+        assert_eq!(worked, after);
+        std::fs::write(folder.join("filled.bin"), &after).expect("written");
+    }
 }

@@ -264,7 +264,7 @@ const IS_PROBE_MISS: u8 = 8;
 /// its `_ReflectiveCaustics` and `_CB` forms, of both its source versions):
 /// with empty walks every probe ray misses and brings the sky's light, also
 /// the rough specular light rough floors indoors show (Old Wolf v0.3.3).
-const PROBES: [&str; 6] = [
+pub(crate) const PROBES: [&str; 6] = [
     "2fc5d11ece80c884",
     "34fb51b8a0312e82",
     "5053352ac4370ca1",

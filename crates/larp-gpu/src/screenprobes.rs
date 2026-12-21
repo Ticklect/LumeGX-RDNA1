@@ -87,6 +87,7 @@ const AGES: u32 = 0x1010_1010;
 /// Probes in a row of tiles' first slots: the activation's base probes come first, then three more sets.
 const SETS: u64 = 4;
 
+mod histfill;
 mod lampterm;
 mod score;
 mod simple;
@@ -96,6 +97,7 @@ pub(crate) use score::{
     LIT_PROGRAM as SCORE_LIT_PROGRAM, after_wanted as score_after, dispatched as score_dispatched, drawn as score_drawn, on as score_on,
     upscaled as score_upscaled,
 };
+pub(crate) use histfill::{after_wanted as history_fill_after, dispatched as history_fill_dispatched};
 pub(crate) use worldcache::{emitters as cache_emitters, emitters_wanted as cache_emitters_wanted};
 
 static TAKEN: AtomicU64 = AtomicU64::new(0);
