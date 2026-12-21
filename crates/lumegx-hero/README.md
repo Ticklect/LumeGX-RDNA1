@@ -23,7 +23,7 @@ struct Launcher { hero: HeroScene /* ... */ }
 
 impl Launcher {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        fonts::install(&cc.egui_ctx);                       // Poppins, Anton, Inter (OFL)
+        fonts::install_wordmark(&cc.egui_ctx);              // Poppins, for the logo (OFL)
         Self { hero: HeroScene::coast().expect("hero assets") }
     }
 }
@@ -60,10 +60,10 @@ to `LgxLogo`; the logo then switches state without animating.
 
 ## Feature flags
 
-* `embed-assets` (default): bakes the coast art, masks and fonts into the binary (about
-  1.6 MB). Turn it off to load from disk with `HeroAssets::from_dir` and register your own
-  fonts (families `fonts::WORDMARK`, `fonts::TITLE`, `fonts::UI`; anything missing falls back
-  to egui's default font instead of panicking).
+* `embed-assets` (default): bakes the coast art, masks and the wordmark font into the binary
+  (about 0.6 MB). Turn it off to load from disk with `HeroAssets::from_dir` and register your
+  own font as the family `fonts::WORDMARK`; if it is missing, the logo falls back to egui's
+  default font instead of panicking.
 * `wgpu` (off by default): adds `enable_wgpu` and a small WGSL shader (`src/hero.wgsl`) that
   warps the art per pixel (palms, clouds, water, road, heat) in one draw call. Without it,
   which is how the launcher runs (eframe on **glow**), the CPU path does the same warps with
@@ -112,4 +112,4 @@ with `HeroAssets::from_dir`.
   exhaust, birds and glint move, with the car and skyline still.
 * Not verified: the `wgpu` path inside the launcher, which does not use it.
 
-Fonts: Poppins, Anton and Inter, SIL Open Font License 1.1 (see `assets/fonts/OFL-*.txt`).
+Font: Poppins, SIL Open Font License 1.1 (see `assets/fonts/OFL-Poppins.txt`).

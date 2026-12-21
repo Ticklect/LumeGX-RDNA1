@@ -6,19 +6,15 @@
 //!   their ground shadows, clouds drift, water ripples and glints, the wet road shimmers,
 //!   heat and slow smoke rise from the exhaust, two birds glide and loop).
 //!   Runs on egui shapes alone, or with a small WGSL shader for per-pixel warps
-//!   (feature `wgpu`, on by default).
+//!   (feature `wgpu`, off by default).
 //! * [`LgxLogo`]: the LGX drawer and the eclipse-to-sun reveal.
 //!
-//! ```no_run
+//! ```ignore
 //! # struct App { hero: lumegx_hero::HeroScene }
 //! # impl App {
 //! fn new(cc: &eframe::CreationContext<'_>) -> App {
-//!     lumegx_hero::fonts::install(&cc.egui_ctx);
-//!     let mut hero = lumegx_hero::HeroScene::coast().expect("hero assets");
-//!     if let Some(rs) = cc.wgpu_render_state.as_ref() {
-//!         hero.enable_wgpu(rs, Default::default());
-//!     }
-//!     App { hero }
+//!     lumegx_hero::fonts::install_wordmark(&cc.egui_ctx);
+//!     App { hero: lumegx_hero::HeroScene::coast().expect("hero assets") }
 //! }
 //! fn ui(&mut self, ui: &mut egui::Ui) {
 //!     let rect = egui::Rect::from_min_size(ui.min_rect().min, egui::vec2(1140.0, 447.0));
