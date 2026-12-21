@@ -43,8 +43,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("music", "on"),
     ("music_volume", "60"),
     // Hidden (no control in the window): how loud the music is at the slider's top, in percent
-    // of full. At 42 the slider's 60 % default plays at a quarter of full.
-    ("music_cap", "42"),
+    // of full. At 35 the slider's 60 % default plays at about a fifth of full.
+    ("music_cap", "35"),
     ("nv_heap", "ask"),
     ("nv_heap_crash", "0"),
     ("update_check", "on"),

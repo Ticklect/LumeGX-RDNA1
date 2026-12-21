@@ -193,11 +193,11 @@ fn flag(p: &egui::Painter, r: Rect, lang: Lang) {
     p.rect_stroke(r, 1.5, Stroke::new(1., Color32::from_black_alpha(90)), StrokeKind::Inside);
 }
 /// The music's level from the slider (0..100 %), up to `music_cap` (a hidden setting, in
-/// percent of full; 42 by default, so the slider's 60 % default is a quarter of full and the
+/// percent of full; 35 by default, so the slider's 60 % default is about a fifth of full and the
 /// music never starts loud).
 fn music_gain(s: &Settings) -> f32 {
     let level = s.get("music_volume").parse::<f32>().unwrap_or(60.).clamp(0., 100.);
-    let cap = s.get("music_cap").parse::<f32>().unwrap_or(42.).clamp(0., 100.);
+    let cap = s.get("music_cap").parse::<f32>().unwrap_or(35.).clamp(0., 100.);
     cap / 100. * level / 100.
 }
 /// A heart, `size` across, centred on `at`: two round lobes and a point below.
@@ -946,9 +946,9 @@ impl App {
         let now = ctx.input(|i| i.time);
         if self.intro.is_none() {
             // The sound starts with the intro's first frame; the songs are scheduled behind it.
-            // Quiet by default: the slider's 60 % is a quarter of full, and the intro sound keeps
+            // Quiet by default: the slider's 60 % is about a fifth of full, and the intro sound keeps
             // the balance with it that the sound's author set (0.9 to 0.8).
-            let mut audio = crate::launcher_audio::LauncherAudio::start(0.28, music_gain(&self.s));
+            let mut audio = crate::launcher_audio::LauncherAudio::start(0.24, music_gain(&self.s));
             if !self.s.on("music") {
                 audio.mute_music_now();
             }
