@@ -6,19 +6,19 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 pub const VISTA: &str = "3.1.0";
-/// Vista's own update channel: the community fork, unless a build pins another repository
-/// (`VISTA_RELEASE_REPO`). The engine's updates stay with the project (`catalog`).
+/// Vista's own update channel: this project's repository (the engine's too) unless a build
+/// pins another one (`VISTA_RELEASE_REPO`). What it offers is an executable for every player, so
+/// it stays where the engine's updates come from.
 pub const PUBLISHER: Option<&str> = match option_env!("VISTA_RELEASE_REPO") {
     Some(repo) => Some(repo),
-    None => Some("icyFri/LumeGX-Community"),
+    None => Some("gabztoo/LumeGX-RDNA1"),
 };
-/// Of the publisher's releases, the launcher takes only those made from this branch (GitHub's
-/// `target_commitish`): the fork's other releases (community patches) are not the launcher's.
-/// `VISTA_RELEASE_BRANCH` names another; an empty one takes any branch.
+/// With a branch named here (`VISTA_RELEASE_BRANCH`), the launcher takes only the publisher's
+/// releases made from it (GitHub's `target_commitish`), for a repository that also keeps others.
+/// Any branch unless a build names one: each channel already takes only its own file.
 pub const PUBLISHER_BRANCH: Option<&str> = match option_env!("VISTA_RELEASE_BRANCH") {
-    Some(branch) if branch.is_empty() => None,
-    Some(branch) => Some(branch),
-    None => Some("launcher"),
+    Some(branch) if !branch.is_empty() => Some(branch),
+    _ => None,
 };
 pub type Progress = std::sync::Arc<std::sync::Mutex<String>>;
 type Base = (u32, u32, u32);
@@ -317,6 +317,18 @@ pub fn tidy(root: &Root) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_launcher_and_the_engine_update_from_the_same_repository() {
+        // Unless the build itself names another.
+        if option_env!("VISTA_RELEASE_REPO").is_none() {
+            let base = format!("https://github.com/{}/releases/download", PUBLISHER.unwrap());
+            assert_eq!(base, RELEASE_DOWNLOAD);
+        }
+        if option_env!("VISTA_RELEASE_BRANCH").is_none() {
+            assert_eq!(PUBLISHER_BRANCH, None);
+        }
+    }
 
     #[test]
     fn the_launcher_takes_only_releases_from_its_branch() {
