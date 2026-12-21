@@ -15,7 +15,7 @@ use crate::settings::Settings;
 use crate::system::{self, Hardware, RES_SIZES};
 use crate::texts::{Lang, fmt, text};
 use crate::update::{self, Progress, Release};
-use crate::{deps, lab, play, services};
+use crate::{deps, lab, play, services, support};
 
 mod ui_colors {
     use eframe::egui::Color32;
@@ -306,6 +306,16 @@ pub struct App {
     /// while the launcher is open, what its F10 menu changed is taken back.
     game_was_running: bool,
     game_checked: Option<std::time::Instant>,
+    /// A logs upload on its thread: the `play.log` time sent.
+    logs_rx: Option<Receiver<Result<i64, String>>>,
+    /// Set to end that upload at once: PLAY sets it, so that nothing is sent while the game runs.
+    logs_stop: Arc<std::sync::atomic::AtomicBool>,
+    /// The strip that tells the player about automated logs and offers "Opt out", while it is
+    /// shown: from the first open of a build that sends them until it is closed or answered.
+    notice: bool,
+    /// This is the run the strip first showed in: nothing is sent in it, so that "Opt out"
+    /// comes before the first upload.
+    notice_run: bool,
     /// The game the launcher started, while it runs: a thread waits on its process and says
     /// when it ends (see [`App::watch_game`]). Meanwhile nothing else is looked at.
     game_rx: Option<Receiver<()>>,
@@ -319,6 +329,8 @@ impl App {
     pub fn new(root: Root, lang_arg: Option<String>, page_arg: Option<usize>) -> App {
         let first_open = !root.ini().is_file();
         let loaded = play::load_settings(&root.ini(), root.layer.as_ref());
+        // Told once, in a build that sends logs, to a player who has them on (the default).
+        let notice = support::URL.is_some() && loaded.on("share_logs") && loaded.get("logs_notice") != "shown";
         // Reflect in-game choices without writing the INI until the user edits or starts.
         let mut s = loaded.clone();
         play::sync_from_game(&mut s, root.layer.as_ref());
@@ -349,6 +361,10 @@ impl App {
             saved: s.clone(),
             game_was_running: false,
             game_checked: None,
+            logs_rx: None,
+            logs_stop: Arc::default(),
+            notice,
+            notice_run: notice,
             game_rx: None,
             s,
             lang,
@@ -598,6 +614,7 @@ impl App {
         self.offer_deps();
         self.offer_saves();
         self.offer_crash();
+        self.send_logs();
         if self.s.get("update_check") == "on" {
             self.start_check();
         }
@@ -642,6 +659,49 @@ impl App {
         }
         self.s.set("saves_import", "done");
         self.say(self.t("m_saves_copied"), Kind::Info);
+    }
+
+    /// With "Support us with automated logs" on: the last session, if not sent yet and the game
+    /// is closed, zipped and sent on a thread of its own. Called when the launcher opens (the
+    /// launcher closes on PLAY by default, or the PC went down) and when it sees the game end.
+    fn send_logs(&mut self) {
+        if support::URL.is_none() || !self.s.on("share_logs") || self.logs_rx.is_some() {
+            return;
+        }
+        // The run the player is first told in sends nothing: "Opt out" comes first. The
+        // telling is kept at once, so that the next open sends.
+        if self.notice_run {
+            self.s.set("logs_notice", "shown");
+            return;
+        }
+        // Made at the first upload, kept in launcher.ini (saved with the other settings).
+        if !support::valid_id(self.s.get("install_id")) {
+            let Some(id) = support::new_install_id() else { return };
+            self.s.set("install_id", id);
+        }
+        let install = self.s.get("install_id").to_owned();
+        let Some(layer) = self.root.layer.clone() else { return };
+        let sent = self.s.get("logs_sent").parse::<i64>().unwrap_or(0);
+        let Some((log_time, reason)) = support::unsent(&layer, sent) else { return };
+        if paths::game_running() {
+            return;
+        }
+        let hw = self.hw.clone();
+        let game = self.root.version.clone();
+        let (tx, rx) = channel();
+        // A flag of its own: one PLAY set stays set for the upload it stopped.
+        self.logs_stop = Arc::default();
+        let stop = self.logs_stop.clone();
+        std::thread::spawn(move || {
+            let hw = hw.unwrap_or_else(|| system::hardware(Some(&layer)));
+            let (card, system) = system::report_lines(&hw);
+            let about = support::About { launcher: update::VISTA.to_owned(), game, card, system };
+            let done = support::send(&layer, &install, reason, &about, &stop)
+                .map(|()| log_time)
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(done);
+        });
+        self.logs_rx = Some(rx);
     }
 
     fn offer_crash(&mut self) {
@@ -902,6 +962,9 @@ impl App {
         }
         let _ = self.s.save(&self.root.ini());
         self.saved = self.s.clone();
+        // Nothing is sent while the game runs: an upload under way ends here, and its session
+        // is sent after this one.
+        self.logs_stop.store(true, std::sync::atomic::Ordering::Relaxed);
         match play::start(&self.s, &layer) {
             Ok(game) => {
                 // The music makes way for the game.
@@ -1059,12 +1122,14 @@ impl App {
                 self.game_was_running = paths::game_running();
                 self.music_after_game(ctx);
                 self.game_checked = Some(std::time::Instant::now());
+                self.send_logs();
             }
         } else if self.game_checked.is_none_or(|t| t.elapsed() >= GAME_LOOK) {
             self.game_checked = Some(std::time::Instant::now());
             let running = paths::game_running();
             if self.game_was_running && !running {
                 play::sync_from_game(&mut self.s, self.root.layer.as_ref());
+                self.send_logs();
             }
             // A game started from elsewhere: the music makes way for it too.
             if !self.game_was_running && running && let Some(audio) = self.audio.as_mut() {
@@ -1074,6 +1139,15 @@ impl App {
             self.game_was_running = running;
             if ended {
                 self.music_after_game(ctx);
+            }
+        }
+        if let Some(rx) = &self.logs_rx
+            && let Ok(done) = rx.try_recv()
+        {
+            self.logs_rx = None;
+            // A failed upload is tried again after the next session, quietly.
+            if let Ok(t) = done {
+                self.s.set("logs_sent", t.to_string());
             }
         }
         // While its own game runs the window sleeps: the end of the game wakes it.

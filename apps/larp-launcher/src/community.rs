@@ -1,4 +1,4 @@
-//! Public, read-only GitHub feed. No access tokens, executable downloads or telemetry.
+//! Public, read-only GitHub feed. No access tokens or executable downloads.
 use crate::paths;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};

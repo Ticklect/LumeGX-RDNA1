@@ -16,6 +16,7 @@ mod deps;
 mod paths;
 mod play;
 mod services;
+mod support;
 mod settings;
 mod system;
 mod launcher_audio;

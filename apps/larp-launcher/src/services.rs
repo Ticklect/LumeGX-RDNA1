@@ -26,8 +26,81 @@ pub fn last_crash(layer: Option<&Layer>) -> Option<Crash> {
             best = Some(c);
         }
     }
-    let best = best?;
+    // A full crash (the PC went down) leaves no line in `crashes.log`: the newer of the two.
+    // A crash the game wrote in that same session keeps its own error line: `play.log` is
+    // written a moment after `crashes.log`, which alone would make the full crash the newer.
+    let best = match (best, full_crash(layer?)) {
+        (Some(c), Some(f)) => Some(if f.when > c.when + 120 { f } else { c }),
+        (c, f) => c.or(f),
+    }?;
     (crate::paths::unix_now() - best.when <= 3 * 24 * 3600).then_some(best)
+}
+
+/// What a full crash says in place of the error line.
+pub const FULL_CRASH: &str = "Windows went down without shutting down after the game's last log line (no error was written).";
+
+/// The game's last session, if Windows went down without shutting down after it: the PC booted
+/// since `play.log` was last written, and its last clean shutdown came before that write. Windows
+/// writes `ShutdownTime` only on a clean shutdown, so a crash, a hang ended by the power button or
+/// a power cut leave it older. Its time is `play.log`'s. Not when the log shows the game had
+/// already closed ([`ended`]): a power cut hours after the player quit is not the game's.
+pub fn full_crash(layer: &Layer) -> Option<Crash> {
+    let log = crate::support::play_log_time(layer)?;
+    if !went_down_after(log, boot_time()?, last_clean_shutdown()?) {
+        return None;
+    }
+    let tail = log_tail(&layer.home.join("logs").join("play.log"), 32 << 10)?;
+    (!ended(&tail)).then(|| Crash { when: log, what: FULL_CRASH.to_owned() })
+}
+
+/// Whether the end of a `play.log` shows the game closing by itself: the line larp writes when
+/// the title is told to end (`title: ending (...)`, after the window is closed or the game is
+/// quit), or a failure of its own that ended it (`larp: ...`, which `crashes.log` has too).
+/// A log that just stops has neither.
+fn ended(tail: &str) -> bool {
+    tail.contains("title: ending (") || tail.lines().rev().take(3).any(|l| l.starts_with("larp: "))
+}
+
+/// The last `most` bytes of the file at `path`, as text (bytes that are not UTF-8 replaced).
+fn log_tail(path: &Path, most: u64) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(most))).ok()?;
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn went_down_after(log: i64, boot: i64, shutdown: i64) -> bool {
+    // A minute's slack each way: the boot time comes from a tick count, and a log written in
+    // the last moments of a clean shutdown is no crash.
+    boot > log + 60 && shutdown + 60 < log
+}
+
+/// When Windows last started, in unix seconds.
+fn boot_time() -> Option<i64> {
+    // SAFETY: no arguments.
+    let up = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() } / 1000;
+    Some(crate::paths::unix_now() - up as i64)
+}
+
+/// When Windows last shut down cleanly, in unix seconds (`ShutdownTime`, a FILETIME).
+fn last_clean_shutdown() -> Option<i64> {
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_BINARY, RegGetValueW};
+    let key: Vec<u16> = "SYSTEM\\CurrentControlSet\\Control\\Windows\0".encode_utf16().collect();
+    let name: Vec<u16> = "ShutdownTime\0".encode_utf16().collect();
+    let mut ft = [0u8; 8];
+    let mut size = 8u32;
+    // SAFETY: wide NUL-ended names; a buffer of `size` bytes.
+    let r = unsafe {
+        RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), name.as_ptr(), RRF_RT_REG_BINARY, std::ptr::null_mut(), ft.as_mut_ptr().cast(), &mut size)
+    };
+    if r != 0 || size != 8 {
+        return None;
+    }
+    // FILETIME: 100 ns steps since 1601.
+    Some((u64::from_le_bytes(ft) / 10_000_000) as i64 - 11_644_473_600)
 }
 
 fn newest_in(text: &str) -> Option<Crash> {
@@ -95,6 +168,13 @@ pub fn report_url(crash: Option<(&Crash, &str)>, version: &str, card: &str, syst
 /// nothing to zip, does not hand an older zip from `logs` to a new report. An older `larp.exe`
 /// that says nothing: the newest zip in `logs`, if made by this run.
 pub fn log_zip(layer: &Layer) -> Option<PathBuf> {
+    let zip = make_log_zip(layer)?;
+    crate::paths::show_in_folder(&zip);
+    Some(zip)
+}
+
+/// The logs' zip that `larp.exe zip-logs` makes now, as [`log_zip`], without showing it.
+pub fn make_log_zip(layer: &Layer) -> Option<PathBuf> {
     use std::os::windows::process::CommandExt;
     let started = std::time::SystemTime::now();
     let out = crate::paths::helper_output(
@@ -111,11 +191,7 @@ pub fn log_zip(layer: &Layer) -> Option<PathBuf> {
         Made::Empty => return None,
         Made::Unsaid => newest_zip_since(&layer.home.join("logs"), started)?,
     };
-    if !zip.is_file() {
-        return None;
-    }
-    crate::paths::show_in_folder(&zip);
-    Some(zip)
+    zip.is_file().then_some(zip)
 }
 
 /// What `larp.exe zip-logs` said it made.
@@ -270,6 +346,57 @@ pub fn is_gpu_crash(what: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_crash_is_windows_down_after_the_log_without_a_clean_shutdown() {
+        // Played until 1000; the last clean shutdown at 500.
+        assert!(went_down_after(1000, 2000, 500), "booted since, no clean shutdown since: down mid-game");
+        assert!(!went_down_after(1000, 2000, 1500), "shut down cleanly after playing");
+        assert!(!went_down_after(1000, 900, 500), "this boot's own session: the PC hasn't gone down since");
+        assert!(!went_down_after(1000, 1030, 500), "a boot within the minute: not told apart");
+        assert!(!went_down_after(1000, 2000, 970), "a clean shutdown in the log's last minute");
+    }
+
+    #[test]
+    fn a_log_that_shows_the_game_closing_is_no_full_crash() {
+        let running = "2026-12-19T20:00:01Z  INFO larp_gpu::draw: frame 120\n2026-12-19T20:00:02Z  INFO larp_gpu::draw: frame 121\n";
+        assert!(!ended(running), "a log that just stops: the PC went down mid-game");
+        let quit = format!("{running}2026-12-19T20:00:03Z  INFO \u{1b}[2mlarp_hle::modules::lifecycle\u{1b}[0m\u{1b}[2m:\u{1b}[0m title: ending (suspended)\n");
+        assert!(ended(&quit), "the game was quit; what happened to the PC later is not its crash");
+        let failed = format!("{running}larp: host GPU failure: host GPU device removed after 2 submissions\n");
+        assert!(ended(&failed), "the game's own failure, which crashes.log tells");
+        assert!(!ended(""), "an empty log shows nothing");
+    }
+
+    #[test]
+    fn the_tail_of_a_log_is_its_last_bytes() {
+        let path = std::env::temp_dir().join(format!("larp-launcher-tail-{}.log", std::process::id()));
+        std::fs::write(&path, "first line\nlast line\n").unwrap();
+        assert_eq!(log_tail(&path, 10).as_deref(), Some("last line\n"));
+        assert_eq!(log_tail(&path, 1000).as_deref(), Some("first line\nlast line\n"));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(log_tail(&path, 10), None, "no file");
+    }
+
+    #[test]
+    fn this_pc_answers_boot_and_shutdown_times() {
+        let now = crate::paths::unix_now();
+        let boot = boot_time().expect("a boot time");
+        let shutdown = last_clean_shutdown().expect("Windows keeps ShutdownTime");
+        assert!(boot <= now && boot > now - 365 * 24 * 3600, "{boot}");
+        assert!(shutdown <= now && shutdown > 1_262_304_000, "after 2010: {shutdown}");
+    }
+
+    #[test]
+    fn the_launcher_never_holds_the_bucket_address() {
+        // Uploads go to the intake Worker only; R2's S3 address and keys stay on Cloudflare.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for f in std::fs::read_dir(&dir).unwrap().flatten() {
+            let text = std::fs::read_to_string(f.path()).unwrap_or_default();
+            let needle = ["r2.cloudflare", "storage.com"].concat();
+            assert!(!text.contains(&needle), "{} names the bucket's S3 address", f.path().display());
+        }
+    }
 
     #[test]
     fn the_zip_is_the_one_zip_logs_says_it_made() {

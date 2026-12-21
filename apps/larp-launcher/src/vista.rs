@@ -1026,6 +1026,36 @@ impl App {
             self.reco_offer = None;
         }
     }
+    /// The strip that tells the player, once, that this launcher sends automated logs: a thank
+    /// you, what is sent in one line, "Opt out" (the Tools switch, off) and a cross that only
+    /// closes it. No dialog: the window stays as it is and takes every click.
+    fn logs_notice(&mut self, ui: &mut egui::Ui) {
+        let r = ui.max_rect();
+        let p = ui.painter();
+        let a = self.color();
+        let cy = r.center().y;
+        p.hline(r.x_range(), r.top(), Stroke::new(1., c::LINE));
+        p.rect_filled(area(r.left(), r.top(), 3., r.height()), 0., a);
+        center(p, pos2(r.left() + 30., cy), "\u{eb51}", icon(17.), a);
+        let close = area(r.right() - 42., cy - 13., 26., 26.);
+        let out = area(close.left() - 122., cy - 14., 110., 28.);
+        let text_w = out.left() - r.left() - 70.;
+        fit(p, area(r.left() + 54., cy - 20., text_w, 19.), Align2::LEFT_CENTER, self.t("logs_thanks"), face("semibold", 13.5), c::WHITE);
+        fit(p, area(r.left() + 54., cy + 1., text_w, 18.), Align2::LEFT_CENTER, self.t("logs_notice"), body(), c::SUB);
+        let opt = hit(ui, out, "logs_opt_out");
+        let shut = hit(ui, close, "logs_notice_close");
+        p.rect_filled(out, 7., if opt.hovered() { c::FIELD_HOVER } else { c::FIELD });
+        p.rect_stroke(out, 7., Stroke::new(1., c::FIELD_LINE), StrokeKind::Inside);
+        fit(p, out.shrink2(vec2(8., 0.)), Align2::CENTER_CENTER, self.t("b_opt_out"), face("semibold", 12.5), c::WHITE);
+        center(p, close.center(), "\u{e8bb}", icon(10.), if shut.hovered() { c::WHITE } else { c::SUB });
+        if opt.clicked() {
+            self.s.set("share_logs", "off");
+            self.notice = false;
+        }
+        if shut.clicked() {
+            self.notice = false;
+        }
+    }
     fn shell(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         self.highlights.visit(&self.root.dir, self.page);
         let outer = ui.max_rect();
@@ -1099,6 +1129,18 @@ impl App {
                     ui.painter().rect_filled(r, 10., c::CARD.gamma_multiply(0.94));
                     ui.painter().rect_stroke(r, 10., Stroke::new(1., c::LINE), StrokeKind::Inside);
                     ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| self.reco_strip(ui, ctx));
+                });
+        }
+        // Above the footer, on every page, the first time a build that sends logs opens. It
+        // lies over the page's bottom edge and takes no room: nothing moves when it goes.
+        if self.notice {
+            egui::Area::new(egui::Id::unique("vista_logs_notice"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(pos2(outer.left(), outer.bottom() - 50. - 48.))
+                .show(ctx, |ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(w, 48.), Sense::click());
+                    ui.painter().rect_filled(r, 0., c::CARD);
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| self.logs_notice(ui));
                 });
         }
         if self.page == 7 {

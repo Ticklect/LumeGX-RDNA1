@@ -64,7 +64,7 @@ impl Lang {
     }
 }
 
-static ES: [(&str, &str); 257] = [
+static ES: [(&str, &str); 263] = [
     ("agility_missing", "Falta este componente obligatorio"),
     ("all_pipes", "Crear todas las canalizaciones en el menú"),
     ("all_pipes_note", "Activado: todas se crean en el menú antes de jugar; el primer inicio tarda más y no queda ninguna por crear durante el juego. Desactivado: solo las que usaron partidas anteriores; el resto se crea mientras juegas."),
@@ -81,6 +81,7 @@ static ES: [(&str, &str); 257] = [
     ("b_no", "No"),
     ("b_ok", "Aceptar"),
     ("b_open", "Abrir"),
+    ("b_opt_out", "No participar"),
     ("b_reset", "Restablecer…"),
     ("b_update", "Actualizar a v{0}"),
     ("b_yes", "Sí"),
@@ -146,6 +147,7 @@ static ES: [(&str, &str); 257] = [
     ("grp_pipelines", "Shaders y canalizaciones"),
     ("grp_share", "Configuración de F10"),
     ("grp_status", "Estado"),
+    ("grp_support", "Apóyanos"),
     ("helixfsr_missing", "Sin instalar. Obtener (descarga 281 MB) para FSR 4 en GPU sin él"),
     ("helixsr_missing", "Sin instalar. La instalación de DLSS ocupa unos 400 MB y tarda entre 10 y 20 minutos."),
     ("helixsr_tip", "Descarga HelixSR 3.4.1 de GitHub, verifica su SHA-256 y prepara la red DLSS en este PC."),
@@ -159,6 +161,8 @@ static ES: [(&str, &str); 257] = [
     ("keyboard_note", "En el clásico, Espacio salta y Mayús corre. Personaliza las teclas en F10, Controles, Teclas."),
     ("lang_tip", "Idioma del lanzador"),
     ("live_note", "F10 permite cambiar estos ajustes durante la partida. F9 muestra el panel de rendimiento."),
+    ("logs_notice", "Este lanzador envía automáticamente informes de errores anónimos para ayudarnos a corregir problemas."),
+    ("logs_thanks", "¡Gracias por apoyarnos con informes! ¡Aprendemos mucho de los registros!"),
     ("m_agility", "Falta D3D12Core.dll en bin\\D3D12. No se podrá crear el dispositivo. ¿Intentar iniciar igualmente?"),
     ("m_clear", "¿Vaciar la caché de shaders de {0} MB? El siguiente inicio recompilará todo y puede tardar 10 minutos o más."),
     ("m_close_game", "Cierra el juego primero."),
@@ -230,6 +234,8 @@ static ES: [(&str, &str); 257] = [
     ("resolution", "Resolución"),
     ("resolution_note", "El valor predeterminado usa la del juego."),
     ("sens", "Sensibilidad del ratón"),
+    ("share_logs", "Apoyarnos con registros automáticos"),
+    ("share_logs_note", "Tras cada sesión, el mismo ZIP de «Informar de un problema» llega al equipo de LumeGX: registros, ajustes y notas de cierres, sin tu usuario ni el nombre del equipo de Windows. Nos ayuda a ver patrones entre tarjetas y ajustes. Nunca mientras juegas. Se guardan 90 días."),
     ("sharpening", "Nitidez"),
     ("sharpening_note", "Usa el ajuste de FSR."),
     ("simple_light", "Iluminación simple"),
@@ -324,7 +330,7 @@ static ES: [(&str, &str); 257] = [
     ("xess_missing", "Sin instalar o incompleto. Descarga 73 MB para usar Intel XeSS (reescalado y generación de fotogramas)."),
 ];
 
-static EN: [(&str, &str); 257] = [
+static EN: [(&str, &str); 263] = [
     ("agility_missing", "missing (required)"),
     ("all_pipes", "Make every pipeline at the menu"),
     ("all_pipes_note", "On: every pipeline is made at the menu before play; a longer first start, nothing left to make while you play. Off: only those earlier runs drew; the rest are made during play"),
@@ -341,6 +347,7 @@ static EN: [(&str, &str); 257] = [
     ("b_no", "No"),
     ("b_ok", "OK"),
     ("b_open", "Open"),
+    ("b_opt_out", "Opt out"),
     ("b_reset", "Reset..."),
     ("b_update", "Update to v{0}"),
     ("b_yes", "Yes"),
@@ -406,6 +413,7 @@ static EN: [(&str, &str); 257] = [
     ("grp_pipelines", "Shaders and pipelines"),
     ("grp_share", "F10 settings"),
     ("grp_status", "Status"),
+    ("grp_support", "Support us"),
     ("helixfsr_missing", "not there: Get it (281 MB download) for FSR 4 on cards without it"),
     ("helixsr_missing", "not there: Get it (about 400 MB, 10 to 20 minutes) for DLSS on this card"),
     ("helixsr_tip", "Downloads HelixSR 3.4.1 from its GitHub release (SHA-256 checked) and builds DLSS's network on this PC"),
@@ -419,6 +427,8 @@ static EN: [(&str, &str); 257] = [
     ("keyboard_note", "Classic PC: Space jumps, Shift runs (the game's own scheme). Keys can be changed in F10 > Controls > Keys"),
     ("lang_tip", "Language of this window"),
     ("live_note", "These are written into the game's settings: F10 in the game still changes them; F9 shows the performance panel."),
+    ("logs_notice", "This launcher automatically sends anonymous error reports to help us fix issues."),
+    ("logs_thanks", "Thank you for supporting us with reports! We learn a lot from logs!"),
     ("m_agility", "bin\\D3D12 has no D3D12Core.dll: no device can be made. Start anyway?"),
     ("m_clear", "Delete the shader cache ({0} MB)? The next start compiles every shader again (10 minutes or more)."),
     ("m_close_game", "Close the game first."),
@@ -490,6 +500,8 @@ static EN: [(&str, &str); 257] = [
     ("resolution", "Render resolution"),
     ("resolution_note", "Default: the game's own"),
     ("sens", "Mouse sensitivity"),
+    ("share_logs", "Support us with automated logs"),
+    ("share_logs_note", "After each session, the same zip as \"Report a problem\" goes to the LumeGX team: logs, settings and crash notes, with your Windows user and computer names taken out. It helps us spot patterns across cards and settings. Never while you play. Kept 90 days."),
     ("sharpening", "Sharpening"),
     ("sharpening_note", "FSR's own"),
     ("simple_light", "Simple lighting"),
@@ -584,7 +596,7 @@ static EN: [(&str, &str); 257] = [
     ("xess_missing", "not there or incomplete: Get it (73 MB) for the Intel XeSS upscaler and frame generation choices"),
 ];
 
-static PT: [(&str, &str); 257] = [
+static PT: [(&str, &str); 263] = [
     ("agility_missing", "faltando (obrigatório)"),
     ("all_pipes", "Criar todos os pipelines no menu"),
     ("all_pipes_note", "Ligado: todos são criados no menu antes de jogar; a primeira abertura demora mais e nenhum fica para criar durante o jogo. Desligado: só os que partidas anteriores usaram; o resto é criado enquanto você joga"),
@@ -601,6 +613,7 @@ static PT: [(&str, &str); 257] = [
     ("b_no", "Não"),
     ("b_ok", "OK"),
     ("b_open", "Abrir"),
+    ("b_opt_out", "Não participar"),
     ("b_reset", "Restaurar..."),
     ("b_update", "Atualizar para v{0}"),
     ("b_yes", "Sim"),
@@ -666,6 +679,7 @@ static PT: [(&str, &str); 257] = [
     ("grp_pipelines", "Shaders e pipelines"),
     ("grp_share", "Ajustes do F10"),
     ("grp_status", "Status"),
+    ("grp_support", "Apoie a gente"),
     ("helixfsr_missing", "ausente: Baixar (281 MB) para ter FSR 4 em placas sem ele"),
     ("helixsr_missing", "ausente: Baixar (uns 400 MB, 10 a 20 minutos) para ter DLSS nesta placa"),
     ("helixsr_tip", "Baixa o HelixSR 3.4.1 da release no GitHub (SHA-256 conferido) e monta a rede do DLSS neste PC"),
@@ -679,6 +693,8 @@ static PT: [(&str, &str); 257] = [
     ("keyboard_note", "PC clássico: Espaço pula, Shift corre (o esquema do próprio jogo). As teclas se trocam no F10 > Controles > Teclas"),
     ("lang_tip", "Idioma desta janela"),
     ("live_note", "Estes vão para os ajustes do jogo: no jogo, o F10 ainda os muda; o F9 mostra o painel de desempenho."),
+    ("logs_notice", "Este launcher envia automaticamente relatórios de erro anônimos para nos ajudar a corrigir problemas."),
+    ("logs_thanks", "Obrigado por nos apoiar com relatórios! Aprendemos muito com os logs!"),
     ("m_agility", "bin\\D3D12 não tem o D3D12Core.dll: nenhum dispositivo pode ser criado. Abrir mesmo assim?"),
     ("m_clear", "Apagar o cache de shaders ({0} MB)? A próxima abertura compila todos os shaders de novo (10 minutos ou mais)."),
     ("m_close_game", "Feche o jogo primeiro."),
@@ -750,6 +766,8 @@ static PT: [(&str, &str); 257] = [
     ("resolution", "Resolução de render"),
     ("resolution_note", "Padrão: a do próprio jogo"),
     ("sens", "Sensibilidade do mouse"),
+    ("share_logs", "Apoiar com logs automáticos"),
+    ("share_logs_note", "Depois de cada sessão, o mesmo zip de \"Relatar um problema\" vai para a equipe do LumeGX: logs, configurações e notas de falhas, sem o seu usuário e o nome do computador no Windows. Ajuda a ver padrões entre placas e configurações. Nunca durante o jogo. Ficam guardados 90 dias."),
     ("sharpening", "Nitidez"),
     ("sharpening_note", "A do próprio FSR"),
     ("simple_light", "Iluminação simples"),

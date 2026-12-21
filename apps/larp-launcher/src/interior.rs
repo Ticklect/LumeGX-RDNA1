@@ -1702,6 +1702,13 @@ impl App {
                 }
             }
         }
+        // Only in a build that names a log intake. On by default; off at once with this switch (what was
+        // sent stays, for 90 days).
+        if crate::support::URL.is_some() {
+            self.group(ui, self.t("grp_support"));
+            let row = slot(ui, 70.);
+            self.switch(ui, row, "share_logs", "share_logs", "share_logs_note", "\u{eb51}");
+        }
         if matches!(
             act,
             "logs" | "saves" | "zip" | "cache" | "export" | "import"

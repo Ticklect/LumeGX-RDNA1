@@ -12,7 +12,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use windows_sys::Win32::Networking::WinHttp::*;
 
 fn wide(s: &str) -> Vec<u16> {
@@ -88,6 +88,16 @@ const _: () = assert!(CHECK.answer < DOWNLOAD.answer && CHECK.read < DOWNLOAD.re
 const _: () = assert!(CHECK.resolve > 0 && CHECK.connect > 0 && CHECK.send > 0 && DOWNLOAD.resolve > 0);
 
 fn ask(url: &str, verb: &str, follow: bool, limits: Limits) -> Result<Answer> {
+    ask_with(url, verb, follow, limits, "", &[], &|| false)
+}
+
+/// What a body is written in: small enough that `stop` is asked often and that the send limit
+/// is each piece's, not the whole body's on a slow connection.
+const BODY_PIECE: usize = 64 << 10;
+
+/// A request with extra `headers` (lines ended by CRLF, or none) and a `body` (empty for none),
+/// written a piece at a time; `stop` is asked before each piece, and a yes ends the request.
+fn ask_with(url: &str, verb: &str, follow: bool, limits: Limits, headers: &str, body: &[u8], stop: &dyn Fn() -> bool) -> Result<Answer> {
     let (host, port, path) = split(url)?;
     let agent = wide(concat!("LumeGX/", env!("CARGO_PKG_VERSION")));
     // SAFETY: terminated strings that outlive each call; handles kept in `Handle`s.
@@ -123,8 +133,20 @@ fn ask(url: &str, verb: &str, follow: bool, limits: Limits) -> Result<Answer> {
             let never: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
             WinHttpSetOption(request.0, WINHTTP_OPTION_REDIRECT_POLICY, (&raw const never).cast(), size_of::<u32>() as u32);
         }
-        if WinHttpSendRequest(request.0, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) == 0 {
+        let headers_w = wide(headers);
+        let (head, head_len) = if headers.is_empty() { (std::ptr::null(), 0) } else { (headers_w.as_ptr(), u32::MAX) };
+        let length = u32::try_from(body.len()).context("a body over 4 GB")?;
+        // The headers alone, with the body's whole length said; the body follows in pieces.
+        if WinHttpSendRequest(request.0, head, head_len, std::ptr::null(), 0, length, 0) == 0 {
             return Err(last_error(&format!("the request to {host}")));
+        }
+        for piece in body.chunks(BODY_PIECE) {
+            ensure!(!stop(), "stopped");
+            let mut written = 0u32;
+            if WinHttpWriteData(request.0, piece.as_ptr().cast(), piece.len() as u32, &mut written) == 0 {
+                return Err(last_error(&format!("the request's body to {host}")));
+            }
+            ensure!(written as usize == piece.len(), "the request's body to {host}: {written} of {} bytes written", piece.len());
         }
         if WinHttpReceiveResponse(request.0, std::ptr::null_mut()) == 0 {
             return Err(last_error(&format!("the answer of {host}")));
@@ -224,6 +246,49 @@ pub fn text(url: &str) -> Result<String> {
         }
     }
     Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Sends `body` to `url` with `verb` (`POST`, `DELETE`) and the `(name, value)` headers; the
+/// answer's status and its text (at most 64 KB). With the download limits: a zip of several MB on
+/// a slow connection is no failure. Never follows a redirect, so the body goes nowhere else.
+pub fn send(url: &str, verb: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<(u32, String)> {
+    send_until(url, verb, headers, body, &|| false)
+}
+
+/// [`send`], given up as soon as `stop` says so (asked before each 64 KB of the body): an error
+/// that says `stopped`, nothing more of the body sent.
+pub fn send_until(url: &str, verb: &str, headers: &[(&str, &str)], body: &[u8], stop: &dyn Fn() -> bool) -> Result<(u32, String)> {
+    let mut lines = String::new();
+    for (name, value) in headers {
+        ensure!(!format!("{name}{value}").contains(['\r', '\n']), "a header with a line break");
+        lines.push_str(&format!("{name}: {value}\r\n"));
+    }
+    let answer = ask_with(url, verb, false, DOWNLOAD, &lines, body, stop)?;
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; 1 << 12];
+    loop {
+        let mut read = 0u32;
+        // SAFETY: a request answered; a buffer of its length.
+        if unsafe { WinHttpReadData(answer.request.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut read) } == 0 || read == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..read as usize]);
+        if out.len() > 64 << 10 {
+            break;
+        }
+    }
+    Ok((answer.status, String::from_utf8_lossy(&out).into_owned()))
+}
+
+/// `n` random bytes from the system's generator (CNG), as lower-case hex.
+pub fn random_hex(n: usize) -> Result<String> {
+    use windows_sys::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
+    let mut bytes = vec![0u8; n];
+    // SAFETY: a buffer of its length; no algorithm handle with the system-preferred flag.
+    if unsafe { BCryptGenRandom(std::ptr::null_mut(), bytes.as_mut_ptr(), n as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) } != 0 {
+        bail!("BCryptGenRandom failed");
+    }
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn part_of(out: &Path) -> PathBuf {
@@ -356,6 +421,21 @@ mod tests {
         assert!(split("http://github.com/a").is_err());
         assert!(split("https:///a").is_err());
         assert!(split("https://user@host/a").is_err());
+    }
+
+    #[test]
+    fn a_header_cannot_carry_a_line_break() {
+        // Refused before any connection: port 1 is never asked.
+        let e = send("https://127.0.0.1:1/", "POST", &[("X-Card", "Radeon\r\nX-Evil: 1")], b"PK").unwrap_err();
+        assert!(e.to_string().contains("line break"), "{e}");
+    }
+
+    #[test]
+    fn random_hex_is_random_and_hex() {
+        let a = random_hex(16).unwrap();
+        assert_eq!(a.len(), 32);
+        assert!(a.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "{a}");
+        assert_ne!(a, random_hex(16).unwrap());
     }
 
     #[test]
