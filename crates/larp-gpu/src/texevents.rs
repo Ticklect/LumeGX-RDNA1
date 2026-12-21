@@ -1377,12 +1377,15 @@ pub(crate) fn placed(view: &View) {
             None => (NEW, None),
         };
         // Other entries this event's range meets, with their events.
-        let others: Vec<(u64, u64)> = r
-            .meeting(address, address + shape.len.max(1))
-            .into_iter()
-            .filter(|&a| a != address)
-            .filter_map(|a| r.entries.get(&a).map(|e| (a, e.serial)))
-            .collect();
+        let others: Vec<(u64, u64)> = if cfg!(feature = "diagnostics") {
+            r.meeting(address, address + shape.len.max(1))
+                .into_iter()
+                .filter(|&a| a != address)
+                .filter_map(|a| r.entries.get(&a).map(|e| (a, e.serial)))
+                .collect()
+        } else {
+            Vec::new()
+        };
         if !others.is_empty() {
             add(OVERLAPS, 1);
         }
