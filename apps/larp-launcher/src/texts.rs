@@ -6,9 +6,65 @@ pub enum Lang {
     Es,
     En,
     Pt,
+    Fr,
+    Pl,
+    Ru,
+    De,
+    Tr,
+    ZhCn,
+    ZhTw,
 }
 
-static ES: [(&str, &str); 253] = [
+impl Lang {
+    /// Every language, in the picker's order.
+    pub const ALL: [Lang; 10] =
+        [Lang::En, Lang::Pt, Lang::Es, Lang::Fr, Lang::Pl, Lang::Ru, Lang::De, Lang::Tr, Lang::ZhCn, Lang::ZhTw];
+
+    /// The language's tag, as `LumeVista.lang` and `--lang` hold it.
+    pub fn code(self) -> &'static str {
+        match self {
+            Lang::Es => "es",
+            Lang::En => "en",
+            Lang::Pt => "pt-BR",
+            Lang::Fr => "fr",
+            Lang::Pl => "pl",
+            Lang::Ru => "ru",
+            Lang::De => "de",
+            Lang::Tr => "tr",
+            Lang::ZhCn => "zh-CN",
+            Lang::ZhTw => "zh-TW",
+        }
+    }
+
+    /// The language's own name for itself.
+    pub fn name(self) -> &'static str {
+        match self {
+            Lang::Es => "Español",
+            Lang::En => "English",
+            Lang::Pt => "Português (Brasil)",
+            Lang::Fr => "Français",
+            Lang::Pl => "Polski",
+            Lang::Ru => "Русский",
+            Lang::De => "Deutsch",
+            Lang::Tr => "Türkçe",
+            Lang::ZhCn => "简体中文",
+            Lang::ZhTw => "繁體中文",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Lang> {
+        if code == "pt" {
+            return Some(Lang::Pt);
+        }
+        Lang::ALL.into_iter().find(|l| l.code().eq_ignore_ascii_case(code))
+    }
+
+    pub fn chinese(self) -> bool {
+        matches!(self, Lang::ZhCn | Lang::ZhTw)
+    }
+}
+
+static ES: [(&str, &str); 256] = [
     ("agility_missing", "Falta este componente obligatorio"),
     ("all_pipes", "Crear todas las canalizaciones en el menú"),
     ("all_pipes_note", "Activado: todas se crean en el menú antes de jugar; el primer inicio tarda más y no queda ninguna por crear durante el juego. Desactivado: solo las que usaron partidas anteriores; el resto se crea mientras juegas."),
@@ -16,6 +72,7 @@ static ES: [(&str, &str); 253] = [
     ("audio_lock_note", "Reserva hasta 1 GB para evitar cortes en sesiones largas. En automático queda desactivado."),
     ("auto_check", "Buscar actualizaciones al abrir y cada hora"),
     ("auto_check_note", "Consulta Vista y LumeGX mientras el juego esté cerrado. Tú confirmas cada instalación."),
+    ("b_apply", "Aplicar"),
     ("b_check", "Buscar ahora"),
     ("b_clear", "Vaciar…"),
     ("b_clearing", "Vaciando… {0} archivos"),
@@ -140,6 +197,7 @@ static ES: [(&str, &str); 253] = [
     ("mesh_batch", "Tamaño de lote de mallas"),
     ("mesh_batch_note", "128 es el predeterminado. 32 y 64 son para pruebas."),
     ("missing", "Revisar instalación"),
+    ("music_toggle", "Música"),
     ("no_fsr", "Faltan las DLL de FSR en bin\\fsr. Se usará el suavizado del juego. Consulta Juego."),
     ("not_found", "Sin detectar"),
     ("off", "Desactivado"),
@@ -166,6 +224,7 @@ static ES: [(&str, &str); 253] = [
     ("reco_helixsr", "DLSS mediante HelixSR ofrece una imagen más limpia con un rendimiento similar a FSR equilibrado. Instálalo desde Juego."),
     ("reco_note", "{0} · {1} GB de VRAM · {2} × {3} a {4} Hz · {5} GB de RAM"),
     ("reco_ram", "Con menos de 16 GB de RAM, cierra las demás aplicaciones al jugar."),
+    ("reco_strip", "Ajustes sugeridos para este equipo ({0})"),
     ("reco_wait", "Detectando el equipo…"),
     ("resolution", "Resolución"),
     ("resolution_note", "El valor predeterminado usa la del juego."),
@@ -264,7 +323,7 @@ static ES: [(&str, &str); 253] = [
     ("xess_missing", "Sin instalar o incompleto. Descarga 73 MB para usar Intel XeSS (reescalado y generación de fotogramas)."),
 ];
 
-static EN: [(&str, &str); 253] = [
+static EN: [(&str, &str); 256] = [
     ("agility_missing", "missing (required)"),
     ("all_pipes", "Make every pipeline at the menu"),
     ("all_pipes_note", "On: every pipeline is made at the menu before play; a longer first start, nothing left to make while you play. Off: only those earlier runs drew; the rest are made during play"),
@@ -272,6 +331,7 @@ static EN: [(&str, &str); 253] = [
     ("audio_lock_note", "For sound that crackles or stutters in long sessions; keeps up to 1 GB of RAM for it. Automatic: off"),
     ("auto_check", "Check for updates at startup and hourly"),
     ("auto_check_note", "Checks Vista and LumeGX while the game is closed. You confirm each installation."),
+    ("b_apply", "Apply"),
     ("b_check", "Check now"),
     ("b_clear", "Clear..."),
     ("b_clearing", "Clearing... {0} files"),
@@ -396,6 +456,7 @@ static EN: [(&str, &str); 253] = [
     ("mesh_batch", "Mesh draw batch"),
     ("mesh_batch_note", "128 is the default. 32 and 64 are for testing"),
     ("missing", "Something is missing: see Game"),
+    ("music_toggle", "Music"),
     ("no_fsr", "No FSR DLLs in bin\\fsr: the game's own anti-aliasing is used (see Game)."),
     ("not_found", "not found"),
     ("off", "Off"),
@@ -422,6 +483,7 @@ static EN: [(&str, &str); 253] = [
     ("reco_helixsr", "DLSS by HelixSR (Game page, Status: Get it) gives a cleaner picture at the frame rate of FSR balanced."),
     ("reco_note", "For {0} ({1} GB), a {2}x{3} screen at {4} Hz and {5} GB of RAM"),
     ("reco_ram", "Under 16 GB of RAM: close other programs while playing."),
+    ("reco_strip", "Suggested settings for this PC ({0})"),
     ("reco_wait", "Reading this PC..."),
     ("resolution", "Render resolution"),
     ("resolution_note", "Default: the game's own"),
@@ -520,7 +582,7 @@ static EN: [(&str, &str); 253] = [
     ("xess_missing", "not there or incomplete: Get it (73 MB) for the Intel XeSS upscaler and frame generation choices"),
 ];
 
-static PT: [(&str, &str); 253] = [
+static PT: [(&str, &str); 256] = [
     ("agility_missing", "faltando (obrigatório)"),
     ("all_pipes", "Criar todos os pipelines no menu"),
     ("all_pipes_note", "Ligado: todos são criados no menu antes de jogar; a primeira abertura demora mais e nenhum fica para criar durante o jogo. Desligado: só os que partidas anteriores usaram; o resto é criado enquanto você joga"),
@@ -528,6 +590,7 @@ static PT: [(&str, &str); 253] = [
     ("audio_lock_note", "Para som que picota ou engasga em sessões longas; reserva até 1 GB de RAM para ele. Automático: desligado"),
     ("auto_check", "Buscar atualizações ao abrir e a cada hora"),
     ("auto_check_note", "Verifica o Vista e o LumeGX com o jogo fechado. Você confirma cada instalação."),
+    ("b_apply", "Aplicar"),
     ("b_check", "Procurar agora"),
     ("b_clear", "Limpar..."),
     ("b_clearing", "Limpando... {0} arquivos"),
@@ -652,6 +715,7 @@ static PT: [(&str, &str); 253] = [
     ("mesh_batch", "Lote de desenho de malhas"),
     ("mesh_batch_note", "128 é o padrão. 32 e 64 são para teste"),
     ("missing", "Falta algo: veja Jogo"),
+    ("music_toggle", "Música"),
     ("no_fsr", "Sem as DLLs do FSR em bin\\fsr: usa o antialiasing do próprio jogo (veja Jogo)."),
     ("not_found", "não encontrado"),
     ("off", "Desligado"),
@@ -678,6 +742,7 @@ static PT: [(&str, &str); 253] = [
     ("reco_helixsr", "O DLSS pelo HelixSR (página Jogo, Status: Baixar) dá uma imagem mais limpa no frame rate do FSR Equilibrado."),
     ("reco_note", "Para {0} ({1} GB), tela de {2}x{3} a {4} Hz e {5} GB de RAM"),
     ("reco_ram", "Menos de 16 GB de RAM: feche outros programas enquanto joga."),
+    ("reco_strip", "Configurações sugeridas para este PC ({0})"),
     ("reco_wait", "Lendo este PC..."),
     ("resolution", "Resolução de render"),
     ("resolution_note", "Padrão: a do próprio jogo"),
@@ -782,12 +847,38 @@ pub fn text(lang: Lang, key: &str) -> &'static str {
         Lang::Es => &ES,
         Lang::En => &EN,
         Lang::Pt => &PT,
+        Lang::Fr => &more::FR,
+        Lang::Pl => &more::PL,
+        Lang::Ru => &more::RU,
+        Lang::De => &more::DE,
+        Lang::Tr => &more::TR,
+        Lang::ZhCn => &more::ZH_CN,
+        Lang::ZhTw => &more::ZH_TW,
     };
-    match table.binary_search_by(|e| e.0.cmp(key)) {
-        Ok(i) => table[i].1,
-        Err(_) => Box::leak(key.to_owned().into_boxed_str()),
-    }
+    let find = |table: &[(&str, &'static str)]| table.binary_search_by(|e| e.0.cmp(key)).ok().map(|i| table[i].1);
+    // A text a later language does not have yet shows in English.
+    find(table).or_else(|| find(&EN)).unwrap_or_else(|| Box::leak(key.to_owned().into_boxed_str()))
 }
+
+/// A text written in the code in Spanish, Portuguese and English, in one of the later
+/// languages: looked up by its English, which is what shows when it has no translation.
+pub fn inline(lang: Lang, en: &'static str) -> &'static str {
+    let table: &[(&str, &str)] = match lang {
+        Lang::Fr => &more::FR_INLINE,
+        Lang::Pl => &more::PL_INLINE,
+        Lang::Ru => &more::RU_INLINE,
+        Lang::De => &more::DE_INLINE,
+        Lang::Tr => &more::TR_INLINE,
+        Lang::ZhCn => &more::ZH_CN_INLINE,
+        Lang::ZhTw => &more::ZH_TW_INLINE,
+        Lang::Es | Lang::En | Lang::Pt => return en,
+    };
+    table.binary_search_by(|e| e.0.cmp(en)).map_or(en, |i| table[i].1)
+}
+
+/// The later languages' tables (French, Polish, Russian, German, Turkish, Chinese).
+#[path = "texts_more.rs"]
+mod more;
 
 /// `template` with `{n}` (and `{n:...}`) replaced by `args[n]`, already formatted by the caller.
 pub fn fmt(template: &str, args: &[&str]) -> String {
@@ -828,6 +919,25 @@ mod tests {
             assert_eq!(e.0, p.0);
         }
         assert!(EN.windows(2).all(|w| w[0].0 < w[1].0));
+    }
+
+    #[test]
+    fn the_later_languages_are_in_order_and_keep_the_placeholders() {
+        let marks = |s: &str| {
+            let mut found: Vec<String> = s.match_indices('{').filter_map(|(i, _)| s[i..].find('}').map(|j| s[i..=i + j].to_owned())).collect();
+            found.sort();
+            found
+        };
+        for lang in [Lang::Fr, Lang::Pl, Lang::Ru, Lang::De, Lang::Tr, Lang::ZhCn, Lang::ZhTw] {
+            for (key, en) in EN.iter() {
+                assert_eq!(marks(text(lang, key)), marks(en), "{lang:?} {key}");
+            }
+            assert_ne!(text(lang, "ready"), text(Lang::En, "ready"), "{lang:?} has its own texts");
+            assert_eq!(inline(lang, "no such text"), "no such text");
+        }
+        for table in [&more::FR[..], &more::FR_INLINE, &more::PL, &more::PL_INLINE, &more::RU, &more::RU_INLINE, &more::DE, &more::DE_INLINE, &more::TR, &more::TR_INLINE, &more::ZH_CN, &more::ZH_CN_INLINE, &more::ZH_TW, &more::ZH_TW_INLINE] {
+            assert!(table.windows(2).all(|w| w[0].0 < w[1].0));
+        }
     }
 
     #[test]

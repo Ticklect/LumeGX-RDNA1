@@ -284,7 +284,7 @@ impl App {
             .news
             .art
             .get_or_insert_with(|| {
-                let pic = image::load_from_memory(include_bytes!("../assets/airwaves.png"))
+                let pic = image::load_from_memory(include_bytes!("../assets/airwaves.jpg"))
                     .unwrap()
                     .into_rgba8();
                 ui.ctx().load_texture(
@@ -301,7 +301,11 @@ impl App {
         let left = r.left() + pad;
         let right = r.right() - pad;
         let cy = banner.center().y;
-        p.image(texture, banner, area(0., 0.122, 1., 0.492), c::WHITE);
+        // The picture keeps its shape: the band of it the banner's shape takes, around the
+        // tower's dishes, cropped rather than squeezed.
+        let band = (1672. * hh / (941. * w)).min(1.);
+        let top = (0.40 - band / 2.).clamp(0., 1. - band);
+        p.image(texture, banner, area(0., top, 1., band), c::WHITE);
         linear(p, banner, shade(255), shade(0), false);
         linear(p, banner, shade(0), shade(132), true);
         let title = self.tr("COMUNIDAD", "COMUNIDADE", "COMMUNITY");

@@ -29,30 +29,96 @@ fn linear(p: &egui::Painter, r: Rect, a: Color32, b: Color32, down: bool) {
     m.add_triangle(0, 2, 3);
     p.add(m);
 }
+/// A clickable area: a button, tab, card or control. It keeps the arrow, as Windows apps do;
+/// their hover look says they can be clicked. Only links to web pages show the hand.
 fn hit(ui: &egui::Ui, r: Rect, id: impl std::hash::Hash + std::fmt::Debug) -> egui::Response {
-    ui.interact(r, ui.scope_id().with(id), Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
+    let res = ui.interact(r, ui.scope_id().with(id), Sense::click());
+    note_glow(ui, &res);
+    res
+}
+
+/// 0 -> 1 while the pointer rests on `res`, over a fifth of a second: hover colours fade in
+/// and out instead of switching.
+fn ease_hover(res: &egui::Response) -> f32 {
+    res.ctx.animate_bool_with_time(res.id.with("fade"), res.hovered(), 0.2)
+}
+
+/// A clickable area's hover light, painted at the end of the frame over what the area drew.
+#[derive(Clone)]
+struct Glow {
+    layer: egui::LayerId,
+    clip: Rect,
+    rect: Rect,
+    from: Pos2,
+    t: f32,
+}
+
+const GLOWS: &str = "vista_glows";
+
+/// Notes `res`'s hover light while it fades in or out. It starts where the pointer came in.
+fn note_glow(ui: &egui::Ui, res: &egui::Response) {
+    let ctx = &res.ctx;
+    let key = res.id.with("glow");
+    let t = ctx.animate_bool_with_time(key, res.hovered(), 0.35);
+    if t <= 0. {
+        ctx.data_mut(|d| d.remove::<Pos2>(key));
+        return;
+    }
+    let pointer = ctx.pointer_hover_pos().unwrap_or(res.rect.center());
+    let from = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(key, || pointer));
+    let glow = Glow { layer: res.layer_id, clip: ui.clip_rect(), rect: res.rect, from, t };
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<Glow>>(egui::Id::unique(GLOWS)).push(glow));
+}
+
+/// Paints the frame's hover lights: a soft warm light that spreads from where the pointer came
+/// in across a card or button, and a soft halo behind a word or an icon with no box.
+fn paint_glows(ctx: &egui::Context) {
+    let glows = ctx.data_mut(|d| std::mem::take(d.get_temp_mut_or_default::<Vec<Glow>>(egui::Id::unique(GLOWS))));
+    for g in glows {
+        let small = g.rect.height() < 40.;
+        let ease = 1. - (1. - g.t).powi(3);
+        let (clip, center, radius, alpha) = if small {
+            let reach = (g.rect.width().max(g.rect.height()) * 0.62).max(22.);
+            (g.rect.expand(12.), g.rect.center(), reach * (0.55 + 0.45 * ease), 30.)
+        } else {
+            let far = [g.rect.left_top(), g.rect.right_top(), g.rect.left_bottom(), g.rect.right_bottom()]
+                .into_iter()
+                .map(|q| q.distance(g.from))
+                .fold(0., f32::max);
+            (g.rect.shrink(2.), g.from, far * (0.2 + 0.95 * ease), 26.)
+        };
+        let painter = ctx.layer_painter(g.layer).with_clip_rect(clip.intersect(g.clip));
+        let warm = |a: f32| Color32::from_rgba_unmultiplied(255, 118, 146, (a * g.t).round() as u8);
+        let mut mesh = egui::Mesh::default();
+        mesh.colored_vertex(center, warm(alpha));
+        let n = 40;
+        for (ring, share, a) in [(0, 0.45, alpha * 0.55), (1, 1.0, 0.)] {
+            let _ = ring;
+            for i in 0..n {
+                let angle = i as f32 / n as f32 * std::f32::consts::TAU;
+                mesh.colored_vertex(center + vec2(angle.cos(), angle.sin()) * radius * share, warm(a));
+            }
+        }
+        for i in 0..n as u32 {
+            let j = (i + 1) % n as u32;
+            mesh.add_triangle(0, 1 + i, 1 + j);
+            mesh.add_triangle(1 + i, 1 + n as u32 + i, 1 + n as u32 + j);
+            mesh.add_triangle(1 + i, 1 + n as u32 + j, 1 + j);
+        }
+        painter.add(mesh);
+    }
 }
 fn txt(p: &egui::Painter, pt: Pos2, s: &str, f: FontId, col: Color32) -> Rect {
+    if is_icon_font(&f) && draw_icon(p, pt + vec2(f.size / 2., 0.), s, f.size, col) {
+        return Rect::from_min_size(pt - vec2(0., f.size / 2.), vec2(f.size, f.size));
+    }
     p.text(pt, Align2::LEFT_CENTER, s, f, col)
 }
 fn center(p: &egui::Painter, pt: Pos2, s: &str, f: FontId, col: Color32) {
-    p.text(pt, Align2::CENTER_CENTER, s, f, col);
-}
-fn mark(p: &egui::Painter, pt: Pos2, rad: f32) {
-    for i in 0..32 {
-        if matches!(i, 15 | 19 | 23 | 24 | 28 | 29) {
-            continue;
-        }
-        let k = (i as f32 + 0.5) / 32.;
-        let len = (1. - (2. * k - 1.).powi(2)).sqrt() * rad;
-        let y = pt.y - rad + 2. * rad * k;
-        p.rect_filled(
-            area(pt.x - len, y - rad / 32., 2. * len, rad / 16. + 0.4),
-            0.,
-            Color32::from_rgb(255, (195. - 175. * k) as u8, (72. + 78. * k) as u8),
-        );
+    if is_icon_font(&f) && draw_icon(p, pt, s, f.size, col) {
+        return;
     }
+    p.text(pt, Align2::CENTER_CENTER, s, f, col);
 }
 fn gradient_btn(p: &egui::Painter, r: Rect, a: Color32, b: Color32) {
     let center = r.shrink2(vec2(9., 0.));
@@ -60,34 +126,209 @@ fn gradient_btn(p: &egui::Painter, r: Rect, a: Color32, b: Color32) {
     p.rect_filled(area(r.right() - 18., r.top(), 18., r.height()), 9., b);
     linear(p, center, a, b, false);
 }
+/// A language's flag, small, drawn (no picture files).
+fn flag(p: &egui::Painter, r: Rect, lang: Lang) {
+    let p = p.with_clip_rect(r.intersect(p.clip_rect()));
+    let rgb = Color32::from_rgb;
+    match lang {
+        Lang::En => {
+            let (red, blue) = (rgb(191, 38, 56), rgb(44, 49, 110));
+            p.rect_filled(r, 0., c::WHITE);
+            let h = r.height() / 7.;
+            for i in [0, 2, 4, 6] {
+                p.rect_filled(area(r.left(), r.top() + h * i as f32, r.width(), h), 0., red);
+            }
+            let canton = area(r.left(), r.top(), r.width() * 0.44, h * 4.);
+            p.rect_filled(canton, 0., blue);
+            for (x, y) in [(0.25, 0.28), (0.75, 0.28), (0.5, 0.52), (0.25, 0.76), (0.75, 0.76)] {
+                let at = pos2(canton.left() + canton.width() * x, canton.top() + canton.height() * y);
+                p.circle_filled(at, 0.7, c::WHITE);
+            }
+        }
+        Lang::Pt => {
+            p.rect_filled(r, 0., rgb(0, 148, 64));
+            let (m, x, y) = (r.center(), r.width() * 0.41, r.height() * 0.38);
+            p.add(egui::Shape::convex_polygon(
+                vec![pos2(m.x - x, m.y), pos2(m.x, m.y - y), pos2(m.x + x, m.y), pos2(m.x, m.y + y)],
+                rgb(255, 203, 0),
+                Stroke::NONE,
+            ));
+            p.circle_filled(m, r.height() * 0.24, rgb(48, 38, 129));
+        }
+        Lang::Es => {
+            p.rect_filled(r, 0., rgb(198, 11, 30));
+            p.rect_filled(area(r.left(), r.top() + r.height() * 0.25, r.width(), r.height() * 0.5), 0., rgb(255, 196, 0));
+        }
+        Lang::Fr => bands(&p, r, false, [rgb(0, 38, 153), c::WHITE, rgb(225, 0, 15)]),
+        Lang::Ru => bands(&p, r, true, [c::WHITE, rgb(0, 57, 166), rgb(213, 43, 30)]),
+        Lang::De => bands(&p, r, true, [rgb(20, 20, 20), rgb(221, 0, 0), rgb(255, 206, 0)]),
+        Lang::Pl => {
+            p.rect_filled(r, 0., c::WHITE);
+            p.rect_filled(area(r.left(), r.center().y, r.width(), r.height() / 2.), 0., rgb(220, 20, 60));
+        }
+        Lang::Tr => {
+            let red = rgb(227, 10, 23);
+            p.rect_filled(r, 0., red);
+            let m = pos2(r.left() + r.width() * 0.38, r.center().y);
+            p.circle_filled(m, r.height() * 0.3, c::WHITE);
+            p.circle_filled(m + vec2(r.height() * 0.09, 0.), r.height() * 0.24, red);
+            p.circle_filled(m + vec2(r.height() * 0.42, 0.), r.height() * 0.09, c::WHITE);
+        }
+        Lang::ZhCn => {
+            let gold = rgb(255, 222, 0);
+            p.rect_filled(r, 0., rgb(222, 41, 16));
+            let m = pos2(r.left() + r.width() * 0.22, r.top() + r.height() * 0.32);
+            p.circle_filled(m, r.height() * 0.17, gold);
+            for (x, y) in [(0.40, 0.12), (0.48, 0.26), (0.48, 0.44), (0.40, 0.58)] {
+                p.circle_filled(pos2(r.left() + r.width() * x, r.top() + r.height() * y), 0.8, gold);
+            }
+        }
+        Lang::ZhTw => {
+            p.rect_filled(r, 0., rgb(254, 0, 0));
+            let canton = area(r.left(), r.top(), r.width() / 2., r.height() / 2.);
+            p.rect_filled(canton, 0., rgb(0, 0, 149));
+            p.circle_filled(canton.center(), canton.height() * 0.3, c::WHITE);
+        }
+    }
+    p.rect_stroke(r, 1.5, Stroke::new(1., Color32::from_black_alpha(90)), StrokeKind::Inside);
+}
+/// The music's level from the slider (0..100 %), up to `music_cap` (a hidden setting, in
+/// percent of full; 42 by default, so the slider's 60 % default is a quarter of full and the
+/// music never starts loud).
+fn music_gain(s: &Settings) -> f32 {
+    let level = s.get("music_volume").parse::<f32>().unwrap_or(60.).clamp(0., 100.);
+    let cap = s.get("music_cap").parse::<f32>().unwrap_or(42.).clamp(0., 100.);
+    cap / 100. * level / 100.
+}
+/// Three equal bands: side by side, or (`stacked`) one over another.
+fn bands(p: &egui::Painter, r: Rect, stacked: bool, colors: [Color32; 3]) {
+    for (i, color) in colors.into_iter().enumerate() {
+        let i = i as f32;
+        let band = if stacked {
+            area(r.left(), r.top() + r.height() * i / 3., r.width(), r.height() / 3. + 0.5)
+        } else {
+            area(r.left() + r.width() * i / 3., r.top(), r.width() / 3. + 0.5, r.height())
+        };
+        p.rect_filled(band, 0., color);
+    }
+}
 impl App {
     fn tr(&self, es: &'static str, pt: &'static str, en: &'static str) -> &'static str {
         match self.lang {
             Lang::Es => es,
             Lang::Pt => pt,
             Lang::En => en,
+            later => crate::texts::inline(later, en),
         }
     }
-    fn artwork(&mut self, ui: &egui::Ui) -> egui::TextureId {
-        self.scene
-            .get_or_insert_with(|| {
-                let im = image::load_from_memory(include_bytes!("../assets/coast.png"))
-                    .expect("embedded artwork")
-                    .into_rgba8();
-                ui.ctx().load_texture(
-                    "coast",
-                    egui::ColorImage::from_rgba_unmultiplied(
-                        [im.width() as usize, im.height() as usize],
-                        im.as_raw(),
-                    ),
-                    egui::TextureOptions::LINEAR,
-                )
-            })
-            .id()
+    /// Scales everything in the window to `z` (1 or 1.25), and the window with it, as far as
+    /// the screen allows. A maximized window keeps its size.
+    /// Starts a change of everything in the window to scale `z` (1 or 1.25), and of the window
+    /// with it, as far as the screen allows; `step_zoom` plays it over a quarter second. A
+    /// maximized window keeps its size.
+    fn set_zoom(&mut self, ctx: &egui::Context, z: f32) {
+        // A change still playing ends where it was going before the next one starts.
+        let old = self.zoom_anim.take().map_or(ctx.zoom_factor(), |(_, to, sizes, _)| {
+            if let Some((_, end)) = sizes {
+                ctx.send_viewport_cmd(VC::InnerSize(end / ctx.zoom_factor()));
+            }
+            ctx.set_zoom_factor(to);
+            to
+        });
+        if (z - old).abs() < 0.01 {
+            return;
+        }
+        let (inner, monitor, maxed) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.inner_rect, v.monitor_size, v.maximized.unwrap_or(false))
+        });
+        // Sizes are kept in the window's own pixels (egui's points at this scale, times it).
+        let sizes = inner.filter(|_| !maxed).map(|inner| {
+            let now = inner.size() * old;
+            if old < 1.01 {
+                self.zoom_base = Some(now);
+            }
+            let mut to = match (z < 1.01, self.zoom_base) {
+                (true, Some(base)) => base,
+                _ => now * (z / old),
+            };
+            if let Some(screen) = monitor {
+                to = to.min(screen * old * 0.94);
+            }
+            (now, to)
+        });
+        self.zoom_anim = Some((old, z, sizes, ctx.input(|i| i.time)));
+        ctx.request_repaint();
+    }
+    /// One frame of a change of scale: the scale inside and the window's size move together,
+    /// so what is on screen grows (or shrinks) evenly rather than jumping.
+    fn step_zoom(&mut self, ctx: &egui::Context) {
+        // A quick fade through the page's own dark colour: it covers the window, the scale and
+        // the size change at once underneath (Windows shows a resized window's new edge before
+        // the page is drawn at its new size), and the page fades back in at the new scale.
+        const OUT: f64 = 0.09; // fading to cover
+        const MOST: f64 = 0.35; // longest wait for the window to reach its new size
+        const BACK: f64 = 0.18; // fading back in
+        let Some((_, to, sizes, start)) = self.zoom_anim else { return };
+        let now = ctx.input(|i| i.time);
+        let elapsed = now - start;
+        let shown = ctx.zoom_factor();
+        let key = egui::Id::unique("vista_zoom_back_at");
+        let cover = if elapsed < OUT {
+            ctx.data_mut(|d| d.remove::<f64>(key));
+            (elapsed / OUT) as f32
+        } else {
+            if (shown - to).abs() > 0.001 {
+                if let Some((_, end)) = sizes {
+                    ctx.send_viewport_cmd(VC::InnerSize(vec2(end.x.round(), end.y.round()) / shown));
+                }
+                ctx.set_zoom_factor(to);
+            }
+            // The way back in starts once the window has its new size, or after MOST at most.
+            let back_at = ctx.data(|d| d.get_temp::<f64>(key)).or_else(|| {
+                let settled = sizes.is_none_or(|(_, end)| {
+                    ctx.input(|i| i.viewport().inner_rect.is_some_and(|r| (r.width() * shown - end.x).abs() < 3.))
+                });
+                (settled || elapsed > OUT + MOST).then(|| {
+                    ctx.data_mut(|d| d.insert_temp(key, now + 0.03));
+                    now + 0.03
+                })
+            });
+            match back_at {
+                None => 1.,
+                Some(at) => {
+                    let b = ((now - at) / BACK).clamp(0., 1.) as f32;
+                    if b >= 1. {
+                        self.zoom_anim = None;
+                        ctx.data_mut(|d| d.remove::<f64>(key));
+                    }
+                    1. - b * b * (3. - 2. * b)
+                }
+            }
+        };
+        if cover > 0. {
+            let screen = ctx.content_rect();
+            egui::Area::new(egui::Id::unique("vista_zoom_cover"))
+                .order(egui::Order::Tooltip)
+                .fixed_pos(screen.min)
+                .interactable(false)
+                .show(ctx, |ui| {
+                    ui.painter().rect_filled(screen.expand(4.), 0., c::PAGE.gamma_multiply(cover));
+                });
+        }
+        ctx.request_repaint();
+    }
+    /// Chinese needs a font of its own: added the first time Chinese text is to be shown.
+    fn want_chinese(&mut self, ctx: &egui::Context) {
+        if !self.cjk {
+            self.cjk = true;
+            chinese_font(ctx, self.lang == Lang::ZhTw);
+        }
     }
     fn topbar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let r = ui.max_rect();
-        let p = ui.painter();
+        // A painter of its own: the logo below takes the `ui` for itself.
+        let p = &ui.painter().clone();
         let cy = r.center().y;
         let l = r.left();
         let w = r.width();
@@ -100,52 +341,49 @@ impl App {
         if drag.double_clicked() {
             ctx.send_viewport_cmd(VC::Maximized(!maximized));
         }
-        mark(p, pos2(l + 36., cy), 16.);
-        let end = txt(
-            p,
-            pos2(l + 59., cy - 1.),
-            "LUME",
-            face("italic", if w < 990. { 20. } else { 23. }),
-            c::WHITE,
-        );
-        txt(
-            p,
-            end.right_center(),
-            "GX",
-            face("italic", if w < 990. { 20. } else { 23. }),
-            CORAL,
-        );
-        if hit(ui, area(l + 13., cy - 21., 138., 42.), "brand").clicked() {
+        // The logo rests as LGX and opens to LumeGX while the pointer is on it.
+        let brand = hit(ui, area(l + 13., cy - 21., 170., 42.), "brand");
+        if brand.clicked() {
             self.page = 6;
         }
-        let names = ["Español", "Português (Brasil)", "English"];
-        let langs = [Lang::Es, Lang::Pt, Lang::En];
-        let codes = ["es", "pt-BR", "en"];
-        let n = langs.iter().position(|v| *v == self.lang).unwrap_or(0);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(area(l + 20., cy - 16., 168., 32.)), |ui| {
+            lumegx_hero::LgxLogo::new("nav")
+                .style(lumegx_hero::LogoStyle::EclipseToSun)
+                .font_size(if w < 990. { 19. } else { 21. })
+                .icon_size(32.)
+                .gap(7.)
+                .trigger(lumegx_hero::Trigger::Manual(true))
+                .glow(1. + 0.6 * ease_hover(&brand))
+                .show(ui);
+        });
+        if self.lang.chinese() {
+            self.want_chinese(ctx);
+        }
         let right = r.right() - 117.;
-        let lang_width = if w >= 1110. && self.lang == Lang::Pt {
-            163.
-        } else if w >= 1040. && self.lang != Lang::Pt {
-            119.
-        } else {
-            82.
-        };
+        // The language's name where the bar has room for it, its two letters where not.
+        let named = p.layout_no_wrap(self.lang.name().into(), strong(), c::TEXT).size().x + 56.;
+        let lang_width = if w >= 1040. && (named <= 125. || w >= 1110.) { named } else { 82. };
         let lang = area(right - lang_width, cy - 16., lang_width - 7., 32.);
         let res = hit(ui, lang, "language").on_hover_text(self.t("lang_tip"));
         if res.hovered() {
             p.rect_filled(lang, 6., c::FIELD);
         }
-        center(
-            p,
-            pos2(lang.left() + 14., cy),
-            "\u{e774}",
-            icon(11.),
-            c::SUB,
-        );
-        let label = if lang_width > 100. {
-            names[n]
+        flag(p, area(lang.left() + 4., cy - 6.5, 19., 13.), self.lang);
+        let label = if lang_width > 82. {
+            self.lang.name()
         } else {
-            ["ES", "BR", "EN"][n]
+            match self.lang {
+                Lang::En => "EN",
+                Lang::Pt => "BR",
+                Lang::Es => "ES",
+                Lang::Fr => "FR",
+                Lang::Pl => "PL",
+                Lang::Ru => "RU",
+                Lang::De => "DE",
+                Lang::Tr => "TR",
+                Lang::ZhCn => "简",
+                Lang::ZhTw => "繁",
+            }
         };
         txt(p, pos2(lang.left() + 29., cy), label, strong(), c::TEXT);
         center(
@@ -157,13 +395,15 @@ impl App {
         );
         egui::Popup::menu(&res).width(180.).show(|ui| {
             ui.set_min_width(170.);
-            for (j, name) in names.iter().enumerate() {
-                if ui
-                    .selectable_label(n == j, RichText::new(*name).font(body()))
-                    .clicked()
-                {
-                    self.lang = langs[j];
-                    if let Err(e) = std::fs::write(self.root.dir.join("LumeVista.lang"), codes[j]) {
+            // The list names the Chinese languages in Chinese.
+            self.want_chinese(ctx);
+            for lang in Lang::ALL {
+                // Room on the left for the language's flag, painted over the row.
+                let row = ui.selectable_label(lang == self.lang, RichText::new(format!("          {}", lang.name())).font(body()));
+                flag(ui.painter(), area(row.rect.left() + 7., row.rect.center().y - 6.5, 19., 13.), lang);
+                if row.clicked() {
+                    self.lang = lang;
+                    if let Err(e) = std::fs::write(self.root.dir.join("LumeVista.lang"), lang.code()) {
                         self.say(e.to_string(), Kind::Warning);
                     }
                     ui.close();
@@ -171,6 +411,38 @@ impl App {
                 }
             }
         });
+        // The window's scale, 100 % or 125 %: everything in it with it, text, icons and
+        // pictures, and the window as much bigger. Its corners open outwards at 125 %.
+        // The saved scale is put back as the window is made (main.rs); its 100 % size is known.
+        if !self.zoom_ready {
+            self.zoom_ready = true;
+            if ctx.zoom_factor() > 1.05 {
+                self.zoom_base = Some(vec2(1160., 736.));
+            }
+        }
+        self.step_zoom(ctx);
+        let big_now = self.zoom_anim.map_or(ctx.zoom_factor(), |(_, to, _, _)| to) > 1.05;
+        let zoom_btn = area(lang.left() - 40., cy - 16., 34., 32.);
+        let zr = hit(ui, zoom_btn, "zoom").on_hover_text(if big_now { "125 %" } else { "100 %" });
+        let zf = ease_hover(&zr);
+        if zf > 0. {
+            p.rect_filled(zoom_btn, 6., c::FIELD.gamma_multiply(zf));
+        }
+        let grow = ctx.animate_bool_with_time(egui::Id::unique("vista_zoom_icon"), big_now, 0.25);
+        let m = zoom_btn.center();
+        let line = c::SUB.lerp_to_gamma(c::WHITE, grow.max(zf * 0.7));
+        p.rect_stroke(Rect::from_center_size(m, vec2(8., 8.)), 1.5, Stroke::new(1.3, line), StrokeKind::Middle);
+        let off = 6.5 + 2.5 * grow;
+        for (sx, sy) in [(-1., -1.), (1., -1.), (-1., 1.), (1., 1.)] {
+            let corner = m + vec2(sx * off, sy * off);
+            p.line_segment([corner, corner - vec2(sx * 3.2, 0.)], Stroke::new(1.5, line));
+            p.line_segment([corner, corner - vec2(0., sy * 3.2)], Stroke::new(1.5, line));
+        }
+        if zr.clicked() {
+            let z = if big_now { 1.0 } else { 1.25 };
+            self.set_zoom(ctx, z);
+            let _ = std::fs::write(self.root.dir.join("LumeVista.zoom"), if big_now { "100" } else { "125" });
+        }
         let labels = [
             self.tr("Inicio", "Início", "Home"),
             self.t("tab_game"),
@@ -195,7 +467,7 @@ impl App {
                 .x
         });
         let mut x = l + if w < 990. { 174. } else { 185. };
-        let interval = ((lang.left() - x - 14. - widths.iter().sum::<f32>()) / 7.).clamp(4., 27.);
+        let interval = ((zoom_btn.left() - x - 14. - widths.iter().sum::<f32>()) / 7.).clamp(4., 27.);
         for (i, name) in labels.iter().enumerate() {
             let page = if i == 7 { 7 } else { (i + 6) % 7 };
             let active = page == self.page;
@@ -219,11 +491,7 @@ impl App {
                 pos2(x, cy),
                 name,
                 font.clone(),
-                if active || nav.hovered() {
-                    c::WHITE
-                } else {
-                    c::SUB
-                },
+                if active { c::WHITE } else { c::SUB.lerp_to_gamma(c::WHITE, ease_hover(&nav)) },
             );
             if active {
                 linear(
@@ -250,8 +518,9 @@ impl App {
         {
             let cell = area(right + 5. + 35. * i as f32, cy - 16., 33., 32.);
             let h = hit(ui, cell, ("window", i));
-            if h.hovered() {
-                p.rect_filled(cell, 6., if i == 2 { c::ACCENT } else { c::FIELD });
+            let f = ease_hover(&h);
+            if f > 0. {
+                p.rect_filled(cell, 6., (if i == 2 { c::ACCENT } else { c::FIELD }).gamma_multiply(f));
             }
             center(p, cell.center(), glyph, icon(8.), c::TEXT);
             if h.clicked() && (i!=2||!self.updating()) {
@@ -264,14 +533,16 @@ impl App {
         let enabled = self.root.layer.is_some() && self.task.is_none() && self.share_rx.is_none();
         let response = hit(ui, r, "play").on_hover_text(self.t("play_tip"));
         let hovered = response.hovered() && enabled;
+        let f = if enabled { ease_hover(&response) } else { 0. };
         let (a, b) = if !enabled {
             (c::OFF, c::OFF)
         } else if response.is_pointer_button_down_on() {
             (c::ACCENT_DOWN, c::ACCENT)
-        } else if hovered {
-            (c::ACCENT_HOVER, Color32::from_rgb(255, 148, 74))
         } else {
-            (PINK, Color32::from_rgb(255, 103, 54))
+            (
+                PINK.lerp_to_gamma(c::ACCENT_HOVER, f),
+                Color32::from_rgb(255, 103, 54).lerp_to_gamma(Color32::from_rgb(255, 148, 74), f),
+            )
         };
         if enabled {
             for j in 1..=5 {
@@ -339,6 +610,41 @@ impl App {
             6.,
             c::WHITE,
         );
+        // The music's level: a small slider, to the left; remembered (launcher.ini).
+        let track = area(sw.left() - 26. - 72., cy - 2., 72., 4.);
+        let grab = ui.interact(track.expand2(vec2(8., 9.)), ui.scope_id().with("music_volume"), Sense::click_and_drag());
+        let mut level = self.s.get("music_volume").parse::<f32>().unwrap_or(60.).clamp(0., 100.);
+        if (grab.dragged() || grab.clicked()) && let Some(at) = grab.interact_pointer_pos() {
+            level = (((at.x - track.left()) / track.width()) * 100.).clamp(0., 100.).round();
+            self.s.set("music_volume", &format!("{level:.0}"));
+            let gain = music_gain(&self.s);
+            let playing = self.s.on("music");
+            if let Some(audio) = self.audio.as_mut() {
+                audio.set_music_volume(gain, playing);
+            }
+        }
+        let grab = grab.on_hover_text(format!("{level:.0} %"));
+        let lit = if self.s.on("music") { c::ACCENT } else { c::OFF };
+        let f = ease_hover(&grab);
+        p.rect_filled(track, 2., c::OFF.gamma_multiply(0.7));
+        let fill = area(track.left(), track.top(), track.width() * level / 100., track.height());
+        p.rect_filled(fill, 2., lit);
+        p.circle_filled(pos2(fill.right(), track.center().y), 5. + 1.5 * f, c::WHITE);
+        // Music, on or off: the same switch, to the left.
+        let music_text = p.text(pos2(track.left() - 14., cy), Align2::RIGHT_CENTER, self.t("music_toggle"), body(), c::SUB);
+        let msw = area(music_text.left() - 47., cy - 9., 36., 18.);
+        let music = hit(ui, Rect::from_min_max(msw.left_top(), music_text.right_bottom()).expand(4.), "music_switch");
+        let mut playing = self.s.on("music");
+        if music.clicked() {
+            playing = !playing;
+            self.s.set("music", if playing { "on" } else { "off" });
+            if let Some(audio) = self.audio.as_mut() {
+                audio.set_music(playing);
+            }
+        }
+        p.rect_filled(msw, 9., if playing { c::ACCENT } else { c::OFF });
+        p.circle_filled(pos2(if playing { msw.right() - 9. } else { msw.left() + 9. }, cy), 6., c::WHITE);
+        let sw = msw;
         let vista_update = self.hub.vista.candidate(false).filter(|r| r.newer(update::VISTA));
         let (info, col) = match (&self.check, vista_update) {
             (Check::New(rel), _) => (fmt(self.t("upd_banner"), &[&rel.version_text()]), CORAL),
@@ -429,7 +735,17 @@ impl App {
         });
     }
     fn home(&mut self, ui: &egui::Ui) {
-        let t = self.artwork(ui);
+        if !self.hero_tried {
+            self.hero_tried = true;
+            // Its own scrims off: the page draws its own below, over either picture.
+            self.hero = lumegx_hero::HeroScene::coast().ok().map(|mut scene| {
+                scene.scrims = lumegx_hero::Scrims { background: shade(255), ..lumegx_hero::Scrims::NONE };
+                // The car idles a little more visibly: thicker exhaust wisps and more heat shimmer.
+                scene.tuning.smoke = 1.8;
+                scene.tuning.heat = 3.2;
+                scene
+            });
+        }
         let r = ui.max_rect();
         let w = r.width();
         let inset = (w * 0.045).clamp(34., 92.);
@@ -438,10 +754,14 @@ impl App {
         let h = hero.height();
         let l = hero.left() + inset;
         let p = ui.painter().with_clip_rect(hero);
-        let iw = (w * 0.92).max(h * 1.778).min(w);
-        let ih = (iw * 0.5625).min(h * 1.36);
-        let art = area(r.right() - iw, r.top() - (ih - h) * 0.46, iw, ih);
-        p.image(t, art, area(0., 0., 1., 1.), c::WHITE);
+        // Alive only while this window is the one in use and no game of ours runs: an idle or
+        // background launcher draws nothing.
+        let live = ui.input(|i| i.focused) && self.game_rx.is_none();
+        // Its art is built in, so it is there; were it not, the page's own colour shows.
+        if let Some(scene) = self.hero.as_mut() {
+            scene.set_motion(live, ui.ctx());
+            scene.paint(ui, hero);
+        }
         p.rect_filled(area(r.left(), r.top(), w * 0.16, h), 0., shade(255));
         linear(
             &p,
@@ -597,7 +917,117 @@ impl App {
             );
         }
     }
+    /// The opening, over the whole window: dark, the LGX eclipse rises in, opens to LumeGX as
+    /// its sun comes out, then the dark lifts off the window. Any click or key ends it at once.
+    /// True while it is still on screen.
+    fn intro(&mut self, ctx: &egui::Context) -> bool {
+        // Timed to the intro's sound: the sun opens at 0.85 s, and song 1's first beat lands as
+        // the launcher fades in, 2.34 to 2.87 s.
+        const IN: f32 = 0.55; // the logo's entrance
+        const OPEN: f32 = 0.85; // LGX -> LumeGX, eclipse -> sun (0.8 s of its own)
+        const LIFT: f32 = 2.34; // the dark starts to lift
+        const END: f32 = 2.87;
+        if self.intro_done {
+            return false;
+        }
+        let now = ctx.input(|i| i.time);
+        if self.intro.is_none() {
+            // The sound starts with the intro's first frame; the songs are scheduled behind it.
+            // Quiet by default: the slider's 60 % is a quarter of full, and the intro sound keeps
+            // the balance with it that the sound's author set (0.9 to 0.8).
+            let mut audio = crate::launcher_audio::LauncherAudio::start(0.28, music_gain(&self.s));
+            if !self.s.on("music") {
+                audio.mute_music_now();
+            }
+            self.audio = Some(audio);
+        }
+        let t = (now - *self.intro.get_or_insert(now)) as f32;
+        // Skipped only by Esc, Enter or Space: not by a click (one to bring the window forward,
+        // or to take a screenshot of it) nor by other keys (Win+Shift+S).
+        let skip = ctx.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(e, egui::Event::Key { key: egui::Key::Escape | egui::Key::Enter | egui::Key::Space, pressed: true, .. })
+            })
+        });
+        if t >= END || skip {
+            self.intro_done = true;
+            return false;
+        }
+        let smooth = |x: f32| {
+            let x = x.clamp(0., 1.);
+            x * x * (3. - 2. * x)
+        };
+        let enter = smooth(t / IN);
+        let stay = 1. - smooth((t - LIFT) / (END - LIFT));
+        let screen = ctx.content_rect();
+        egui::Area::new(egui::Id::unique("vista_intro"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(r, 0., c::PAGE.gamma_multiply(stay));
+                let size = (screen.width() * 0.07).clamp(40., 84.);
+                let band = egui::Rect::from_center_size(
+                    screen.center() + egui::vec2(0., (1. - enter) * 16.),
+                    egui::vec2(screen.width(), size * 1.6),
+                );
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(band)
+                        .layout(egui::Layout::top_down(egui::Align::Center)),
+                    |ui| {
+                        ui.set_opacity(enter * stay);
+                        // The light peaks just after the sun comes out, then settles as the
+                        // dark lifts.
+                        let flare = if t < 1.65 { smooth((t - 1.05) / 0.6) } else { 1. - smooth((t - 1.65) / 0.85) };
+                        lumegx_hero::LgxLogo::new("intro")
+                            .flare(flare)
+                            .style(lumegx_hero::LogoStyle::EclipseToSun)
+                            .font_size(size)
+                            .fixed_width(false)
+                            .trigger(lumegx_hero::Trigger::Manual(t >= OPEN))
+                            .show(ui);
+                    },
+                );
+            });
+        ctx.request_repaint();
+        true
+    }
+    /// The suggestion's strip: what it is for, the changes on one line, "Apply", and a cross.
+    fn reco_strip(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Some((pc, brief, _)) = self.reco_offer.clone() else { return };
+        let r = ui.max_rect();
+        let p = ui.painter().clone();
+        let cy = r.center().y;
+        center(&p, pos2(r.left() + 28., cy), "\u{ea80}", icon(16.), CORAL);
+        let close = area(r.right() - 34., cy - 13., 26., 26.);
+        let apply = area(close.left() - 84., cy - 14., 78., 28.);
+        let words = p.with_clip_rect(area(r.left() + 52., r.top(), apply.left() - r.left() - 62., r.height()));
+        words.text(
+            pos2(r.left() + 54., cy - 10.),
+            Align2::LEFT_CENTER,
+            fmt(self.t("reco_strip"), &[&pc]),
+            face("semibold", 13.5),
+            c::WHITE,
+        );
+        words.text(pos2(r.left() + 54., cy + 10.), Align2::LEFT_CENTER, brief, body(), c::SUB);
+        let yes = hit(ui, apply, "reco_apply");
+        let shut = hit(ui, close, "reco_close");
+        p.rect_filled(apply, 7., if yes.hovered() { c::FIELD_HOVER } else { c::FIELD });
+        p.rect_stroke(apply, 7., Stroke::new(1., c::FIELD_LINE), StrokeKind::Inside);
+        center(&p, apply.center(), self.t("b_apply"), face("semibold", 12.5), c::WHITE);
+        center(&p, close.center(), "\u{e8bb}", icon(10.), if shut.hovered() { c::WHITE } else { c::SUB });
+        if yes.clicked()
+            && let Some((_, _, changes)) = self.reco_offer.take()
+        {
+            self.run(Then::Reco(changes), ctx);
+        }
+        if shut.clicked() {
+            self.reco_offer = None;
+        }
+    }
     fn shell(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        self.highlights.visit(&self.root.dir, self.page);
         let outer = ui.max_rect();
         let w = outer.width();
         if !ctx.input(|i| i.viewport().maximized.unwrap_or(false))
@@ -645,6 +1075,32 @@ impl App {
             .exact_size(50.)
             .frame(egui::Frame::new().fill(c::BASE))
             .show(ui, |ui| self.bottom(ui));
+        // Above the footer, on every page, until it is applied or closed: the first open's
+        // suggestion. No dialog: the window stays as it is and takes every click.
+        // It lies over the page's bottom edge and takes no room: nothing moves or resizes
+        // when it comes or goes.
+        // On Home only, as a card in the picture's top right corner: over sky, and over no
+        // control.
+        // The player made one of its changes by hand: the offer is worked out again, and is
+        // gone when nothing is left to change.
+        if let Some((_, _, changes)) = &self.reco_offer
+            && changes.iter().any(|(key, want)| self.s.get(key) == want)
+        {
+            self.reco_offer = None;
+            self.recommend(true);
+        }
+        if self.reco_offer.is_some() && self.page == 6 {
+            let wide = (w - 36.).min(590.);
+            egui::Area::new(egui::Id::unique("vista_reco_offer"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(pos2(outer.right() - wide - 18., outer.top() + 58. + 16.))
+                .show(ctx, |ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(wide, 54.), Sense::click());
+                    ui.painter().rect_filled(r, 10., c::CARD.gamma_multiply(0.94));
+                    ui.painter().rect_stroke(r, 10., Stroke::new(1., c::LINE), StrokeKind::Inside);
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| self.reco_strip(ui, ctx));
+                });
+        }
         if self.page == 7 {
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(c::PAGE))

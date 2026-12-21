@@ -31,7 +31,10 @@ fn cell(r: Rect, i: usize, n: usize) -> Rect {
     area(r.left() + i as f32 * step, r.top(), step - 12., r.height())
 }
 fn panel(p: &egui::Painter, r: Rect, tone: Color32, sel: bool, hover: bool) {
-    p.rect_filled(r, 11., if hover { c::FIELD } else { c::CARD });
+    // The hover look fades in and out (keyed by the card's place: the same card next frame).
+    let key = egui::Id::unique(("panel_fade", r.min.x as i32, r.min.y as i32, r.max.x as i32, r.max.y as i32));
+    let h = p.ctx().animate_bool_with_time(key, hover, 0.2);
+    p.rect_filled(r, 11., c::CARD.lerp_to_gamma(c::FIELD, h));
     if sel {
         p.rect_filled(r, 11., tone.gamma_multiply(0.13));
     }
@@ -42,10 +45,8 @@ fn panel(p: &egui::Painter, r: Rect, tone: Color32, sel: bool, hover: bool) {
             if sel { 1.6 } else { 1. },
             if sel {
                 tone
-            } else if hover {
-                tone.gamma_multiply(0.8)
             } else {
-                c::CARD_LINE
+                c::CARD_LINE.lerp_to_gamma(tone.gamma_multiply(0.8), h)
             },
         ),
         StrokeKind::Inside,
@@ -174,7 +175,7 @@ impl App {
         let w = r.width();
         let a = self.color();
         let texture = self.gallery.get_or_insert_with(|| {
-            let im = image::load_from_memory(include_bytes!("../assets/districts.png"))
+            let im = image::load_from_memory(include_bytes!("../assets/districts.jpg"))
                 .expect("districts")
                 .into_rgba8();
             ui.ctx().load_texture(
@@ -720,6 +721,34 @@ impl App {
             true,
         );
         self.pad(ui);
+        // The suggestion for this PC.
+        let pair = slot(ui, 65.);
+        let note = match &self.hw {
+            Some(hw) => fmt(
+                self.t("reco_note"),
+                &[
+                    &hw.gpu,
+                    &format!("{:.0}", hw.vram_gb),
+                    &hw.screen_w.to_string(),
+                    &hw.screen_h.to_string(),
+                    &hw.hz.to_string(),
+                    &format!("{:.0}", hw.ram_gb),
+                ],
+            ),
+            None => self.t("reco_wait").to_owned(),
+        };
+        if self.action(
+            ui,
+            pair,
+            "suggest",
+            (self.t("reco"),
+            &note),
+            "\u{e945}",
+            self.hw.is_some(),
+        ) {
+            self.recommend(false);
+        }
+        self.pad(ui);
         self.group(ui, self.t("game_folder"));
         let mut dir = self.s.get("game_dir").to_owned();
         let row = slot(ui, 48.);
@@ -769,35 +798,6 @@ impl App {
         }
         if dir != self.s.get("game_dir") {
             self.s.set("game_dir", dir.trim_end_matches('\\').replace(['\r', '\n', '\0'], ""));
-        }
-        // The suggestion for this PC.
-        let note = match &self.hw {
-            Some(hw) => fmt(
-                self.t("reco_note"),
-                &[
-                    &hw.gpu,
-                    &format!("{:.0}", hw.vram_gb),
-                    &hw.screen_w.to_string(),
-                    &hw.screen_h.to_string(),
-                    &hw.hz.to_string(),
-                    &format!("{:.0}", hw.ram_gb),
-                ],
-            ),
-            None => self.t("reco_wait").to_owned(),
-        };
-
-        ui.add_space(6.);
-        let rr = slot(ui, 65.);
-        if self.action(
-            ui,
-            rr,
-            "suggest",
-            (self.t("reco"),
-            &note),
-            "\u{e945}",
-            self.hw.is_some(),
-        ) {
-            self.recommend(false);
         }
         self.pad(ui);
         self.group(ui, self.t("grp_status"));

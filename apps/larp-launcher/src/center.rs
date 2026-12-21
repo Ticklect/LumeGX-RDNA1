@@ -559,11 +559,7 @@ impl App {
                     if ui.link("GitHub").clicked() {
                         paths::open(&url)
                     }
-                    let lang = match self.lang {
-                        Lang::Es => "es",
-                        Lang::Pt => "pt",
-                        Lang::En => "en",
-                    };
+                    let lang = if self.lang == Lang::Pt { "pt" } else { self.lang.code() };
                     if ui
                         .link(self.tr("Traducir notas", "Traduzir notas", "Translate notes"))
                         .on_hover_text("Google Translate")
@@ -579,8 +575,8 @@ impl App {
                 }
                 if !r.body.is_empty() {
                     let body = match self.lang {
-                        Lang::En => r.body.split_once("## English").map_or(&*r.body, |(_, s)| s),
-                        _ => r.body.split_once("## English").map_or(&*r.body, |(s, _)| s),
+                        Lang::Es | Lang::Pt => r.body.split_once("## English").map_or(&*r.body, |(s, _)| s),
+                        _ => r.body.split_once("## English").map_or(&*r.body, |(_, s)| s),
                     };
                     ui.push_id((&url, ui.next_auto_id()), |ui| {
                         egui::CollapsingHeader::new(self.tr(

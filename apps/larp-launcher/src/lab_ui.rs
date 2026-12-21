@@ -14,6 +14,7 @@ impl App {
             Lang::Es => a,
             Lang::Pt => b,
             Lang::En => c,
+            _ => crate::texts::inline(lang, c),
         };
         let mut transfer = None;
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect),|ui|{

@@ -18,6 +18,7 @@ mod play;
 mod services;
 mod settings;
 mod system;
+mod launcher_audio;
 mod texts;
 mod ui;
 mod update; mod recovery;
@@ -36,9 +37,12 @@ fn main() -> eframe::Result<()> {
     if args.iter().any(|a| a == "--get-deps") {
         std::process::exit(get_deps(&root));
     }
+    // The window's scale (the button beside the language) is put back as the window is made,
+    // at its size for it: no jump at start.
+    let zoom: f32 = if std::fs::read_to_string(root.dir.join("LumeVista.zoom")).is_ok_and(|s| s.trim() == "125") { 1.25 } else { 1.0 };
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1160.,736.])
+            .with_inner_size([1160. * zoom, 736. * zoom])
             .with_decorations(false)
             .with_min_inner_size([900.0, 560.0])
             .with_title("LumeGX  •  Vista")
@@ -51,7 +55,9 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             ui::fonts(&cc.egui_ctx);
+            lumegx_hero::fonts::install_wordmark(&cc.egui_ctx);
             ui::style(&cc.egui_ctx);
+            cc.egui_ctx.set_zoom_factor(zoom);
             Ok(Box::new(ui::App::new(root, lang, page)))
         }),
     )

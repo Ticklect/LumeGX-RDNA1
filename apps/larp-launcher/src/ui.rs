@@ -111,6 +111,21 @@ pub fn fonts(ctx: &egui::Context) {
     ctx.set_fonts(defs);
 }
 
+/// Windows' Chinese font, behind every face the window uses: Microsoft YaHei for the simplified
+/// characters, JhengHei for the traditional, whichever is there. False when none is.
+pub fn chinese_font(ctx: &egui::Context, traditional: bool) -> bool {
+    use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
+    let dir = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts");
+    let files: &[&str] = if traditional { &["msjh.ttc", "msjh.ttf", "msyh.ttc", "mingliu.ttc"] } else { &["msyh.ttc", "msyh.ttf", "msjh.ttc", "simsun.ttc"] };
+    let Some(bytes) = files.iter().find_map(|f| std::fs::read(dir.join(f)).ok()) else { return false };
+    let families = [FontFamily::Proportional, FontFamily::Name("semibold".into()), FontFamily::Name("cond".into()), FontFamily::Name("head".into()), FontFamily::Name("poster".into()), FontFamily::Name("italic".into())]
+        .into_iter()
+        .map(|family| InsertFontFamily { family, priority: FontPriority::Lowest })
+        .collect();
+    ctx.add_font(FontInsert::new("chinese", egui::FontData::from_owned(bytes), families));
+    true
+}
+
 /// The dark style: the window's colours on egui's widgets (text fields, lists, scroll bars).
 pub fn style(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
@@ -241,7 +256,28 @@ pub struct App {
     hub: Hub,
     news: News,
     gallery: Option<egui::TextureHandle>,
-    scene: Option<egui::TextureHandle>,
+    /// Home's coast art, alive (palms, clouds, water, birds): made at Home's first paint.
+    /// None with `hero_tried` set: its art did not load, and the still picture is shown.
+    hero: Option<lumegx_hero::HeroScene>,
+    hero_tried: bool,
+    /// The opening: when it began (set at the first frame), and whether it is over.
+    intro: Option<f64>,
+    /// A Chinese font of Windows' has been added to the window's fonts (only when asked for:
+    /// it is some 20 MB).
+    cjk: bool,
+    intro_done: bool,
+    /// The window's scale from `LumeVista.zoom` has been put back (at the first frame).
+    zoom_ready: bool,
+    /// The intro's sound and the menu songs, started with the intro.
+    audio: Option<crate::launcher_audio::LauncherAudio>,
+    /// A change of scale under way: from and to scale, from and to window size (none when
+    /// the window keeps its size), and when it began.
+    zoom_anim: Option<(f32, f32, Option<(egui::Vec2, egui::Vec2)>, f64)>,
+    /// The window's size at 100 %, kept while at 125 % so that going back ends where it began.
+    zoom_base: Option<egui::Vec2>,
+    /// The first open's suggestion, offered in a strip above the footer: the PC, the changes
+    /// as one line, and the changes themselves.
+    reco_offer: Option<(String, String, Vec<(&'static str, String)>)>,
     root: Root,
     lang: Lang,
     s: Settings,
@@ -300,7 +336,16 @@ impl App {
             hub: Hub::new(&root),
             news: News::default(),
             gallery: None,
-            scene: None,
+            hero: None,
+            hero_tried: false,
+            intro: None,
+            cjk: false,
+            intro_done: false,
+            zoom_ready: false,
+            audio: None,
+            zoom_anim: None,
+            zoom_base: None,
+            reco_offer: None,
             saved: s.clone(),
             game_was_running: false,
             game_checked: None,
@@ -336,17 +381,23 @@ impl App {
     }
 
     fn lang_of(code: &str) -> Lang {
-        match code {
-            "es" => Lang::Es,
-            "pt" | "pt-BR" => Lang::Pt,
-            "en" => Lang::En,
-            _ => {
-                use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
-                // SAFETY: a plain query.
-                let id = unsafe { GetUserDefaultUILanguage() };
-                match id & 0x3ff {0x16 => Lang::Pt, 0x0a => Lang::Es, _ => Lang::En}
+        Lang::from_code(code).unwrap_or_else(|| {
+            use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
+            // SAFETY: a plain query.
+            let id = unsafe { GetUserDefaultUILanguage() };
+            match id & 0x3ff {
+                0x16 => Lang::Pt,
+                0x0a => Lang::Es,
+                0x0c => Lang::Fr,
+                0x15 => Lang::Pl,
+                0x19 => Lang::Ru,
+                0x07 => Lang::De,
+                0x1f => Lang::Tr,
+                // Chinese: Taiwan, Hong Kong and Macao write the traditional characters.
+                0x04 => if matches!(id, 0x0404 | 0x0c04 | 0x1404) { Lang::ZhTw } else { Lang::ZhCn },
+                _ => Lang::En,
             }
-        }
+        })
     }
 
     fn t(&self, key: &str) -> &'static str {
@@ -507,7 +558,7 @@ impl App {
     }
 
     fn num(&self, v: &str) -> String {
-        if self.lang != Lang::En { v.replace('.', ",") } else { v.to_owned() }
+        if self.lang != Lang::En && !self.lang.chinese() { v.replace('.', ",") } else { v.to_owned() }
     }
 
     fn game_state(&self) -> GameExe {
@@ -633,6 +684,12 @@ impl App {
         let mut changes = Vec::new();
         let helixsr = play::helixsr_dll(self.root.layer.as_ref()).is_some();
         for (key, want) in system::recommendation(&hw, helixsr) {
+            // No render resolution is suggested: the rule's is only the screen's size, with
+            // nothing measured behind it, and on 8 GB cards 1440p has run out of video memory
+            // (LumeGX-RDNA1 issue 6). The game's own choice stays.
+            if key == "resolution" {
+                continue;
+            }
             let now = self.s.get(key).to_owned();
             if now != want {
                 let name = match key {
@@ -645,6 +702,7 @@ impl App {
                 changes.push((key, want));
             }
         }
+        let brief = lines.join("    \u{00b7}    ").replace("  ->  ", " \u{2192} ");
         if hw.ram_gb > 0.0 && hw.ram_gb < 15.5 {
             lines.push(self.t("reco_ram").to_owned());
         }
@@ -659,8 +717,12 @@ impl App {
             }
             return;
         }
-        let key = if first { "m_reco_first" } else { "m_reco" };
-        self.ask(fmt(self.t(key), &[&pc, &lines.join("\n")]), Kind::Question, Then::Reco(changes));
+        // The first open asks nothing: a strip offers it, and the window stays in use.
+        if first {
+            self.reco_offer = Some((pc, brief, changes));
+            return;
+        }
+        self.ask(fmt(self.t("m_reco"),&[&pc, &lines.join("\n")]), Kind::Question, Then::Reco(changes));
     }
 
     /// The label a picker shows for `value` of `key`.
@@ -839,6 +901,10 @@ impl App {
         self.saved = self.s.clone();
         match play::start(&self.s, &layer) {
             Ok(game) => {
+                // The music makes way for the game.
+                if let Some(audio) = self.audio.as_mut() {
+                    audio.fade_out_music(1.5);
+                }
                 if self.s.on("close_on_play") {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 } else {
@@ -897,11 +963,8 @@ impl App {
             return;
         }
         let title = self.t(if export { "t_export" } else { "t_import" });
-        let lang = match self.lang {
-            Lang::Pt => "pt-BR",
-            Lang::Es => "es",
-            Lang::En => "en",
-        };
+        let lang = self.lang.code();
+
         let (tx, rx) = channel();
         std::thread::spawn(move || {
             let done = paths::pick_ini(title, "LumeGX-config.ini", export).map(|file| {
@@ -974,6 +1037,14 @@ impl App {
         self.game_was_running = true;
     }
 
+    /// The game is over and none runs: the music comes back, if it is on.
+    fn music_after_game(&mut self, ctx: &egui::Context) {
+        if !self.game_was_running && self.s.on("music") && let Some(audio) = self.audio.as_mut() {
+            audio.fade_in_music(2.0);
+            ctx.request_repaint();
+        }
+    }
+
     fn poll(&mut self, ctx: &egui::Context) {
         // The game ended since the last look? Then its F10 menu's changes are taken back. A game
         // the launcher started says so itself; any other is looked for every GAME_LOOK.
@@ -983,6 +1054,7 @@ impl App {
                 play::sync_from_game(&mut self.s, self.root.layer.as_ref());
                 // Another copy, started from elsewhere, may still run.
                 self.game_was_running = paths::game_running();
+                self.music_after_game(ctx);
                 self.game_checked = Some(std::time::Instant::now());
             }
         } else if self.game_checked.is_none_or(|t| t.elapsed() >= GAME_LOOK) {
@@ -991,7 +1063,15 @@ impl App {
             if self.game_was_running && !running {
                 play::sync_from_game(&mut self.s, self.root.layer.as_ref());
             }
+            // A game started from elsewhere: the music makes way for it too.
+            if !self.game_was_running && running && let Some(audio) = self.audio.as_mut() {
+                audio.fade_out_music(1.5);
+            }
+            let ended = self.game_was_running && !running;
             self.game_was_running = running;
+            if ended {
+                self.music_after_game(ctx);
+            }
         }
         // While its own game runs the window sleeps: the end of the game wakes it.
         if self.game_rx.is_none() {
@@ -1123,6 +1203,9 @@ impl App {
 // ---- widgets ----
 
 fn paint_text(ui: &egui::Ui, pos: egui::Pos2, anchor: Align2, s: &str, font: FontId, color: Color32) -> Rect {
+    if anchor == Align2::CENTER_CENTER && is_icon_font(&font) && draw_icon(ui.painter(), pos, s, font.size, color) {
+        return Rect::from_center_size(pos, vec2(font.size, font.size));
+    }
     ui.painter().text(pos, anchor, s, font, color)
 }
 
@@ -1169,9 +1252,19 @@ impl eframe::App for App {
         self.poll(&ctx);
         let enter = self.keys(&ctx);
         self.shell(ui,&ctx);
+        if let Some(audio) = self.audio.as_mut()
+            && audio.tick()
+        {
+            ctx.request_repaint();
+        }
+        paint_glows(&ctx);
         if self.updating() && ctx.input(|i|i.viewport().close_requested()){ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);}
         if enter && self.page!=7 && self.page!=5 && self.root.layer.is_some() {
             self.play(&ctx, 0);
+        }
+        // No question is put to the player over the opening: it waits for the window.
+        if self.intro(&ctx) {
+            return;
         }
         if let Some(then) = self.show_dialog(&ctx) {
             self.run(then, &ctx);
@@ -1216,6 +1309,7 @@ mod game_watch {
     }
 }
 include!("vista.rs");
+include!("icons.rs");
 include!("news.rs");
 include!("lab_ui.rs");
 include!("center.rs");

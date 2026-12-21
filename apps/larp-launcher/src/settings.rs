@@ -40,6 +40,11 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("world_lod", "keep"),
     ("extra", ""),
     ("close_on_play", "on"),
+    ("music", "on"),
+    ("music_volume", "60"),
+    // Hidden (no control in the window): how loud the music is at the slider's top, in percent
+    // of full. At 42 the slider's 60 % default plays at a quarter of full.
+    ("music_cap", "42"),
     ("nv_heap", "ask"),
     ("nv_heap_crash", "0"),
     ("update_check", "on"),
@@ -49,7 +54,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
 
 /// The keys a Reset puts back to their defaults: every choice of the pages (the game folder is
 /// kept by the caller); the hidden keys are not touched.
-pub const RESET_KEEPS: &[&str] = &["game_dir", "nv_heap", "nv_heap_crash", "update_check", "saves_import", "crash_seen"];
+pub const RESET_KEEPS: &[&str] = &["music", "music_volume", "music_cap", "game_dir", "nv_heap", "nv_heap_crash", "update_check", "saves_import", "crash_seen"];
 
 /// Keys of earlier launchers that nothing reads any more: a file that has them loads as without
 /// them, and the next save leaves them out (they are not kept as another launcher's options).

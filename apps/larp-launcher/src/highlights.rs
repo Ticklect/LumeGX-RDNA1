@@ -37,15 +37,34 @@ const FEATURES: &[Feature] = &[
 #[derive(Default)]
 struct Highlights {
     seen: std::collections::BTreeMap<String, String>,
+    /// What the file holds: `seen`, and the marks of every page opened in this run. Those stay
+    /// on screen until the launcher closes, and are gone at its next start.
+    kept: std::collections::BTreeMap<String, String>,
 }
 
 impl Highlights {
     fn load(dir: &std::path::Path) -> Self {
-        let seen = std::fs::read(dir.join("LumeVista.seen"))
+        let seen: std::collections::BTreeMap<String, String> = std::fs::read(dir.join("LumeVista.seen"))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        Self { seen }
+        Self { kept: seen.clone(), seen }
+    }
+
+    /// The player opened `page`: its marks have been shown, so they are not shown at the next
+    /// start. Nothing is written when the page has none left. A failed write is tried again
+    /// at the page's next visit in a later run; the marks only show once more.
+    fn visit(&mut self, dir: &std::path::Path, page: usize) {
+        let mut changed = false;
+        for f in FEATURES.iter().filter(|f| f.page == page) {
+            if self.kept.get(f.key).map(String::as_str) != Some(f.revision) {
+                self.kept.insert(f.key.into(), f.revision.into());
+                changed = true;
+            }
+        }
+        if changed && let Ok(bytes) = serde_json::to_vec(&self.kept) {
+            let _ = std::fs::write(dir.join("LumeVista.seen"), bytes);
+        }
     }
 
     fn pending(&self, feature: &Feature) -> bool {
@@ -70,7 +89,9 @@ impl Highlights {
     fn dismiss(&mut self, dir: &std::path::Path, feature: Feature) -> std::io::Result<()> {
         self.seen
             .insert(feature.key.into(), feature.revision.into());
-        std::fs::write(dir.join("LumeVista.seen"), serde_json::to_vec(&self.seen)?)
+        self.kept
+            .insert(feature.key.into(), feature.revision.into());
+        std::fs::write(dir.join("LumeVista.seen"), serde_json::to_vec(&self.kept)?)
     }
 }
 
@@ -86,10 +107,10 @@ impl ChangeKind {
         match (self, lang) {
             (Self::New, Lang::Es) => "NUEVO",
             (Self::New, Lang::Pt) => "NOVO",
-            (Self::New, Lang::En) => "NEW",
+            (Self::New, _) => "NEW",
             (Self::Improved, Lang::Es) => "MEJORA",
             (Self::Improved, Lang::Pt) => "MELHORIA",
-            (Self::Improved, Lang::En) => "UPDATED",
+            (Self::Improved, _) => "UPDATED",
         }
     }
 
@@ -179,6 +200,20 @@ mod highlight_tests {
                 FEATURES.iter().any(|f| f.page == page)
             );
         }
+    }
+
+    #[test]
+    fn an_opened_page_keeps_its_marks_for_this_run_only() {
+        let dir = std::env::temp_dir().join(format!("lumegx-marks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut marks = Highlights::load(&dir);
+        marks.visit(&dir, 4);
+        assert!(marks.find(4, "mesh_defer").is_some(), "still shown in this run");
+        let next = Highlights::load(&dir);
+        assert!(next.find(4, "mesh_defer").is_none(), "gone at the next start");
+        assert!(next.find(4, "extra").is_none());
+        assert!(next.find(0, "skip_intro").is_some(), "a page never opened keeps its mark");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
