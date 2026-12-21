@@ -200,6 +200,19 @@ fn music_gain(s: &Settings) -> f32 {
     let cap = s.get("music_cap").parse::<f32>().unwrap_or(42.).clamp(0., 100.);
     cap / 100. * level / 100.
 }
+/// A heart, `size` across, centred on `at`: two round lobes and a point below.
+fn heart(p: &egui::Painter, at: Pos2, size: f32, color: Color32) {
+    let r = size * 0.27;
+    let left = at + vec2(-size * 0.22, -size * 0.12);
+    let right = at + vec2(size * 0.22, -size * 0.12);
+    p.circle_filled(left, r, color);
+    p.circle_filled(right, r, color);
+    p.add(egui::Shape::convex_polygon(
+        vec![left + vec2(-r * 0.97, r * 0.25), right + vec2(r * 0.97, r * 0.25), at + vec2(0., size * 0.5)],
+        color,
+        Stroke::NONE,
+    ));
+}
 /// Three equal bands: side by side, or (`stacked`) one over another.
 fn bands(p: &egui::Painter, r: Rect, stacked: bool, colors: [Color32; 3]) {
     for (i, color) in colors.into_iter().enumerate() {
@@ -1026,33 +1039,43 @@ impl App {
             self.reco_offer = None;
         }
     }
-    /// The strip that tells the player, once, that this launcher sends automated logs: a thank
-    /// you, what is sent in one line, "Opt out" (the Tools switch, off) and a cross that only
-    /// closes it. No dialog: the window stays as it is and takes every click.
-    fn logs_notice(&mut self, ui: &mut egui::Ui) {
-        let r = ui.max_rect();
-        let p = ui.painter();
-        let a = self.color();
-        let cy = r.center().y;
-        p.hline(r.x_range(), r.top(), Stroke::new(1., c::LINE));
-        p.rect_filled(area(r.left(), r.top(), 3., r.height()), 0., a);
-        center(p, pos2(r.left() + 30., cy), "\u{eb51}", icon(17.), a);
-        let close = area(r.right() - 42., cy - 13., 26., 26.);
-        let out = area(close.left() - 122., cy - 14., 110., 28.);
-        let text_w = out.left() - r.left() - 70.;
-        fit(p, area(r.left() + 54., cy - 20., text_w, 19.), Align2::LEFT_CENTER, self.t("logs_thanks"), face("semibold", 13.5), c::WHITE);
-        fit(p, area(r.left() + 54., cy + 1., text_w, 18.), Align2::LEFT_CENTER, self.t("logs_notice"), body(), c::SUB);
+    /// The card that asks the player, once, about automated logs: a heart, a thank you, why
+    /// the logs help and what is in them, and "Yes" or "Opt out" (the Tools switch, off). It
+    /// sits in Home's picture, over the sky on the right, and covers no control.
+    fn logs_card(&mut self, ui: &mut egui::Ui, width: f32) {
+        let pad = 18.;
+        let p = ui.painter().clone();
+        let text_w = width - 2. * pad;
+        let words = p.layout(self.t("logs_notice").to_owned(), body(), c::TEXT, text_w);
+        let height = pad + 30. + 10. + words.size().y + 16. + 34. + pad;
+        let (r, _) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+        p.rect_filled(r, 14., c::CARD.gamma_multiply(0.95));
+        p.rect_stroke(r, 14., Stroke::new(1., c::LINE), StrokeKind::Inside);
+        // The heart, with a soft warm glow behind it.
+        let at = pos2(r.left() + pad + 14., r.top() + pad + 15.);
+        for (grow, alpha) in [(16., 18), (10., 34), (5., 60)] {
+            p.circle_filled(at, 10. + grow, Color32::from_rgba_unmultiplied(255, 80, 120, alpha));
+        }
+        heart(&p, at, 13., CORAL);
+        p.text(pos2(at.x + 26., at.y), Align2::LEFT_CENTER, self.t("logs_thanks"), face("semibold", 17.), c::WHITE);
+        let top = r.top() + pad + 30. + 10.;
+        p.galley(pos2(r.left() + pad, top), words.clone(), c::TEXT);
+        let row = top + words.size().y + 16.;
+        let half = (text_w - 10.) / 2.;
+        let yes = area(r.left() + pad, row, half, 34.);
+        let out = area(yes.right() + 10., row, half, 34.);
+        let ok = hit(ui, yes, "logs_yes");
         let opt = hit(ui, out, "logs_opt_out");
-        let shut = hit(ui, close, "logs_notice_close");
-        p.rect_filled(out, 7., if opt.hovered() { c::FIELD_HOVER } else { c::FIELD });
-        p.rect_stroke(out, 7., Stroke::new(1., c::FIELD_LINE), StrokeKind::Inside);
-        fit(p, out.shrink2(vec2(8., 0.)), Align2::CENTER_CENTER, self.t("b_opt_out"), face("semibold", 12.5), c::WHITE);
-        center(p, close.center(), "\u{e8bb}", icon(10.), if shut.hovered() { c::WHITE } else { c::SUB });
-        if opt.clicked() {
-            self.s.set("share_logs", "off");
+        p.rect_filled(yes, 8., c::ACCENT.lerp_to_gamma(c::ACCENT_HOVER, ease_hover(&ok)));
+        center(&p, yes.center(), self.t("b_yes"), face("semibold", 13.), c::WHITE);
+        p.rect_filled(out, 8., c::FIELD.lerp_to_gamma(c::FIELD_HOVER, ease_hover(&opt)));
+        p.rect_stroke(out, 8., Stroke::new(1., c::FIELD_LINE), StrokeKind::Inside);
+        center(&p, out.center(), self.t("b_opt_out"), face("semibold", 13.), c::WHITE);
+        if ok.clicked() {
             self.notice = false;
         }
-        if shut.clicked() {
+        if opt.clicked() {
+            self.s.set("share_logs", "off");
             self.notice = false;
         }
     }
@@ -1131,17 +1154,15 @@ impl App {
                     ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| self.reco_strip(ui, ctx));
                 });
         }
-        // Above the footer, on every page, the first time a build that sends logs opens. It
-        // lies over the page's bottom edge and takes no room: nothing moves when it goes.
-        if self.notice {
+        // On Home, the first time a build that sends logs opens: a card over the sky on the
+        // picture's right, below the suggestion card if that shows too. It takes no room.
+        if self.notice && self.page == 6 {
+            let width = (w * 0.3).clamp(280., 360.);
+            let below = if self.reco_offer.is_some() { 54. + 12. } else { 0. };
             egui::Area::new(egui::Id::unique("vista_logs_notice"))
                 .order(egui::Order::Foreground)
-                .fixed_pos(pos2(outer.left(), outer.bottom() - 50. - 48.))
-                .show(ctx, |ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(w, 48.), Sense::click());
-                    ui.painter().rect_filled(r, 0., c::CARD);
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| self.logs_notice(ui));
-                });
+                .fixed_pos(pos2(outer.right() - width - 24., outer.top() + 58. + 64. + below))
+                .show(ctx, |ui| self.logs_card(ui, width));
         }
         if self.page == 7 {
             egui::CentralPanel::default()
