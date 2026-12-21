@@ -3,6 +3,31 @@
 Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.0.10] - 2026-12-21
+
+The stable release of the work in 1.0.9-beta1 and 1.0.9-beta2 below, with the new launcher.
+
+### Launcher
+
+#### Added
+- **A front page that moves**, an intro, sound (four songs with a switch and a volume in the footer, both remembered), new icons and a 100% / 125% scale button.
+- **Ten languages**, each with its flag.
+- **Report a problem** without a crash: the logs' zip is much smaller, has the Windows user and computer names taken out, goes on the clipboard, and the form opens filled in. A fetched DLL replaced by another build is named in it.
+- **Automated logs**, only in a build that names a log intake (`LUMEGX_LOGS_URL`): nothing is sent until the player says yes, and the card that asks comes back until it is answered.
+
+#### Fixed
+- **PLAY** no longer crashes the launcher on an accented line in the game's settings.
+- **A settings file** is never left empty by a crash or a power cut, and a `controls.ini` saved as ANSI or Unicode is kept instead of wiped.
+- **DLSS and frame generation on AMD:** a leftover NVIDIA DLL no longer overrides HelixSR, only cards that are in the PC now count, and DLSS frame generation runs as FSR 2x or on motion vectors.
+- **FSR 3x and 4x** picked in F10 are no longer written back over.
+- **A dead connection** gives up in seconds, clearing the shader cache no longer freezes the window, and the 80 MB each game update left behind are removed.
+
+#### Changed
+- **LUMEGX** stands on the front page in place of the game's name.
+
+#### Removed
+- **The Lab**, with a way home for Lab saves.
+
 ## [1.0.9-beta2] - 2026-12-18
 
 ### Speed
