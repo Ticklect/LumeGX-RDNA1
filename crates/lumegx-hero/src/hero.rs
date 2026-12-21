@@ -469,9 +469,9 @@ impl HeroScene {
                 }
                 let col = Color32::from_rgba_unmultiplied(232, 218, 240, (a * 255.0) as u8);
                 let c = base + p.offset;
-                // a soft wisp, stretched along its drift and leaning with it
-                let dir = p.offset.normalized();
-                let (along, across) = if dir.is_finite() { (dir, dir.rot90()) } else { (vec2(0.0, -1.0), vec2(1.0, 0.0)) };
+                // a soft wisp, wider than tall: exhaust coming towards the viewer spreads out
+                // over the road rather than streaking
+                let (along, across) = (vec2(1.0, 0.0), vec2(0.0, 1.0));
                 radial(&mut mesh, 24, &[(0.0, col), (0.45, col.gamma_multiply(0.6)), (0.75, col.gamma_multiply(0.22)), (1.0, Color32::TRANSPARENT)], |u, v| {
                     pl.to_screen(c + (along * (v * 1.25) + across * (u * 0.8)) * p.radius)
                 });

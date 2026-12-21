@@ -160,8 +160,10 @@ pub struct Puff {
     pub opacity: f32,
 }
 
-/// Smoke from the web prototype: 7.8 s life, rises 70 px and drifts 35 px left,
-/// grows from 0.5x to 2.8x, peaks at 18% of its life. Each cycle varies a little.
+/// Idle exhaust, seen from behind the car: it comes straight back out of the pipes, towards
+/// the viewer. So it mostly grows (0.5x to 3.3x, nearer), sinks a little as it comes closer
+/// (about 20 px), spreads a few px to either side, and lifts only faintly as it fades.
+/// 7.8 s life, peaks at 18% of it. Each cycle varies a little.
 pub fn puff(t: f32, delay: f32, seed: u32) -> Option<Puff> {
     const LIFE: f32 = 7.8;
     let local = t - delay;
@@ -173,12 +175,13 @@ pub fn puff(t: f32, delay: f32, seed: u32) -> Option<Puff> {
     let r1 = hash01(seed, cycle);
     let r2 = hash01(seed ^ 0xA5A5, cycle);
     let e = crate::easing::CubicBezier::EASE_OUT.eval(u);
-    let drift = vec2(-35.0 * (0.75 + 0.5 * r1), -70.0 * (0.85 + 0.3 * r2));
+    let drift = vec2(14.0 * (r1 * 2.0 - 1.0), 20.0 * (0.8 + 0.4 * r2));
+    let lift = vec2(0.0, -12.0 * u * u);
     let wobble = vec2(4.0 * (u * 7.0 + r1 * 6.0).sin() * u, 0.0);
     let opacity = if u < 0.18 { 0.75 * (u / 0.18) } else { 0.75 * (1.0 - (u - 0.18) / 0.82) };
     Some(Puff {
-        offset: drift * e + wobble,
-        radius: 20.7 * (0.5 + 2.3 * e), // 26 hero px = 41.5 px of art at scale 0.6268
+        offset: drift * e + lift + wobble,
+        radius: 20.7 * (0.5 + 2.8 * e), // 26 hero px = 41.5 px of art at scale 0.6268
         opacity: opacity.max(0.0),
     })
 }

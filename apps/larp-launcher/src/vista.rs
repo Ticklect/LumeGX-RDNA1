@@ -741,7 +741,7 @@ impl App {
             self.hero = lumegx_hero::HeroScene::coast().ok().map(|mut scene| {
                 scene.scrims = lumegx_hero::Scrims { background: shade(255), ..lumegx_hero::Scrims::NONE };
                 // The car idles a little more visibly: thicker exhaust wisps and more heat shimmer.
-                scene.tuning.smoke = 1.8;
+                scene.tuning.smoke = 1.5;
                 scene.tuning.heat = 3.2;
                 scene
             });
