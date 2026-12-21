@@ -2262,11 +2262,14 @@ mod tests {
         })
     }
 
-    /// The ray-tracing scene pass's entry and both calls of it, against the executable when it is
-    /// there (`LARP_TITLE_EXE`, else the game's folder); the list heads are data the title fills.
+    /// The ray-tracing scene pass's entry and both calls of it, against the executable `LARP_TITLE_EXE`
+    /// names (not compared when it names none); the list heads are data the title fills.
     #[test]
     fn the_rt_scene_pass_sites_hold_in_the_executable() {
-        let path = std::env::var("LARP_TITLE_EXE").unwrap_or_else(|_| r"E:\XNW\game\game_scarlett_master.exe".to_owned());
+        let Ok(path) = std::env::var("LARP_TITLE_EXE") else {
+            eprintln!("LARP_TITLE_EXE names no executable: the sites are not compared");
+            return;
+        };
         let Ok(image) = std::fs::read(&path) else {
             eprintln!("no executable at {path}: the sites are not compared");
             return;
