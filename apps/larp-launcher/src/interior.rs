@@ -1702,12 +1702,17 @@ impl App {
                 }
             }
         }
-        // Only in a build that names a log intake (LUMEGX_LOGS_URL): on by default, with a notice at
-        // the first open; this switch turns it off at once.
+        // Only in a build that names a log intake (LUMEGX_LOGS_URL): off until the player says yes,
+        // here or on Home's card; this switch is an answer too.
         if crate::support::URL.is_some() {
             self.group(ui, self.t("grp_support"));
             let row = slot(ui, 70.);
+            let was = self.s.on("share_logs");
             self.switch(ui, row, "share_logs", "share_logs", "share_logs_note", "\u{eb51}");
+            let now = self.s.on("share_logs");
+            if now != was {
+                self.answer_logs(now);
+            }
         }
         if matches!(
             act,

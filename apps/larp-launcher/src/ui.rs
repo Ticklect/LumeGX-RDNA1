@@ -310,12 +310,9 @@ pub struct App {
     logs_rx: Option<Receiver<Result<i64, String>>>,
     /// Set to end that upload at once: PLAY sets it, so that nothing is sent while the game runs.
     logs_stop: Arc<std::sync::atomic::AtomicBool>,
-    /// The strip that tells the player about automated logs and offers "Opt out", while it is
-    /// shown: from the first open of a build that sends them until it is closed or answered.
+    /// The card that asks the player about automated logs, while it is shown: at each open of a
+    /// build that can send them, until it is answered. Nothing is sent before a yes.
     notice: bool,
-    /// This is the run the strip first showed in: nothing is sent in it, so that "Opt out"
-    /// comes before the first upload.
-    notice_run: bool,
     /// The game the launcher started, while it runs: a thread waits on its process and says
     /// when it ends (see [`App::watch_game`]). Meanwhile nothing else is looked at.
     game_rx: Option<Receiver<()>>,
@@ -329,10 +326,14 @@ impl App {
     pub fn new(root: Root, lang_arg: Option<String>, page_arg: Option<usize>) -> App {
         let first_open = !root.ini().is_file();
         let loaded = play::load_settings(&root.ini(), root.layer.as_ref());
-        // Told once, in a build that sends logs, to a player who has them on (the default).
-        let notice = support::URL.is_some() && loaded.on("share_logs") && loaded.get("logs_notice") != "shown";
+        // Asked in a build that sends logs, until the player answers.
+        let notice = support::URL.is_some() && !support::answered(&loaded);
         // Reflect in-game choices without writing the INI until the user edits or starts.
         let mut s = loaded.clone();
+        // An earlier build's "on" that no one answered: the Tools switch shows what is so.
+        if !support::answered(&s) {
+            s.set("share_logs", "off");
+        }
         play::sync_from_game(&mut s, root.layer.as_ref());
         let pref = std::fs::read_to_string(root.dir.join("LumeVista.lang")).unwrap_or_default();
         let lang = Self::lang_of(lang_arg.as_deref().unwrap_or(pref.trim()));
@@ -364,7 +365,6 @@ impl App {
             logs_rx: None,
             logs_stop: Arc::default(),
             notice,
-            notice_run: notice,
             game_rx: None,
             s,
             lang,
@@ -661,17 +661,22 @@ impl App {
         self.say(self.t("m_saves_copied"), Kind::Info);
     }
 
-    /// With "Support us with automated logs" on: the last session, if not sent yet and the game
+    /// The player's answer about automated logs, from the card on Home or the Tools switch. A no
+    /// also ends an upload under way.
+    fn answer_logs(&mut self, yes: bool) {
+        self.s.set("share_logs", if yes { "on" } else { "off" });
+        self.s.set("logs_notice", support::ANSWERED);
+        self.notice = false;
+        if !yes {
+            self.logs_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Once the player has said yes to automated logs: the last session, if not sent yet and the game
     /// is closed, zipped and sent on a thread of its own. Called when the launcher opens (the
     /// launcher closes on PLAY by default, or the PC went down) and when it sees the game end.
     fn send_logs(&mut self) {
-        if support::URL.is_none() || !self.s.on("share_logs") || self.logs_rx.is_some() {
-            return;
-        }
-        // The run the player is first told in sends nothing: "Opt out" comes first. The
-        // telling is kept at once, so that the next open sends.
-        if self.notice_run {
-            self.s.set("logs_notice", "shown");
+        if support::URL.is_none() || !support::may_send(&self.s) || self.logs_rx.is_some() {
             return;
         }
         // Made at the first upload, kept in launcher.ini (saved with the other settings).
@@ -1362,6 +1367,22 @@ pub fn window_icon()->egui::IconData {
 #[cfg(test)]
 mod game_watch {
     use super::*;
+
+    #[test]
+    fn the_logs_answer_is_kept_and_closes_the_card() {
+        let dir = std::env::temp_dir().join(format!("larp-logs-answer-{}", std::process::id()));
+        let mut app = App::new(Root::at(&dir), Some("en".into()), None);
+        assert!(!support::may_send(&app.s), "off before any answer");
+        for yes in [true, false] {
+            app.notice = true;
+            app.answer_logs(yes);
+            assert!(!app.notice);
+            // As the next open reads it back.
+            let back = Settings::parse(&app.s.text());
+            assert!(support::answered(&back));
+            assert_eq!(support::may_send(&back), yes);
+        }
+    }
 
     #[test]
     fn a_game_the_launcher_started_says_when_it_ends() {

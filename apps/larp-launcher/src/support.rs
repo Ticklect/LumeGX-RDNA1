@@ -1,10 +1,10 @@
 //! "Support us with automated logs": the same zip "Report a problem" makes (`larp.exe zip-logs`:
 //! logs, settings and crash notes, user and computer names stripped) is sent after a session to
 //! the project's log intake, a Cloudflare Worker that keeps it in R2, so that patterns across
-//! cards and settings show. On by default, in a build that names an intake: the first time such
-//! a build opens, a strip in the window says so and offers "Opt out", and nothing is sent in
-//! that run (`App::notice`); the switch on the Tools page turns it off at any time, and a Reset
-//! leaves the player's answer alone. Nothing is sent while the game runs: PLAY stops an upload
+//! cards and settings show. Off until the player says yes ([`may_send`]): a build that names an
+//! intake asks with a card on Home, at each open until it is answered, and no answer is not a
+//! yes. The switch on the Tools page changes the answer at any time, and a Reset
+//! leaves it alone. Nothing is sent while the game runs: PLAY stops an upload
 //! under way. Each upload carries a random install id, made at the first upload and kept only in
 //! `launcher.ini`: it groups this PC's uploads. The bucket keeps them 90 days.
 //!
@@ -21,6 +21,20 @@ use crate::paths::Layer;
 /// The intake's address (`https://…/v1/logs`), set when the launcher is built
 /// (`LUMEGX_LOGS_URL`). Without it the switch is not shown and nothing is ever sent.
 pub const URL: Option<&str> = option_env!("LUMEGX_LOGS_URL");
+
+/// `logs_notice` once the player has answered, on the card or with the Tools switch.
+pub const ANSWERED: &str = "answered";
+
+/// Whether the player has said yes or no to automated logs.
+pub fn answered(s: &crate::settings::Settings) -> bool {
+    s.get("logs_notice") == ANSWERED
+}
+
+/// Whether logs may be sent: the player was asked and said yes. The choice alone is not enough:
+/// earlier builds had it on without an answer.
+pub fn may_send(s: &crate::settings::Settings) -> bool {
+    answered(s) && s.on("share_logs")
+}
 
 /// What a session is sent as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,6 +147,20 @@ mod tests {
         assert_eq!(unsent_by(90, None, 100), None, "an older log");
         assert_eq!(unsent_by(200, Some(150), 100), Some((200, Reason::Crash)), "a crash since");
         assert_eq!(unsent_by(200, Some(50), 100), Some((200, Reason::Session)), "the crash was already sent");
+    }
+
+    #[test]
+    fn nothing_is_sent_before_a_yes() {
+        let mut s = crate::settings::Settings::default();
+        assert!(!answered(&s) && !may_send(&s), "never asked");
+        // What an earlier build left: on by default, the card shown and closed unanswered.
+        s.set("share_logs", "on");
+        s.set("logs_notice", "shown");
+        assert!(!answered(&s) && !may_send(&s), "shown is not answered");
+        s.set("logs_notice", ANSWERED);
+        assert!(may_send(&s), "yes");
+        s.set("share_logs", "off");
+        assert!(answered(&s) && !may_send(&s), "no");
     }
 
     #[test]

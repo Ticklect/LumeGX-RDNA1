@@ -1039,8 +1039,9 @@ impl App {
             self.reco_offer = None;
         }
     }
-    /// The card that asks the player, once, about automated logs: a heart, a thank you, why
-    /// the logs help and what is in them, and "Yes" or "Opt out" (the Tools switch, off). It
+    /// The card that asks the player about automated logs: a heart, a thank you, why the logs
+    /// help and what is in them, and "Yes" or "Opt out". It comes back at each open until one
+    /// is clicked, and only "Yes" sends anything. It
     /// sits in Home's picture, over the sky on the right, and covers no control.
     fn logs_card(&mut self, ui: &mut egui::Ui, width: f32) {
         let pad = 18.;
@@ -1072,11 +1073,10 @@ impl App {
         p.rect_stroke(out, 8., Stroke::new(1., c::FIELD_LINE), StrokeKind::Inside);
         center(&p, out.center(), self.t("b_opt_out"), face("semibold", 13.), c::WHITE);
         if ok.clicked() {
-            self.notice = false;
+            self.answer_logs(true);
         }
         if opt.clicked() {
-            self.s.set("share_logs", "off");
-            self.notice = false;
+            self.answer_logs(false);
         }
     }
     fn shell(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -1154,7 +1154,7 @@ impl App {
                     ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| self.reco_strip(ui, ctx));
                 });
         }
-        // On Home, the first time a build that sends logs opens: a card over the sky on the
+        // On Home, in a build that sends logs, until it is answered: a card over the sky on the
         // picture's right, below the suggestion card if that shows too. It takes no room.
         if self.notice && self.page == 6 {
             let width = (w * 0.3).clamp(280., 360.);

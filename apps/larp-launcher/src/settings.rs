@@ -50,10 +50,11 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("update_check", "on"),
     ("saves_import", "ask"),
     ("crash_seen", "0"),
-    ("share_logs", "on"),
+    // Off until the player says yes (see `support::may_send`).
+    ("share_logs", "off"),
     ("install_id", ""),
     ("logs_sent", "0"),
-    // "shown" once the launcher has told the player about automated logs (see `App::notice`).
+    // "answered" once the player has said yes or no to automated logs (see `App::answer_logs`).
     ("logs_notice", ""),
 ];
 
@@ -202,9 +203,11 @@ mod tests {
         s.set("crash_seen", "42");
         s.set("nv_heap", "2048");
         s.set("pipelines_all", "off");
-        s.set("share_logs", "off");
+        assert_eq!(s.get("share_logs"), "off", "automated logs are off until the player says yes");
+        s.set("logs_notice", "answered");
         s.reset("C:\\g");
-        assert_eq!(s.get("share_logs"), "off", "a Reset does not turn automated logs back on");
+        assert_eq!(s.get("share_logs"), "off", "a Reset does not turn automated logs on");
+        assert_eq!(s.get("logs_notice"), "answered", "nor ask again");
         assert_eq!(s.get("upscaler"), "fsr balanced");
         assert_eq!(s.get("crash_seen"), "42");
         assert_eq!(s.get("nv_heap"), "2048");
