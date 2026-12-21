@@ -212,7 +212,7 @@ mod highlight_tests {
         let next = Highlights::load(&dir);
         assert!(next.find(4, "mesh_defer").is_none(), "gone at the next start");
         assert!(next.find(4, "extra").is_none());
-        assert!(next.find(0, "skip_intro").is_some(), "a page never opened keeps its mark");
+        assert!(next.find(5, "update_check").is_some(), "a page never opened keeps its mark");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

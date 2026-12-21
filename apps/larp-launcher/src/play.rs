@@ -861,7 +861,7 @@ mod tests {
         let dll = d.join("bin").join("helixsr").join("helixsr.dll");
         std::fs::create_dir_all(dll.parent().unwrap()).unwrap();
         std::fs::write(&dll, b"x").unwrap();
-        let e = environment(&s, &layer, true);
+        let e = environment(&s, &layer, true, "");
         let get = |k: &str| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         if crate::system::has_nvidia() {
             assert!(get("LARP_DLSS_PATH").is_some());
@@ -1202,22 +1202,35 @@ mod tests {
 
 #[cfg(test)]
 mod frame_generation_tests {
-    use super::{Values, frame_generation};
+    use super::{Values, frame_generation_on};
 
+    /// With an NVIDIA card every choice is written as picked (this PC's own card does not
+    /// matter: `nvidia` is given).
     #[test]
     fn every_picker_choice_names_its_generator_and_factor() {
         for generator in ["dlss", "mvfg", "fsr"] {
             let factors: &[&str] = if generator == "fsr" { &["2x"] } else { &["2x", "3x", "4x"] };
             for factor in factors {
                 let mut file = Values::new();
-                frame_generation(&mut file, &format!("{generator} {factor}"));
+                frame_generation_on(&mut file, &format!("{generator} {factor}"), true);
                 assert_eq!(file, [("frame_generator", generator.to_owned()), ("frame_generation", (*factor).to_owned())]);
             }
         }
         for choice in ["off", "xess 2x", "anything"] {
             let mut file = Values::new();
-            frame_generation(&mut file, choice);
+            frame_generation_on(&mut file, choice, true);
             assert_eq!(file, [("frame_generation", "off".to_owned())], "{choice}");
+        }
+    }
+
+    /// Without one, DLSS's frame generation cannot run: 2x goes to FSR, 3x and 4x to motion
+    /// vectors, which run on any card.
+    #[test]
+    fn dlss_choices_fall_back_on_a_card_without_it() {
+        for (choice, generator, factor) in [("dlss 2x", "fsr", "2x"), ("dlss 3x", "mvfg", "3x"), ("dlss 4x", "mvfg", "4x")] {
+            let mut file = Values::new();
+            frame_generation_on(&mut file, choice, false);
+            assert_eq!(file, [("frame_generator", generator.to_owned()), ("frame_generation", factor.to_owned())], "{choice}");
         }
     }
 }
