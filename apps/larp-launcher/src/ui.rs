@@ -344,7 +344,7 @@ impl App {
         });
         let check = if !root.packaged { Check::Dev } else { Check::Idle };
         App {
-            highlights: Highlights::load(&root.dir),
+            highlights: Highlights::load(&root.dir, first_open),
             hub: Hub::new(&root),
             news: News::default(),
             gallery: None,

@@ -1702,8 +1702,8 @@ impl App {
                 }
             }
         }
-        // Only in a build that names a log intake. On by default; off at once with this switch (what was
-        // sent stays, for 90 days).
+        // Only in a build that names a log intake (LUMEGX_LOGS_URL): on by default, with a notice at
+        // the first open; this switch turns it off at once.
         if crate::support::URL.is_some() {
             self.group(ui, self.t("grp_support"));
             let row = slot(ui, 70.);
@@ -1754,6 +1754,8 @@ mod paste_tests {
     fn paste_button_requests_native_paste_and_field_accepts_text() {
         let dir = std::env::temp_dir().join(format!("vista-test-paste-{}", std::process::id()));
         let mut app = App::new(Root::at(&dir), Some("es".into()), Some(4));
+        // The row's layout with its mark beside it (marks no longer show on a first open).
+        app.highlights = Highlights::default();
         let ctx = egui::Context::default();
         fonts(&ctx);
         style(&ctx);
