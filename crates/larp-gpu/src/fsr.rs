@@ -368,7 +368,9 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         ran = true;
         let named = title.resources.map(|r| r.resource as This);
         // The colour kept for the screen probes' bounce light (the first resource).
-        crate::screenprobes::lit(list, state, named[0]);
+        crate::screenprobes::lit(list, state, named[0], title.reset != 0);
+        // The light score's lit scene, lit whole by now (`LARP_LIGHT_SCORE`).
+        crate::screenprobes::score_upscaled(list, state);
         crate::cardzones::own(list, "layer: the upscaler's evaluation");
         // Each resource stated as the title states it, where that holds
         // the runtime's use; else moved for the dispatch (module comment).
@@ -392,7 +394,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         if missing.is_empty() {
             let mut d = title;
             d.header.next = std::ptr::null_mut();
-            d.command_list = list.list.as_raw();
+            d.command_list = list.list().as_raw();
             for (i, resource) in d.resources.iter_mut().enumerate() {
                 let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
                 *resource = match host[i] {
@@ -473,4 +475,70 @@ pub(crate) fn report(frames: f64) -> String {
         DESTROYED.load(Relaxed),
         REFUSED.load(Relaxed),
     )
+}
+
+#[cfg(test)]
+mod runtime_card {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device};
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    use windows::core::Interface;
+
+    /// An upscaler context made by the runtime of `LARP_FSR_PATH` on the AMD card, at the title's flags and a
+    /// 1440p quality size, and the version it says it runs: what a folder of runtime DLLs gives on this PC.
+    #[test]
+    #[ignore = "needs a FidelityFX runtime folder (LARP_FSR_PATH) and an AMD card"]
+    fn the_runtime_makes_an_upscaler_context() {
+        // SAFETY: plain DXGI and D3D12 creation.
+        let device = unsafe {
+            let factory: IDXGIFactory1 = CreateDXGIFactory1().expect("a factory");
+            let adapter = (0..)
+                .map_while(|i| factory.EnumAdapters1(i).ok())
+                .find(|a| a.GetDesc1().is_ok_and(|d| d.VendorId == 0x1002))
+                .expect("an AMD adapter");
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).expect("a device");
+            device.expect("a device")
+        };
+        let folder = std::env::var("LARP_FSR_PATH").expect("LARP_FSR_PATH");
+        let path: Vec<u16> =
+            format!(r"{folder}\amd_fidelityfx_loader_dx12.dll").encode_utf16().chain(Some(0)).collect();
+        // SAFETY: a terminated path; the loader's exports by their signatures; a context made with descriptions
+        // alive for the call, asked its version and destroyed.
+        unsafe {
+            use windows_sys::Win32::System::LibraryLoader::{
+                GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
+            };
+            let module = LoadLibraryExW(path.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH);
+            assert!(!module.is_null(), "no loader");
+            let export = |name: &std::ffi::CStr| GetProcAddress(module, name.as_ptr().cast()).expect("an export") as usize;
+            type Create = unsafe extern "C" fn(*mut ffx::Context, *mut Header, *const c_void) -> u32;
+            type Destroy = unsafe extern "C" fn(*mut ffx::Context, *const c_void) -> u32;
+            type Query = unsafe extern "C" fn(*mut ffx::Context, *mut Header) -> u32;
+            let create = std::mem::transmute::<usize, Create>(export(c"ffxCreateContext"));
+            let destroy = std::mem::transmute::<usize, Destroy>(export(c"ffxDestroyContext"));
+            let query = std::mem::transmute::<usize, Query>(export(c"ffxQuery"));
+            let mut backend = ffx::BackendDx12 { header: Header::new(ffx::CREATE_BACKEND_DX12), device: device.as_raw() };
+            let mut desc = CreateUpscale {
+                header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
+                flags: 0x29,
+                max_render: [1707, 960],
+                max_upscale: [2560, 1440],
+                message: None,
+            };
+            let mut context: ffx::Context = std::ptr::null_mut();
+            let result = create(&mut context, &mut desc.header, std::ptr::null());
+            assert_eq!(result, ffx::OK, "the context");
+            let mut version = ffx::ProviderVersion {
+                header: Header::new(ffx::QUERY_GET_PROVIDER_VERSION),
+                id: 0,
+                name: std::ptr::null(),
+            };
+            assert_eq!(query(&mut context, &mut version.header), ffx::OK, "its version");
+            println!("runs {}", std::ffi::CStr::from_ptr(version.name.cast()).to_string_lossy());
+            assert_eq!(destroy(&mut context, std::ptr::null()), ffx::OK);
+            device.GetDeviceRemovedReason().expect("the device stands");
+        }
+    }
 }

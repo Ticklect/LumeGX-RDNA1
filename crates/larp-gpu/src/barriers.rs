@@ -601,8 +601,9 @@ pub(crate) struct Read {
     /// `copies`, its twin and the entry's subresource range. The twin is
     /// given what the depth texture holds behind the first kind, the depth
     /// texture what the twin holds ahead of the second (not where the
-    /// other layout is UNDEFINED: nothing is held).
-    twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])>,
+    /// other layout is UNDEFINED: nothing is held). Last, the host layout
+    /// the entry leaves the depth texture in.
+    twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6], u32)>,
     /// Depth textures with twins (places in `copies`) an entry discards or
     /// takes from or to UNDEFINED: their twins are no longer known to hold
     /// what they do (`crate::host::HostList::twin_forget`).
@@ -841,9 +842,9 @@ impl Read {
                 self.forget.push(at);
             }
             if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((true, at, twin, r.sub));
+                self.twins.push((true, at, twin, r.sub, after.0));
             } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((false, at, twin, r.sub));
+                self.twins.push((false, at, twin, r.sub, after.0));
             }
         }
         if let Some(method) = plan_zero(r, &copy.texture, self.direct, self.compute) {
@@ -975,6 +976,10 @@ pub(crate) enum Wait {
     /// After the clamp's dispatch, before the executions read its scratch
     /// (`crate::indirect`).
     ClampAfter,
+    /// After a dispatch, direct or indirect, of a compute program whose
+    /// writes later work reads with no barrier of the title's between
+    /// ([`after_dispatch`]).
+    AfterDispatch,
     /// Before a copy on the card (`crate::list` `copy_owned`, the texture
     /// and buffer copies of memory the GPU owns).
     CopyBefore,
@@ -991,6 +996,8 @@ impl Wait {
     /// The global barrier it is: from the accesses that may have written
     /// what follows reads, to the access that follows.
     /// - After the clamp: its compute writes before; the fetch after.
+    /// - After a dispatch: its compute writes before; anything after (draws,
+    ///   dispatches and indirect argument reads alike).
     /// - Before a copy: shader accesses before (copies before it waited
     ///   behind them already); the copy after, named by its sync alone.
     /// - Between the two copies through a list buffer: the first copy's
@@ -1007,6 +1014,7 @@ impl Wait {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
             },
+            Wait::AfterDispatch => Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL], access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON] },
             Wait::CopyBefore => Global { sync: [SYNC_ALL_SHADING, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_DEST, ACCESS_COMMON] },
@@ -1019,6 +1027,7 @@ impl Wait {
     fn name(self) -> &'static str {
         match self {
             Wait::ClampAfter => "after a clamp",
+            Wait::AfterDispatch => "after a dispatch whose writes later work reads",
             Wait::CopyBefore => "before a copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
@@ -1030,12 +1039,26 @@ impl Wait {
     fn site(self) -> usize {
         match self {
             Wait::ClampAfter => stats::SITE_CLAMP_AFTER,
+            Wait::AfterDispatch => stats::SITE_AFTER_DISPATCH,
             Wait::CopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::CopyAfter => stats::SITE_COPY_AFTER,
             Wait::Dump => stats::SITE_DUMP,
         }
     }
+}
+
+/// `CS_DistanceWindowEmissivesCulling`: culls the distant windows' emissive
+/// cards, writing the visibility list and the indirect draw arguments the
+/// window draws after it read. The title puts no barrier between: without
+/// one the host could run those draws before the culling had written, and
+/// distant windows at night flickered or went missing.
+pub(crate) const WINDOW_CULLING: &str = "a1f6cdf8874960a9";
+
+/// The wait of ours that follows each dispatch, direct or indirect, of
+/// compute program `hash`, if it needs one.
+pub(crate) fn after_dispatch(hash: &str) -> Option<Wait> {
+    (hash == WINDOW_CULLING).then_some(Wait::AfterDispatch)
 }
 
 /// Records the wait `wait` of the layer's own into `list`: its global
@@ -1055,7 +1078,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
-    record(&list.list7, &[wait.global()], &[]);
+    record(&list.list7(), &[wait.global()], &[]);
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
@@ -1099,7 +1122,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
     }
     READ.with_borrow_mut(|read| {
         // SAFETY: a plain query on a live list.
-        let list_type = unsafe { list.list7.GetType() };
+        let list_type = unsafe { list.object7().GetType() };
         read.direct = list_type == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT;
         read.compute = list_type == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
         self::read(count, groups, read);
@@ -1124,13 +1147,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         #[cfg(feature = "diagnostics")]
         stated(list, read);
         for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
-            list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
+            let discard = ends_contents(texture.sub, texture.layout, texture.flags);
+            list.stated(&read.copies[at], texture.sub, texture.layout[1], says, discard);
         }
         for at in &read.forget {
             list.twin_forget(Some(&read.copies[*at]));
         }
-        for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
-            list.twin_out(&read.copies[*at], twin, *sub);
+        for (_, at, twin, sub, layout) in read.twins.iter().filter(|t| !t.0) {
+            list.twin_out(&read.copies[*at], twin, *sub, *layout);
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             if !read.kept.is_empty() {
@@ -1139,14 +1163,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
             if read.zeroed.is_empty() {
-                record(&list.list7, &read.kept, &read.textures);
+                record(&list.list7(), &read.kept, &read.textures);
             } else {
                 zero_textures(list, read);
             }
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
-        for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
+        for (_, at, twin, sub, _) in read.twins.iter().filter(|t| t.0) {
             list.twin_in(&read.copies[*at], twin, *sub);
         }
         // (The list holds the textures from here: `HostList::stated`.)
@@ -1156,6 +1180,26 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.forget.clear();
         read.orders_indirect
     })
+}
+
+/// Whether a texture entry with range `sub`, host layouts `layout` and
+/// flags `flags` ends what the whole texture holds: from or to UNDEFINED,
+/// or with the discard flag (`crate::host` `LateBack`).
+fn ends_contents(sub: [u32; 6], layout: [u32; 2], flags: u32) -> bool {
+    sub == WHOLE && (layout[0] == LAYOUT_UNDEFINED || layout[1] == LAYOUT_UNDEFINED || flags & 1 != 0)
+}
+
+#[cfg(test)]
+#[test]
+fn whole_undefined_or_discard_ends_contents() {
+    let u = LAYOUT_UNDEFINED;
+    assert!(ends_contents(WHOLE, [LAYOUT_DEPTH_STENCIL_WRITE, u], 0));
+    assert!(ends_contents(WHOLE, [u, LAYOUT_UNORDERED_ACCESS], 1));
+    assert!(ends_contents(WHOLE, [LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE], 1));
+    assert!(!ends_contents(WHOLE, [LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE], 0));
+    assert!(!ends_contents(WHOLE, [LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_GENERIC_READ], 0));
+    // A range ends what that range holds only.
+    assert!(!ends_contents([0, 1, 0, 1, 0, 1], [LAYOUT_DEPTH_STENCIL_WRITE, u], 0));
 }
 
 const SYNC_RENDER_TARGET: u32 = 0x40;
@@ -1640,12 +1684,12 @@ fn zero_textures(list: &HostList, read: &Read) {
             }
         }
     }
-    record(&list.list7, &read.kept, &first);
+    record(&list.list7(), &read.kept, &first);
     let gpu_uav_heap = if has_uav_clear {
         clear_uav_gpu_heap().inspect(|gpu| {
             list.keep(&gpu.heap);
             // SAFETY: an open direct or compute list and a live shader-visible heap.
-            unsafe { list.list7.SetDescriptorHeaps(&[Some(gpu.heap.clone())]) };
+            unsafe { list.list7().SetDescriptorHeaps(&[Some(gpu.heap.clone())]) };
             list.note_heaps_left();
         })
     } else {
@@ -1656,15 +1700,15 @@ fn zero_textures(list: &HostList, read: &Read) {
         // SAFETY: the texture is borrowed from `read.copies`, live for the call.
         let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }) else { continue };
         match entry.method {
-            ClearMethod::Rtv(view_format) => clear_rtv_range(&list.list7, texture, t.sub, view_format),
+            ClearMethod::Rtv(view_format) => clear_rtv_range(&list.list7(), texture, t.sub, view_format),
             ClearMethod::Uav(view_format, kind) => {
                 if let Some(gpu) = gpu_uav_heap {
-                    clear_uav_range(&list.list7, gpu, texture, t.sub, view_format, kind);
+                    clear_uav_range(&list.list7(), gpu, texture, t.sub, view_format, kind);
                 }
             }
         }
     }
-    record(&list.list7, &[], &then);
+    record(&list.list7(), &[], &then);
     if CLEARED.fetch_add(read.zeroed.len() as u64, Relaxed) == 0 {
         tracing::info!(
             "alias pool: a pooled texture the title discards is cleared to zero, as the console's discard leaves it (said once)"
@@ -1880,7 +1924,7 @@ pub(crate) fn sync_wait(list: &HostList) {
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
-    record(&list.list7, &[FULL], &[]);
+    record(&list.list7(), &[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }
@@ -2305,7 +2349,8 @@ pub(crate) mod stats {
     pub(crate) const TWINS_IN: usize = 31;
     pub(crate) const TWINS_OUT: usize = 32;
     pub(crate) const TWINS_NOT: usize = 33;
-    const COUNTERS: usize = 34;
+    pub(crate) const SITE_AFTER_DISPATCH: usize = 34;
+    const COUNTERS: usize = 35;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).
@@ -2473,7 +2518,7 @@ pub(crate) mod stats {
         tracing::debug!(
             "  host barrier calls per frame by site: {:.1} for the title's groups, {:.1} before, {:.1} between and \
              {:.1} after copies on the card, {:.1} before the dump's copies, {:.1} for pipeline syncs, {:.1} after a \
-             clamp; {:.1} of these between \
+             clamp, {:.1} after a dispatch whose writes later work reads; {:.1} of these between \
              two draws of one target set in a host list (an upper bound on the render passes they end); pipeline \
              syncs seen: {:.1} 0x420, {:.1} 0x418",
             c[SITE_TITLE],
@@ -2483,6 +2528,7 @@ pub(crate) mod stats {
             c[SITE_DUMP],
             c[SITE_SYNC],
             c[SITE_CLAMP_AFTER],
+            c[SITE_AFTER_DISPATCH],
             c[BETWEEN_DRAWS],
             c[SYNC_420],
             c[SYNC_418],
@@ -2513,6 +2559,23 @@ mod tests {
         // Mips 1-2 of slices 0-2, and a range cut to the texture's.
         assert_eq!(pairs(clear_ranges(4, 3, [1, 2, 0, 3, 0, 0])), [(1, 0), (1, 1), (1, 2), (2, 0), (2, 1), (2, 2)]);
         assert_eq!(pairs(clear_ranges(4, 3, [3, 5, 2, 9, 0, 0])), [(3, 2)]);
+    }
+
+    /// The distant windows' culling alone is followed by a wait of ours: a
+    /// global barrier from its compute writes to anything after, the window
+    /// draws' indirect argument reads included; D3D12 takes it.
+    #[test]
+    fn the_window_culling_dispatch_is_followed_by_a_wait_for_everything_after() {
+        assert!(after_dispatch(WINDOW_CULLING) == Some(Wait::AfterDispatch));
+        let b = Wait::AfterDispatch.global();
+        assert_eq!(b.sync, [SYNC_COMPUTE_SHADING, SYNC_ALL]);
+        assert_eq!(b.access, [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON]);
+        assert!(b.orders_indirect());
+        assert!(b.global_takes());
+        assert!(b.known());
+        // Other programs: none.
+        assert!(after_dispatch("577248728544d74b").is_none());
+        assert!(after_dispatch("").is_none());
     }
 
     /// Only an entry that discards a texture straight

@@ -39,7 +39,8 @@
 //!   position in [`HostShader::samplers`] (the console sampler words) and
 //!   [`HostShader::static_samplers`] (the same decoded into a D3D12 static
 //!   sampler description). Comparison sampling: an
-//!   immediate sampler it uses has a comparison filter there (bit 0x80);
+//!   immediate sampler it uses has a comparison filter there (reduction
+//!   type comparison, 0x80, in place of the sampler's own reduction);
 //!   a heap sampler it uses must be a comparison sampler on the host.
 //! * **Root CBVs and root SRVs** (raw buffers) as root descriptors
 //!   `b<i>` / `t<i>` in [`ROOT_CBV_SPACE`], `i` the title's root parameter
@@ -103,7 +104,7 @@ mod bitcode;
 #[cfg(test)]
 mod buffer_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, rules_for};
+pub use by_hash::{cascade_point, code_identity, code_key, rules_for, rules_for_code};
 pub mod sites;
 mod container;
 mod counted;
@@ -259,6 +260,16 @@ pub fn raw_unclamped() -> bool {
 pub fn load_x4() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var("LARP_LOAD_X4").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Branches on a negated condition (`select c, false, true` or `xor c, true`) branch on the
+/// condition itself with their two destinations exchanged (`bitcode::opt`), on an AMD host:
+/// AMD's Windows driver compiler (`amdxc64`) can take the wrong side of a branch on a negation.
+/// On unless `LARP_AMD_BRANCHES=0`; the host's vendor is read at each call (`set_host_amd`).
+/// The shader cache keys on it.
+pub fn amd_branches() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    lower::host_is_amd() && *ON.get_or_init(|| !std::env::var("LARP_AMD_BRANCHES").is_ok_and(|v| v.trim() == "0"))
 }
 
 /// Every `v_mul_legacy_f32` as a plain multiply: faster, but `0 * inf` gives NaN where the
@@ -673,6 +684,12 @@ fn learned(hash: u64) -> bool {
 /// Whether the host device is an AMD card (`set_host_amd`, when it is made).
 pub fn host_is_amd_now() -> bool {
     lower::host_is_amd()
+}
+
+/// Whether descriptors joined after a per-lane branch are kept per lane on this host (AMD after
+/// RDNA 1, `set_host_rdna1`): a setting the translation reads, for the shader cache's key.
+pub fn amd_split_joins() -> bool {
+    lower::amd_keeps_split_joins()
 }
 
 pub fn learned_takes(container: &[u8]) -> bool {
@@ -1388,13 +1405,7 @@ fn emit_program(
             .samplers
             .iter()
             .enumerate()
-            .map(|(n, &w)| {
-                let mut s = StaticSampler::from_words(w);
-                if l.cmp_samplers >> n & 1 != 0 {
-                    s.filter |= 0x80;
-                }
-                s
-            })
+            .map(|(n, &w)| StaticSampler::from_words_for(w, l.cmp_samplers >> n & 1 != 0))
             .collect(),
         samplers: l.samplers,
         root_cbvs: l.root_cbvs,

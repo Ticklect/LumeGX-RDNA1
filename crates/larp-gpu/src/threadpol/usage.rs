@@ -141,6 +141,7 @@ mod tests {
             handle: unsafe { GetCurrentThread() } as usize,
             base: 0,
             role: Role::Record,
+            room: true,
         };
         assert!(read(Some(&entry)).is_some());
         assert!(read(None).is_some());

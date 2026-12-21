@@ -137,11 +137,11 @@ fn run_writes(
     let init = host.new_list().unwrap();
     // SAFETY: the open list and both buffers are live and hold SIZE bytes.
     unsafe {
-        init.list
+        init.list()
             .CopyBufferRegion(&shadow.buffer, 0, &seed, 0, SIZE as u64)
     };
     init.close();
-    gpu_finished(host, queue, &[Some(init.list.cast().unwrap())]);
+    gpu_finished(host, queue, &[Some(init.object().cast().unwrap())]);
 
     let mut payload = [0x42; SIZE];
     payload[..4].copy_from_slice(&HEADWORD);
@@ -156,7 +156,7 @@ fn run_writes(
                 // SAFETY: the list is open, both buffers live through the
                 // submission, and the ranges lie inside the buffers.
                 unsafe {
-                    list.list.CopyBufferRegion(
+                    list.list().CopyBufferRegion(
                         &shadow.buffer,
                         offset as u64,
                         &source,
@@ -173,7 +173,7 @@ fn run_writes(
         .collect();
     let runs: Vec<_> = lists.iter().collect();
     let behind = copyback::behind(host, &runs, number, &mut Vec::new()).expect("readback commands");
-    let mut commands: Vec<_> = lists.iter().map(|l| Some(l.list.cast().unwrap())).collect();
+    let mut commands: Vec<_> = lists.iter().map(|l| Some(l.object().cast().unwrap())).collect();
     commands.push(Some(behind));
     gpu_finished(host, queue, &commands);
     after_gpu();
@@ -248,7 +248,7 @@ fn compare_full_object(
     gpu_finished(
         host,
         queue,
-        &[Some(list.list.cast().unwrap()), Some(behind)],
+        &[Some(list.object().cast().unwrap()), Some(behind)],
     );
     list.land_readbacks_for_test();
     // SAFETY: as above, now after delivery, through the same guest pointer.
@@ -400,6 +400,7 @@ fn test_readback(buf: &[u8]) -> Arc<Readback> {
         sent: AtomicU64::new(0),
         seq: AtomicU64::new(0),
         hash: Mutex::new(Some(*blake3::hash(buf).as_bytes())),
+        resend: AtomicBool::new(false),
         #[cfg(feature = "diagnostics")]
         landings: AtomicU64::new(0),
         #[cfg(feature = "diagnostics")]
@@ -540,4 +541,144 @@ fn seqlock_concurrent_land_and_upload_never_produce_false_different() {
         not_judged_count.load(Relaxed)
     );
     assert!(equal_count.load(Relaxed) > 0);
+}
+
+/// Title memory of a readback object a test lands into while an upload
+/// reads it.
+struct Title(*mut [u8]);
+
+impl Title {
+    fn new(len: usize, byte: u8) -> Self {
+        Self(Box::into_raw(vec![byte; len].into_boxed_slice()))
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: owned until drop; written only through `land` on this thread.
+        unsafe { &*self.0 }
+    }
+
+    /// A landing of `byte` over the whole object, as `land` makes one.
+    fn land(&self, rb: &Readback, byte: u8) {
+        self.begin(rb, byte);
+        rb.finish_land(Some(*blake3::hash(self.bytes()).as_bytes()));
+    }
+
+    /// The first half of a landing: `seq` odd, the bytes written.
+    fn begin(&self, rb: &Readback, byte: u8) {
+        rb.begin_land();
+        // SAFETY: as in `bytes`; no reference to the bytes is live here.
+        unsafe { (*self.0).fill(byte) };
+    }
+}
+
+impl Drop for Title {
+    fn drop(&mut self) {
+        // SAFETY: the Box allocation made in `new`.
+        drop(unsafe { Box::from_raw(self.0) });
+    }
+}
+
+/// The hash `rb` holds and whether a close would take title memory for a
+/// CPU write (a full upload of the object).
+fn after_upload(rb: &Readback, title: &Title) -> (Option<[u8; 32]>, bool) {
+    let hash = *rb.hash.lock().unwrap();
+    let sends = !matches!(rb.compare_seqlocked(|| Some(*blake3::hash(title.bytes()).as_bytes())), Compared::Equal(..));
+    (hash, sends)
+}
+
+#[test]
+fn upload_snapshot_and_a_landing_between_read_and_publish() {
+    const LEN: usize = 4096;
+    let hash_of = |b: u8| Some(*blake3::hash(&[b; LEN]).as_bytes());
+    let mut out = vec![0u8; LEN];
+
+    // As it was: a landing after the read and before the publish leaves the
+    // bytes from before it on the card and their hash published, so the
+    // next close takes the landed bytes for a CPU write and sends them all.
+    let title = Title::new(LEN, 0x11);
+    let rb = test_readback(title.bytes());
+    let mut reads = 0;
+    rb.upload_as_read(&mut out, |out| {
+        out.copy_from_slice(title.bytes());
+        reads += 1;
+        title.land(&rb, 0x22);
+    });
+    assert_eq!(reads, 1);
+    assert_eq!(out, [0x11; LEN]);
+    assert_eq!(after_upload(&rb, &title), (hash_of(0x11), true), "the fault: a stale hash published");
+    drop(rb);
+    drop(title);
+
+    // Settled: the read is made again once the landing is in.
+    let title = Title::new(LEN, 0x11);
+    let rb = test_readback(title.bytes());
+    let retried = EVER[UPLOAD_RETRIED].load(Relaxed);
+    let mut reads = 0;
+    rb.upload_settled(&mut out, |out| {
+        out.copy_from_slice(title.bytes());
+        reads += 1;
+        if reads == 1 {
+            title.land(&rb, 0x22);
+        }
+    });
+    assert_eq!(reads, 2);
+    assert_eq!(out, [0x22; LEN]);
+    assert_eq!(after_upload(&rb, &title), (hash_of(0x22), false));
+    assert_eq!(rb.seq.load(Relaxed) % 2, 0);
+    assert!(!rb.resend.load(Relaxed));
+    assert_eq!(EVER[UPLOAD_RETRIED].load(Relaxed) - retried, 1);
+    drop(rb);
+    drop(title);
+
+    // Settled, a landing begun after the read and not ended at the publish:
+    // nothing is published for the read before it.
+    let title = Title::new(LEN, 0x11);
+    let rb = test_readback(title.bytes());
+    let mut reads = 0;
+    rb.upload_settled(&mut out, |out| {
+        reads += 1;
+        match reads {
+            1 => {
+                out.copy_from_slice(title.bytes());
+                title.begin(&rb, 0x33);
+            }
+            _ => out.copy_from_slice(title.bytes()),
+        }
+    });
+    // Odd `seq` at the second try: no read, a yield; the landing is still
+    // open, so every try meets it and the last read goes up.
+    assert_eq!(reads, 2);
+    assert!(rb.resend.load(Relaxed));
+    rb.finish_land(hash_of(0x33));
+    assert_eq!(out, [0x33; LEN]);
+    assert_eq!(rb.seq.load(Relaxed) % 2, 0);
+    drop(rb);
+    drop(title);
+
+    // Settled, a landing after every read the snapshot allows: the last read
+    // goes up as it is and the next close sends the object again, once.
+    let title = Title::new(LEN, 0x11);
+    let rb = test_readback(title.bytes());
+    let (retried, unsettled, resent) =
+        (EVER[UPLOAD_RETRIED].load(Relaxed), EVER[UPLOAD_UNSETTLED].load(Relaxed), EVER[UPLOAD_RESENT].load(Relaxed));
+    let mut reads = 0;
+    rb.upload_settled(&mut out, |out| {
+        out.copy_from_slice(title.bytes());
+        reads += 1;
+        if reads <= UPLOAD_TRIES {
+            title.land(&rb, 0x40 + reads as u8);
+        }
+    });
+    let last = 0x40 + UPLOAD_TRIES as u8;
+    assert_eq!(reads, UPLOAD_TRIES + 1);
+    assert_eq!(out, vec![last; LEN]);
+    assert_eq!(after_upload(&rb, &title), (hash_of(last), false));
+    assert!(rb.resend.load(Relaxed));
+    assert_eq!(EVER[UPLOAD_RETRIED].load(Relaxed) - retried, UPLOAD_TRIES as u64);
+    assert_eq!(EVER[UPLOAD_UNSETTLED].load(Relaxed) - unsettled, 1);
+    closing(&rb);
+    assert!(!rb.resend.load(Relaxed));
+    assert_eq!(EVER[UPLOAD_RESENT].load(Relaxed) - resent, 1);
+    // The close after that finds title memory as the layer left it.
+    assert!(!after_upload(&rb, &title).1);
 }

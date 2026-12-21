@@ -12,15 +12,25 @@
 //! the threads apart: "title update", "title render", "title record N",
 //! "title submit", "title audio".
 //!
-//! `LARP_FRAME_THREADS=<policy>` (default `off`) changes priorities:
+//! `LARP_FRAME_THREADS=<policy>` (default `record`) changes priorities:
 //! - `frame`: the title's frame threads (update, render, recording, submit) at
 //!   least above normal;
+//! - `record`: only the title's pool threads that record lists, at highest: the
+//!   level of the title's job threads, which otherwise go ahead of them when
+//!   processors run short. As many of them as the host has room for
+//!   ([`record_room`]): with every processor taken by a thread at highest,
+//!   the threads below (Windows' audio service among them) get none;
+//! - `record+all`: every recording thread at highest, whatever the host;
 //! - `frame+bg`: also the layer's background workers (storage inflate and
 //!   streaming) at most below normal;
 //! - `frame+bg+audio`: also the audio emulation threads (the title's mixer,
 //!   which runs the layer's DSP, and the XMA decoder) at most below normal.
 //!
-//! Never above normal's next step and never real-time or time-critical. A
+//! `LARP_AUDIO_WITH_RECORDERS=1` (off when not set): with `record` or
+//! `record+all`, where some recording thread is raised, those audio threads
+//! go at least to highest with them ([`audio_up`]).
+//!
+//! Never above highest (`record`; the others normal's next step) and never real-time or time-critical. A
 //! thread's priority when it is first tagged (the title's own, which reaches
 //! Windows unchanged: the layer hooks only affinity and `CreateThread`) is its
 //! base: the policy only raises frame threads above it or lowers the others
@@ -99,36 +109,103 @@ impl Role {
 /// What `LARP_FRAME_THREADS` asks for.
 #[derive(Clone, Copy, Default)]
 struct Policy {
+    record: bool,
+    /// With `record`: every recording thread, not only those with room.
+    all: bool,
     frame: bool,
     bg: bool,
     audio: bool,
+    /// With `record`, where recording threads are raised: the audio threads
+    /// (the title's mixer, the XMA decoder) at least at their level
+    /// (`LARP_AUDIO_WITH_RECORDERS=1`).
+    audio_up: bool,
+}
+
+impl Policy {
+    fn any(self) -> bool {
+        self.record || self.frame
+    }
+
+    /// The priority of a thread of `role` whose own is `base`; `room`: a
+    /// recording thread among those the host has room to raise
+    /// ([`record_room`]).
+    fn priority(self, role: Role, base: i32, room: bool) -> i32 {
+        match role.class() {
+            Class::Frame if self.record && role == Role::Record => {
+                if room || self.all {
+                    base.max(2)
+                } else {
+                    base
+                }
+            }
+            Class::Frame if self.frame => base.max(1),
+            Class::Audio if self.audio_up => base.max(2),
+            Class::Background if self.bg => base.min(-1),
+            Class::Audio if self.audio => base.min(-1),
+            _ => base,
+        }
+    }
 }
 
 fn policy() -> Policy {
     static POLICY: OnceLock<Policy> = OnceLock::new();
     *POLICY.get_or_init(|| {
         let text = std::env::var("LARP_FRAME_THREADS").unwrap_or_default();
-        let policy = match text.trim() {
-            "" | "off" => Policy::default(),
+        let mut policy = match text.trim() {
+            "off" => Policy::default(),
+            "" | "record" => Policy { record: true, ..Policy::default() },
+            "record+all" => Policy { record: true, all: true, ..Policy::default() },
             "frame" => Policy { frame: true, ..Policy::default() },
-            "frame+bg" => Policy { frame: true, bg: true, audio: false },
-            "frame+bg+audio" => Policy { frame: true, bg: true, audio: true },
+            "frame+bg" => Policy { frame: true, bg: true, ..Policy::default() },
+            "frame+bg+audio" => Policy { frame: true, bg: true, audio: true, ..Policy::default() },
             other => {
-                tracing::warn!("LARP_FRAME_THREADS={other} is none of off, frame, frame+bg and frame+bg+audio; off is used");
+                tracing::warn!(
+                    "LARP_FRAME_THREADS={other} is none of off, record, record+all, frame, frame+bg and frame+bg+audio; off is used"
+                );
                 Policy::default()
             }
         };
-        if policy.frame {
+        let audio_asked = std::env::var("LARP_AUDIO_WITH_RECORDERS").is_ok_and(|v| v.trim() == "1");
+        policy.audio_up = audio_up(policy, audio_asked, processors());
+        if policy.any() {
             tracing::info!(
+                record = policy.record,
+                record_room = if policy.all { u64::MAX } else { record_room(processors()) as u64 },
                 frame = policy.frame,
                 bg = policy.bg,
                 audio = policy.audio,
+                audio_with_recorders = policy.audio_up,
                 alternate_s = alternate().unwrap_or(0),
                 "frame threads: scheduling priorities by role (LARP_FRAME_THREADS)"
             );
         }
         policy
     })
+}
+
+/// Whether the audio threads go up with the recording threads
+/// (`LARP_AUDIO_WITH_RECORDERS=1`, `asked`): only under `record`, and only on a
+/// host of `logical` processors where some recording thread is raised. With
+/// the title's eight task workers and the raised recorders at highest, the XMA
+/// decoder at above normal shares what is left with the layer's helpers at
+/// above normal (two processors on twelve, four before recorders were raised),
+/// and the title's mixer reads the rings it fills.
+fn audio_up(policy: Policy, asked: bool, logical: usize) -> bool {
+    asked && policy.record && (policy.all || record_room(logical) > 0)
+}
+
+/// The policy `LARP_FRAME_THREADS` came to, by its name (for the log's
+/// block of host features, `crate::caps`).
+pub(crate) fn policy_name() -> &'static str {
+    let p = policy();
+    match (p.record, p.all, p.frame, p.bg, p.audio) {
+        (true, true, ..) => "record+all",
+        (true, false, ..) => "record",
+        (false, _, true, true, true) => "frame+bg+audio",
+        (false, _, true, true, false) => "frame+bg",
+        (false, _, true, false, _) => "frame",
+        _ => "off",
+    }
 }
 
 /// `LARP_FRAME_THREADS_ALTERNATE=<seconds>`.
@@ -145,18 +222,89 @@ static STARTED: std::sync::Once = std::sync::Once::new();
 fn on() -> bool {
     STARTED.call_once(|| {
         // With an alternation the run starts off.
-        ON.store(policy().frame && alternate().is_none(), Relaxed);
+        ON.store(policy().any() && alternate().is_none(), Relaxed);
     });
     ON.load(Relaxed)
 }
 
+/// The title's task workers, which it runs at highest itself.
+const TASK_WORKERS: usize = 8;
+/// Processors left to the threads below highest: one core's two.
+const LEFT_BELOW: usize = 2;
+
+/// How many recording threads a host of `logical` processors has room to
+/// raise to highest: those that fit beside the title's task workers with
+/// [`LEFT_BELOW`] processors still free. (Eight task workers and eight
+/// recording threads at highest on 16 processors were heard as crackling
+/// sound elsewhere.)
+fn record_room(logical: usize) -> usize {
+    logical.saturating_sub(TASK_WORKERS + LEFT_BELOW)
+}
+
+fn processors() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
+/// The logical processors this process may run on: its affinity mask's, where
+/// that is fewer than the machine's (`std::thread::available_parallelism` counts
+/// the machine's on Windows, whatever the mask). For worker counts chosen by
+/// processor count: a launch bound to 8 of 32 processors got 32 storage workers
+/// and 24 pipeline workers on those 8 (ka1qux/clancy-larp 8d36fe3 counts the
+/// mask too). On a machine of more than 64 (more than one processor group) the
+/// machine's count is kept.
+pub fn usable_processors() -> usize {
+    static USABLE: OnceLock<usize> = OnceLock::new();
+    *USABLE.get_or_init(|| {
+        let machine = processors();
+        let usable = usable_of(machine, affinity_mask());
+        if usable != machine {
+            tracing::info!(usable, machine, "processors: the process may run on fewer than the machine has; worker counts go by those");
+        }
+        usable
+    })
+}
+
+/// The process's affinity mask; `None` if the system would not say.
+fn affinity_mask() -> Option<usize> {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+    let (mut process, mut system) = (0usize, 0usize);
+    // SAFETY: the pseudo-handle of this process and two locals.
+    let ok = unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) };
+    (ok != 0).then_some(process)
+}
+
+fn usable_of(machine: usize, mask: Option<usize>) -> usize {
+    match mask {
+        Some(m) if m != 0 && machine <= 64 => (m.count_ones() as usize).clamp(1, machine.max(1)),
+        _ => machine.max(1),
+    }
+}
+
+#[cfg(test)]
+mod usable_tests {
+    use super::usable_of;
+
+    #[test]
+    fn the_mask_counts_where_it_is_fewer() {
+        assert_eq!(usable_of(32, Some(0xFF)), 8);
+        assert_eq!(usable_of(32, Some(0xFFFF_FFFF)), 32);
+        assert_eq!(usable_of(32, None), 32);
+        assert_eq!(usable_of(32, Some(0)), 32);
+        assert_eq!(usable_of(128, Some(0xFF)), 128);
+        assert_eq!(usable_of(8, Some(0x1)), 1);
+    }
+}
+
 /// A tagged thread: its id, a handle to set its priority from another
-/// thread (0: none), the priority it had when first tagged, and its role.
+/// thread (0: none), the priority it had when first tagged, its role, and
+/// for a recording thread whether it is one of those with room
+/// ([`record_room`]).
 struct Entry {
     id: u32,
     handle: usize,
     base: i32,
     role: Role,
+    room: bool,
 }
 
 static THREADS: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
@@ -164,17 +312,8 @@ static THREADS: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 static RECORDERS: AtomicU64 = AtomicU64::new(0);
 
 /// The priority a thread of this role has now, from its base.
-fn wanted(role: Role, base: i32, active: bool) -> i32 {
-    let p = policy();
-    if !active {
-        return base;
-    }
-    match role.class() {
-        Class::Frame if p.frame => base.max(1),
-        Class::Background if p.bg => base.min(-1),
-        Class::Audio if p.audio => base.min(-1),
-        _ => base,
-    }
+fn wanted(role: Role, base: i32, room: bool, active: bool) -> i32 {
+    if active { policy().priority(role, base, room) } else { base }
 }
 
 #[cfg(windows)]
@@ -207,10 +346,13 @@ fn tagged(role: Role) {
     };
     // SAFETY: the calling thread's own pseudo-handle, id and priority.
     let (id, own) = unsafe { (GetCurrentThreadId(), GetCurrentThread()) };
-    let name = match role {
-        Role::Record => format!("title record {}", RECORDERS.fetch_add(1, Relaxed)),
-        other => other.name().to_owned(),
+    // (Recording threads count from 0, in the order they first record.)
+    let recorder = (role == Role::Record).then(|| RECORDERS.fetch_add(1, Relaxed));
+    let name = match recorder {
+        Some(n) => format!("title record {n}"),
+        None => role.name().to_owned(),
     };
+    let room = recorder.is_some_and(|n| (n as usize) < record_room(processors()));
     // Only the title's threads (and the layer's unnamed ones) are named: a layer thread with a name keeps it.
     if matches!(role, Role::Record | Role::Submit | Role::Update | Role::Render | Role::TitleAudio) {
         let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
@@ -221,7 +363,8 @@ fn tagged(role: Role) {
     let mut threads = THREADS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = threads.iter_mut().find(|e| e.id == id) {
         entry.role = role;
-        let priority = wanted(role, entry.base, active);
+        entry.room |= room;
+        let priority = wanted(role, entry.base, entry.room, active);
         set_priority(entry.handle, priority);
         return;
     }
@@ -229,13 +372,13 @@ fn tagged(role: Role) {
     let (base, handle) = unsafe {
         (GetThreadPriority(own), OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION, 0, id) as usize)
     };
-    if policy().frame {
-        tracing::info!(thread = id, role = role.name(), base_priority = base, "frame threads: thread tagged");
+    if policy().any() {
+        tracing::info!(thread = id, role = role.name(), base_priority = base, room, "frame threads: thread tagged");
     }
     if handle != 0 {
-        set_priority(handle, wanted(role, base, active));
+        set_priority(handle, wanted(role, base, room, active));
     }
-    threads.push(Entry { id, handle, base, role });
+    threads.push(Entry { id, handle, base, role, room });
 }
 
 /// Names the calling thread: its description (which samplers and the
@@ -268,7 +411,7 @@ pub(crate) fn window(frames: u64) {
     usage::window(frames);
     static CHANGED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     let p = policy();
-    if !p.frame {
+    if !p.any() {
         return;
     }
     let state = on();
@@ -277,6 +420,7 @@ pub(crate) fn window(frames: u64) {
         "frame threads window: {} ({}); audio {health}",
         if state { "on" } else { "off" },
         match (p.frame, p.bg, p.audio) {
+            (false, ..) => "record",
             (_, true, true) => "frame+bg+audio",
             (_, true, false) => "frame+bg",
             _ => "frame",
@@ -293,8 +437,55 @@ pub(crate) fn window(frames: u64) {
         #[cfg(windows)]
         for entry in THREADS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             if entry.handle != 0 {
-                set_priority(entry.handle, wanted(entry.role, entry.base, now));
+                set_priority(entry.handle, wanted(entry.role, entry.base, entry.room, now));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_raises_the_recording_threads_alone_and_lowers_none() {
+        let p = Policy { record: true, ..Policy::default() };
+        assert_eq!(p.priority(Role::Record, 0, true), 2);
+        assert_eq!(p.priority(Role::Record, 15, true), 15);
+        for role in [Role::Submit, Role::Update, Role::Render, Role::TitleAudio, Role::Audio, Role::Background] {
+            assert_eq!(p.priority(role, 0, true), 0, "{role:?}");
+        }
+        let p = Policy { frame: true, bg: true, ..Policy::default() };
+        assert_eq!([Role::Record, Role::Render, Role::Background, Role::Audio].map(|r| p.priority(r, 0, false)), [1, 1, -1, 0]);
+    }
+
+    #[test]
+    fn a_recording_thread_without_room_stays_as_made_unless_all_are_asked_for() {
+        let p = Policy { record: true, ..Policy::default() };
+        assert_eq!(p.priority(Role::Record, 0, false), 0);
+        let p = Policy { record: true, all: true, ..Policy::default() };
+        assert_eq!(p.priority(Role::Record, 0, false), 2);
+        // Beside eight task workers, with two processors left free.
+        assert_eq!([8, 12, 16, 20, 32].map(record_room), [0, 2, 6, 10, 22]);
+    }
+
+    #[test]
+    fn audio_goes_up_with_the_recorders_only_when_asked_and_they_are_raised() {
+        let record = Policy { record: true, ..Policy::default() };
+        // Asked, on 12 processors (two recorders raised): the decoder from above
+        // normal and the mixer from the title's time-critical, both at least highest.
+        let p = Policy { audio_up: audio_up(record, true, 12), ..record };
+        assert!(p.audio_up);
+        assert_eq!([(Role::Audio, 1), (Role::TitleAudio, 15), (Role::Audio, -1)].map(|(r, b)| p.priority(r, b, false)), [2, 15, 2]);
+        assert_eq!(p.priority(Role::Record, 0, true), 2);
+        assert_eq!(p.priority(Role::Background, 0, false), 0);
+        // Not asked, or no recorder raised (8 processors), or not `record`: as before.
+        assert!(!audio_up(record, false, 12));
+        assert!(!audio_up(record, true, 8));
+        assert!(audio_up(Policy { all: true, ..record }, true, 8));
+        let frame = Policy { frame: true, bg: true, audio: true, ..Policy::default() };
+        assert!(!audio_up(frame, true, 32));
+        assert_eq!(record.priority(Role::Audio, 1, false), 1);
+        assert_eq!(frame.priority(Role::Audio, 1, false), -1);
     }
 }

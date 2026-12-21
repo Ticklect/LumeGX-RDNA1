@@ -74,6 +74,9 @@ pub(crate) struct Readback {
     /// The hash of its title memory as the layer last left it (a landing)
     /// or sent it up (an upload); `None` before either.
     hash: Mutex<Option<[u8; 32]>>,
+    /// An upload went up with no snapshot a landing left alone: the next
+    /// lock's close sends the object again whatever it finds.
+    resend: AtomicBool,
     #[cfg(feature = "diagnostics")]
     landings: AtomicU64,
     /// Read locks by what they found ([`Found`]).
@@ -155,6 +158,42 @@ impl Readback {
         let mut slot = self.hash.lock().unwrap_or_else(|e| e.into_inner());
         *slot = Some(hash);
         self.seq.fetch_add(2, Ordering::Release);
+    }
+
+    /// An upload as it was: `out` filled through `read`, then its hash
+    /// published, whatever landed between the two.
+    fn upload_as_read(&self, out: &mut [u8], mut read: impl FnMut(&mut [u8])) {
+        read(out);
+        self.finish_upload(*blake3::hash(out).as_bytes());
+    }
+
+    /// An upload's snapshot: `out` filled through `read` and its hash
+    /// published only if no landing began or ran since `seq` was read even;
+    /// otherwise read again (counted). After [`UPLOAD_TRIES`] the last read
+    /// goes up as it is and the next close sends the object again (counted).
+    fn upload_settled(&self, out: &mut [u8], mut read: impl FnMut(&mut [u8])) {
+        for _ in 0..UPLOAD_TRIES {
+            let seq = self.seq.load(Ordering::Acquire);
+            if seq % 2 == 0 {
+                read(out);
+                let hash = *blake3::hash(out).as_bytes();
+                std::sync::atomic::fence(Ordering::Acquire);
+                // Under `self.hash`, so a landing cannot end between the
+                // compare and the publish; the exchange fails on one begun.
+                let mut slot = self.hash.lock().unwrap_or_else(|e| e.into_inner());
+                if self.seq.compare_exchange(seq, seq + 2, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                    *slot = Some(hash);
+                    return;
+                }
+            }
+            add(UPLOAD_RETRIED, 1);
+            // A landing is a short copy on another thread.
+            std::thread::yield_now();
+        }
+        add(UPLOAD_UNSETTLED, 1);
+        once!("a readback object's upload met a landing at every try: sent again at the next close (counted)");
+        self.resend.store(true, Ordering::Release);
+        self.upload_as_read(out, read);
     }
 
     /// Evaluates `sample()` under the `seq` seqlock and compares it against
@@ -268,7 +307,16 @@ const VERIFY_EQUAL: usize = 38;
 const VERIFY_DIFFERENT: usize = 39;
 #[cfg(feature = "diagnostics")]
 const VERIFY_SKIPPED: usize = 40;
-const N: usize = 41;
+/// Uploads' snapshots (`LARP_READBACK_SNAPSHOT`): reads made again for a
+/// landing meanwhile; uploads that met one at every try; closes that sent
+/// the object again for one.
+const UPLOAD_RETRIED: usize = 41;
+const UPLOAD_UNSETTLED: usize = 42;
+const UPLOAD_RESENT: usize = 43;
+const N: usize = 44;
+
+/// Reads an upload's snapshot may take ([`Readback::upload_settled`]).
+const UPLOAD_TRIES: usize = 16;
 
 static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
@@ -300,6 +348,7 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
         sent: AtomicU64::new(0),
         seq: AtomicU64::new(0),
         hash: Mutex::new(None),
+        resend: AtomicBool::new(false),
         #[cfg(feature = "diagnostics")]
         landings: AtomicU64::new(0),
         #[cfg(feature = "diagnostics")]
@@ -601,10 +650,22 @@ pub(crate) fn land(backs: Vec<Back>) {
     }
 }
 
-/// `bytes`, the object's title memory, went up to its card copy
-/// (`crate::shadow`'s uploads): what the layer left on the card.
-pub(crate) fn sent_up(rb: &Readback, bytes: &[u8]) {
-    rb.finish_upload(*blake3::hash(bytes).as_bytes());
+/// The object's title memory goes up to its card copy (`crate::shadow`'s
+/// uploads): `out`, of its length, is given the bytes to send, and their
+/// hash is what the layer left on the card. A page not readable reads as
+/// zeros. With `LARP_READBACK_SNAPSHOT=1` the bytes and the hash are one
+/// snapshot no landing ran through ([`Readback::upload_settled`]).
+pub(crate) fn upload(rb: &Readback, out: &mut [u8]) {
+    let read = |out: &mut [u8]| {
+        if !crate::host::read_title(rb.start as *const u8, out) {
+            out.fill(0);
+        }
+    };
+    if crate::perf_flags::readback_snapshot() {
+        rb.upload_settled(out, read);
+    } else {
+        rb.upload_as_read(out, read);
+    }
 }
 
 // ----- The title's locks -----
@@ -661,6 +722,12 @@ pub(crate) fn locked(rb: &Readback, read: bool) {
 /// write, which goes up whole to the card ahead of the next submission.
 pub(crate) fn closing(rb: &Readback) {
     add(CLOSES, 1);
+    // An upload that went up with no settled snapshot: sent again.
+    if rb.resend.swap(false, Ordering::AcqRel) {
+        add(UPLOAD_RESENT, 1);
+        crate::shadow::readback_written(rb.start as u64);
+        return;
+    }
     match rb.compare_seqlocked(|| title_hash(rb)) {
         Compared::NotJudged => {
             add(CLOSE_NOT_JUDGED, 1);
@@ -908,4 +975,13 @@ pub(super) fn report(frames: f64) {
         ever[VERIFY_EQUAL] + ever[VERIFY_DIFFERENT],
         ever[VERIFY_DIFFERENT],
     );
+    if crate::perf_flags::readback_snapshot() {
+        tracing::debug!(
+            "  readback objects' upload snapshots (LARP_READBACK_SNAPSHOT) since the start: reads made again for a \
+             landing meanwhile {}, uploads that met one at every try {}, closes that sent the object again for one {}",
+            ever[UPLOAD_RETRIED],
+            ever[UPLOAD_UNSETTLED],
+            ever[UPLOAD_RESENT],
+        );
+    }
 }

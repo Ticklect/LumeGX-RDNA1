@@ -351,11 +351,13 @@ pub(crate) fn swap_chain(
     // SAFETY: a made XeLL context. Latency reduction on (`bLowLatencyMode`, bit 0): Intel's swap chain generates
     // nothing while it is off ("Frame generation will be disabled if XeLL is not initialized and enabled",
     // xess_fg_developer_guide); each frame id is first given to `xellSleep` ([`sleep`]).
-    unsafe { (api.xell_sleep_mode)(xell, &SleepParams { minimum_interval_us: 0, bits: 1 }) };
+    let code = unsafe { (api.xell_sleep_mode)(xell, &SleepParams { minimum_interval_us: 0, bits: 1 }) };
+    said("xellSetSleepMode", code);
     let mut fg = null_mut();
     // SAFETY: as above.
-    if unsafe { (api.create)(device.as_raw(), &mut fg) } != SUCCESS || fg.is_null() {
-        tracing::warn!("XeSS frame generation: not supported on this device; presenting without it");
+    let code = unsafe { (api.create)(device.as_raw(), &mut fg) };
+    if code < SUCCESS || fg.is_null() {
+        tracing::warn!(code, "XeSS frame generation: not supported on this device; presenting without it");
         return None;
     }
     let flags = INIT_INVERTED_DEPTH;
@@ -377,21 +379,23 @@ pub(crate) fn swap_chain(
     let mut chain = null_mut();
     // SAFETY: live handles; the description, factory and queue outlive the call.
     let code = unsafe {
-        (api.set_logging)(fg, LOG_WARNING, log, null_mut());
-        (api.set_latency)(fg, xell);
+        said("xefgSwapChainSetLoggingCallback", (api.set_logging)(fg, LOG_WARNING, log, null_mut()));
+        said("xefgSwapChainSetLatencyReduction", (api.set_latency)(fg, xell));
         let code = (api.init_from_desc)(fg, hwnd, desc, null(), queue.as_raw(), factory.as_raw(), &params);
         if code == SUCCESS { (api.swap_chain_ptr)(fg, &IDXGISwapChain4::IID, &mut chain) } else { code }
     };
-    if code != SUCCESS || chain.is_null() {
+    if code < SUCCESS || chain.is_null() {
         tracing::warn!(code, "XeSS frame generation: its swap chain could not be made; presenting without it");
         return None;
     }
     let mut props = Properties::default();
     // SAFETY: a made context and room for the answer.
-    unsafe { (api.properties)(fg, &mut props) };
+    let code = unsafe { (api.properties)(fg, &mut props) };
+    said("xefgSwapChainGetProperties", code);
     let interpolated = (asked() - 1).min(props.max_supported_interpolations.max(1));
     // SAFETY: as above.
-    unsafe { (api.set_interpolated)(fg, interpolated) };
+    let code = unsafe { (api.set_interpolated)(fg, interpolated) };
+    said("xefgSwapChainSetNumInterpolatedFrames", code);
     tracing::info!(
         version = VERSION.get().map_or("?", String::as_str),
         asked = asked(),
@@ -399,7 +403,7 @@ pub(crate) fn swap_chain(
         multiplier = interpolated + 1,
         "XeSS frame generation: its swap chain presents"
     );
-    *held() = Some(Running { fg, xell, id: 0, flags, enabled: false, tagged: false, slept: None, meter: Meter::new() });
+    *held() = Some(Running { fg, xell, id: 1, flags, enabled: false, tagged: false, slept: None, meter: Meter::new() });
     SHOWN_EACH.store(0, Relaxed);
     // SAFETY: the SDK hands out an IDXGISwapChain4 with a reference for us.
     unsafe { IDXGISwapChain4::from_raw(chain) }.cast().ok()
@@ -469,19 +473,19 @@ pub(crate) fn tag(list: &ID3D12GraphicsCommandList, hudless: &ID3D12Resource, hu
     // SAFETY: a live context and an open list; the resources live until the list has run (the frame's copies are
     // kept by the next frame's dispatch only after this present).
     let code = unsafe {
-        let mut code = (api.tag_resource)(r.fg, raw, id, &tag(RES_DEPTH, &input.depth, input.vectors_size, rest));
-        if code == SUCCESS {
+        let mut code = (api.tag_resource)(r.fg, raw, id, &tag(RES_DEPTH, &input.depth, input.render, rest));
+        if code >= SUCCESS {
             code = (api.tag_resource)(r.fg, raw, id, &tag(RES_MOTION_VECTOR, &input.vectors, input.vectors_size, rest));
         }
-        if code == SUCCESS {
+        if code >= SUCCESS {
             code = (api.tag_resource)(r.fg, raw, id, &tag(RES_HUDLESS_COLOR, hudless, size, hudless_state));
         }
-        if code == SUCCESS {
+        if code >= SUCCESS {
             code = (api.tag_constants)(r.fg, id, &constants);
         }
         code
     };
-    if code != SUCCESS {
+    if code < SUCCESS {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(code, "XeSS frame generation: a frame could not be tagged; presented as it is (said once)");
@@ -491,6 +495,13 @@ pub(crate) fn tag(list: &ID3D12GraphicsCommandList, hudless: &ID3D12Resource, hu
     }
     r.tagged = true;
     set_enabled(api, r, true);
+}
+
+/// Says a call that did not plainly succeed: an error (below 0) or a warning (above).
+fn said(call: &str, code: i32) {
+    if code != SUCCESS {
+        tracing::warn!(call, code, "XeSS frame generation: a call returned {}", if code < SUCCESS { "an error" } else { "a warning" });
+    }
 }
 
 /// XeLL's wait before the frame of `r.id`, once per id: the first XeLL call with a new id while latency reduction is on.
@@ -509,7 +520,12 @@ fn sleep(api: &Api, r: &mut Running) {
 fn set_enabled(api: &Api, r: &mut Running, on: bool) {
     if r.enabled != on {
         // SAFETY: a live context.
-        unsafe { (api.set_enabled)(r.fg, u32::from(on)) };
+        let code = unsafe { (api.set_enabled)(r.fg, u32::from(on)) };
+        said("xefgSwapChainSetEnabled", code);
+        // Refused: the state stands as it was, and is asked again with the next frame.
+        if code < SUCCESS {
+            return;
+        }
         r.enabled = on;
         if !on {
             r.meter.pauses += 1;
@@ -527,7 +543,13 @@ pub(crate) fn before_present() {
     // SAFETY: live contexts.
     unsafe {
         (api.xell_marker)(r.xell, r.id, XELL_RENDERSUBMIT_END);
-        (api.set_present_id)(r.fg, r.id);
+        let code = (api.set_present_id)(r.fg, r.id);
+        if code < SUCCESS {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                said("xefgSwapChainSetPresentId", code);
+            }
+        }
         (api.xell_marker)(r.xell, r.id, XELL_PRESENT_START);
     }
 }
@@ -539,11 +561,12 @@ pub(crate) fn after_present() {
     let Some(api) = api() else { return };
     let mut status = PresentStatus::default();
     // SAFETY: live contexts and room for the answer.
-    unsafe {
+    let code = unsafe {
         (api.xell_marker)(r.xell, r.id, XELL_PRESENT_END);
-        (api.last_status)(r.fg, &mut status);
-    }
-    r.id = r.id.wrapping_add(1);
+        (api.last_status)(r.fg, &mut status)
+    };
+    // The id 0 is skipped when the count wraps.
+    r.id = r.id.wrapping_add(1).max(1);
     r.meter.presented(status.frames_presented);
     // The next frame starts here on the presenting thread: XeLL's wait for it.
     sleep(api, r);
@@ -557,5 +580,8 @@ pub(crate) fn after_present() {
             tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
         }
         SHOWN_EACH.store(status.frames_presented, Relaxed);
+    } else if code < SUCCESS || r.enabled {
+        // The panel names a multiplier only while the last present showed one.
+        SHOWN_EACH.store(0, Relaxed);
     }
 }

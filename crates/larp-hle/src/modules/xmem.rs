@@ -225,6 +225,25 @@ pub extern "system" fn XMemVirtualAlloc(
             )
         };
     }
+    if at.is_null() && kind & MEM_COMMIT != 0 {
+        // Refused for the commit limit while Windows grows a page file: asked again.
+        // SAFETY: the same arguments as the call above.
+        at = commit_again(|| unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                base,
+                size,
+                kind,
+                protect,
+                if constrained {
+                    &mut parameter
+                } else {
+                    std::ptr::null_mut()
+                },
+                constrained.into(),
+            )
+        });
+    }
     if at.is_null() {
         let error = std::io::Error::last_os_error();
         tracing::warn!(
@@ -1366,7 +1385,12 @@ fn commit(base: usize, len: usize, slice: &Slice) -> bool {
         return true;
     }
     // SAFETY: `[base, base + len)` is a view of a reserved section.
-    if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+    let commit_now = || unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) };
+    let mut done = commit_now();
+    if done.is_null() {
+        done = commit_again(commit_now);
+    }
+    if !done.is_null() {
         for i in pages {
             committed[i / 64].fetch_or(1 << (i % 64), Release);
         }
@@ -1385,6 +1409,66 @@ fn commit(base: usize, len: usize, slice: &Slice) -> bool {
         tracing::warn!(len, %error, "physical pages: committing failed");
     }
     false
+}
+
+/// Whether a refused commit is worth asking again: only `ERROR_COMMITMENT_LIMIT` (1455, the
+/// page file is too small), which a page file that grows can lift. `ERROR_NOT_ENOUGH_MEMORY` (8)
+/// and `ERROR_OUTOFMEMORY` (14) are not lifted by that: asked again they would only hold the
+/// thread and fail the same way.
+fn commit_limit_refusal(error: u32) -> bool {
+    error == ERROR_COMMITMENT_LIMIT
+}
+
+/// `LARP_COMMIT_RETRY` (`0`: off; on by default). A commit Windows refuses for its commit limit
+/// (the page file is too small and may still grow) is asked again, up to 12 asks within 10 s,
+/// 20 ms apart at first and doubling to 500 ms, before the caller gets its failure (and the
+/// crash note). `once` is the call; the refusal that brought the caller here is the thread's
+/// last error. Returns the call's pointer, or null with the last refusal's error set again. The
+/// calling thread waits only where the call would have failed.
+///
+/// From ka1qux/clancy-larp 6c7390b and 64075ab.
+fn commit_again(mut once: impl FnMut() -> *mut c_void) -> *mut c_void {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    const ASKS: u32 = 12;
+    const MOST: std::time::Duration = std::time::Duration::from_secs(10);
+    // SAFETY: reads this thread's last error.
+    let mut last = unsafe { GetLastError() };
+    if !*ON.get_or_init(|| std::env::var("LARP_COMMIT_RETRY").map_or(true, |v| v.trim() != "0"))
+        || !commit_limit_refusal(last)
+    {
+        return std::ptr::null_mut();
+    }
+    let start = std::time::Instant::now();
+    let mut pause = std::time::Duration::from_millis(20);
+    for ask in 2..=ASKS {
+        if start.elapsed() >= MOST {
+            break;
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(std::time::Duration::from_millis(500));
+        let at = once();
+        if !at.is_null() {
+            tracing::info!(
+                ask,
+                ms = start.elapsed().as_millis(),
+                "memory: a commit Windows refused for its limit was met when asked again"
+            );
+            return at;
+        }
+        // SAFETY: reads this thread's last error.
+        last = unsafe { GetLastError() };
+        if !commit_limit_refusal(last) {
+            break;
+        }
+    }
+    tracing::warn!(
+        ms = start.elapsed().as_millis(),
+        "memory: a commit Windows refused for its limit was refused again every time"
+    );
+    // SAFETY: sets this thread's last error, for the caller's report.
+    unsafe { SetLastError(last) };
+    std::ptr::null_mut()
 }
 
 fn commit_limit_message(
@@ -1609,5 +1693,19 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XMemGetWorkingSetStatistics),
             hle_export!(XMemTransferMemory),
         ],
+    }
+}
+
+#[cfg(test)]
+mod commit_retry_tests {
+    use super::commit_limit_refusal;
+
+    #[test]
+    fn commit_is_asked_again_only_at_the_commit_limit() {
+        assert!(commit_limit_refusal(1455));
+        // ERROR_NOT_ENOUGH_MEMORY, ERROR_OUTOFMEMORY, ERROR_INVALID_PARAMETER, success.
+        for error in [8, 14, 87, 0] {
+            assert!(!commit_limit_refusal(error), "error {error}");
+        }
     }
 }

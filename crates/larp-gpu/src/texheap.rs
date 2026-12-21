@@ -16,7 +16,7 @@
 //! placed in it (the piece is the texture's private data).
 //!
 //! Whether a heap may be made for a texture is the budget's word
-//! (`crate::cardmem::may_grow`): while the card's use with one more heap is
+//! (`crate::cardmem::grow`): while the card's use with one more heap is
 //! at or under the target, it may; from there a texture takes free space of
 //! the heaps there are, which `crate::mips` holds free by dropping kept
 //! textures. A texture that finds no room there has a heap made all the
@@ -142,7 +142,8 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
+    // (Held as growing until this returns: the heap is in the allocator's count by then.)
+    let (grow, _growing) = crate::cardmem::grow(BLOCK);
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {

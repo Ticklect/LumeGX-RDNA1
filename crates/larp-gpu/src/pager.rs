@@ -121,7 +121,7 @@
 //! loudly ([`breach`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Mutex, OnceLock};
 
 /// The pager's page and a small page's slot.
@@ -237,6 +237,53 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
     ASKED.store(budget.unwrap_or(0), Relaxed);
 }
 
+/// The budget [`install`] takes for `--stream-budget auto`: resolved when the
+/// pager opens ([`lower_budget`]) by the dedicated memory of the host's adapter
+/// ([`auto_budget_mb`]).
+pub const AUTO_BUDGET: u64 = u64::MAX;
+
+/// The streamed-memory budget in MB for `--stream-budget auto` on a card of
+/// `dedicated_mb` MB of its own memory (`DXGI_ADAPTER_DESC1::DedicatedVideoMemory`,
+/// as the log's `host device: selected high-performance adapter ... vram_mb`
+/// says it), with what the tier stands on. Cards are classed by the size they
+/// are sold as: an 8 GB card reports a little under 8192 (8150 on an RX 5700
+/// XT), a 6 GB one a little under 6144.
+/// - 7 GiB and up: 3000, the launch script's budget for its 8 GB card since
+///   1.0.9 (at 2500 the title's pool stayed full outdoors and its texture loads
+///   waited for seconds). Larger cards keep it too: nothing measured says more.
+/// - 5 to 7 GiB (6 GB cards): 2000, the script's own fallback "if VRAM runs
+///   out" and the budget the docs give 6 GB cards; a third of the card's
+///   memory, which other builds take on cards under 10 GiB, comes to the same.
+/// - under 5 GiB (4 GB cards): 1500, the budget the docs give a 4 GB card.
+/// - not known (0): 3000, as before.
+pub fn auto_budget_mb(dedicated_mb: u64) -> (u64, &'static str) {
+    match dedicated_mb {
+        0 => (3000, "the card's memory is not known: the budget of an 8 GB card"),
+        mb if mb >= 7 * 1024 => (3000, "a card of 8 GB or more"),
+        mb if mb >= 5 * 1024 => (2000, "a card of 6 GB"),
+        _ => (1500, "a card of 4 GB or less"),
+    }
+}
+
+/// The pool budget in bytes [`ASKED`] stands for: [`AUTO_BUDGET`] resolved by
+/// the host's adapter ([`auto_budget_mb`]; said once), anything else as asked.
+fn asked_budget() -> u64 {
+    let asked = ASKED.load(Relaxed);
+    if asked != AUTO_BUDGET {
+        return asked;
+    }
+    // The host device is normally made before the title's graphics init opens
+    // the pager; this makes it here otherwise, as its first use would.
+    let dedicated_mb = crate::host::host().map_or(0, |h| h.caps.dedicated_memory >> 20);
+    let (mb, why) = auto_budget_mb(dedicated_mb);
+    tracing::info!(
+        dedicated_mb,
+        budget_mb = mb,
+        "streamed memory: budget auto (--stream-budget auto): {why}"
+    );
+    mb << 20
+}
+
 /// The budget the launch asked for (`larp run --stream-budget`) takes
 /// the place of the title's, with the category budgets lowered in its
 /// ratio.
@@ -259,7 +306,7 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
 fn lower_budget() {
-    let asked = ASKED.load(Relaxed) & !0xFFFF;
+    let asked = asked_budget() & !0xFFFF;
     if asked == 0 {
         return;
     }
@@ -341,6 +388,8 @@ impl Locked {
         // SAFETY: the title's lock function on its lock, as its pager calls it.
         let lock: extern "system" fn(usize) = unsafe { std::mem::transmute(t.lock_fn) };
         lock(t.lock);
+        #[cfg(test)]
+        TITLE_LOCKS.set(TITLE_LOCKS.get() + 1);
         Locked(t)
     }
 }
@@ -350,6 +399,8 @@ impl Drop for Locked {
         // SAFETY: as above.
         let unlock: extern "system" fn(usize) = unsafe { std::mem::transmute(self.0.unlock_fn) };
         unlock(self.0.lock);
+        #[cfg(test)]
+        TITLE_LOCKS.set(TITLE_LOCKS.get() - 1);
     }
 }
 
@@ -1097,7 +1148,129 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     // look or a change of the pause that came while it ran, or loans taken
     // back, are not left to the next hand-out or release (review on #2203).
     t.settle();
+    drop(t);
+    if done {
+        REFUSAL_STREAK.set((0, 0));
+    } else {
+        let given_back = GIVEN_BACK.load(SeqCst);
+        if past_refusal_burst(given_back) {
+            // Out of the title's lock: the threads that give memory back get it and the core.
+            if REFUSAL_STREAK.get().1 > REFUSAL_WAIT_FROM && refusal_wait_on() {
+                wait_for_release(given_back, REFUSAL_WAIT);
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
     done
+}
+
+/// Releases of maps so far ([`free_map`]): a refused thread's streak starts
+/// again after one, as something may fit now ([`past_refusal_burst`]), and a
+/// thread that waits for a release ([`wait_for_release`]) waits for it to move.
+static GIVEN_BACK: AtomicU64 = AtomicU64::new(0);
+
+/// Refusals in a row past which a thread, with `LARP_STREAM_REFUSAL_WAIT=1`,
+/// waits for a release (at most [`REFUSAL_WAIT`]) after each instead of
+/// yielding ([`alloc_map`]): 16 retried at full speed, then 48 yields, then
+/// waits. A yield gives the core only to a thread that is ready; with the pool
+/// full for longer, the thread still takes the title's lock again at once.
+const REFUSAL_WAIT_FROM: u32 = 64;
+
+/// The longest wait for a release ([`wait_for_release`]): a wake that does not
+/// come costs at most this.
+const REFUSAL_WAIT: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// `LARP_STREAM_REFUSAL_WAIT`: 1 on; off when not set. Said once.
+fn refusal_wait_on() -> bool {
+    // 0: not read yet; 1: off; 2: on.
+    match REFUSAL_WAIT_SWITCH.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var("LARP_STREAM_REFUSAL_WAIT").is_ok_and(|v| v.trim() == "1");
+            if REFUSAL_WAIT_SWITCH.swap(if on { 2 } else { 1 }, Relaxed) == 0 && on {
+                tracing::info!(
+                    "streamed memory: a thread refused more than {REFUSAL_WAIT_FROM} times in a row waits for a release, \
+                     at most {} ms, after each (LARP_STREAM_REFUSAL_WAIT)",
+                    REFUSAL_WAIT.as_millis()
+                );
+            }
+            on
+        }
+    }
+}
+static REFUSAL_WAIT_SWITCH: AtomicU8 = AtomicU8::new(0);
+
+/// Threads in [`wait_for_release`], so that a release with none skips the lock.
+static WAITING: AtomicUsize = AtomicUsize::new(0);
+/// What [`wait_for_release`] waits on and [`wake_refused`] signals. Not the
+/// title's lock: no thread holds that while it waits.
+static RELEASED: (Mutex<()>, std::sync::Condvar) = (Mutex::new(()), std::sync::Condvar::new());
+
+#[cfg(test)]
+thread_local! {
+    /// The title's locks this thread holds ([`Locked`]), for the tests.
+    static TITLE_LOCKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+/// Waits begun ([`wait_for_release`]), for the tests.
+#[cfg(test)]
+static WAITS: AtomicU64 = AtomicU64::new(0);
+
+/// Waits until a map is released after the refused thread read [`GIVEN_BACK`]
+/// as `seen`, or `bound` has passed; true if a release came. Never under the
+/// title's lock. No release is lost: the thread counts itself in [`WAITING`]
+/// before it looks at [`GIVEN_BACK`] again under [`RELEASED`]'s lock, and a
+/// release moves [`GIVEN_BACK`] before it looks at [`WAITING`] (both in one
+/// order for all threads), so either the waiter sees the release or the release
+/// sees the waiter, takes the lock and wakes it.
+fn wait_for_release(seen: u64, bound: std::time::Duration) -> bool {
+    #[cfg(test)]
+    assert_eq!(TITLE_LOCKS.get(), 0, "a refused thread waits for a release under the title's lock");
+    #[cfg(test)]
+    WAITS.fetch_add(1, Relaxed);
+    WAITING.fetch_add(1, SeqCst);
+    let held = RELEASED.0.lock().unwrap_or_else(|e| e.into_inner());
+    let (held, waited) = RELEASED
+        .1
+        .wait_timeout_while(held, bound, |_| GIVEN_BACK.load(SeqCst) == seen)
+        .unwrap_or_else(|e| e.into_inner());
+    drop(held);
+    WAITING.fetch_sub(1, SeqCst);
+    !waited.timed_out()
+}
+
+/// After a release ([`free_map`], out of the title's lock): wakes the threads
+/// that wait for one ([`wait_for_release`]); with none, one load.
+fn wake_refused() {
+    if WAITING.load(SeqCst) != 0 {
+        let _held = RELEASED.0.lock().unwrap_or_else(|e| e.into_inner());
+        RELEASED.1.notify_all();
+    }
+}
+
+/// Refusals in a row a thread retries at full speed before it yields its core
+/// after each ([`alloc_map`]): a short run is the title trying a smaller detail
+/// level, and goes back at once.
+const REFUSAL_BURST: u32 = 16;
+
+thread_local! {
+    /// This thread's refusals in a row, and [`GIVEN_BACK`] at the last one.
+    static REFUSAL_STREAK: std::cell::Cell<(u64, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Counts a refused hand-out on this thread; true past [`REFUSAL_BURST`] in a row
+/// with no map released in between. With the streamed pool full, the title's
+/// streaming threads (its frame thread among them) try refused hand-outs again in
+/// a tight loop, each try taking the title's pager lock and a core from the threads
+/// that would give memory back. A yield returns at once when nothing else is
+/// ready and never sleeps out a timer tick, so the frame thread is not held
+/// (ka1qux/clancy-larp 920c68e; the same bound in vodka, Larp-Navi and larp).
+fn past_refusal_burst(given_back: u64) -> bool {
+    let (seen, streak) = REFUSAL_STREAK.get();
+    let streak = if streak == 0 || seen != given_back { 1 } else { streak.saturating_add(1) };
+    REFUSAL_STREAK.set((given_back, streak));
+    streak > REFUSAL_BURST
 }
 
 /// [`alloc_map`] under the title's lock, `t`.
@@ -1250,6 +1423,12 @@ pub unsafe fn free_map(map: *mut u8) {
         }
     }
     t.settle();
+    // Refused threads start their streak again: something may fit now.
+    GIVEN_BACK.fetch_add(1, SeqCst);
+    drop(g);
+    drop(t);
+    // And those that wait for a release are woken, out of the title's lock.
+    wake_refused();
 }
 
 /// The trim of the chunk at `at`, `size` bytes, to its first `kept` slots
@@ -1453,6 +1632,48 @@ fn loan_past_room() -> bool {
 }
 
 #[cfg(test)]
+mod budget_tests {
+    use super::auto_budget_mb;
+
+    #[test]
+    fn auto_budget_by_the_cards_own_memory() {
+        let mb = |dedicated| auto_budget_mb(dedicated).0;
+        // The RX 5700 XT's 8150 MB, and other 8 GB cards: today's 3000.
+        assert_eq!(mb(8150), 3000);
+        assert_eq!(mb(8192), 3000);
+        assert_eq!(mb(7 * 1024), 3000);
+        // Larger cards keep it (the R9700's 32573 MB).
+        assert_eq!([12 * 1024, 16 * 1024, 32573].map(mb), [3000; 3]);
+        // 6 GB cards.
+        assert_eq!([7 * 1024 - 1, 6144, 6128, 5 * 1024].map(mb), [2000; 4]);
+        // 4 GB cards and below.
+        assert_eq!([5 * 1024 - 1, 4096, 2048, 1].map(mb), [1500; 4]);
+        // Not known: as before.
+        assert_eq!(mb(0), 3000);
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::{REFUSAL_BURST, REFUSAL_STREAK, past_refusal_burst};
+
+    #[test]
+    fn refusals_past_a_burst_yield_until_memory_comes_back() {
+        REFUSAL_STREAK.set((0, 0));
+        assert!((0..REFUSAL_BURST).all(|_| !past_refusal_burst(7)));
+        assert!(past_refusal_burst(7));
+        assert!(past_refusal_burst(7));
+        // A release since the last refusal: a new burst.
+        assert!(!past_refusal_burst(8));
+        assert!((1..REFUSAL_BURST).all(|_| !past_refusal_burst(8)));
+        assert!(past_refusal_burst(8));
+        // A hand-out that succeeded ends the streak.
+        REFUSAL_STREAK.set((0, 0));
+        assert!(!past_refusal_burst(8));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1600,6 +1821,129 @@ mod tests {
         unarm_lend();
         crate::cardmem::set_room(Some(4096 * MIB));
         serial
+    }
+
+    /// A release as [`free_map`] ends one: [`GIVEN_BACK`] moves, the waiters are woken.
+    fn release() {
+        GIVEN_BACK.fetch_add(1, SeqCst);
+        wake_refused();
+    }
+
+    #[test]
+    fn a_refused_thread_is_woken_by_a_release_before_its_bound() {
+        let _serial = title_of_statics(0, 0);
+        let seen = GIVEN_BACK.load(SeqCst);
+        let releaser = std::thread::spawn(|| {
+            // Until the waiter waits.
+            while WAITING.load(SeqCst) == 0 {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            release();
+        });
+        let started = std::time::Instant::now();
+        assert!(wait_for_release(seen, std::time::Duration::from_secs(10)), "woken by the release");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        releaser.join().unwrap();
+        assert_eq!(WAITING.load(SeqCst), 0);
+    }
+
+    #[test]
+    fn a_refused_thread_waits_out_its_bound_without_a_release() {
+        let _serial = title_of_statics(0, 0);
+        let seen = GIVEN_BACK.load(SeqCst);
+        let started = std::time::Instant::now();
+        assert!(!wait_for_release(seen, std::time::Duration::from_millis(20)));
+        assert!(started.elapsed() >= std::time::Duration::from_millis(20));
+        assert_eq!(WAITING.load(SeqCst), 0);
+        // A wake with nobody waiting takes no lock and changes nothing.
+        wake_refused();
+        assert_eq!(GIVEN_BACK.load(SeqCst), seen);
+    }
+
+    /// The refused thread reads [`GIVEN_BACK`] after its hand-out, out of the
+    /// lock, and waits later: a release in between ends the wait at once,
+    /// wherever it falls.
+    #[test]
+    fn a_release_between_the_check_and_the_wait_is_not_lost() {
+        let _serial = title_of_statics(0, 0);
+        // Before the wait starts.
+        let seen = GIVEN_BACK.load(SeqCst);
+        release();
+        let started = std::time::Instant::now();
+        assert!(wait_for_release(seen, std::time::Duration::from_secs(10)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        // Anywhere around the wait's start: each wait ends long before its bound.
+        let go = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let releaser = {
+            let go = go.clone();
+            std::thread::spawn(move || {
+                for _ in 0..2000 {
+                    go.wait();
+                    release();
+                    go.wait();
+                }
+            })
+        };
+        for round in 0..2000 {
+            let seen = GIVEN_BACK.load(SeqCst);
+            go.wait();
+            let started = std::time::Instant::now();
+            assert!(wait_for_release(seen, std::time::Duration::from_secs(10)), "round {round}: woken");
+            assert!(started.elapsed() < std::time::Duration::from_secs(2), "round {round}: woken late");
+            go.wait();
+        }
+        releaser.join().unwrap();
+        assert_eq!(WAITING.load(SeqCst), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "under the title's lock")]
+    fn a_wait_under_the_title_lock_is_caught() {
+        let _serial = title_of_statics(0, 0);
+        let _t = Locked::take();
+        wait_for_release(GIVEN_BACK.load(SeqCst), std::time::Duration::from_millis(1));
+    }
+
+    /// With the switch on, a thread refused for the budget over and over: no
+    /// wait in its first 64 refusals, a wait after each from then on, every one
+    /// out of the title's lock (the check in [`wait_for_release`]), and a
+    /// release starts the streak again.
+    #[test]
+    fn refused_hand_outs_wait_only_past_the_burst_and_never_under_the_lock() {
+        let _serial = title_of_statics(2000 * MIB, 2000 * MIB);
+        REFUSAL_WAIT_SWITCH.store(2, Relaxed);
+        REFUSAL_STREAK.set((0, 0));
+        let mut map = map_of(&[2 * PAGE as u64]);
+        let mut refuse = || {
+            let started = std::time::Instant::now();
+            // SAFETY: a map of the title's shape, the test's own for the call.
+            assert!(!unsafe { alloc_map(map.as_mut_ptr()) });
+            started.elapsed()
+        };
+        let waits = WAITS.load(Relaxed);
+        for _ in 0..REFUSAL_WAIT_FROM {
+            refuse();
+        }
+        assert_eq!(WAITS.load(Relaxed), waits, "no waits in the first {REFUSAL_WAIT_FROM}");
+        for _ in 0..3 {
+            assert!(refuse() >= REFUSAL_WAIT, "a wait of its bound past them");
+        }
+        assert_eq!(WAITS.load(Relaxed), waits + 3);
+        assert_eq!(TITLE_LOCKS.get(), 0);
+        // A release: the next refusal is the first of a new streak, with no wait.
+        release();
+        refuse();
+        assert_eq!(REFUSAL_STREAK.get().1, 1);
+        assert_eq!(WAITS.load(Relaxed), waits + 3);
+        // Switch off: past the burst a yield, no wait.
+        REFUSAL_WAIT_SWITCH.store(1, Relaxed);
+        for _ in 0..REFUSAL_WAIT_FROM + 3 {
+            refuse();
+        }
+        assert_eq!(WAITS.load(Relaxed), waits + 3);
+        REFUSAL_WAIT_SWITCH.store(0, Relaxed);
+        REFUSAL_STREAK.set((0, 0));
     }
 
     #[test]

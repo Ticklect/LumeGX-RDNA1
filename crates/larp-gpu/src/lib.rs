@@ -15,12 +15,20 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+mod access;
 mod submitzones;
 mod half_check;
 mod submitgap;
+mod submitwork;
+mod feedscatter;
 mod texturesubmit;
+mod thin;
 mod bindhead;
+mod heappass;
 mod recordshortcuts;
+mod argcopy;
+mod ahead;
+mod fedonce;
 mod tablesteps;
 mod entrysteps;
 mod meshsteps;
@@ -36,11 +44,13 @@ mod askwhy;
 mod texheap;
 mod barriers;
 mod byteviews;
+mod caps;
 mod pix;
 mod made;
 mod heaps;
 mod sparse;
 pub mod cardmem;
+mod commitmem;
 mod hostmem;
 mod poolheap;
 mod ownedslab;
@@ -56,18 +66,23 @@ pub mod mips;
 mod bufobj;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;
+/// Diagnostics: the title's choice of the local lights given a shadow slot, and its cap.
+pub mod shadowslots;
 /// Diagnostics: what each host descriptor shows, and those that show a destroyed object.
 mod shows;
 /// Diagnostics: the slots a material's texture-index table names, by what each names.
 #[cfg(feature = "diagnostics")]
 pub mod tableslots;
 pub mod bvh;
+pub mod scenepass;
 pub mod dlss;
 pub mod dlssfg;
 pub mod ffx;
 pub mod fsr;
 mod fsrfg;
+mod mvfg;
 mod xefg;
+pub mod xess;
 pub mod capture;
 pub mod console;
 pub mod antilag;
@@ -76,6 +91,7 @@ pub mod copyback;
 mod constcheck;
 #[cfg(feature = "diagnostics")]
 pub mod passrec;
+pub mod portals;
 #[cfg(feature = "diagnostics")]
 mod copystat;
 /// The diagnostics build's counting allocator, for the binary to wrap its
@@ -126,10 +142,14 @@ pub mod shader_replace;
 pub mod sharpen;
 mod ambient;
 mod screenprobes;
+mod ours;
 mod exposure;
 mod postsweep;
 mod census;
 mod drawcalls;
+mod localsums;
+mod argpages;
+mod drawcount;
 mod memory;
 mod shadow;
 mod safecopy;
@@ -150,6 +170,9 @@ pub mod planes;
 mod stall;
 pub mod streamed;
 pub mod tablefill;
+#[allow(dead_code)] // (Storage first: its users follow in the same change.)
+mod tablespans;
+mod tabledirect;
 mod vmcalls;
 mod watch;
 pub mod wcheap;

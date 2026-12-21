@@ -150,6 +150,7 @@ pub fn learned(compute: bool, address: u64, size: u64) {
     if address == 0 {
         return;
     }
+    crate::thin::sized(compute, address, size);
     let frame = crate::frame::current();
     let before = SET.with(|set| set[usize::from(compute)].replace((address, size, frame)));
     #[cfg(feature = "diagnostics")]
@@ -163,6 +164,22 @@ pub fn learned(compute: bool, address: u64, size: u64) {
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = before;
+}
+
+/// What the setters of each kind stored on the calling thread and no bind has taken yet, as it
+/// stands ([`put_pending`] puts it back), for `crate::thin`'s tests.
+#[cfg(test)]
+pub(crate) fn pending_now() -> [(u64, u64, u64); 2] {
+    SET.with(|set| [set[0].get(), set[1].get()])
+}
+
+/// The calling thread's sizes not taken yet become `pending` ([`pending_now`]).
+#[cfg(test)]
+pub(crate) fn put_pending(pending: [(u64, u64, u64); 2]) {
+    SET.with(|set| {
+        set[0].set(pending[0]);
+        set[1].set(pending[1]);
+    });
 }
 
 #[cfg(feature = "diagnostics")]

@@ -103,6 +103,27 @@ fn check(device: &ID3D12Device, queue: &ID3D12CommandQueue, how: CardHalf) -> Re
     }
 }
 
+/// The Agility runtime of the release folder for tests that make the layer's
+/// own device: exported by the test program, as `apps/larp` does by its own.
+#[cfg(test)]
+#[allow(non_upper_case_globals)]
+mod agility {
+    #[repr(transparent)]
+    struct Path(*const u8);
+    // SAFETY: points at constant text.
+    unsafe impl Sync for Path {}
+
+    #[used]
+    #[unsafe(no_mangle)]
+    static D3D12SDKVersion: u32 = 620;
+    #[used]
+    #[unsafe(no_mangle)]
+    static D3D12SDKPath: Path = Path(c"..\\D3D12\\".as_ptr().cast());
+    #[used]
+    #[unsafe(link_section = ".drectve")]
+    static EXPORTS: [u8; 56] = *b" /EXPORT:D3D12SDKVersion,DATA /EXPORT:D3D12SDKPath,DATA ";
+}
+
 #[cfg(test)]
 mod tests {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;

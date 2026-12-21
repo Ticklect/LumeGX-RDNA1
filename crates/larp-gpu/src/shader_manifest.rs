@@ -9,6 +9,16 @@
 //! cargo test -p larp-gpu --release --lib shader_manifest::translation_manifest -- --ignored --nocapture
 //! ```
 //!
+//! `LARP_CHECK_THREADS=<n>` translates on fewer threads than processors, where memory is short.
+//!
+//! Each program is translated in every form a host of the profile asks for
+//! (`shader_cache::Form::asked`: a pixel program's quad mask variant, a mesh
+//! program's records and their vertex shaders where the host has no mesh
+//! shaders), each made by `Form::make` and hashed as the cache keeps it: the
+//! entry with the program's facts, rules digest, code and bindings, or the
+//! refusal and its kind. A change to a form the cache does not keep (the
+//! records' vertex shaders) needs no change of the key and passes.
+//!
 //! The first run copies the corpus (every shader the title created, its
 //! containers) into the tool's folder ([`check_dir`], not the tree: they are
 //! the title's) and keeps it: every later run translates the same programs.
@@ -27,33 +37,77 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use larp_shader::emit::half_check::CardHalf;
 use larp_shader::emit::key::{Manifest, Profile};
 
+use super::shader_cache::{Facts, Form, encode_entry, encode_translation, make_entry, native_programs};
+
 /// A host the check translates for: what the layer tells the translator
-/// about the card, and the `LARP_` switches the launcher's options set.
+/// about the card when it makes the host device (`host.rs`), and the `LARP_`
+/// switches its launcher sets. A host with other settings keys on the
+/// sources (`shader_cache::keyed_by`); the log's "this host's translation
+/// settings" line gives a host's signature and settings.
 struct Host {
     name: &'static str,
     amd: bool,
     rdna2: bool,
+    rdna1: bool,
     max_wave: u32,
+    native_half: bool,
+    /// The card's conversions to halves, to nearest and toward zero (`half_check`).
+    half: [CardHalf; 2],
+    barycentrics: bool,
+    ray_queries: bool,
+    /// No mesh shaders: mesh programs run as records (`pipeline::mesh_records_on`).
+    records: bool,
     env: &'static [(&'static str, &'static str)],
 }
 
-/// The launcher's settings players run with: RX 7000/9000 (and RX 6000
-/// told apart, `set_host_rdna2`) with the defaults and with the options
-/// that reach the translator (`heap_first_lane`, `mesh_counts`,
-/// `wave_lanes`), and a card of 32-lane waves. A host with other settings
-/// keys on the sources (`shader_cache::keyed_by`).
+/// The hosts we ship for, as their logs give them: an RX 9000 card (RDNA 4)
+/// with the release's defaults and with the switches our bench launchers
+/// set (no ray queries, heap indices read as one value), and an RX 5000 card
+/// (RDNA 1: no mesh shaders, barycentrics or ray queries; the RX 6000
+/// workarounds by its driver), the no-mesh-shader host.
 const HOSTS: &[Host] = &[
-    Host { name: "amd-wave64", amd: true, rdna2: false, max_wave: 64, env: &[] },
-    Host { name: "amd-wave64-hfl-on", amd: true, rdna2: false, max_wave: 64, env: &[("LARP_HEAP_FIRST_LANE", "1")] },
-    Host { name: "amd-wave64-mesh-exact", amd: true, rdna2: false, max_wave: 64, env: &[("LARP_MESH_COUNTS", "exact")] },
-    Host { name: "amd-wave32", amd: true, rdna2: false, max_wave: 32, env: &[] },
-    Host { name: "rdna2-wave64", amd: true, rdna2: true, max_wave: 64, env: &[] },
-    Host { name: "rdna2-wave64-hfl-off", amd: true, rdna2: true, max_wave: 64, env: &[("LARP_HEAP_FIRST_LANE", "0")] },
-    // RDNA 1 (RX 5000): the RX 6000 workarounds by its driver, and non-uniform indices read as one value.
-    Host { name: "rdna1-wave64", amd: true, rdna2: true, max_wave: 64, env: &[("LARP_PS_NONUNIFORM_FIRST_LANE", "1")] },
-    Host { name: "other-wave32", amd: false, rdna2: false, max_wave: 32, env: &[] },
+    Host {
+        name: "rdna4",
+        amd: true,
+        rdna2: false,
+        rdna1: false,
+        max_wave: 64,
+        native_half: true,
+        half: [CardHalf::Remainder, CardHalf::All],
+        barycentrics: true,
+        ray_queries: true,
+        records: false,
+        env: &[],
+    },
+    Host {
+        name: "rdna4-bench",
+        amd: true,
+        rdna2: false,
+        rdna1: false,
+        max_wave: 64,
+        native_half: true,
+        half: [CardHalf::Remainder, CardHalf::All],
+        barycentrics: true,
+        ray_queries: false,
+        records: false,
+        env: &[("LARP_HEAP_FIRST_LANE", "1")],
+    },
+    Host {
+        name: "rdna1-records",
+        amd: true,
+        rdna2: true,
+        rdna1: true,
+        max_wave: 64,
+        native_half: true,
+        half: [CardHalf::Remainder, CardHalf::All],
+        barycentrics: false,
+        ray_queries: false,
+        records: true,
+        env: &[],
+    },
 ];
 
 /// The tool's folder: `LARP_CHECK_DIR`, else `larp-shader-check` in the
@@ -97,14 +151,46 @@ fn corpus_id(corpus: &BTreeMap<String, Vec<u8>>) -> String {
     format!("{} {}", &hash.finalize().to_hex()[..32], corpus.len())
 }
 
-/// Every program's rules digest (16 hex) and the digest of its two
-/// translations (32 hex: the program's and its quad mask variant's, each
-/// as the cache keeps it, or the error), made on as many threads as there
-/// are processors.
-fn translate_all(corpus: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, (String, String)> {
+/// One program's results: its rules digest (16 hex), the digest of every
+/// form made (32 hex), and each form's (by its id, 16 hex).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Made {
+    rules: String,
+    out: String,
+    forms: BTreeMap<String, String>,
+}
+
+/// The digest of a form as the cache keeps it, or of the reason it is not made.
+fn form_bytes(form: Form, container: &[u8], facts: &Result<Facts, String>) -> Vec<u8> {
+    let facts = match facts {
+        Ok(facts) => facts.clone(),
+        Err(e) => return format!("error: {e}").into_bytes(),
+    };
+    if form.kept() {
+        match make_entry(form, container, Some(facts)) {
+            Ok(entry) => encode_entry(&entry),
+            Err(e) => format!("error: {e}").into_bytes(),
+        }
+    } else {
+        match form.make(container) {
+            Ok(shader) => encode_translation(&shader),
+            Err(e) => format!("refused {:?}: {e}", std::mem::discriminant(&e)).into_bytes(),
+        }
+    }
+}
+
+/// Every program's results ([`Made`]) in every form the host asks for, made on as many
+/// threads as there are processors.
+fn translate_all(corpus: &BTreeMap<String, Vec<u8>>, records: bool) -> BTreeMap<String, Made> {
     let work: Vec<(&String, &Vec<u8>)> = corpus.iter().collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    // `LARP_CHECK_THREADS`: fewer threads where memory is short (a profile with the records
+    // forms ran out of commit on 32 threads).
+    let threads = std::env::var("LARP_CHECK_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     let made = std::sync::Mutex::new(BTreeMap::new());
     std::thread::scope(|scope| {
         for _ in 0..threads {
@@ -114,16 +200,21 @@ fn translate_all(corpus: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, (String
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(&(program, container)) = work.get(i) else { break };
                     let rules = blake3::Hash::from_bytes(larp_shader::emit::rules_for(container)).to_hex();
-                    let mut hash = blake3::Hasher::new();
-                    for made in [larp_shader::emit::translate(container), larp_shader::emit::translate_quad_masked(container)] {
-                        let bytes = match made {
-                            Ok(shader) => super::shader_cache::encode_for_check(&shader),
-                            Err(e) => format!("error: {e}").into_bytes(),
-                        };
-                        hash.update(&(bytes.len() as u64).to_le_bytes());
-                        hash.update(&bytes);
+                    let facts = native_programs(container).map(|p| Facts::of(&p));
+                    let stage = facts.as_ref().ok().and_then(|f| f.stage);
+                    let mut all = blake3::Hasher::new();
+                    let mut forms = BTreeMap::new();
+                    for &form in Form::asked(stage, records) {
+                        let bytes = form_bytes(form, container, &facts);
+                        all.update(form.id().as_bytes());
+                        all.update(&(bytes.len() as u64).to_le_bytes());
+                        all.update(&bytes);
+                        forms.insert(form.id().to_owned(), blake3::hash(&bytes).to_hex()[..16].to_owned());
                     }
-                    mine.push((program.clone(), (rules[..16].to_owned(), hash.finalize().to_hex()[..32].to_owned())));
+                    mine.push((
+                        program.clone(),
+                        Made { rules: rules[..16].to_owned(), out: all.finalize().to_hex()[..32].to_owned(), forms },
+                    ));
                 }
                 made.lock().unwrap().extend(mine);
             });
@@ -141,13 +232,13 @@ struct Results {
     outputs: String,
     stamp: String,
     corpus: String,
-    programs: BTreeMap<String, (String, String)>,
+    programs: BTreeMap<String, Made>,
 }
 
-fn outputs_of(programs: &BTreeMap<String, (String, String)>) -> String {
+fn outputs_of(programs: &BTreeMap<String, Made>) -> String {
     let mut hash = blake3::Hasher::new();
-    for (program, (rules, out)) in programs {
-        hash.update(format!("{program} {rules} {out}\n").as_bytes());
+    for (program, m) in programs {
+        hash.update(format!("{program} {} {}\n", m.rules, m.out).as_bytes());
     }
     hash.finalize().to_hex().to_string()
 }
@@ -157,8 +248,9 @@ fn write_results(path: &Path, r: &Results) {
         "signature {}\nrevisions {}\noutputs {}\nstamp {}\ncorpus {}\n",
         r.signature, r.revisions, r.outputs, r.stamp, r.corpus
     );
-    for (program, (rules, out)) in &r.programs {
-        text.push_str(&format!("p {program} {rules} {out}\n"));
+    for (program, m) in &r.programs {
+        let forms: Vec<String> = m.forms.iter().map(|(id, d)| format!("{id}={d}")).collect();
+        text.push_str(&format!("p {program} {} {} {}\n", m.rules, m.out, forms.join(",")));
     }
     std::fs::write(path, text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
 }
@@ -174,8 +266,17 @@ fn read_results(path: &Path) -> Option<Results> {
             ["outputs", v] => r.outputs = (*v).to_owned(),
             ["stamp", v] => r.stamp = (*v).to_owned(),
             ["corpus", v @ ..] => r.corpus = v.join(" "),
-            ["p", program, rules, out] => {
-                r.programs.insert((*program).to_owned(), ((*rules).to_owned(), (*out).to_owned()));
+            ["p", program, rules, out, forms @ ..] => {
+                let forms = forms
+                    .iter()
+                    .flat_map(|f| f.split(','))
+                    .filter_map(|f| f.split_once('='))
+                    .map(|(id, d)| (id.to_owned(), d.to_owned()))
+                    .collect();
+                r.programs.insert(
+                    (*program).to_owned(),
+                    Made { rules: (*rules).to_owned(), out: (*out).to_owned(), forms },
+                );
             }
             _ => {}
         }
@@ -207,21 +308,33 @@ fn verdict(entry: Option<&Profile>, last: Option<&Results>, last_stamp: &str, co
             .into());
     };
     let mut changed = Vec::new();
-    let mut by_rules = 0;
-    for (program, (rules, out)) in &fresh.programs {
-        match last.programs.get(program) {
-            Some((was_rules, was_out)) if was_out != out => {
-                if was_rules == rules {
-                    changed.push(program.clone());
-                } else {
-                    by_rules += 1;
-                }
-            }
-            _ => {}
+    let [mut by_rules, mut unkept] = [0; 2];
+    for (program, m) in &fresh.programs {
+        let Some(was) = last.programs.get(program) else { continue };
+        if was.out == m.out {
+            continue;
+        }
+        if was.rules != m.rules {
+            by_rules += 1;
+            continue;
+        }
+        // Which forms changed: one the cache keeps needs a change of the key.
+        let kept: Vec<&str> = Form::ALL
+            .iter()
+            .filter(|f| f.kept() && was.forms.get(f.id()) != m.forms.get(f.id()))
+            .map(|f| f.id())
+            .collect();
+        if kept.is_empty() && !was.forms.is_empty() {
+            unkept += 1;
+        } else {
+            changed.push(format!("{program} ({})", if kept.is_empty() { "all forms".to_owned() } else { kept.join(", ") }));
         }
     }
     if changed.is_empty() {
-        return Ok(format!("{by_rules} programs changed, each with its rules by hash (their key changes)"));
+        return Ok(format!(
+            "{by_rules} programs changed, each with its rules by hash (their key changes); {unkept} only in forms the \
+             cache does not keep"
+        ));
     }
     let shown: Vec<&str> = changed.iter().take(20).map(String::as_str).collect();
     Err(format!(
@@ -256,13 +369,23 @@ fn translation_profile() {
     }
     larp_shader::emit::set_host_amd(host.amd);
     larp_shader::emit::set_host_rdna2(host.rdna2);
+    larp_shader::emit::set_host_rdna1(host.rdna1);
     larp_shader::emit::set_host_max_wave(host.max_wave);
+    larp_shader::emit::set_host_native_half(host.native_half);
+    larp_shader::emit::set_host_half_convert(host.half[0], host.half[1]);
+    larp_shader::emit::set_host_barycentrics(host.barycentrics);
+    larp_shader::emit::set_host_ray_queries(host.ray_queries);
     let (heap, title) = crate::descriptor::host::portable_view_limits();
     larp_shader::emit::set_view_heap_limit(heap);
     larp_shader::emit::set_view_title_limit(title);
+    // Decided here: asked, the layer would make this PC's host device, whose card would set
+    // its own facts over the profile's.
+    crate::pipeline::set_mesh_records_on(host.records);
     let corpus = corpus(&corpus_file);
+    assert_settings(host);
     let began = std::time::Instant::now();
-    let programs = translate_all(&corpus);
+    let programs = translate_all(&corpus, crate::pipeline::mesh_records_on());
+    assert_settings(host);
     let results = Results {
         signature: super::shader_cache::host_signature(),
         revisions: larp_shader::emit::key::revisions_digest(),
@@ -273,6 +396,34 @@ fn translation_profile() {
     };
     write_results(&out, &results);
     eprintln!("{name}: {} programs in {:.0} s", corpus.len(), began.elapsed().as_secs_f64());
+}
+
+/// Fails unless the translator's settings are the profile's `host` (a host device made in the
+/// profile's process would have set this PC's card's instead).
+fn assert_settings(host: &Host) {
+    use larp_shader::emit as e;
+    let first_lane = host.env.iter().find(|(k, _)| *k == "LARP_PS_NONUNIFORM_FIRST_LANE").map_or(host.rdna1, |(_, v)| *v == "1");
+    let got = (
+        e::host_is_amd_now(),
+        e::host_max_wave(),
+        e::host_native_half(),
+        e::host_barycentrics(),
+        e::host_ray_queries(),
+        e::amd_split_joins(),
+        e::ps_nonuniform_first_lane(),
+        crate::pipeline::mesh_records_on(),
+    );
+    let want = (
+        host.amd,
+        host.max_wave,
+        host.native_half,
+        host.barycentrics,
+        host.ray_queries,
+        host.amd && !host.rdna1,
+        first_lane,
+        host.records,
+    );
+    assert_eq!(got, want, "{}: the translator's settings are not the profile's", host.name);
 }
 
 /// The check tool (module docs): every profile in a process of its own,
@@ -335,37 +486,97 @@ fn translation_manifest() {
     eprintln!("manifest written: {}", manifest_path().display());
 }
 
-#[test]
-fn a_profile_passes_only_where_the_key_changes_with_what_it_makes() {
-    let profile = |sig: &str, rev: &str, out: &str| Profile {
-        name: "p".into(),
-        signature: sig.into(),
-        revisions: rev.into(),
-        outputs: out.into(),
-    };
-    let results = |out: &str, programs: &[(&str, &str, &str)]| Results {
+/// Results of programs `(name, rules, out, [(form, digest)])`.
+#[cfg(test)]
+fn results(out: &str, programs: &[(&str, &str, &str, &[(&str, &str)])]) -> Results {
+    Results {
         signature: "s".into(),
         revisions: "r".into(),
         outputs: out.into(),
         stamp: "stamp".into(),
         corpus: "c".into(),
-        programs: programs.iter().map(|&(p, r, o)| (p.to_owned(), (r.to_owned(), o.to_owned()))).collect(),
-    };
-    let last = results("o1", &[("a", "r0", "x"), ("b", "r0", "y")]);
+        programs: programs
+            .iter()
+            .map(|&(p, r, o, forms)| {
+                let forms = forms.iter().map(|&(f, d)| (f.to_owned(), d.to_owned())).collect();
+                (p.to_owned(), Made { rules: r.to_owned(), out: o.to_owned(), forms })
+            })
+            .collect(),
+    }
+}
+
+#[cfg(test)]
+fn profile(sig: &str, rev: &str, out: &str) -> Profile {
+    Profile { name: "p".into(), signature: sig.into(), revisions: rev.into(), outputs: out.into() }
+}
+
+#[test]
+fn a_profile_passes_only_where_the_key_changes_with_what_it_makes() {
+    let last = results("o1", &[("a", "r0", "x", &[]), ("b", "r0", "y", &[])]);
     // New, other settings, other revisions, unchanged: pass.
     assert!(verdict(None, None, "stamp", "c", &results("o2", &[])).is_ok());
     assert!(verdict(Some(&profile("other", "r", "o1")), None, "stamp", "c", &results("o2", &[])).is_ok());
     assert!(verdict(Some(&profile("s", "other", "o1")), None, "stamp", "c", &results("o2", &[])).is_ok());
+    // An edit that changes no output keeps the epoch and revisions: the manifest is
+    // rewritten for the new sources with the same key, and every entry is kept.
     assert!(verdict(Some(&profile("s", "r", "o1")), None, "stamp", "c", &results("o1", &[])).is_ok());
     // Changed with the same key: fails without the last results, and where
     // a program's rules did not change.
     assert!(verdict(Some(&profile("s", "r", "o1")), None, "stamp", "c", &results("o2", &[])).is_err());
-    let code = results("o2", &[("a", "r0", "x2"), ("b", "r0", "y")]);
+    let code = results("o2", &[("a", "r0", "x2", &[]), ("b", "r0", "y", &[])]);
     assert!(verdict(Some(&profile("s", "r", "o1")), Some(&last), "stamp", "c", &code).unwrap_err().contains(" a"));
-    // Changed only where the rules changed: passes.
-    let rules = results("o2", &[("a", "r1", "x2"), ("b", "r0", "y")]);
+    // A single rule changed: only its program's output changed, and its key changes with
+    // its rules digest (`shader_cache::key_of`): passes.
+    let rules = results("o2", &[("a", "r1", "x2", &[]), ("b", "r0", "y", &[])]);
     assert!(verdict(Some(&profile("s", "r", "o1")), Some(&last), "stamp", "c", &rules).is_ok());
+    // A rule changed with another program's output changed too: fails for that one.
+    let more = results("o2", &[("a", "r1", "x2", &[]), ("b", "r0", "y2", &[])]);
+    let why = verdict(Some(&profile("s", "r", "o1")), Some(&last), "stamp", "c", &more).unwrap_err();
+    assert!(why.ends_with(": b (all forms)"), "{why}");
     // The last results of another verification or corpus tell nothing.
     assert!(verdict(Some(&profile("s", "r", "o1")), Some(&last), "other", "c", &rules).is_err());
     assert!(verdict(Some(&profile("s", "r", "o1")), Some(&last), "stamp", "other", &rules).is_err());
+}
+
+#[test]
+fn a_change_of_the_mesh_records_alone_is_caught() {
+    let forms = |records: &'static str, vs: &'static str| -> [(&'static str, &'static str); 3] {
+        [("shader-mesh-records.dxil", records), ("records-vs", vs), ("records-vs-indexed", vs)]
+    };
+    let was = forms("m1", "v1");
+    let last = results("o1", &[("mesh", "r0", "x", &was), ("pixel", "r0", "y", &[("shader.dxil", "p"), ("shader-quad-mask.dxil", "q")])]);
+    let entry = profile("s", "r", "o1");
+    // The records' compute program changed, nothing else: fails, and says which form.
+    let records = forms("m2", "v1");
+    let fresh = results("o2", &[("mesh", "r0", "x2", &records), ("pixel", "r0", "y", &[("shader.dxil", "p"), ("shader-quad-mask.dxil", "q")])]);
+    let why = verdict(Some(&entry), Some(&last), "stamp", "c", &fresh).unwrap_err();
+    assert!(why.contains("mesh (shader-mesh-records.dxil)"), "{why}");
+    // Only the records' vertex shaders, which the cache does not keep: passes.
+    let vs = forms("m1", "v2");
+    let fresh = results("o2", &[("mesh", "r0", "x2", &vs), ("pixel", "r0", "y", &[("shader.dxil", "p"), ("shader-quad-mask.dxil", "q")])]);
+    assert!(verdict(Some(&entry), Some(&last), "stamp", "c", &fresh).unwrap().contains("1 only in forms"));
+    // A pixel program's variant alone: fails.
+    let fresh = results("o2", &[("mesh", "r0", "x", &was), ("pixel", "r0", "y2", &[("shader.dxil", "p"), ("shader-quad-mask.dxil", "q2")])]);
+    assert!(verdict(Some(&entry), Some(&last), "stamp", "c", &fresh).unwrap_err().contains("pixel (shader-quad-mask.dxil)"));
+}
+
+#[test]
+fn results_read_back_with_their_forms() {
+    let dir = std::env::temp_dir().join(format!("larp-manifest-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("p.detail");
+    let r = results("o", &[("a", "r0", "x", &[("shader.dxil", "d1"), ("shader-quad-mask.dxil", "d2")]), ("b", "r1", "y", &[])]);
+    write_results(&path, &r);
+    let back = read_results(&path).unwrap();
+    assert_eq!(back.programs, r.programs);
+    assert_eq!((back.outputs, back.stamp, back.corpus), (r.outputs, r.stamp, r.corpus));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn every_profile_is_named_once() {
+    let names: std::collections::HashSet<_> = HOSTS.iter().map(|h| h.name).collect();
+    assert_eq!(names.len(), HOSTS.len());
+    // The default host and the one without mesh shaders are verified.
+    assert!(HOSTS.iter().any(|h| !h.records) && HOSTS.iter().any(|h| h.records));
 }

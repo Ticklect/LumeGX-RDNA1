@@ -18,16 +18,26 @@
 //! settings (`larp_shader::emit::key`, `shader_manifest`), else its
 //! sources ([`keyed_by`]); with the revisions some kept translations are
 //! made again and compared ([`spot_check`]).
+//!
+//! Every form of a translation the layer asks for is one [`Form`]: the
+//! runtime, the check tool and the spot check make each by [`Form::make`].
+//! An entry ([`Entry`]) keeps with the translation the facts of the
+//! console program the layer reads ([`Facts`]: no decode on a hit with
+//! `LARP_SHADER_CACHE_FACTS=1`) and the digest of its rules by hash. A miss
+//! gives its translation at once; the entry is written by the cache's
+//! writer thread, and a write that is dropped or fails costs only the entry
+//! (`larp_pipeline::Cache::get_or_insert_with`).
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use larp_pipeline::{Cache, Converter};
+use larp_pipeline::{Cache, CacheKey, Converter};
 use larp_shader::emit::key::Manifest;
-use larp_shader::emit::{HostShader, StaticSampler, UserData};
+use larp_shader::emit::{HostShader, MeshRecordLayout, StaticSampler, UserData};
+use larp_shader::native::StageIo;
 use larp_shader::resource::RootIndexedView;
-use larp_shader::{HwStage, RootType};
+use larp_shader::{HwStage, NativeProgram, ResourceType, RootType, ShaderError, UsedResource};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
 /// The cache's folder: where the stale mark goes ([`stale_mark`]).
@@ -118,7 +128,7 @@ fn host_values(hash: &mut blake3::Hasher) {
     // And which clean-up passes ran over the translated code.
     // And `LARP_NO_LIVE_QUADS` as it comes out on this host, an AMD card's default included
     // (the host device is made by now): nothing when it takes no program, so the keys of
-    // other hosts stay as they were. The learned list is keyed per program (`cached`).
+    // other hosts stay as they were. The learned list is keyed per program (`key_of`).
     if let Some(value) = larp_shader::emit::no_live_quads_key() {
         hash.update(b"LARP_NO_LIVE_QUADS=");
         hash.update(value.as_bytes());
@@ -151,11 +161,25 @@ fn host_values(hash: &mut blake3::Hasher) {
     if larp_shader::emit::same_loads() {
         hash.update(b"LARP_SAME_LOADS=1");
     }
+    // Branches on a negation made branches on the condition: nothing where it is off (the
+    // switch at 0, or a host other than AMD), so those keys stay as they were.
+    if larp_shader::emit::amd_branches() {
+        hash.update(b"LARP_AMD_BRANCHES=1");
+    }
     if let Some(value) = larp_shader::emit::structured_exits_key() {
         hash.update(b"LARP_STRUCTURED_EXITS=");
         hash.update(value.as_bytes());
         hash.update(&[0]);
     }
+    // And what the host's generation decides beside the switches: descriptors joined per lane
+    // (AMD after RDNA 1) and pixel programs' non-uniform indices read as one value (RDNA 1), and
+    // whether mesh programs run as records (no mesh shaders): the forms a host asks for
+    // ([`Form::asked`]), which the check tool's profiles verify.
+    hash.update(&[
+        u8::from(larp_shader::emit::amd_split_joins()),
+        u8::from(larp_shader::emit::ps_nonuniform_first_lane()),
+        u8::from(crate::pipeline::mesh_records_on()),
+    ]);
 }
 
 /// The digest (hex) of this host's translation settings ([`host_values`]):
@@ -225,7 +249,7 @@ static REVISIONS_KEY: OnceLock<[u8; 32]> = OnceLock::new();
 /// ([`host_values`]) and either its epoch and revisions, verified by the
 /// check tool for these settings, or its sources (`larp_shader::SOURCES`,
 /// their code without comments, doc comments and tests: the rules by hash
-/// are not among them, each program's key takes its own, [`cached`]) with
+/// are not among them, each program's key takes its own, [`key_of`]) with
 /// this file's code likewise (the entries' encoding,
 /// `LARP_SHADER_CACHE_SOURCE` from `build.rs`): [`keyed_by`].
 fn build() -> &'static [u8; 32] {
@@ -258,12 +282,29 @@ fn build() -> &'static [u8; 32] {
             *hash.finalize().as_bytes()
         };
         let _ = REVISIONS_KEY.set(by_revisions);
+        let signature = host_signature();
+        tracing::info!(
+            signature = &signature[..16],
+            amd = larp_shader::emit::host_is_amd_now(),
+            max_wave = larp_shader::emit::host_max_wave(),
+            native_half = larp_shader::emit::host_native_half(),
+            half_convert = ?[false, true].map(larp_shader::emit::host_half_convert),
+            barycentrics = larp_shader::emit::host_barycentrics(),
+            ray_queries = larp_shader::emit::host_ray_queries(),
+            heap_first_lane = larp_shader::emit::heap_first_lane(),
+            split_joins = larp_shader::emit::amd_split_joins(),
+            ps_nonuniform_first_lane = larp_shader::emit::ps_nonuniform_first_lane(),
+            mesh_records = crate::pipeline::mesh_records_on(),
+            amd_branches = larp_shader::emit::amd_branches(),
+            "shader cache: this host's translation settings (a profile of the check tool with this signature verifies \
+             them)"
+        );
         let stale = stale_mark(&by_revisions).is_some_and(|p| p.exists());
         let keyed = keyed_by(
             larp_shader::emit::key::manifest(),
             larp_shader::SOURCES,
             env!("LARP_SHADER_CACHE_SOURCE"),
-            &host_signature(),
+            &signature,
             &revisions,
             stale,
         );
@@ -332,6 +373,283 @@ pub(crate) fn learn_from_removal(programs: &[u64]) {
 
 
 
+/// The forms of a container's translation the layer asks for: the three the cache keeps, each
+/// an entry of its own beside the others, and the vertex shaders of mesh records, which are
+/// made from a kept form's layout and the pixel stage's code and are not kept. The runtime
+/// ([`translation`], `pipeline::host`), the check tool (`shader_manifest`) and the spot check
+/// ([`spot_check`]) make each by [`Form::make`] alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Form {
+    /// `larp_shader::emit::translate`: a program as the console runs it.
+    Ordinary,
+    /// `larp_shader::emit::translate_quad_masked`: a pixel program's variant for draws with a
+    /// quad sample mask.
+    QuadMasked,
+    /// `larp_shader::emit::translate_mesh_records`: a mesh program as the compute program that
+    /// writes its records, on a host without mesh shaders.
+    MeshRecords,
+    /// `larp_shader::emit::mesh_records_vs`: the vertex shader that draws the records.
+    RecordsVs,
+    /// `larp_shader::emit::mesh_records_vs_indexed`: the same, drawn by the records' index list.
+    RecordsVsIndexed,
+}
+
+impl Form {
+    #[cfg(test)]
+    pub(crate) const ALL: [Form; 5] =
+        [Form::Ordinary, Form::QuadMasked, Form::MeshRecords, Form::RecordsVs, Form::RecordsVsIndexed];
+
+    /// The entry's name (the converter's id, part of its key), or the form's for one not kept.
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Form::Ordinary => "shader.dxil",
+            Form::QuadMasked => "shader-quad-mask.dxil",
+            Form::MeshRecords => "shader-mesh-records.dxil",
+            Form::RecordsVs => "records-vs",
+            Form::RecordsVsIndexed => "records-vs-indexed",
+        }
+    }
+
+    /// Whether the cache keeps it.
+    pub(crate) fn kept(self) -> bool {
+        matches!(self, Form::Ordinary | Form::QuadMasked | Form::MeshRecords)
+    }
+
+    /// The kept form the layer asks for: a quad mask variant (`quad`), the records of a mesh
+    /// program on a host that runs them (`records_mesh`), else the program as it is.
+    pub(crate) fn kept_for(quad: bool, records_mesh: bool) -> Form {
+        if quad {
+            Form::QuadMasked
+        } else if records_mesh {
+            Form::MeshRecords
+        } else {
+            Form::Ordinary
+        }
+    }
+
+    /// Every form a host asks for of a program whose translated program is of `stage`, with
+    /// mesh programs run as records there or not (`records`): a pixel program's and its
+    /// variant, a mesh program's records and their vertex shaders, any other's as it is.
+    #[cfg(test)]
+    pub(crate) fn asked(stage: Option<HwStage>, records: bool) -> &'static [Form] {
+        match stage {
+            Some(HwStage::Ps) => &[Form::Ordinary, Form::QuadMasked],
+            Some(HwStage::Ms) if records => &[Form::MeshRecords, Form::RecordsVs, Form::RecordsVsIndexed],
+            _ => &[Form::Ordinary],
+        }
+    }
+
+    /// This form of `container`. The records' vertex shaders are made here without a pixel
+    /// stage (the check tool's fixture); a pipeline makes them with its own ([`records_vs`]).
+    pub(crate) fn make(self, container: &[u8]) -> Result<HostShader, ShaderError> {
+        match self {
+            Form::Ordinary => larp_shader::emit::translate(container),
+            Form::QuadMasked => larp_shader::emit::translate_quad_masked(container),
+            Form::MeshRecords => larp_shader::emit::translate_mesh_records(container),
+            Form::RecordsVs | Form::RecordsVsIndexed => {
+                let layout = larp_shader::emit::mesh_record_layout(container)?;
+                records_vs(&layout, None, self)
+            }
+        }
+    }
+}
+
+/// The vertex shader `form` ([`Form::RecordsVs`] or [`Form::RecordsVsIndexed`]) that draws a
+/// mesh program's records of `layout` for the pixel stage whose translation is `ps` (none: a
+/// pipeline without one).
+pub(crate) fn records_vs(layout: &MeshRecordLayout, ps: Option<&[u8]>, form: Form) -> Result<HostShader, ShaderError> {
+    match form {
+        Form::RecordsVsIndexed => larp_shader::emit::mesh_records_vs_indexed(layout, ps),
+        Form::RecordsVs => larp_shader::emit::mesh_records_vs(layout, ps),
+        _ => Err(ShaderError::Unsupported { offset: 0, what: "a records vertex shader of a form that is none" }),
+    }
+}
+
+/// What the layer reads of a container's console programs beside its translation, kept with
+/// it so that a hit decodes nothing (`LARP_SHADER_CACHE_FACTS=1`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Facts {
+    /// The stage of the program the translation is made from (its vertex, pixel, compute or
+    /// mesh program); none without one.
+    pub(crate) stage: Option<HwStage>,
+    /// Whether the container has a mesh program: run as records where the host has no mesh
+    /// shaders.
+    pub(crate) mesh: bool,
+    /// The console resources that program's code reads.
+    pub(crate) used: Vec<UsedResource>,
+    /// Whether the code can store to buffer memory ([`stores`]); true when it is not known.
+    pub(crate) stores: bool,
+    /// Whether it can store through raw addresses ([`stores_by_address`]).
+    pub(crate) stores_by_address: bool,
+    /// Whether it can store to textures through unordered access ([`stores_images`]).
+    pub(crate) stores_images: bool,
+    /// A compute program's thread-group size on the console.
+    pub(crate) threads: Option<[u32; 3]>,
+    /// The length and key of the translated program's code (`larp_shader::emit::code_identity`),
+    /// which its rules by hash of code are found by.
+    pub(crate) code: Option<(usize, u64)>,
+}
+
+impl Facts {
+    /// The facts of a container whose console programs are `programs`.
+    pub(crate) fn of(programs: &[NativeProgram]) -> Facts {
+        let translated =
+            programs.iter().find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs));
+        Facts {
+            stage: translated.map(|p| p.stage),
+            mesh: programs.iter().any(|p| p.stage == HwStage::Ms),
+            used: translated.map(|p| p.used.clone()).unwrap_or_default(),
+            stores: programs.is_empty() || programs.iter().any(stores),
+            stores_by_address: programs.is_empty() || programs.iter().any(stores_by_address),
+            stores_images: programs.is_empty() || programs.iter().any(stores_images),
+            threads: programs.iter().find_map(|p| match &p.io {
+                StageIo::Cs(cs) => Some(cs.threads),
+                _ => None,
+            }),
+            code: translated.map(|p| (p.code.len(), larp_shader::emit::code_key(&p.code))),
+        }
+    }
+}
+
+/// The console programs of a container (none for the PC layout or without a `DXIL` part).
+pub(crate) fn native_programs(container: &[u8]) -> Result<Vec<NativeProgram>, String> {
+    use larp_shader::{Container, FourCC};
+    let c = Container::parse(container).map_err(|e| e.to_string())?;
+    match c.part(FourCC::DXIL) {
+        Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string()),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Whether a console program can store to buffer memory: it has a buffer,
+/// typed-buffer, scalar-memory, flat or global store or atomic, or code
+/// that is not all known (an instruction of those kinds outside our table,
+/// an indirect jump, code that does not decode). Stores to textures
+/// (image instructions) and to the program's own scratch memory do not
+/// count: neither reaches a buffer's host copy. After upstream #413,
+/// which leaves scalar-memory stores out and counts image stores.
+fn stores(program: &NativeProgram) -> bool {
+    use larp_shader::gfx10::{Encoding, decode};
+    let Ok(code) = decode(&program.code) else {
+        return true;
+    };
+    code.iter().any(|i| {
+        let name = i.name();
+        match i.encoding {
+            Encoding::Mubuf
+            | Encoding::Mtbuf
+            | Encoding::Smem
+            | Encoding::Flat
+            | Encoding::Global => name.is_none_or(|n| {
+                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+            }),
+            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
+            _ => false,
+        }
+    })
+}
+
+/// Whether a console program can store to a texture through unordered
+/// access: an image store or atomic, or code that does not decode. With
+/// [`stores`] these are all of a program's unordered-access writes.
+fn stores_images(program: &NativeProgram) -> bool {
+    use larp_shader::gfx10::{Encoding, decode};
+    let Ok(code) = decode(&program.code) else {
+        return true;
+    };
+    code.iter().any(|i| {
+        matches!(i.encoding, Encoding::Mimg) && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
+    })
+}
+
+/// Whether a console program can store through a raw address (title
+/// memory by address, `memory.rs`): a flat, global or scalar-memory store
+/// or atomic, or code that is not all known. A program that reads by
+/// address and stores only through its views writes no copy of title
+/// memory by address.
+fn stores_by_address(program: &NativeProgram) -> bool {
+    use larp_shader::gfx10::{Encoding, decode};
+    let Ok(code) = decode(&program.code) else {
+        return true;
+    };
+    code.iter().any(|i| {
+        let name = i.name();
+        match i.encoding {
+            Encoding::Smem | Encoding::Flat | Encoding::Global => {
+                name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
+            }
+            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
+            _ => false,
+        }
+    })
+}
+
+/// Why a form was not made, as [`ShaderError`] says it: its kind ([`Refusal::class`]) and its
+/// words. Every kind is the translator's verdict on the container, the same at every attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Refusal {
+    pub(crate) class: u32,
+    pub(crate) message: String,
+}
+
+impl Refusal {
+    fn of(e: &ShaderError) -> Refusal {
+        let class = match e {
+            ShaderError::NotDxbc => 0,
+            ShaderError::Malformed(_) => 1,
+            ShaderError::Isa { .. } => 2,
+            ShaderError::Unsupported { .. } => 3,
+        };
+        Refusal { class, message: e.to_string() }
+    }
+}
+
+/// One kept form: the facts of its container's programs, the digest of the rules by hash that
+/// apply to it (`larp_shader::emit::rules_for`), and the translation or why there is none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Entry {
+    pub(crate) facts: Facts,
+    pub(crate) rules: [u8; 32],
+    pub(crate) made: Result<HostShader, Refusal>,
+}
+
+/// The entry of `form` of `container`, made now: what a miss keeps, what the check tool
+/// hashes and what the spot check compares. `known`: the container's facts, when the caller
+/// has them already.
+pub(crate) fn make_entry(form: Form, container: &[u8], known: Option<Facts>) -> Result<Entry, String> {
+    let facts = match known {
+        Some(facts) => facts,
+        None => Facts::of(&native_programs(container)?),
+    };
+    let rules = larp_shader::emit::rules_for_code(container, facts.code);
+    let made = form.make(container).map_err(|e| Refusal::of(&e));
+    Ok(Entry { facts, rules, made })
+}
+
+/// `LARP_SHADER_CACHE_FACTS=1`: a hit takes the console programs' facts kept with the entry,
+/// and decodes nothing. Off (the default): they are decoded as before and compared with the
+/// kept ones ([`compare_facts`]), which the cache's summary counts. Said once.
+pub(crate) fn facts_kept() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_SHADER_CACHE_FACTS").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(
+            on,
+            "shader cache: a kept translation's console facts are taken from its entry, no program is decoded \
+             (LARP_SHADER_CACHE_FACTS=1; off: decoded and compared with the entry's)"
+        );
+        on
+    })
+}
+
+/// `LARP_SHADER_CACHE_REFUSALS=1`: a form the translator refuses is kept as such under its
+/// key, and not made again at the next start (the replacements are still tried). Off (the
+/// default): a refusal is made again at every start, as before.
+fn refusals_kept() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SHADER_CACHE_REFUSALS").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// Kept translations checked against this translator in a run ([`spot_check`]).
 const SPOT_CHECKS: u64 = 16;
 
@@ -341,22 +659,27 @@ fn spot_check_due(hit: u64) -> bool {
     hit >= 10 && (hit - 10) % 1000 == 0 && (hit - 10) / 1000 < SPOT_CHECKS
 }
 
-/// A kept translation to check: which converter made it, its container,
-/// and the entry as it was read.
+/// A kept entry to check: its form, its container, and the entry as it was read.
 struct SpotCheck {
-    id: &'static str,
+    form: Form,
     container: Vec<u8>,
-    kept: Vec<u8>,
+    kept: Entry,
 }
 
-/// With the key by revisions ([`build`]), now and then a kept translation
+/// Whether the kept entry of `form` of `container` is what `make` makes of it now: the
+/// entry's facts, rules and translation, compared as the cache keeps them.
+fn kept_holds(form: Form, container: &[u8], kept: &Entry, make: impl Fn(Form, &[u8]) -> Result<Entry, String>) -> bool {
+    make(form, container).is_ok_and(|made| encode_entry(&made) == encode_entry(kept))
+}
+
+/// With the key by revisions ([`build`]), now and then a kept entry
 /// ([`spot_check_due`]) is made again on a thread of its own at the lowest
-/// priority and compared with the entry. One that differs means the check
-/// tool's verification missed what this host makes: a warning, and the
-/// stale mark ([`stale_mark`]), with which the next start keys on the
-/// sources and translates every shader again. The run goes on with what it
-/// has (an old translation was served already).
-fn spot_check(id: &'static str, container: &[u8], kept: &[u8]) {
+/// priority, by its own form, and compared with what was read. One that
+/// differs means the check tool's verification missed what this host makes:
+/// a warning, and the stale mark ([`stale_mark`]), with which the next start
+/// keys on the sources and translates every shader again. The run goes on
+/// with what it has (an old translation was served already).
+fn spot_check(form: Form, container: &[u8], kept: &Entry) {
     static QUEUE: Mutex<Option<std::sync::mpsc::Sender<SpotCheck>>> = Mutex::new(None);
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if queue.is_none() {
@@ -369,22 +692,18 @@ fn spot_check(id: &'static str, container: &[u8], kept: &[u8]) {
             }
             let [mut checked, mut differing] = [0u64; 2];
             for job in receive {
-                let made = match job.id {
-                    "shader-quad-mask.dxil" => larp_shader::emit::translate_quad_masked(&job.container),
-                    _ => larp_shader::emit::translate(&job.container),
-                };
                 checked += 1;
-                if made.map(|s| encode(&s)).ok().as_deref() != Some(&job.kept[..]) {
+                if !kept_holds(job.form, &job.container, &job.kept, |form, c| make_entry(form, c, None)) {
                     differing += 1;
                     let program = blake3::hash(&job.container).to_hex();
                     tracing::warn!(
                         program = &program[..16],
-                        entry = job.id,
+                        entry = job.form.id(),
                         "shader cache: a kept translation differs from this translator's; the next start keys on the \
                          sources and translates every shader again"
                     );
                     if let Some(mark) = REVISIONS_KEY.get().and_then(stale_mark) {
-                        let _ = std::fs::write(&mark, format!("program {} entry {}\n", &program[..16], job.id));
+                        let _ = std::fs::write(&mark, format!("program {} entry {}\n", &program[..16], job.form.id()));
                     }
                 }
                 if checked == SPOT_CHECKS {
@@ -401,135 +720,190 @@ fn spot_check(id: &'static str, container: &[u8], kept: &[u8]) {
         }
     }
     if let Some(send) = queue.as_ref() {
-        let _ = send.send(SpotCheck { id, container: container.to_vec(), kept: kept.to_vec() });
+        let _ = send.send(SpotCheck { form, container: container.to_vec(), kept: kept.clone() });
     }
 }
 
-/// The translation of a console shader container, from the cache when
-/// there is one.
-pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(container, "shader.dxil", translate)
-}
+/// Hits that were kept refusals ([`refusals_kept`]).
+static REFUSED_HITS: AtomicU64 = AtomicU64::new(0);
+/// Hits whose kept facts were compared with the decoded ones ([`compare_facts`]): agreeing, differing.
+static FACTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// The quad mask variant of a pixel program's translation
-/// (`larp_shader::emit::translate_quad_masked`), from the cache when there
-/// is one: an entry of its own, beside the program's translation.
-pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
-    translation(container, "shader-quad-mask.dxil", translate)
-}
-
-/// A mesh program's translation for a host without mesh shaders: the compute program that
-/// writes its outputs into records (`larp_shader::emit::translate_mesh_records`), from the
-/// cache when there is one: an entry of its own, beside the mesh translation.
-pub(crate) fn host_shader_mesh_records(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate_mesh_records(c).map_err(|e| e.to_string());
-    translation(container, "shader-mesh-records.dxil", translate)
-}
-
-fn translation(
-    container: &[u8],
-    id: &'static str,
-    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
-) -> Result<HostShader, String> {
-    match CACHE.get() {
-        Some(cache) => cached(
-            cache,
-            id,
-            build(),
-            larp_shader::emit::host_uses_wave32(),
-            larp_shader::emit::differs_by_diagnostics(container),
-            &larp_shader::emit::rules_for(container),
-            container,
-            translate,
-        ),
-        None => translate(container),
+/// Compares a hit's kept facts with those decoded from its container (with
+/// `LARP_SHADER_CACHE_FACTS` off): counted, the first difference said.
+pub(crate) fn compare_facts(decoded: &Facts, kept: &Facts, container: &[u8]) {
+    let differs = decoded != kept;
+    if FACTS[usize::from(differs)].fetch_add(1, Ordering::Relaxed) == 0 && differs {
+        tracing::warn!(
+            program = &blake3::hash(container).to_hex()[..16],
+            ?decoded,
+            ?kept,
+            "shader cache: a kept translation's console facts differ from its program's (the decoded ones are used; \
+             keep LARP_SHADER_CACHE_FACTS off)"
+        );
     }
 }
 
-/// The cache entry's converter: the build, host wave mode, diagnostics mark,
-/// rules and container in ([`KEYED`] bytes before the container), the encoded
-/// translation out. `ran` tells a miss from a hit.
-struct Translate<F> {
-    /// The converter's name: the translation or its quad mask variant.
-    id: &'static str,
-    translate: F,
-    ran: AtomicBool,
+/// Waits up to `timeout` for the entries handed to the cache's writer to be written, and says
+/// so (`why`: what came to an end). At the end of the pipeline hold (on a thread of its own,
+/// [`drain_soon`]) and when the process ends by its normal path (`pipeline::save_pipeline_cache`):
+/// a start ended by force after either has lost only what was made later.
+pub(crate) fn drain(why: &'static str, timeout: std::time::Duration) {
+    let Some(cache) = CACHE.get() else { return };
+    let began = std::time::Instant::now();
+    let done = cache.flush(timeout);
+    let s = cache.stats();
+    tracing::info!(
+        why,
+        done,
+        waited_ms = began.elapsed().as_millis() as u64,
+        written = s.written,
+        still_waiting = cache.waiting(),
+        not_written_queue_full = s.dropped,
+        not_written_failed = s.failed,
+        "shader cache: the writer drained"
+    );
 }
 
-impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
+/// [`drain`] on a thread of its own, with 10 s at most: the caller goes on at once.
+pub(crate) fn drain_soon(why: &'static str) {
+    if CACHE.get().is_none() {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("larp-shader-cache-drain".into())
+        .spawn(move || drain(why, std::time::Duration::from_secs(10)));
+    if let Err(e) = spawned {
+        tracing::debug!(error = %e, "shader cache: no thread to drain the writer");
+    }
+}
+
+/// The cache's summary since the start, in the log (at each "host pipelines: all made").
+pub(crate) fn say_summary() {
+    let Some(cache) = CACHE.get() else { return };
+    let s = cache.stats();
+    tracing::info!(
+        hits = HITS.load(Ordering::Relaxed),
+        translated = MISSES.load(Ordering::Relaxed),
+        written = s.written,
+        not_written_queue_full = s.dropped,
+        not_written_failed = s.failed,
+        torn_entries_replaced = s.corrupt,
+        refusals_from_entries = REFUSED_HITS.load(Ordering::Relaxed),
+        facts_agreeing = FACTS[0].load(Ordering::Relaxed),
+        facts_differing = FACTS[1].load(Ordering::Relaxed),
+        "shader cache: since the start"
+    );
+}
+
+/// The kept form `form` of a console shader container, from the cache when there is one, and
+/// the facts of its console programs (`known`, when the caller decoded them; else the
+/// entry's on a hit, decoded on a miss), and whether it was a hit. A miss gives what it made
+/// at once and leaves the entry to the cache's writer: a write that fails loses the entry,
+/// not the translation.
+pub(crate) fn translation(form: Form, container: &[u8], known: Option<Facts>) -> Result<(HostShader, Facts, bool), String> {
+    debug_assert!(form.kept(), "{form:?} is not kept");
+    let Some(cache) = CACHE.get() else {
+        MISSES.fetch_add(1, Ordering::Relaxed);
+        let entry = make_entry(form, container, known)?;
+        return entry.made.map(|shader| (shader, entry.facts, false)).map_err(|r| r.message);
+    };
+    let key = key_of(
+        form,
+        build(),
+        larp_shader::emit::host_uses_wave32(),
+        larp_shader::emit::differs_by_diagnostics(container),
+        &larp_shader::emit::rules_for_code(container, None),
+        larp_shader::emit::learned_takes(container),
+        container,
+    );
+    let got = cache.get_or_insert_with(
+        &key,
+        // An entry whose rules are not those that apply now (a rule of the program's code
+        // added, edited or removed) is made again; so is a kept refusal, unless they are kept.
+        |bytes| {
+            decode_entry(bytes).filter(|e| {
+                (e.made.is_ok() || refusals_kept()) && e.rules == larp_shader::emit::rules_for_code(container, e.facts.code)
+            })
+        },
+        || {
+            let entry = make_entry(form, container, known).map_err(anyhow::Error::msg)?;
+            if let Err(refusal) = &entry.made
+                && !refusals_kept()
+            {
+                anyhow::bail!("{}", refusal.message);
+            }
+            let bytes = {
+                let _zone = larp_tracy::zone!("shader cache: encode");
+                encode_entry(&entry)
+            };
+            Ok((entry, bytes))
+        },
+    );
+    let (entry, hit) = match got {
+        Ok(got) => got,
+        Err(e) => {
+            MISSES.fetch_add(1, Ordering::Relaxed);
+            return Err(format!("{e:#}"));
+        }
+    };
+    let count = if hit { &HITS } else { &MISSES }.fetch_add(1, Ordering::Relaxed) + 1;
+    if hit && BY_REVISIONS.load(Ordering::Relaxed) && spot_check_due(count) {
+        spot_check(form, container, &entry);
+    }
+    match entry.made {
+        Ok(shader) => Ok((shader, entry.facts, hit)),
+        Err(refusal) => {
+            if hit {
+                REFUSED_HITS.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(refusal.message)
+        }
+    }
+}
+
+/// The entries' converter: only its name and version, part of each key ([`key_of`]).
+struct EntryKey {
+    id: &'static str,
+}
+
+impl Converter for EntryKey {
     fn id(&self) -> &'static str {
         self.id
     }
     fn version(&self) -> u32 {
         // Version 1 did not distinguish translations made for 32-lane hosts.
-        2
+        // Version 2 kept the translation alone (VSH1); 3 keeps the entry (VSH2).
+        3
     }
-    fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
-        self.ran.store(true, Ordering::Relaxed);
-        let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
-        let _zone = larp_tracy::zone!("shader cache: encode");
-        Ok(encode(&shader))
+    fn convert(&self, _: &[u8]) -> anyhow::Result<Vec<u8>> {
+        unreachable!("the shader cache makes its entries itself (`translation`)")
     }
 }
 
-/// The key's bytes before the container: the build, the host wave mode, the
-/// diagnostics mark and the rules.
-const KEYED: usize = 32 + 1 + 1 + 32 + 1;
-
-/// `diagnostics`: whether this build's translation of the container is one a
-/// build without the diagnostics feature does not make
-/// (`larp_shader::emit::differs_by_diagnostics`). Only those entries are
-/// kept apart: every other translation is the same in both builds, which
-/// share them. `rules`: the digest of the rules by hash that apply to the
-/// container's program (`larp_shader::emit::rules_for`).
-fn cached(
-    cache: &Cache,
-    id: &'static str,
+/// The key of a kept form: its name, the build ([`build`]), the host's wave mode, the
+/// diagnostics mark, the digest of the rules by hash found by the container's hashes alone
+/// (`rules_for_code` without the code: those of the code are checked against the entry's on a
+/// hit), whether the learned list takes the program, and the container. `diagnostics`:
+/// whether this build's translation of the container is one a build without the diagnostics
+/// feature does not make (`larp_shader::emit::differs_by_diagnostics`); only those entries are
+/// kept apart.
+fn key_of(
+    form: Form,
     build: &[u8; 32],
     wave32: bool,
     diagnostics: bool,
     rules: &[u8; 32],
+    learned: bool,
     container: &[u8],
-    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
-) -> Result<HostShader, String> {
-    // And whether a device removal on this PC put the program on the learned list: keyed per
-    // program, so a program learned later costs its own translation, not every one's.
-    let learned = larp_shader::emit::learned_takes(container);
-    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], &[u8::from(learned)], container].concat();
-    debug_assert_eq!(input.len(), KEYED + container.len());
-    let converter = Translate {
-        id,
-        translate,
-        ran: AtomicBool::new(false),
-    };
-    for _ in 0..2 {
-        let path = cache
-            .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
-        let bytes = {
-            let _zone = larp_tracy::zone!("shader cache: read");
-            std::fs::read(&path).ok()
-        };
-        if let Some(shader) = bytes.as_deref().and_then(decode) {
-            let ran = converter.ran.load(Ordering::Relaxed);
-            let (counter, what) = if ran { (&MISSES, "translated and cached") } else { (&HITS, "from the cache") };
-            let count = counter.fetch_add(1, Ordering::Relaxed) + 1;
-            if !ran && BY_REVISIONS.load(Ordering::Relaxed) && spot_check_due(count) {
-                spot_check(id, container, bytes.as_deref().unwrap_or_default());
-            }
-            tracing::trace!(path = %path.display(), "shader cache: {what}");
-            return Ok(shader);
-        }
-        tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");
-        let _ = std::fs::remove_file(&path);
-    }
-    MISSES.fetch_add(1, Ordering::Relaxed);
-    (converter.translate)(container)
+) -> CacheKey {
+    CacheKey::from_parts(
+        &EntryKey { id: form.id() },
+        &[build, &[u8::from(wave32)], &[u8::from(diagnostics)], rules, &[u8::from(learned)], container],
+    )
 }
 
-const MAGIC: &[u8; 4] = b"VSH1";
+const MAGIC: &[u8; 4] = b"VSH2";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -540,6 +914,7 @@ const STAGES: [HwStage; 8] = [
     HwStage::Ms,
     HwStage::Cs,
 ];
+const NO_STAGE: u32 = u32::MAX;
 
 fn root_code(r: RootType) -> u32 {
     match r {
@@ -565,34 +940,104 @@ fn root_type(code: u32) -> RootType {
     }
 }
 
-/// [`encode`], for the check tool (`shader_manifest`): what it compares is
-/// what the cache keeps.
-#[cfg(test)]
-pub(crate) fn encode_for_check(s: &HostShader) -> Vec<u8> {
-    encode(s)
+fn resource_code(k: ResourceType) -> u32 {
+    match k {
+        ResourceType::Srv => 0,
+        ResourceType::Sampler => 1,
+        ResourceType::Cbv => 2,
+        ResourceType::Uav => 3,
+        ResourceType::Other(x) => 4 + u32::from(x),
+    }
 }
 
-/// Little-endian words and length-prefixed lists.
-fn encode(s: &HostShader) -> Vec<u8> {
+fn resource_type(code: u32) -> Option<ResourceType> {
+    Some(match code {
+        0 => ResourceType::Srv,
+        1 => ResourceType::Sampler,
+        2 => ResourceType::Cbv,
+        3 => ResourceType::Uav,
+        x => ResourceType::Other(u8::try_from(x - 4).ok()?),
+    })
+}
+
+fn word(out: &mut Vec<u8>, v: u32) {
+    out.extend(v.to_le_bytes());
+}
+
+/// An entry as the cache keeps it: [`MAGIC`], the facts, the rules' digest, then the
+/// translation (0) or the refusal (1). Little-endian words and length-prefixed lists.
+pub(crate) fn encode_entry(e: &Entry) -> Vec<u8> {
     let mut out = MAGIC.to_vec();
-    let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
+    let f = &e.facts;
+    word(&mut out, f.stage.and_then(|s| STAGES.iter().position(|&x| x == s)).map_or(NO_STAGE, |i| i as u32));
+    let flags = [f.mesh, f.stores, f.stores_by_address, f.stores_images, f.threads.is_some(), f.code.is_some()]
+        .iter()
+        .enumerate()
+        .fold(0u32, |acc, (i, &on)| acc | u32::from(on) << i);
+    word(&mut out, flags);
+    for v in f.threads.unwrap_or_default() {
+        word(&mut out, v);
+    }
+    let (len, key) = f.code.unwrap_or_default();
+    out.extend((len as u64).to_le_bytes());
+    out.extend(key.to_le_bytes());
+    word(&mut out, f.used.len() as u32);
+    for u in &f.used {
+        for v in [
+            resource_code(u.kind),
+            root_code(u.root),
+            u.table_offset_dwords,
+            u.lower_bound,
+            u.stride,
+            u32::from(u.dwords),
+            u32::from(u.user_data),
+            u32::from(u.slot),
+        ] {
+            word(&mut out, v);
+        }
+    }
+    out.extend(e.rules);
+    match &e.made {
+        Ok(s) => {
+            word(&mut out, 0);
+            encode_shader(&mut out, s);
+        }
+        Err(r) => {
+            word(&mut out, 1);
+            word(&mut out, r.class);
+            word(&mut out, r.message.len() as u32);
+            out.extend(r.message.as_bytes());
+        }
+    }
+    out
+}
+
+/// The translation alone, for the check tool's fixtures of the forms not kept.
+#[cfg(test)]
+pub(crate) fn encode_translation(s: &HostShader) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_shader(&mut out, s);
+    out
+}
+
+fn encode_shader(out: &mut Vec<u8>, s: &HostShader) {
     let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
-    word(&mut out, stage);
-    word(&mut out, s.dxil.len() as u32);
+    word(out, stage);
+    word(out, s.dxil.len() as u32);
     out.extend(&s.dxil);
-    word(&mut out, s.user_data.len() as u32);
+    word(out, s.user_data.len() as u32);
     for u in &s.user_data {
         for v in [u.index, u32::from(u.slot), root_code(u.root), u.dword] {
-            word(&mut out, v);
+            word(out, v);
         }
     }
-    word(&mut out, s.samplers.len() as u32);
+    word(out, s.samplers.len() as u32);
     for sampler in &s.samplers {
         for &v in sampler {
-            word(&mut out, v);
+            word(out, v);
         }
     }
-    word(&mut out, s.static_samplers.len() as u32);
+    word(out, s.static_samplers.len() as u32);
     for t in &s.static_samplers {
         let [u, v, w] = t.address;
         let words = [
@@ -608,14 +1053,14 @@ fn encode(s: &HostShader) -> Vec<u8> {
             t.max_lod.to_bits(),
         ];
         for v in words {
-            word(&mut out, v);
+            word(out, v);
         }
     }
     for slots in [&s.root_cbvs, &s.root_srvs, &s.root_uavs] {
-        word(&mut out, slots.len() as u32);
+        word(out, slots.len() as u32);
         out.extend(slots);
     }
-    word(&mut out, s.root_indexed_views.len() as u32);
+    word(out, s.root_indexed_views.len() as u32);
     for view in &s.root_indexed_views {
         for value in [
             u32::from(view.table_slot),
@@ -624,52 +1069,110 @@ fn encode(s: &HostShader) -> Vec<u8> {
             view.byte_offset,
             u32::from(view.shift),
         ] {
-            word(&mut out, value);
+            word(out, value);
         }
     }
-    word(&mut out, s.half_views.len() as u32);
+    word(out, s.half_views.len() as u32);
     for &(slot, dword) in &s.half_views {
-        word(&mut out, u32::from(slot));
-        word(&mut out, dword);
+        word(out, u32::from(slot));
+        word(out, dword);
     }
-    word(&mut out, s.half_accesses);
+    word(out, s.half_accesses);
     for n in s.lds_meetings {
-        word(&mut out, n);
+        word(out, n);
     }
-    word(&mut out, s.constant_reads.len() as u32);
+    word(out, s.constant_reads.len() as u32);
     for &(slot, dword, end, computed) in &s.constant_reads {
         for value in [u32::from(slot), dword, end, computed] {
-            word(&mut out, value);
+            word(out, value);
         }
     }
-    word(&mut out, s.slot_views.len() as u32);
+    word(out, s.slot_views.len() as u32);
     for &(slot, entry) in &s.slot_views {
-        word(&mut out, u32::from(slot));
-        word(&mut out, entry);
+        word(out, u32::from(slot));
+        word(out, entry);
     }
-    out
 }
 
-fn decode(bytes: &[u8]) -> Option<HostShader> {
-    struct Reader<'a>(&'a [u8]);
-    impl<'a> Reader<'a> {
-        fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-            let (head, rest) = self.0.split_at_checked(n)?;
-            self.0 = rest;
-            Some(head)
-        }
-        fn word(&mut self) -> Option<u32> {
-            Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
-        }
-        fn list(&mut self) -> Option<Vec<u8>> {
-            let n = self.word()? as usize;
-            Some(self.take(n)?.to_vec())
-        }
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let (head, rest) = self.0.split_at_checked(n)?;
+        self.0 = rest;
+        Some(head)
     }
+    fn word(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+    fn list(&mut self) -> Option<Vec<u8>> {
+        let n = self.word()? as usize;
+        Some(self.take(n)?.to_vec())
+    }
+    fn byte(&mut self) -> Option<u8> {
+        u8::try_from(self.word()?).ok()
+    }
+}
+
+/// [`encode_entry`] read back; none for bytes that are not a whole entry of this encoding.
+pub(crate) fn decode_entry(bytes: &[u8]) -> Option<Entry> {
     let mut r = Reader(bytes);
     if r.take(4)? != MAGIC {
         return None;
     }
+    let stage = match r.word()? {
+        NO_STAGE => None,
+        i => Some(*STAGES.get(i as usize)?),
+    };
+    let flags = r.word()?;
+    if flags >> 6 != 0 {
+        return None;
+    }
+    let on = |bit: u32| flags & 1 << bit != 0;
+    let threads = [r.word()?, r.word()?, r.word()?];
+    let len = usize::try_from(r.u64()?).ok()?;
+    let key = r.u64()?;
+    let n = r.word()? as usize;
+    let mut used = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        used.push(UsedResource {
+            kind: resource_type(r.word()?)?,
+            root: root_type(r.word()?),
+            table_offset_dwords: r.word()?,
+            lower_bound: r.word()?,
+            stride: r.word()?,
+            dwords: r.byte()?,
+            user_data: r.byte()?,
+            slot: r.byte()?,
+        });
+    }
+    let facts = Facts {
+        stage,
+        mesh: on(0),
+        used,
+        stores: on(1),
+        stores_by_address: on(2),
+        stores_images: on(3),
+        threads: on(4).then_some(threads),
+        code: on(5).then_some((len, key)),
+    };
+    let rules: [u8; 32] = r.take(32)?.try_into().ok()?;
+    let made = match r.word()? {
+        0 => Ok(decode_shader(&mut r)?),
+        1 => {
+            let class = r.word()?;
+            let message = String::from_utf8(r.list()?).ok()?;
+            Err(Refusal { class, message })
+        }
+        _ => return None,
+    };
+    r.0.is_empty().then_some(Entry { facts, rules, made })
+}
+
+fn decode_shader(r: &mut Reader) -> Option<HostShader> {
     let stage = *STAGES.get(r.word()? as usize)?;
     let dxil = r.list()?;
     let n = r.word()? as usize;
@@ -732,7 +1235,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
-    r.0.is_empty().then_some(HostShader {
+    Some(HostShader {
         stage,
         dxil,
         user_data,
@@ -793,5 +1296,150 @@ mod tests {
         assert_eq!(due.len() as u64, SPOT_CHECKS);
         assert_eq!(due[..3], [10, 1010, 2010]);
         assert_eq!(*due.last().unwrap(), 15_010);
+    }
+
+    fn shader(dxil: &[u8]) -> HostShader {
+        HostShader {
+            stage: HwStage::Cs,
+            dxil: dxil.to_vec(),
+            user_data: vec![UserData { index: 3, slot: 1, root: RootType::Table, dword: 2 }],
+            samplers: vec![[1, 2, 3, 4]],
+            static_samplers: Vec::new(),
+            root_cbvs: vec![2],
+            root_srvs: Vec::new(),
+            root_uavs: vec![larp_shader::emit::SLOT_MESH_RECORDS as u8],
+            root_indexed_views: Vec::new(),
+            half_views: vec![(1, 5)],
+            half_accesses: 2,
+            lds_meetings: [0; 2],
+            constant_reads: vec![(1, 0, 16, 0)],
+            slot_views: Vec::new(),
+        }
+    }
+
+    fn facts(stage: HwStage) -> Facts {
+        Facts {
+            stage: Some(stage),
+            mesh: stage == HwStage::Ms,
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 8,
+                lower_bound: 1,
+                stride: 8,
+                dwords: 8,
+                user_data: 4,
+                slot: 2,
+            }],
+            stores: true,
+            stores_by_address: false,
+            stores_images: true,
+            threads: Some([64, 1, 1]),
+            code: Some((4096, 0x1234_5678_9abc_def0)),
+        }
+    }
+
+    /// What a translator makes of each form, as a test's stand-in: each form something of
+    /// its own, the records `records` (an edit to their path alone).
+    fn maker(records: &'static [u8]) -> impl Fn(Form, &[u8]) -> Result<Entry, String> {
+        move |form, _| {
+            let dxil: &[u8] = match form {
+                Form::Ordinary => b"mesh program",
+                Form::QuadMasked => b"quad",
+                Form::MeshRecords => records,
+                Form::RecordsVs | Form::RecordsVsIndexed => b"vs",
+            };
+            Ok(Entry { facts: facts(HwStage::Ms), rules: [7; 32], made: Ok(shader(dxil)) })
+        }
+    }
+
+    #[test]
+    fn entries_read_back_whole_and_nothing_else() {
+        let made = Entry { facts: facts(HwStage::Ms), rules: [9; 32], made: Ok(shader(b"dxil bytes")) };
+        let refused = Entry {
+            facts: Facts { stage: None, code: None, threads: None, used: Vec::new(), ..facts(HwStage::Ps) },
+            rules: [0; 32],
+            made: Err(Refusal { class: 3, message: "GFX10 code at 0x40: x is not supported".into() }),
+        };
+        for e in [made, refused] {
+            let bytes = encode_entry(&e);
+            assert_eq!(decode_entry(&bytes).as_ref(), Some(&e));
+            // A torn or longer entry, another encoding's: none.
+            for cut in [0, 4, bytes.len() / 2, bytes.len() - 1] {
+                assert_eq!(decode_entry(&bytes[..cut]), None, "cut at {cut}");
+            }
+            assert_eq!(decode_entry(&[&bytes[..], &[0]].concat()), None);
+            assert_eq!(decode_entry(&[&b"VSH1"[..], &bytes[4..]].concat()), None);
+            assert_eq!(decode_entry(&vec![0; bytes.len()]), None);
+        }
+    }
+
+    #[test]
+    fn every_kept_form_has_an_entry_of_its_own() {
+        let kept: Vec<Form> = Form::ALL.into_iter().filter(|f| f.kept()).collect();
+        assert_eq!(kept, [Form::Ordinary, Form::QuadMasked, Form::MeshRecords]);
+        let ids: std::collections::HashSet<_> = Form::ALL.iter().map(|f| f.id()).collect();
+        assert_eq!(ids.len(), Form::ALL.len());
+        // The ids of the entries the cache kept before stay theirs.
+        assert_eq!(Form::MeshRecords.id(), "shader-mesh-records.dxil");
+        assert_eq!(Form::kept_for(false, true), Form::MeshRecords);
+        assert_eq!(Form::kept_for(true, false), Form::QuadMasked);
+        assert_eq!(Form::kept_for(false, false), Form::Ordinary);
+        // A host without mesh shaders asks for the records and their vertex shaders; one with
+        // them, the mesh program as it is; every host, a pixel program and its variant.
+        assert_eq!(Form::asked(Some(HwStage::Ms), true), [Form::MeshRecords, Form::RecordsVs, Form::RecordsVsIndexed]);
+        assert_eq!(Form::asked(Some(HwStage::Ms), false), [Form::Ordinary]);
+        assert_eq!(Form::asked(Some(HwStage::Ps), true), [Form::Ordinary, Form::QuadMasked]);
+        assert_eq!(Form::asked(None, true), [Form::Ordinary]);
+        // Each form the cache asks the translator for reaches it: a records form is no
+        // program's ordinary translation.
+        let junk = b"not a container";
+        for form in Form::ALL {
+            assert!(form.make(junk).is_err(), "{form:?}");
+        }
+    }
+
+    #[test]
+    fn an_unchanged_records_entry_passes_its_spot_check() {
+        let kept = maker(b"records")(Form::MeshRecords, b"c").unwrap();
+        assert!(kept_holds(Form::MeshRecords, b"c", &kept, maker(b"records")));
+        // Checked by the ordinary form, as before, it would have been found stale.
+        assert!(!kept_holds(Form::Ordinary, b"c", &kept, maker(b"records")));
+    }
+
+    #[test]
+    fn a_changed_records_output_fails_its_spot_check() {
+        let kept = maker(b"records")(Form::MeshRecords, b"c").unwrap();
+        assert!(!kept_holds(Form::MeshRecords, b"c", &kept, maker(b"records, changed")));
+        // So do changed facts or rules alone.
+        let make = maker(b"records");
+        let facts_changed = |f: Form, c: &[u8]| make(f, c).map(|mut e| { e.facts.stores = false; e });
+        assert!(!kept_holds(Form::MeshRecords, b"c", &kept, facts_changed));
+        let rules_changed = |f: Form, c: &[u8]| make(f, c).map(|mut e| { e.rules = [8; 32]; e });
+        assert!(!kept_holds(Form::MeshRecords, b"c", &kept, rules_changed));
+        // A form the translator now refuses fails too.
+        let refused = |_: Form, _: &[u8]| -> Result<Entry, String> { Err("no".into()) };
+        assert!(!kept_holds(Form::MeshRecords, b"c", &kept, refused));
+    }
+
+    #[test]
+    fn keys_differ_by_every_part() {
+        let base = || (Form::Ordinary, [1u8; 32], false, false, [2u8; 32], false, &b"container"[..]);
+        let key = |(f, b, w, d, r, l, c): (Form, [u8; 32], bool, bool, [u8; 32], bool, &[u8])| key_of(f, &b, w, d, &r, l, c);
+        let k = key(base());
+        let (f, b, w, d, r, l, c) = base();
+        let mut others = vec![key((Form::QuadMasked, b, w, d, r, l, c)), key((Form::MeshRecords, b, w, d, r, l, c))];
+        others.extend([
+            key((f, [3; 32], w, d, r, l, c)),
+            key((f, b, true, d, r, l, c)),
+            key((f, b, w, true, r, l, c)),
+            key((f, b, w, d, [4; 32], l, c)),
+            key((f, b, w, d, r, true, c)),
+            key((f, b, w, d, r, l, b"other container")),
+        ]);
+        for (i, o) in others.iter().enumerate() {
+            assert_ne!(*o, k, "part {i}");
+        }
+        assert_eq!(key(base()), k);
     }
 }

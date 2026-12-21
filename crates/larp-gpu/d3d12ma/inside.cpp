@@ -1,5 +1,5 @@
-// D3D12 Memory Allocator (D3D12MemAlloc.cpp, as released, unchanged) compiled with one reading of
-// the layer's added: how full each heap of a pool is, for a log line. The allocator's public
+// D3D12 Memory Allocator (D3D12MemAlloc.cpp, as released, unchanged) with access to the local
+// allocation counters and per-heap occupancy for logging. The allocator's public
 // statistics sum a pool's heaps; a heap left mostly empty by textures let go is not told apart
 // from a full one there.
 //
@@ -20,6 +20,12 @@ struct PoolInner {
 };
 template struct Reach<PoolInner, &D3D12MA::Pool::m_Pimpl>;
 
+struct AllocatorInner {
+    using type = D3D12MA::AllocatorPimpl* D3D12MA::Allocator::*;
+    friend type get(AllocatorInner);
+};
+template struct Reach<AllocatorInner, &D3D12MA::Allocator::m_Pimpl>;
+
 struct HeapsMade {
     using type = UINT D3D12MA::BlockVector::*;
     friend type get(HeapsMade);
@@ -27,6 +33,16 @@ struct HeapsMade {
 template struct Reach<HeapsMade, &D3D12MA::BlockVector::m_NextBlockId>;
 
 }  // namespace
+
+// Same local statistics as AllocatorPimpl::GetBudget. Only the atomic counters
+// are needed for placement. GetBudget may also refresh DXGI usage and limits
+// while the caller holds the admission lock.
+extern "C" void larp_d3d12ma_local_bytes(D3D12MA::Allocator* allocator, UINT64* all, UINT64* taken) {
+    D3D12MA::Statistics stats = {};
+    (allocator->*get(AllocatorInner{}))->m_Budget.GetStatistics(stats, D3D12MA::DXGI_MEMORY_SEGMENT_GROUP_LOCAL_COPY);
+    *all = stats.BlockBytes;
+    *taken = stats.AllocationBytes;
+}
 
 // A pool's heaps by how much of each is taken. `taken` 0: empty; up to a quarter; up to a half;
 // more. `low_bytes` and `low_free`: the heaps up to a quarter taken (not the empty ones), their

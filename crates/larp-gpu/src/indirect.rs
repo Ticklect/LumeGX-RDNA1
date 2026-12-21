@@ -777,7 +777,7 @@ pub(crate) fn mesh_records_batch_start(list: &HostList, start: u64) -> bool {
     constants[9] = start.min(u64::from(u32::MAX)) as u32;
     // SAFETY: an open list; our root signature and pipeline; live buffers.
     unsafe {
-        let l = &list.list;
+        let l = &list.list();
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         l.SetComputeRoot32BitConstants(0, CONSTANTS as u32, constants.as_ptr().cast(), 0);
@@ -827,7 +827,7 @@ pub(crate) fn mesh_records_batch_args(
         ring_bytes.min(u64::from(u32::MAX)) as u32,
         k.min(PLACE_WORDS - 1) as u32,
     ];
-    record_clamp_at(c, &list.list, (&dst, at), budget, src, count, spec, RECORDS | RECORDS_BATCHED, words)
+    record_clamp_at(c, &list.list(), (&dst, at), budget, src, count, spec, RECORDS | RECORDS_BATCHED, words)
         .then_some((dst, at))
 }
 
@@ -961,7 +961,7 @@ pub(crate) fn mesh_batch_clamps(
         passes.push((src_gpu, run_count.unwrap_or(src_gpu), dst_gpu, constants, n as u32, table));
         i = j;
     }
-    record_passes(c, &list.list, budget, &passes);
+    record_passes(c, &list.list(), budget, &passes);
     out
 }
 
@@ -1015,11 +1015,14 @@ pub(crate) enum Bound {
 /// By hash, in order.
 const OVER: &[&str] = &[
     "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
+    "0f303afc7d91c03a", // TrailMapBlitBlurCombineFade_indirect: 65,536 at any size
+    "1a90e86251be0059", // IndirectApplyDiffusionInScattering: 58,320 at 2160p Quality, ~130,000 native
     "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
     "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 1440p
     "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
     "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
     "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
+    "731a39171b568298", // IndirectApplyDiffusionInScattering_HeatHaze: as 1a90e86251be0059
     "940c2635dc1312f4", // FinalGather_1_1_1_0: 115,200 at 1440p
     "b96880482a17f632", // ProjDecalReduceClassification_Vectorized
     "c4183d3cbee28e8e", // ProjDecalResolve_Vectorized
@@ -1152,7 +1155,7 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     // buffer and the list's budget words, live. Nothing is written but the
     // budget's words 7 and 8, by atomics.
     unsafe {
-        let l = &list.list;
+        let l = &list.list();
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         l.SetComputeRootUnorderedAccessView(4, budget);
@@ -1193,7 +1196,7 @@ fn clamp_into_at(
     how: u32,
     records_words: [u32; 8],
 ) -> bool {
-    let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how, records_words);
+    let recorded = record_clamp_at(c, &list.list(), (dst, at), budget, src, count, spec, how, records_words);
     if recorded {
         crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
     }
@@ -1330,6 +1333,31 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The lists are binary searched, so they must be sorted, and a program
+    /// of both would be run as made.
+    #[test]
+    fn over_and_bounded_are_sorted_and_apart() {
+        assert!(OVER.windows(2).all(|w| w[0] < w[1]), "OVER is not sorted");
+        assert!(BOUNDED.windows(2).all(|w| w[0].0 < w[1].0), "BOUNDED is not sorted");
+        for hash in OVER {
+            assert!(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).is_err(), "{hash} in both");
+            assert_eq!(bounded(hash), None, "{hash}");
+        }
+    }
+
+    /// The trail map asks for 65,536 groups in x at any size, the two
+    /// in-scattering diffusion passes for more than [`PART`] at a native
+    /// 2160p render size: run in parts.
+    #[test]
+    fn trail_map_and_in_scattering_run_in_parts() {
+        for hash in ["0f303afc7d91c03a", "1a90e86251be0059", "731a39171b568298"] {
+            assert_eq!(bounded(hash), None, "{hash}");
+        }
+        assert_eq!(bounded("2dc364df5d3278b8"), None);
+        assert_eq!(bounded("ff6fdf23ce0b9048"), Some(Bound::Screen));
+        assert_eq!(bounded("0000000000000000"), Some(Bound::Unread));
+    }
 
     /// The clamp is compiled at run time, so check it here.
     #[test]

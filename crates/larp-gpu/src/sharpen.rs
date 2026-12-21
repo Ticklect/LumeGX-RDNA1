@@ -456,7 +456,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     constants.reserved[0] = daylight;
     static SSR: OnceLock<bool> = OnceLock::new();
     if hdr && *SSR.get_or_init(|| {
-        std::env::var("LARP_SSR").is_ok_and(|v| v.trim() == "1")
+        std::env::var("LARP_SSR").map_or(true, |v| !matches!(v.trim(), "0" | "off"))
             && !larp_shader::emit::host_ray_queries()
     }) {
         constants.reserved[1] = 0.85;
@@ -487,7 +487,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     crate::cardzones::own(list, "layer: NIS sharpening of DLSS's picture");
     #[cfg(feature = "diagnostics")]
     list.note_op(|| "NIS sharpening (ours): DLSS's output copied, sharpened back into it".to_owned());
-    let l = &list.list;
+    let l = &list.list();
     // SAFETY: an open list; slots of our heap; the output, live, and our
     // texture, which the list keeps; our heap, root signature and pipeline,
     // live as long as the process; constants of the root signature's count.
@@ -528,7 +528,7 @@ pub fn status() -> String {
             };
             larp_core::i18n::format("status.sharpen_nis_mode", &[&mode])
         }
-        crate::dlss::DLSS => larp_core::i18n::text("status.sharpen_nis").to_owned(),
+        crate::dlss::DLSS | crate::dlss::XESS => larp_core::i18n::text("status.sharpen_nis").to_owned(),
         crate::dlss::FSR => larp_core::i18n::text("status.sharpen_fsr").to_owned(),
         _ => larp_core::i18n::text("status.sharpen_title_unsupported").to_owned(),
     }

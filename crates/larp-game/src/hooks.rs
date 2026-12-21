@@ -3,6 +3,38 @@
 //! checks before it writes, and what it moves), and what the function
 //! means to us. Offsets are for one exact executable.
 
+/// The ray-tracing scene's GPU pass (`larp_gpu::scenepass`): render phase 78's function
+/// (0x1416EF290, from 0x14093CD10 with its argument 1) calls it once a frame, after its own bookkeeping and
+/// before its tail (the structure memory freed two frames on, the frame's sets flipped), on the
+/// async queue between the phase's wait and signal when the title skins its structures there, else
+/// on the graphics queue. It records the skinning of the bottom levels' vertices, the rotation of
+/// the top level's instance records and the top level's build; neither caller reads what it
+/// returns, and it touches none of the scene's three fences.
+#[derive(Debug, Clone, Copy)]
+pub struct RtScenePass {
+    /// `rt_scene_fill(context, a, b, c, d)`, five arguments, the fifth on the stack.
+    pub fill: Function,
+    /// Offsets in the image of the two lists it works through (16-byte list heads, their count
+    /// the dword at +4): the frame's objects, then the objects of its second loop.
+    pub lists: [usize; 2],
+    /// Offsets in the image of its two calls (`call rel32`, one a queue); the instruction after
+    /// each reads no register the call returns.
+    pub calls: [usize; 2],
+}
+
+impl RtScenePass {
+    /// Whether the bytes at `calls` are each a `call rel32` to `fill`, as `read(offset, len)` gives
+    /// the image's bytes.
+    pub fn calls_hold(&self, read: impl Fn(usize, usize) -> Option<Vec<u8>>) -> bool {
+        self.calls.iter().all(|&at| {
+            read(at, 5).is_some_and(|b| {
+                let rel = i32::from_le_bytes([b[1], b[2], b[3], b[4]]) as i64;
+                b[0] == 0xE8 && at as i64 + 5 + rel == self.fill.rva as i64
+            })
+        })
+    }
+}
+
 /// A title function to detour.
 #[derive(Debug, Clone, Copy)]
 pub struct Function {
@@ -1296,6 +1328,7 @@ pub struct Hooks {
     /// Offset in the image of `g_mem_bvh_alloc_fail_count_q`: two qwords counting the title's
     /// failed allocations of structure memory (read by diagnostics builds).
     pub bvh_alloc_fail: Option<usize>,
+    pub rt_scene_pass: Option<RtScenePass>,
     /// `desc_view_pool_free(slot)`: gives a slot of the view heap's pool of
     /// single views back by storing the free list's link into the first
     /// dword of the slot's 32-byte record; no device call. The only writer
@@ -1326,6 +1359,7 @@ pub struct Hooks {
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub first_person: Option<FirstPerson>,
     pub population: Option<Population>,
+    pub local_shadows: Option<LocalShadows>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1757,6 +1791,12 @@ const HOOKS: &[Hooks] = &[Hooks {
     bvh_free: Some(Function { rva: 0xBF_AFB0, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] }),
     bvh_arena: Some(0x842_0808),
     bvh_alloc_fail: Some(0x840_DB20),
+    // Three pushes.
+    rt_scene_pass: Some(RtScenePass {
+        fill: Function { rva: 0x326_0DB0, entry: &[0x55, 0x41, 0x57, 0x41, 0x56], rip_relative: &[] },
+        lists: [0x840_6348, 0x840_6358],
+        calls: [0x16F_20DA, 0x16F_221B],
+    }),
     // mov rax, rcx; sub rax, [the pool's base], RIP-relative.
     view_pool_free: Some(Function {
         rva: 0x4FB_0580,
@@ -2084,7 +2124,83 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[4],
         },
     }),
+    local_shadows: Some(LocalShadows {
+        // sub rsp, 28h; call update; mov al, 1; add rsp, 28h; ret.
+        task: Function {
+            rva: 0x151_8420,
+            entry: &[0x48, 0x83, 0xEC, 0x28, 0xE8, 0x07, 0x00, 0x00, 0x00, 0xB0, 0x01, 0x48, 0x83, 0xC4, 0x28, 0xC3],
+            rip_relative: &[],
+        },
+        update: 0x151_8430,
+        slots: 0x84B_E240,
+        wanting: 0x849_C0B0,
+        wanting_index: 0x849_C0D0,
+        cap: 0x6AD_D8F4,
+        // Eight pushes.
+        score: Function {
+            rva: 0x328_1320,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53],
+            rip_relative: &[],
+        },
+        cover: 0x4F1_C930,
+        same_room: 0x4F1_C8F0,
+        cut: 0x84A_1025,
+    }),
 }];
+
+/// The local lights' shadow choice (`apps/larp` `hooks::local_shadows`,
+/// `larp_gpu::shadowslots`). The shadow manager's update scores the lights
+/// in view that want a shadow (size over distance, times their screen
+/// cover to the 1/4, and flag terms; 15 % more for one shadowed last frame),
+/// sorts them and gives the first ones a slot, at most the cap less a few
+/// kept back (title+0x1518430: the gather, two sorts, the slot loop).
+#[derive(Debug, Clone, Copy)]
+pub struct LocalShadows {
+    /// The task that runs the update and returns 1, replaced whole.
+    pub task: Function,
+    /// Offset in the image of the update (no arguments, its result unread).
+    pub update: usize,
+    /// The 20 slot records, [`SLOT_SIZE`] bytes each, of the update just made:
+    /// the light's key (its scene light's +0x340) at [`SLOT_KEY_AT`], flags
+    /// at [`SLOT_FLAGS_AT`] (bit 0 in use); the update zeroes both in the
+    /// slots it leaves free.
+    pub slots: usize,
+    /// Two lists of the lights in view that want a shadow, one an update
+    /// (16 bytes each: the entries' address, their count a u16 at +8), and
+    /// the index (u32) of the list the last update wrote. An entry is 24
+    /// bytes: the light's key at +0, its state (u32) at +0xC (read as 0 on, 1
+    /// fading in, 2 off, 3 fading out), its fade (u8) at +0x14.
+    pub wanting: usize,
+    pub wanting_index: usize,
+    /// The cap (u8): 16, 12 at the lowest local shadow quality, set when the
+    /// settings are applied.
+    pub cap: usize,
+    /// The score of one light, called by the update for each light that
+    /// wants a shadow (title+0x3281320), detoured for the trace and the hold
+    /// (`apps/larp` `hooks::local_shadow_score`). Arguments: the light, the
+    /// camera's position, the view, a second view (or null), its position,
+    /// out: in view (u8), out: in the second view (u8), out: the distance
+    /// (f32), a float, in last update's list and not off (u8), four flags,
+    /// the camera's room ids; the score is returned in xmm0.
+    pub score: Function,
+    /// The light's screen cover (out: f32 at +0, the light, the view, 32
+    /// bytes of scratch), as the score reads it before the 1/4 power.
+    pub cover: usize,
+    /// Whether the light (its room id, +0x348) is in the camera's room (the
+    /// score's room ids), the score's x1.3 test.
+    pub same_room: usize,
+    /// The camera-cut byte the view setup writes before the update: 1 when
+    /// the camera moved 0.84 m or turned 8 degrees since the last update,
+    /// or changed interior. Then the update forgets last update's list (no
+    /// x1.15 margin, no fades, states start over).
+    pub cut: usize,
+}
+
+/// The slots of [`LocalShadows::slots`], their size and fields.
+pub const SLOTS: usize = 20;
+pub const SLOT_SIZE: usize = 752;
+pub const SLOT_KEY_AT: usize = 0x238;
+pub const SLOT_FLAGS_AT: usize = 0x240;
 
 /// The title's first-person view, which no control of its reaches
 /// (`larp_hle::firstperson`). Seen working in this build on foot and in a
@@ -2131,6 +2247,40 @@ pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The bytes at `rva` of the executable `image` (a PE file), `len` of them, through its section
+    /// table; `None` outside its sections.
+    fn image_bytes(image: &[u8], rva: usize, len: usize) -> Option<Vec<u8>> {
+        let word = |at: usize| u16::from_le_bytes([image[at], image[at + 1]]) as usize;
+        let dword = |at: usize| u32::from_le_bytes(image[at..at + 4].try_into().unwrap()) as usize;
+        let pe = dword(0x3C);
+        let sections = pe + 24 + word(pe + 20);
+        (0..word(pe + 6)).find_map(|i| {
+            let s = sections + 40 * i;
+            let (size, at, raw, file) = (dword(s + 8), dword(s + 12), dword(s + 16), dword(s + 20));
+            (at <= rva && rva + len <= at + size.max(raw)).then(|| image[file + rva - at..file + rva - at + len].to_vec())
+        })
+    }
+
+    /// The ray-tracing scene pass's entry and both calls of it, against the executable `LARP_TITLE_EXE`
+    /// names (not compared when it names none); the list heads are data the title fills.
+    #[test]
+    fn the_rt_scene_pass_sites_hold_in_the_executable() {
+        let Ok(path) = std::env::var("LARP_TITLE_EXE") else {
+            eprintln!("LARP_TITLE_EXE names no executable: the sites are not compared");
+            return;
+        };
+        let Ok(image) = std::fs::read(&path) else {
+            eprintln!("no executable at {path}: the sites are not compared");
+            return;
+        };
+        let p = HOOKS[0].rt_scene_pass.expect("the build's scene pass");
+        assert_eq!(image_bytes(&image, p.fill.rva, p.fill.entry.len()).as_deref(), Some(p.fill.entry));
+        assert!(p.calls_hold(|at, len| image_bytes(&image, at, len)));
+        // A call elsewhere, or other bytes, is refused.
+        let moved = RtScenePass { calls: [p.calls[0] + 1, p.calls[1]], ..p };
+        assert!(!moved.calls_hold(|at, len| image_bytes(&image, at, len)));
+    }
 
     /// The early return's `je` is retargeted from the plain epilogue to the
     /// unlocking exit, and nothing else about the instruction changes.

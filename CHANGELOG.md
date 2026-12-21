@@ -3,7 +3,131 @@
 Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [1.0.9-beta2] - 2026-12-18
+
+### Speed
+
+#### Changed
+- **Card memory the CPU maps is used again where the host has it** (Resizable BAR on, a recent driver): `LARP_GPU_UPLOAD_HEAPS` and `LARP_FED_MAPPED` are `auto` when not set, as in 1.0.8; `0` keeps the copies through the copy queue. On an RX 5700 XT with a six-core CPU: 39.5 to 35.9 ms a frame in a city scene.
+- **Written-down command lists start at 16 processors** (`LARP_LIST_THIN`, `auto`; from 12 before): on a six-core CPU of 12 threads the title's own recording was faster, about 1 ms a frame in a city scene (2 ms where the view is still). `LARP_LIST_THIN=1` keeps them.
+
+#### Added
+- **Mirror rays stop looking for openings once one is crossed** (`LARP_MIRROR_EXIT_FIRST=1`, off when not set): in the reflections' exits of our screen-probe pass, a ray that has crossed an opening makes no more frame searches, and still looks for the hit that would undo the crossing; the exits are the same.
+
+### Stability on weaker PCs
+
+#### Fixed
+- **Commit refused at the commit limit** (`LARP_COMMIT_RETRY`, `0` leaves it out): a commit Windows refuses while the page file grows is asked again (up to 12 asks in 10 s) before the title sees a failure.
+- **Runs ended at the commit limit while the layer still held caches** (`LARP_COMMIT_PRESSURE`, `auto`; `0` leaves the caches as they were): with under 2 GiB of Windows' commit left, kept mip textures are held to 256 MB, empty heaps of placed buffers are released, host copies of title memory go after 2 s idle and idle upload memory goes at once; under 1 GiB no mip texture is kept. The critical cut lifts over 1.5 GiB left, the others over 3 GiB. Not under Wine by default.
+- **DirectStorage read refused for system resources** (error 1450): the read is halved, then retried after short waits, within 500 ms; any other error fails at once, as before.
+- **A panic on a DirectStorage worker or the texture thread** fails that request or texture alone, instead of leaving its queue waiting forever.
+- **Direct dispatches** are cut to D3D12's 65,535 groups a dimension (said once).
+- **Pipeline workers** get 8 MiB of stack (the translator's structuring recurses deeply on some programs).
+- **Start-up on Visual C++ runtimes older than 14.40:** the allocator's mutex is built at run time (`_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR`); a full texture heap now says so at once.
+- **A card budget of 0** is no reading, so it never counts as a full card.
+- **The null-view zeros buffer** is tried again (at most once a second) after a failure.
+- **EcoQoS:** the process opts out of speed throttling on Windows 11.
+- **Copy queue on AMD** (`LARP_COPY_ENHANCED_BARRIER`, `1` brings the old way back): overlapping uploads are sent as separate submissions instead of one list behind a global barrier, which AMD's driver can hang on (0x887A0006).
+- **An empty pool of the title's 48-byte records** no longer leads to a write at address 0 when a record is rebuilt (crash at `+0x4f3fc13`); said once and at each doubling.
+- **A shader making that waits for upload room** is woken when a copy is given up, instead of sleeping a full second.
+- **A heap the card refuses for want of memory** is asked for again a second later, instead of never for the rest of the run.
+- **A wait for the card that lasts past 5 s** feeds the title's watchdog for up to 60 s more (`LARP_CARD_WAIT_FEED`, `0` leaves it out): one long submission on a card at its memory budget no longer lets the title's 30 s watchdog end a run that would have gone on.
+- **Ray tracing's stand-in top level** holds one instance no ray reaches instead of none (`LARP_RT_EMPTY_TOP`, `0` for the old one): a top level of no instances hung RDNA 2 cards on the way into the world.
+- **Readback uploads** can be taken as one snapshot no landing ran through (`LARP_READBACK_SNAPSHOT=1`, off), and the depth planes' view slots held by their lists (`LARP_PLANE_VIEWS_HELD=1`, off); the ring's writes into a slot still in use are said in the log.
+- **Stutter with the streamed memory pool full:** a thread refused more than 16 times in a row, with nothing given back in between, yields its core after each try instead of retrying at full speed; a placement heap let go, and the zeroing of a mip read, happen after the locks other threads wait on.
+- **Audio threads beside the raised recording threads** (`LARP_AUDIO_WITH_RECORDERS=1`, off): where `LARP_FRAME_THREADS=record` raises recording threads to highest (12 logical processors or more), the XMA decoder, above normal until now, and the title's mixer go to at least highest with them; for audio jitter on six-core CPUs since 1.0.9-beta1.
+- **A wait that a release wakes** after more than 64 refused streamed-memory hand-outs in a row (`LARP_STREAM_REFUSAL_WAIT=1`, off): the thread waits until a map is given back, at most 1 ms, out of the pager's lock, instead of taking it again at once.
+
+#### Changed
+- **Stream budget by the card's memory** (`--stream-budget auto`, what `play-rx5700xt.cmd` passes when `LARP_STREAM_BUDGET` is not set): 3000 MB on a card of 8 GB or more, as before, 2000 on 6 GB, 1500 below; said once in the log. A number on the command line or in the settings menu wins.
+- **Pipeline workers** are capped by installed memory: 4 at 16 GB, 6 at 24 GB, 12 at 32 GB (`LARP_PRELOAD_THREADS` still sets any count).
+- **DirectStorage workers:** 4 at most on 12 logical processors or fewer, also without the launcher (`LARP_DSTORAGE_WORKERS` still sets any count).
+- **Kept texture mip levels:** 512 MB at most on cards with a budget of 8.5 GB or less, the system's or a lower `--card-budget` (`LARP_KEPT_MIPS_MB` still sets any cap); said once when it applies.
+- **Worker counts by processor** (pipeline and DirectStorage workers) go by the processors the process may run on, its affinity mask, not the machine's: a launch bound to 8 of 32 processors started 32 storage and 24 pipeline workers on those 8.
+- **In the world, a frame's wait for compute pipelines not made yet** can be capped (`LARP_LASTING_LIVE_WAIT_MS`, off): for AMD cards whose compiler froze the world 0.5 to 4.5 s on some programs; culling and lighting programs keep the full wait.
+- **Smaller card heaps for placed buffers on small cards** (`LARP_SMALL_HEAPS`, `auto`): 32 MB instead of 128 MB where the card's budget is under 10 GiB, so a heap held by a few long-lived buffers strands less of the card; `0` keeps 128 MB, `1` takes 32 MB on any card. The `card memory:` line counts the heaps made and released.
+- **The card's memory reserved for the process on small cards** (`LARP_VRAM_RESERVE`, `auto`): where the card's budget is under 10 GiB, the layer's budget is reserved with the system, which tells the system to keep that much of the card for the title and move its memory to the PC's last, against frames that stay slower after a moment past the budget; `0` reserves nothing, `1` reserves on any card. A refused reservation is said once and changes nothing else.
+
+### AMD shader compiler
+
+#### Added
+- **Branches on a negated condition** are rewritten on AMD cards (`LARP_AMD_BRANCHES=0` turns it off): a branch on `not c` branches on `c` with its two destinations exchanged, since AMD's Windows driver compiler can take the wrong side of such a branch. Every translated shader on an AMD host; other hosts translate as before. Part of the shader cache key, so AMD hosts translate the shaders again once.
+### Upscaling and frame generation
+
+#### Added
+- **Frame generation from the title's motion vectors** (2x to 4x, any card; `LARP_FRAME_GENERATOR=mvfg`, the menu's Frame generator row, the launcher): the launcher offered it before with nothing behind it.
+- **Intel XeSS upscaling on any card** (`LARP_UPSCALER=xess`, the menu's Upscaler row, the launcher once `libxess.dll` is fetched into `xess\`).
+- **HelixSR's FSR 4 as an FSR choice in the launcher**, once its Get it button has put it beside AMD's files.
+- **DLSS frame generation 3x and 4x** in the launcher, on NVIDIA cards (lowered by the layer where the card does less).
+
+#### Fixed
+- **XeSS frame generation:** failed calls are said in the log, warnings are not taken for failures, present ids start at 1, depth is tagged at its own size, and the panel no longer keeps a multiplier that stopped. The performance panel shows motion-vector frame generation as frame generation.
+
+### Launcher
+
+#### Changed
+- **Recording threads** are a slider from 5 to 8 (`LARP_SUBRENDER_WORKERS`, 5 by default, 8 for CPUs that can take it); **mesh batch** 128 by default (the layer's own, nothing sent); the **streaming budget** is `auto` for new profiles (`--stream-budget auto`, by the card's memory; a saved choice is kept), with a 3500 MB choice; **sharpening** 0.2 by default. The **Simple lighting** switch takes the place of the interior lighting one; the variables it set (`LARP_AMBIENT_DAYLIGHT`, `LARP_AMBIENT_ROOMS`) had no effect on this layer, so the light and exposure are as before.
+- **Make every pipeline at the menu** is on by default and on a Reset, as in the one-click profile (`LARP_PIPELINE_HOLD=all`); off makes only the pipelines earlier runs drew at the menu (`drawn`).
+- **Simple lighting** says it is for cards running without ray tracing; with ray queries `LARP_SCREEN_PROBES_LIGHT` now does nothing in the layer.
+- The storage workers and the pipeline background workers are the layer's own choice: `LARP_DSTORAGE_WORKERS` and `LARP_PIPELINE_BACKGROUND_THREADS` are no longer sent (the extra variables still set them).
+
+#### Fixed
+- **Reuse mesh state** and **Defer mesh pipelines** off now turn their feature off (`LARP_MESH_SKIP_BINDS=0`, `LARP_MESH_DEFER_PIPELINE=0`); before, off sent nothing and the layer kept both on. The Lab's plain baseline is now really plain.
+- The audio note says what **Automatic** does: off.
+
+#### Removed
+- The **Skip the intro movie** switch (`LARP_SKIP_INTRO`: nothing in the layer read it), the `LARP_MESH_REUSE_ARGS` the mesh switch also sent (no reader), the unused keys `hdr`, `screen_size`, `metrics`, `ui_language`, `last_tab` (an older `launcher.ini` with them loads as before, and they are left out at the next save), 24 unused launcher texts, three unused menu texts in every locale, and the rows of 28 variables nothing reads from the variables reference.
+
+### Lighting without ray tracing
+
+#### Fixed
+- **Dark copies of a vehicle's or a figure's outline trailing behind it in shade** (`LARP_PROBE_HISTORY_FILL`, on; `0` leaves it out), on cards without ray tracing: the screen probes' resolve starts a pixel's light history afresh where a moving body uncovers the ground, and until that ground caught up with the ground beside it each frame's uncovered strip stood out as a darker copy of the body's outline, a row of them behind a vehicle. Right behind the resolve, ground whose history is clearly shorter than that of ground beside it at its depth now takes that ground's light and its history's length. Settled ground and the bodies themselves are not written. A thin streak can remain behind fast cars.
+- **Shadows flashing for a frame on cards without mesh shaders** (20/12/2026): mesh draws gathered into a batch could be overtaken by a barrier, clear, copy or resolve the title recorded after them, so a shadow map could be copied or read before its draws had run and a dark shadow crossed walls and floors for one frame. Commands recorded straight to the host list now send the gathered mesh draws first.
+- **A curtained room by day** (`LARP_PROBE_OPENING_PLANE`, `0` leaves it out): a window or door the occupancy grid shows covered at its own plane (most of 3 x 3 points over its face solid just inside it: a curtain, a blind, a shut door) no longer lights the room as an open opening; half covered or less, it stays open. Openings under 1 m across are not tested. `LARP_PROBE_OPENING_LOG=1` says each opening's points shut in the log.
+
+#### Added
+- **The phone's screen and other adaptive screens follow the room's light without ray tracing; rooms keep their off-screen light** (`LARP_PROBE_WORLD_CACHE`, on; `0` or `off` leaves it out): without ray queries the title's world light cache holds only a few sky-lit probes, so the phone's screen (an adaptive emitter that reads it at its own place) fell to its floor indoors. A store of ours, laid out as the title's cache window, now takes our probes' light on screen inside a room (blended in at a tenth a frame) and keeps it at its place in the world for 30 s off screen. Our probes' rays inside that reach nothing on screen read it in place of the room's level (without the openings' fill, and leaving the room only by an opening), and every frame each adaptive emitter inside gets the W the title's own curve gives the store's light round its place (the room's mean where the store holds none). The title's cache is not written. `LARP_PROBE_WORLD_CACHE_LOG=1` says once a second what the store holds and answered; `LARP_PROBE_TERMS_LOG=1` logs once a second the probes' light inside split by term (both off when not set).
+- **Simple lighting** (`LARP_SCREEN_PROBES_LIGHT=simple`, the launcher's **Simple lighting** switch; off when not set): on cards without ray tracing, each screen probe is lit softly by a coarse grid of last frame's picture in place of the probes' trace and the lighting set. The light store stays on with it, so the phone's screen still follows the room's light.
+- **The phone screen's gain rule is gone** (`LARP_PHONE_SCREEN`, 1.0.8): the screen path of `909d7b7af414d9e0` (the phone's and the TV's program) is the title's code again; the store above gives the phone its brightness. With the store off there is no phone correction at all.
+- **A light score in the log** (`LARP_LIGHT_SCORE=1`, off when not set), with ray tracing or without: once a second the luminance medians of the lit scene and of the final gather's diffuse light (left third and whole frame), the exposure texel, k, and each adaptive emitter's selector, base, W and the light the store gave it, read from the title's own programs, to set beside the ray-traced picture's numbers without a capture.
+
+### Rendering
+
+#### Fixed
+- **Ray-traced replacement shaders read a hit only once they know there is one:** thirteen of our ray query replacements read the committed hit's instance, geometry, primitive, face and barycentrics before testing for a hit, and dropped a miss's values afterwards; D3D12 leaves those reads undefined on a miss, and a card may remove the device on one. The reads now sit in a branch on the hit, with the miss's values set before it, so the picture is unchanged. Only hosts with ray queries run these programs.
+- **Distant windows at night flickering or missing:** the compute pass that culls the distant windows' lit cards writes the visibility list and the draw arguments the window draws read, and nothing ordered those writes before the draws. Each of its dispatches, direct or indirect, is now followed by a barrier from its writes to everything after (one a culling dispatch).
+- **Shadow casters missing from far cascades:** with a pipeline wait budget (`LARP_PIPELINE_WAIT_MS`), or on a title build whose watchdog is not known, a shadow-map draw whose pipeline was still being made was dropped; the far sun cascades and cached lamp shadows are drawn once and kept, so the caster stayed missing until the map was drawn again. Such draws now wait for a worker to make their pipeline, up to 250 ms a frame for all of them together, and are dropped as before past that; the waits are counted in the "host pipelines: all made" line. Where every draw already waits for its pipeline (the default for the known build), nothing changes.
+
+## [1.0.9-beta1] - 2026-12-18
+
+### RX 5700 XT (SonicRaT)
+
+#### Added
+- **Lighting without ray tracing** (18/12/2026): on cards without ray tracing, or with `LARP_RAY_QUERIES=0`, the screen probes are lit by a pass of our own from the scene on screen, the title's lamps, its sky cube and the room's openings, so rooms, windows and covered streets keep their indirect light; floors before a door or window reflect what is seen through it. On by default; `LARP_LIGHT_SET=0` turns it off (`docs/lighting-set.md`).
+- **Screen-space reflections of opaque surfaces kept without ray tracing** (18/12/2026), as the lighting set was played (`LARP_SSR=0` leaves them out).
+
+#### Changed
+- **Terrain glint lighting replaced** (16/12/2026): our own form of `60aa3af524b8e3d4` (about 0.9 ms less in the city at 1440p).
+- **Depth copies back made late** (16/12/2026): a copy of a twin back into its depth texture waits for the first command that names the texture, and is left out where that command ends what it holds (`LARP_TWIN_LATE`, on).
+- **Stream budget 3000 MB** in `play-rx5700xt.cmd`: at 2500 MB the title's streaming pool stayed full outdoors and its texture loads waited for seconds.
+- **Local shadow hold** (16/12/2026): a local light that got a shadow-map slot keeps first rank for 1 s while it stays in view, so lights near the title's cap stop trading slots (`LARP_SHADOW_HOLD`, `0` for the title's own choice).
+- **Recording cost** (16/12/2026): draws and dispatches are counted on each list and added up when it closes, and a mesh dispatch asks the list for no interface.
+- **Command recording and submission made cheaper** (18/12/2026), on by default, each switch `0` to turn it off (`docs/environment-variables.md`):
+  - recording: record reads wake on their writer (`LARP_RECORD_WAIT`), the fed heap held once a list (`LARP_FED_ONCE`), placed textures kept per thread (`LARP_PLACED_KEPT`), memory asked for ahead (`LARP_READ_AHEAD`), packed table words (`LARP_LIST_WORDS_PACKED`), host lists opened at their first command (`LARP_LIST_OPEN_LATE`), the heap pass under one lock (`LARP_HEAP_PASS_BATCH`, `old`), the per-list bind filter (`LARP_BIND_HEAD`, `old`), recording threads at the job threads' priority (`LARP_FRAME_THREADS`, `off`);
+  - descriptor tables: persistent lists shared (`LARP_TABLE_SHARED`), revisions reused (`LARP_TABLE_REVISION`), one read of each record (`LARP_BIND_SNAPSHOT`), published slots for transient tables (`LARP_TABLE_PUBLISHED`), lists published once and bound by offset (`LARP_TABLE_DIRECT`), access work owed again by class and group (`LARP_ACCESS_GPU_WRITE_ONCE`, `LARP_ACCESS_CLASSES`, `LARP_ACCESS_GROUPS`);
+  - written-down lists recorded by the layer's own threads (`LARP_LIST_THIN`, `auto`: from 12 processors), their arguments in pages (`LARP_LIST_THIN_PAGES`), the submitting thread records queued lists before it waits (`LARP_SETTLE_HELP`);
+  - submissions: freed slots and lingering slots walked once (`LARP_SUBMIT_SLOTFREE_CURSOR`, `LARP_SUBMIT_LINGER_ORDERED`), mip copies with the sends ahead (`LARP_SUBMIT_MIPS_AHEAD`), finished objects let go by submission (`LARP_SUBMIT_BURY_INPLACE`), the fed heap's copies as one pass on the card (`LARP_FEED_SCATTER`), large uploads from kept buffers (`LARP_FEED_BIG_RING`);
+  - no ray-tracing structures are built while the host's ray queries are off (`LARP_RT_STRUCTURES`, `1` builds them).
+  - uploads go through the copy queue on every card, as the set was played: buffers and the fed heap in card memory the CPU maps only where asked for (`LARP_GPU_UPLOAD_HEAPS`, `LARP_FED_MAPPED`: `auto` or `1`).
+- **The title keeps its own five recording threads by default** (18/12/2026): more turn its async compute off; `LARP_SUBRENDER_WORKERS=6..8` or `auto` asks for more.
+
+#### Fixed
+- **Crash in AMD's shader compiler on RX 9000 cards** (`amdxc64.dll`, exit `-1073741819` while pipelines are made): the translator no longer makes the forms it faults on, and a pipeline it still faults on is left out and named in the log (`LARP_COMPILER_GUARD`).
+- **Local shadow rays left out without ray tracing** (16/12/2026): `CS_TraceShadowRays_Checkerboard` rewrote blocks of the shadow masks from rays that all miss, so lamp shadows flickered with the camera (`LARP_SHADOW_RAYS=1` keeps it).
+- **White spots from openings** (16/12/2026): screen-probe rays leave through an opening only once they reach its frame, and are held like bright hits (`LARP_PROBE_EXIT_FRAME`, `LARP_PROBE_EXIT_CAP`).
+- **Thick 3D texture layout** (16/12/2026): each depth slab holds its whole mip chain, as AMD's addressing places it (`LARP_THICK_SLAB_CHAINS`).
+- **Sun cascade sampling** (16/12/2026): the min/max pyramid's point samples no longer read a neighbouring texel at some sizes (`LARP_CASCADE_POINT`).
+- **Upscaler exposure guard**: a pre-exposure that is not finite or not above 0 goes as 1 (`LARP_EXPOSURE_GUARD`).
 
 ## [1.0.8] - 2026-12-15
 

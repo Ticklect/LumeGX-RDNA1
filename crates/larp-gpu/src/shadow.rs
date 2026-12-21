@@ -303,20 +303,9 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
-    // Only while the card has room by the layer's budget
-    // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
-    if !crate::cardmem::may_place(size) {
-        return None;
-    }
-    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
-        return None;
-    }
-    let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, size);
-    if buffer.is_none() {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
-    }
-    buffer
+    // [`CARD_MOST`] at most, and only while the card has room by the
+    // layer's budget (`crate::cardmem::place`).
+    crate::cardmem::place(&CARD_BYTES[0], most, size, || host.uav_buffer(crate::hostmem::Pool::Copies, size)).ok()
 }
 
 /// The most bytes of windows outside buffers whose copies are buffers in
@@ -404,21 +393,26 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
-    let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
-        if room {
-            MAPPED[0].fetch_sub(size, Ordering::Relaxed);
-        }
-        MAPPED[2].fetch_add(1, Ordering::Relaxed);
+    // Without the host's GPU upload heaps there is none to make
+    // (`Host::card_mapped_buffer_as`): nothing is asked of the budget.
+    if !host.features.gpu_upload.on {
         return None;
     }
-    let made = host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true);
-    if made.is_none() {
-        MAPPED[0].fetch_sub(size, Ordering::Relaxed);
-    } else {
-        MAPPED[1].fetch_add(1, Ordering::Relaxed);
+    // [`WINDOW_MAPPED_MOST`] at most, and the layer's budget
+    // (`crate::cardmem::place`).
+    match crate::cardmem::place(&MAPPED[0], WINDOW_MAPPED_MOST, size, || {
+        host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true)
+    }) {
+        Ok(made) => {
+            MAPPED[1].fetch_add(1, Ordering::Relaxed);
+            Some(made)
+        }
+        Err(crate::cardmem::NotPlaced::NotMade) => None,
+        Err(_) => {
+            MAPPED[2].fetch_add(1, Ordering::Relaxed);
+            None
+        }
     }
-    made
 }
 
 /// The copies in the card's memory whose CPU side changed since they were
@@ -1584,7 +1578,11 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        // The shortest of them while Windows' commit left is low (`crate::commitmem`).
+        let idle_ms = crate::commitmem::idle_ms_at(
+            crate::commitmem::level(),
+            crate::host::ram_idle_ms(crate::host::available_physical_ram()),
+        );
         // Not taken from upstream 8265eab: letting a window in the card's memory go after 2 s
         // when the card is at its target. An RX 6800 XT on 4.5 faulted in a freed heap of placed
         // buffers right after loading a save (larp-amd issue 236); 4.5.1 waits as 4.4 did.
@@ -1966,6 +1964,17 @@ impl Shadow {
         })
     }
 
+    /// A copy of no title memory, only held or refreshed, write-watched or not.
+    #[cfg(test)]
+    pub(crate) fn for_test(buffer: &ID3D12Resource, start: u64, len: u64, owned: bool, watched: bool) -> Shadow {
+        let mut shadow = Shadow::new(buffer.clone(), std::ptr::null_mut(), 0, start, len);
+        shadow.owned = owned;
+        if !watched {
+            shadow.watched.store(NOT_WATCHED, Ordering::Relaxed);
+        }
+        shadow
+    }
+
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
@@ -2117,7 +2126,10 @@ impl Shadow {
         let size = len.next_multiple_of(1 << 16);
         let host = host()?;
         // In card memory the CPU maps where asked and the host has it: fed by the CPU's writes.
-        let mapped = crate::perf_flags::fed_mapped()
+        // (`crate::caps`: `LARP_FED_MAPPED` not `0`; the heaps as chosen there.)
+        let mapped = host
+            .features
+            .fed_mapped_asked
             .then(|| host.uav_buffer_in_mapped_heap(crate::hostmem::Pool::FedHeap, size, LEAD))
             .flatten();
         let (buffer, heap, mapped) = match mapped {
@@ -3999,11 +4011,8 @@ fn owned_upload_held(
             // card, hashed beside (the upload memory is write-combined).
             if let Some(rb) = &shadow.readback {
                 let mut beside = vec![0u8; len as usize];
-                if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
-                    beside.fill(0);
-                }
+                crate::copyback::readbacks::upload(rb, &mut beside);
                 into.copy_from_slice(&beside);
-                crate::copyback::readbacks::sent_up(rb, &beside);
             } else if !crate::host::read_title(shadow.start as *const u8, into) {
                 // A page not readable reads as zeros.
                 into.fill(0);
@@ -4037,6 +4046,9 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     for send in &sends {
         s.staging.taken(send.arena, number);
     }
+    let idle = s.staging.trim_now();
+    drop(s);
+    crate::staging::let_go(idle);
     sends
 }
 
@@ -4135,20 +4147,28 @@ pub(crate) fn in_null_page(address: u64) -> bool {
 
 /// A buffer of zeros of 64 KiB, made once, that nothing writes: what a
 /// root view at a null address reads ([`NULL_PAGE`]). Its GPU address,
-/// or `None` if it could not be made.
+/// or `None` if it could not be made. A failure is not kept for the run
+/// (a full card at the first ask): it is tried again at most once a second.
 pub(crate) fn zeros() -> Option<u64> {
-    static ZEROS: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
-    ZEROS
-        .get_or_init(|| {
-            // A committed resource starts zeroed.
-            let (buffer, _) = host()?.shared_buffer(crate::hostmem::Pool::Copies, NULL_PAGE)?;
-            crate::host::name(&buffer, || "zeros for views at a null address".into());
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            Some((buffer, gpu))
-        })
-        .as_ref()
-        .map(|z| z.1)
+    static ZEROS: std::sync::OnceLock<(ID3D12Resource, u64)> = std::sync::OnceLock::new();
+    static TRIED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    if let Some(z) = ZEROS.get() {
+        return Some(z.1);
+    }
+    let mut tried = TRIED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(z) = ZEROS.get() {
+        return Some(z.1);
+    }
+    if tried.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1)) {
+        return None;
+    }
+    *tried = Some(std::time::Instant::now());
+    // A committed resource starts zeroed.
+    let (buffer, _) = host()?.shared_buffer(crate::hostmem::Pool::Copies, NULL_PAGE)?;
+    crate::host::name(&buffer, || "zeros for views at a null address".into());
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    Some(ZEROS.get_or_init(|| (buffer, gpu)).1)
 }
 
 /// Diagnostics: asks in the first 64 KiB outside any buffer, by where in

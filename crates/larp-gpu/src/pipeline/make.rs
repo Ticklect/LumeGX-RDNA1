@@ -71,6 +71,9 @@ pub(crate) struct Pending {
     /// The worker making it at the lowest priority, its index + 1 (the
     /// rest after a `drawn` hold); 0 otherwise ([`raise_maker`]).
     maker: AtomicUsize,
+    /// Its draws go into the title's shadow maps ([`Pending::draws_shadows`]);
+    /// found at the first look.
+    shadow: OnceLock<bool>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -80,6 +83,11 @@ unsafe impl Send for Pending {}
 unsafe impl Sync for Pending {}
 
 impl Pending {
+    /// Its host pipeline, if it is made.
+    pub(crate) fn made_now(&self) -> Option<&HostPipeline> {
+        self.made.get()?.as_deref()
+    }
+
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
         let key = key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
         Pending {
@@ -95,6 +103,7 @@ impl Pending {
             base: None,
             first: AtomicBool::new(false),
             maker: AtomicUsize::new(0),
+            shadow: OnceLock::new(),
         }
     }
 
@@ -115,6 +124,7 @@ impl Pending {
             base: Some(base.clone()),
             first: AtomicBool::new(false),
             maker: AtomicUsize::new(0),
+            shadow: OnceLock::new(),
         }
     }
 
@@ -256,6 +266,19 @@ impl Pending {
             || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
     }
 
+    /// Whether its draws go into the title's shadow maps: one of its shaders
+    /// has `Shadow` in its name ([`shadow_named`]). The far sun cascades and
+    /// the cached lamp shadows are drawn once and kept, so a caster dropped
+    /// while its pipeline is made stays missing until the map is drawn again;
+    /// such a draw waits a while longer ([`wait_shadow`]). Not a compute
+    /// pipeline (lasting already), nor a quad mask variant (its draw falls
+    /// back to its base pipeline meanwhile).
+    fn draws_shadows(&self) -> bool {
+        *self.shadow.get_or_init(|| {
+            self.base.is_none() && !self.computes() && self.shaders.iter().any(|s| shadow_named(&s.container))
+        })
+    }
+
     /// Its shaders with the title's names for them, from their containers
     /// (diagnostics).
     #[cfg(feature = "diagnostics")]
@@ -291,6 +314,13 @@ fn entry_name(container: &[u8]) -> Option<&str> {
         .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
         .map_or(0, |i| i + 1);
     std::str::from_utf8(&container[start..end]).ok()
+}
+
+/// Whether the title's name of the shader in `container` ([`entry_name`])
+/// says it draws shadows (`MS_VS_CascadeShadows_draw`, `PS_CascadeShadows_fade`,
+/// `MSNC_VS_Cable_LocalShadow`, ...).
+fn shadow_named(container: &[u8]) -> bool {
+    entry_name(container).is_some_and(|n| n.contains("Shadow"))
 }
 
 /// A draw or dispatch with `p` was dropped while it was being made
@@ -617,12 +647,19 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             && let Some(budget) = pipeline_wait_budget()
         {
             wait_budgeted(p, frame, budget);
+            if p.made.get().is_none() && p.draws_shadows() {
+                wait_shadow(p, frame);
+            }
         } else if waits_for_all() {
             wait_for(p, frame);
+        } else if let Some(cap) = lasting_live_wait(p, frame) {
+            wait_live(p, frame, cap);
         } else {
             wait(p, frame);
             if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
                 wait_lasting(p, frame);
+            } else if p.made.get().is_none() && p.draws_shadows() {
+                wait_shadow(p, frame);
             }
         }
     }
@@ -915,6 +952,7 @@ fn feeder() {
                     && (queue_feeds()
                         || IN_WAIT.load(Ordering::Relaxed) != 0
                         || AT_PHASES.load(Ordering::Relaxed)
+                        || CARD_WAITS.load(Ordering::Relaxed) != 0
                         || feeds_always())
                 {
                     // SAFETY: the heartbeat of this build of the title
@@ -944,6 +982,40 @@ fn feeder() {
 
 /// Times the watchdog was fed ([`feeder`]).
 static FEEDS: AtomicU64 = AtomicU64::new(0);
+
+/// Waits for the card ([`card_wait_feeds`]) that feed the watchdog now ([`feeder`]).
+static CARD_WAITS: AtomicU64 = AtomicU64::new(0);
+
+/// The watchdog is fed while this lives ([`card_wait_feeds`]).
+pub(crate) struct CardWaitFeed(());
+
+impl Drop for CardWaitFeed {
+    fn drop(&mut self) {
+        CARD_WAITS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Feeds the title's watchdog while a long wait for the card lasts (`host::wait_card`);
+/// `None` where its heartbeat is not known for this build, or with
+/// `LARP_CARD_WAIT_FEED=0`.
+///
+/// The title's thread waits for a fence the relay signals once the card ends a
+/// submission; while the card is held up the title stands still with no call of ours
+/// slow. On an 8 GB card at its memory budget one submission took 33 s and the card then
+/// went on, but the title's 30 s watchdog had ended the run (ka1qux/clancy-larp
+/// a317932, their #1008). A hung card is still reset by Windows at its GPU timeout, and
+/// the removed device ends the run with its own report; `host::wait_card` feeds for a
+/// bounded time only.
+pub(crate) fn card_wait_feeds() -> Option<CardWaitFeed> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| !std::env::var("LARP_CARD_WAIT_FEED").is_ok_and(|v| v.trim() == "0"));
+    if !on || HEARTBEAT.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    CARD_WAITS.fetch_add(1, Ordering::Relaxed);
+    feeder();
+    Some(CardWaitFeed(()))
+}
 
 /// Whether the queue feeds the watchdog ([`feeder`]): while anything is
 /// queued or being made; after a `drawn` hold ([`hold_drawn`]) while the
@@ -1227,7 +1299,7 @@ fn listed() {
     hold_drawn();
     let _ = HELD_FROM.set(Instant::now());
     HOLD.store(true, Ordering::Relaxed);
-    let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
+    let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).stack_size(WORKER_STACK).spawn(|| {
         let began = Instant::now();
         let bytes = super::created::container_bytes();
         let (list, mut stored, target_sets) = super::created::preload(&bytes);
@@ -1326,6 +1398,10 @@ const HOLD_EMPTY: Duration = Duration::from_secs(3);
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
 
+/// Whether the title has passed [`wait_until_all_made`] once: the world's
+/// render phases are built ([`lasting_live_wait`]).
+static PHASES_DONE: AtomicBool = AtomicBool::new(false);
+
 /// Returns when no pipeline is queued or being made: called on the
 /// title's thread where the title itself waits for all its pipeline jobs,
 /// at the end of the routine that builds its render phases
@@ -1352,6 +1428,7 @@ pub fn wait_until_all_made() {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
+    PHASES_DONE.store(true, Ordering::Relaxed);
     if drawn {
         tracing::info!(
             queued_at_its_start = waiting,
@@ -1456,6 +1533,7 @@ fn progress() {
                             "pipelines: every queued one is made, the title gets its input"
                         );
                     }
+                    crate::shader_cache::drain_soon("the pipeline hold ended");
                 }
                 if !HOLD.load(Ordering::Relaxed) {
                     batch_from = done.load(Ordering::Relaxed);
@@ -1516,6 +1594,87 @@ static CREATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// with nothing counted yet and waited the whole half second, 2.5 s of
 /// waiting in every frame in which pipelines were being made (several runs:
 /// "2504 ms waiting for pipelines" in each such frame).
+/// `LARP_LASTING_LIVE_WAIT_MS=<ms>`: in the world, what a frame waits for compute
+/// pipelines not made yet, all of them together, instead of [`WAIT_BUDGET`] and then
+/// [`LASTING_FRAME`]; past it the dispatch is left out until a worker has made the
+/// pipeline. AMD's compiler takes seconds for some compute pipelines, and on Polaris and
+/// RDNA1 cards the world froze 0.5 to 4.5 s for each (bymsec/victory-rx580 533901a,
+/// `@lasting_wait`; kazin1898/Larp-Navi 277c37d). Culling programs ([`culls`]) and the
+/// first [`LIVE_WAIT_AFTER`] frames after the render phases are built keep the full wait.
+/// Unset or `0`: off.
+fn lasting_live_wait(p: &Pending, frame: u64) -> Option<Duration> {
+    static CAP: OnceLock<Option<Duration>> = OnceLock::new();
+    let cap = (*CAP.get_or_init(|| {
+        let cap = parse_wait_budget(std::env::var("LARP_LASTING_LIVE_WAIT_MS").ok().as_deref())?;
+        tracing::info!(
+            ms = cap.as_millis() as u64,
+            "pipelines (LARP_LASTING_LIVE_WAIT_MS): a frame in the world waits this long for compute pipelines not made yet"
+        );
+        Some(cap)
+    }))?;
+    if !p.computes() || !PHASES_DONE.load(Ordering::Relaxed) || culls(p) {
+        return None;
+    }
+    static WORLD: AtomicU64 = AtomicU64::new(u64::MAX);
+    let first = match WORLD.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => frame,
+        Err(first) => first,
+    };
+    (frame >= first.saturating_add(LIVE_WAIT_AFTER)).then_some(cap)
+}
+
+/// Frames from the first [`lasting_live_wait`] ask in the world with the full wait.
+const LIVE_WAIT_AFTER: u64 = 180;
+
+/// Names in a container that keep a compute pipeline's full wait under
+/// [`lasting_live_wait`]: the title's culling programs (a dropped one leaves stale counts,
+/// and trees and objects go), and the ambient light's probe and irradiance programs.
+const FULL_WAIT_NAMES: [&[u8]; 9] = [
+    b"BatchCull",
+    b"CullMeshlets",
+    b"DepthPyramid",
+    b"HiZ",
+    b"Hzb",
+    b"ResetCount",
+    b"IrradianceCache",
+    b"Probe",
+    b"Ambient",
+];
+
+/// Whether a container holds one of [`FULL_WAIT_NAMES`].
+fn full_wait_container(container: &[u8]) -> bool {
+    FULL_WAIT_NAMES.iter().any(|n| container.windows(n.len()).any(|w| w == *n))
+}
+
+/// Whether one of `p`'s shaders is one [`full_wait_container`] keeps waited for.
+fn culls(p: &Pending) -> bool {
+    p.shaders.iter().any(|s| full_wait_container(&s.container))
+}
+
+/// Waits for `p` while frame `frame` has `cap` left of [`lasting_live_wait`]'s budget.
+fn wait_live(p: &Arc<Pending>, frame: u64, cap: Duration) {
+    let _zone = larp_tracy::zone!("pipeline: world compute wait");
+    static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+    run_with_frame_budget(&SPENT, cap, frame, |left| {
+        bump(p);
+        until_made(p, left);
+    });
+}
+
+#[cfg(test)]
+mod lasting_live_wait_tests {
+    use super::full_wait_container;
+
+    #[test]
+    fn culling_and_ambient_programs_keep_the_full_wait() {
+        assert!(full_wait_container(b"..CS_Foliage_BatchCull.."));
+        assert!(full_wait_container(b"xxCS_BatchCullMeshletsxx"));
+        assert!(full_wait_container(b"..IrradianceCache_GatherVBuffer_WithFar.."));
+        assert!(!full_wait_container(b"..CS_PostFX_Bloom.."));
+        assert!(!full_wait_container(b""));
+    }
+}
+
 fn run_with_frame_budget(
     spent_lock: &Mutex<(u64, Duration)>,
     budget: Duration,
@@ -1565,6 +1724,35 @@ fn wait(p: &Pending, frame: u64) {
             until_made(p, left);
         }
     });
+}
+
+/// What a frame waits for the pipelines of shadow draws ([`Pending::draws_shadows`])
+/// past the frame's other waits, all threads together: with a wait budget
+/// (`LARP_PIPELINE_WAIT_MS`) or where the title's watchdog is not fed (where
+/// it is, every draw waits for its pipeline already, [`waits_for_all`]). Past
+/// it the draw is dropped, as any other; its pipeline stays first in the
+/// workers' queue and the next frame's shadow draws wait again.
+const SHADOW_WAIT: Duration = Duration::from_millis(250);
+
+/// Waits past the frame's other waits for shadow draws ([`wait_shadow`]) that
+/// ended with the pipeline made, and those that did not; and their
+/// milliseconds (the "host pipelines: all made" line).
+static SHADOW_WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static SHADOW_WAIT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Waits for a worker to make `p`, whose draw goes into a shadow map, within
+/// what is left of frame `frame`'s [`SHADOW_WAIT`]; never made on the title's
+/// thread, so a slow compile holds the frame no longer than that.
+fn wait_shadow(p: &Arc<Pending>, frame: u64) {
+    let _zone = larp_tracy::zone!("pipeline: shadow draw wait");
+    static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+    let started = Instant::now();
+    run_with_frame_budget(&SPENT, SHADOW_WAIT, frame, |left| {
+        bump(p);
+        until_made(p, left);
+    });
+    SHADOW_WAITS[usize::from(p.made.get().is_none())].fetch_add(1, Ordering::Relaxed);
+    SHADOW_WAIT_MS.fetch_add(started.elapsed().as_millis() as u64, Ordering::Relaxed);
 }
 
 /// Waits up to `budget` per title frame (shared across all threads) for a
@@ -1697,7 +1885,8 @@ fn next(index: usize, workers: usize) -> Option<(Arc<Pending>, bool)> {
 }
 
 /// How many workers make pipelines: three quarters of the logical
-/// processors, 2 to 24. A worker is busy for the whole of a compile (the
+/// processors, 2 to 24, and no more than the PC's memory allows
+/// ([`workers_for_ram`]). A worker is busy for the whole of a compile (the
 /// driver's compiler runs on the calling thread), and the whole set is
 /// made while the title stands at its menu ([`holding_input`]), where it
 /// has little to do itself. On a 32-thread PC (16 cores) the
@@ -1709,7 +1898,7 @@ fn next(index: usize, workers: usize) -> Option<(Arc<Pending>, bool)> {
 /// 24 / 2.06 = 11.7 compiles' worth at once. Offline, 32 threads made the
 /// 83,579 listed pipelines anew in 253 s.
 fn worker_count() -> usize {
-    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let logical = crate::threadpol::usable_processors();
     let env_val = std::env::var("LARP_PRELOAD_THREADS")
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
         .ok();
@@ -1719,11 +1908,64 @@ fn worker_count() -> usize {
         Some("high") => (logical * 3 / 4).clamp(2, 24),
         Some("max" | "full") => logical.clamp(2, 32),
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)).unwrap_or((logical * 3 / 4).clamp(2, 24)),
-        None => (logical * 3 / 4).clamp(2, 24),
+        None => (logical * 3 / 4).clamp(2, 24).min(workers_for_ram(installed_ram())),
     };
     tracing::info!(workers, "host pipeline workers: started");
     workers
 }
+
+/// The PC's installed memory in bytes, from `GlobalMemoryStatusEx`.
+fn installed_ram() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.ullTotalPhys)
+}
+
+/// The most workers a PC of `ram` bytes runs unless asked otherwise: each
+/// driver compile holds hundreds of MB, and on a PC of 16 GB nine or more at
+/// once at the first start (8 measured at 9.9 GB private) paged hard or ran
+/// out of commit. 4 at 16 GB or less, 6 at 24 GB or less, 12 at 32 GB or
+/// less, no cap above
+/// (vodka 79a6612b / bf5d8e6c, larp-hawttawtyprincess 4ab35744, larp-amd
+/// 3b762b7 for the same failure). Not known: no cap.
+fn workers_for_ram(ram: Option<u64>) -> usize {
+    const GIB: u64 = 1 << 30;
+    match ram {
+        // A PC of 16 GB shows a little less than 16 GiB as installed.
+        Some(r) if r <= 17 * GIB => 4,
+        Some(r) if r <= 25 * GIB => 6,
+        Some(r) if r <= 33 * GIB => 12,
+        _ => usize::MAX,
+    }
+}
+
+#[cfg(test)]
+mod workers_for_ram_tests {
+    use super::workers_for_ram;
+
+    #[test]
+    fn small_pcs_get_fewer_compile_workers() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(workers_for_ram(Some(8 * GIB)), 4);
+        assert_eq!(workers_for_ram(Some(16 * GIB - (300 << 20))), 4);
+        assert_eq!(workers_for_ram(Some(24 * GIB)), 6);
+        assert_eq!(workers_for_ram(Some(32 * GIB)), 12);
+        assert_eq!(workers_for_ram(Some(64 * GIB)), usize::MAX);
+        assert_eq!(workers_for_ram(None), usize::MAX);
+    }
+}
+
+/// The stack of the threads that translate and make pipelines: 8 MiB, not
+/// Windows' 2 MiB. The translator's structuring (`Bools::forget` in
+/// `larp_shader::structure`) recurses over its decision diagram and went past
+/// 2 MiB on one of the title's programs in a fork of the same translator
+/// (ka1qux/clancy-larp 1f64afc, some 650,000 nodes). The standard library
+/// makes the thread with `STACK_SIZE_PARAM_IS_A_RESERVATION`: this is address
+/// space, and memory only for the pages a stack reaches.
+const WORKER_STACK: usize = 8 << 20;
 
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
@@ -1734,6 +1976,7 @@ fn workers() -> bool {
         for i in 0..workers {
             let spawned = std::thread::Builder::new()
                 .name(format!("larp-pipelines-{i}"))
+                .stack_size(WORKER_STACK)
                 .spawn(move || {
                     use windows::Win32::System::Threading::{
                         GetCurrentThread, GetCurrentThreadId, OpenThread, SetThreadPriority,
@@ -1826,6 +2069,9 @@ fn say_drained() {
             lasting_waits_kept = KEPT[0].load(Ordering::Relaxed),
             lasting_waits_lost = KEPT[1].load(Ordering::Relaxed),
             lasting_wait_ms = KEPT_MS.load(Ordering::Relaxed),
+            shadow_waits_kept = SHADOW_WAITS[0].load(Ordering::Relaxed),
+            shadow_waits_lost = SHADOW_WAITS[1].load(Ordering::Relaxed),
+            shadow_wait_ms = SHADOW_WAIT_MS.load(Ordering::Relaxed),
             created_graphics = CREATED[0].load(Ordering::Relaxed),
             created_compute = CREATED[1].load(Ordering::Relaxed),
             short_wait_episodes = SHORT[0].load(Ordering::Relaxed),
@@ -1839,6 +2085,7 @@ fn say_drained() {
                 super::TRANSLATION_NS[1].load(Ordering::Relaxed) / 1_000_000_000,
             "host pipelines: all made"
         );
+        crate::shader_cache::say_summary();
     }
 }
 
@@ -2174,18 +2421,31 @@ fn rt_resolve_left_out(shaders: &[Arc<Shader>]) -> bool {
         && shaders.iter().any(|s| s.stage == "compute" && entry_name(&s.container).is_some_and(|n| n.starts_with(RESOLVE)))
 }
 
-/// The screen-space reflections of opaque surfaces (`CS_RayPrePass_Opaque_SSR`,
-/// its rays, and `CS_ResolveScreenSpace_GBufferSSR`, which adds their hits),
-/// on a host without ray queries: the reflections' filtered colour is
-/// cleared there behind its filter (`crate::ambient`), and the resolve
-/// added the screen-space hits raw, unfiltered: a bright window made white
-/// specks along a wooden floor indoors and on a kitchen counter (play58,
-/// play59; play60 left both out and the floors were clean). Water keeps its
-/// own (`CS_RayPrePass_Water_SSR`). `LARP_SSR=1` keeps them.
+/// The local lights' shadow rays (`CS_TraceShadowRays_Checkerboard`), on a host without
+/// ray queries. The shadow masks first store each 8x8 block's shadow-map result, then list
+/// some blocks of some lights for this pass, which rewrites them from its rays alone. With
+/// nothing to hit every ray misses, so a listed block lost its light's shadow as lit, and
+/// which blocks were listed moved with the camera. Left out, those blocks keep the
+/// shadow-map result. `LARP_SHADOW_RAYS=1` keeps it.
+fn shadow_rays_left_out(shaders: &[Arc<Shader>]) -> bool {
+    const SHADOW_RAYS: &str = "559d9f0184e15fe3";
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    !*KEEP.get_or_init(|| std::env::var("LARP_SHADOW_RAYS").is_ok_and(|v| v.trim() == "1"))
+        && !larp_shader::emit::host_ray_queries()
+        && shaders.iter().any(|s| s.stage == "compute" && s.hash.eq_ignore_ascii_case(SHADOW_RAYS))
+}
+
+/// Whether the screen-space reflections of opaque surfaces (`CS_RayPrePass_Opaque_SSR`,
+/// its rays, and `CS_ResolveScreenSpace_GBufferSSR`, which adds their hits) are
+/// left out on a host without ray queries (`LARP_SSR=0`; kept by default). Without
+/// the lighting set the reflections' filtered colour is cleared there behind its
+/// filter (`crate::ambient`), and the resolve adds the screen-space hits raw,
+/// unfiltered: a bright window can make white specks along a wooden floor indoors.
+/// Water keeps its own (`CS_RayPrePass_Water_SSR`).
 fn ssr_left_out(shaders: &[Arc<Shader>]) -> bool {
     const SSR: [&str; 2] = ["CS_RayPrePass_Opaque_SSR", "CS_ResolveScreenSpace_GBufferSSR"];
     static KEEP: OnceLock<bool> = OnceLock::new();
-    !*KEEP.get_or_init(|| std::env::var("LARP_SSR").is_ok_and(|v| v.trim() == "1"))
+    !*KEEP.get_or_init(|| std::env::var("LARP_SSR").map_or(true, |v| !matches!(v.trim(), "0" | "off")))
         && !larp_shader::emit::host_ray_queries()
         && shaders.iter().any(|s| {
             s.stage == "compute" && entry_name(&s.container).is_some_and(|n| SSR.iter().any(|p| n.starts_with(p)))
@@ -2222,6 +2482,10 @@ fn named_left_out(shaders: &[Arc<Shader>]) -> bool {
 fn say_left_out() {
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| {
+        tracing::info!(
+            "the sun cascades' min/max pyramid (52a86f2c41d1882b): point samples at texel edges {} (LARP_CASCADE_POINT)",
+            if larp_shader::emit::cascade_point() { "moved 1/512 of a texel" } else { "as the title's" }
+        );
         let mut out: Vec<String> = Vec::new();
         for h in leave_out() {
             out.push(format!("{h} (named in LARP_LEAVE_OUT)"));
@@ -2321,6 +2585,12 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         return Some(
             "a ray-traced reflection's hit shading on a host without ray tracing: there are no hits, it shaded the \
              stale hits of other scenes into reflections (LARP_RT_RESOLVES=1 keeps it)",
+        );
+    }
+    if shadow_rays_left_out(shaders) {
+        return Some(
+            "the local lights' shadow rays on a host without ray tracing: every ray misses, and a miss \
+             overwrote the shadow map's result as lit (LARP_SHADOW_RAYS=1 keeps it)",
         );
     }
     if ssr_left_out(shaders) {
@@ -2452,6 +2722,50 @@ mod tests {
 
     fn named(list: &[(&str, bool)]) -> Vec<(String, bool)> {
         list.iter().map(|&(name, of_rest)| (name.to_owned(), of_rest)).collect()
+    }
+
+    /// Shadow draws by their shaders' names; a compute pipeline and a quad
+    /// mask variant are not among them.
+    #[test]
+    fn shadow_draws_are_found_by_name() {
+        assert!(shadow_named(b"\0\x07MS_VS_CascadeShadows_draw_f6ce4799_Wrapped\0rest"));
+        assert!(shadow_named(b"MSNC_VS_Cable_LocalShadow_bfd6df04_Wrapped"));
+        assert!(!shadow_named(b"\0PS_DeferredLighting_0123abcd_Wrapped\0Shadow"));
+        assert!(!shadow_named(b"no name: Shadow"));
+        let with = |stage: &'static str, container: &[u8]| {
+            let shader = Arc::new(Shader {
+                stage,
+                hash: "0123456789abcdef".to_owned(),
+                container: container.to_vec(),
+                translated: OnceLock::new(),
+                quad: OnceLock::new(),
+            });
+            Arc::new(Pending::new(vec![shader], None))
+        };
+        let cascade = with("mesh", b"MS_VS_CascadeShadows_draw_f6ce4799_Wrapped");
+        assert!(cascade.draws_shadows());
+        assert!(!cascade.lasting(), "lasting stays as it was");
+        assert!(!Pending::quad_of(&cascade).draws_shadows());
+        assert!(!with("pixel", b"PS_DeferredLighting_0123abcd_Wrapped").draws_shadows());
+        assert!(!with("compute", b"CS_ShadowMask_0123abcd_Wrapped").draws_shadows());
+    }
+
+    /// A shadow draw's wait ends within the frame's bound when no worker makes
+    /// its pipeline, and a second in the same frame finds the bound spent;
+    /// both are counted as lost.
+    #[test]
+    fn a_shadow_wait_is_bounded_by_the_frame() {
+        let p = pending("mesh", "shadow wait");
+        let frame = u64::MAX - 7;
+        let lost = SHADOW_WAITS[1].load(Ordering::Relaxed);
+        let started = Instant::now();
+        wait_shadow(&p, frame);
+        let first = started.elapsed();
+        assert!(first >= SHADOW_WAIT - Duration::from_millis(5) && first < SHADOW_WAIT * 4, "{first:?}");
+        let started = Instant::now();
+        wait_shadow(&p, frame);
+        assert!(started.elapsed() < Duration::from_millis(50));
+        assert!(SHADOW_WAITS[1].load(Ordering::Relaxed) >= lost + 2);
     }
 
     #[test]

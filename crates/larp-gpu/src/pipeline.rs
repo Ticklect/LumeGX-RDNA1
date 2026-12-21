@@ -145,7 +145,7 @@ impl Shader {
             &self.translated,
             || {
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false);
+                let mut done = translate(&self.container, false, self.stage);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -280,11 +280,13 @@ impl Shader {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true);
+                let done = translate(&self.container, true, self.stage);
                 drop(zone);
                 match done {
                     Ok(t) => {
-                        let first = depth_first(&self.container);
+                        // (decoded only for the trace and the diagnostics' counts)
+                        let first = (cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::TRACE))
+                            && depth_first(&self.container);
                         let stores = t.stores || t.stores_images;
                         tracing::trace!(
                             hash = %self.hash,
@@ -396,42 +398,73 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
     use larp_shader::HwStage;
     let native = programs.iter().find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))?;
     let host = crate::shader_replace::without_translation(hash, stage, native)?;
-    Some(native_half(host, programs))
+    Some(Translated::of(host, crate::shader_cache::Facts::of(&programs)))
 }
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
-/// (`larp_shader::emit::translate_quad_masked`).
-fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
-    use larp_shader::{Container, FourCC};
+/// (`larp_shader::emit::translate_quad_masked`), for a stage the title made it as (`stage`):
+/// the kept form the host asks for (`shader_cache::Form::kept_for`) and the facts of its console
+/// programs. With `LARP_SHADER_CACHE_FACTS=1` the form is chosen by the stage and the facts are
+/// the entry's on a hit (nothing decoded); a container whose programs say otherwise is
+/// translated again in their form. Off, they are decoded first, as before, and compared with
+/// the entry's.
+fn translate(container: &[u8], quad_masked: bool, stage: &str) -> Result<Translated, String> {
+    use crate::shader_cache::{Facts, Form, compare_facts, facts_kept, native_programs, translation};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
-    let c = Container::parse(container).map_err(|e| e.to_string())?;
-    let programs = match c.part(FourCC::DXIL) {
-        Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
-        None => Vec::new(),
-    };
-    let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
-    } else if mesh_records(&programs) {
-        crate::shader_cache::host_shader_mesh_records(container)?
-    } else {
-        crate::shader_cache::host_shader(container)?
-    };
-    Ok(native_half(host, programs))
+    let records = mesh_records_on();
+    let decoded = if facts_kept() { None } else { Some(Facts::of(&native_programs(container)?)) };
+    let mesh = decoded.as_ref().map_or(stage == "mesh", |f| f.mesh);
+    let form = Form::kept_for(quad_masked, records && mesh);
+    let first = translation(form, container, decoded.clone());
+    if decoded.is_none() {
+        // The stage chose the form: the programs' facts (the entry's, or decoded when there is
+        // no translation) confirm it, or the programs' own form is made.
+        let mesh = match &first {
+            Ok((_, facts, _)) => facts.mesh,
+            Err(_) => Facts::of(&native_programs(container)?).mesh,
+        };
+        let asked = Form::kept_for(quad_masked, records && mesh);
+        if asked != form {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!(
+                    stage,
+                    form = ?form,
+                    asked = ?asked,
+                    "shader cache: a program's stage is not the one its programs say; translated in their form \
+                     (said once)"
+                );
+            }
+            let (host, facts, _) = translation(asked, container, None)?;
+            return Ok(Translated::of(host, facts));
+        }
+    }
+    let (host, facts, hit) = first?;
+    if let Some(decoded) = decoded {
+        if hit {
+            compare_facts(&decoded, &facts, container);
+        }
+        return Ok(Translated::of(host, decoded));
+    }
+    Ok(Translated::of(host, facts))
 }
 
-/// Whether a container of these programs is a mesh program the host runs as records: a compute
-/// program that writes what it outputs into memory, drawn by a vertex shader of ours
-/// (`larp_shader::emit::mesh_records`, `host::MeshRecords`). So on a host without mesh shaders
-/// (D3D12 mesh shader tier 0: AMD RDNA 1, NVIDIA before Turing), or with `LARP_MESH_RECORDS=1`.
-pub(crate) fn mesh_records(programs: &[larp_shader::NativeProgram]) -> bool {
-    programs.iter().any(|p| p.stage == larp_shader::HwStage::Ms) && mesh_records_on()
+static MESH_RECORDS_ON: OnceLock<bool> = OnceLock::new();
+
+/// Sets [`mesh_records_on`] without asking the host device, which is never made then: for the
+/// shader cache's check tool, whose profiles are hosts other than this PC's.
+#[cfg(test)]
+pub(crate) fn set_mesh_records_on(on: bool) {
+    assert_eq!(*MESH_RECORDS_ON.get_or_init(|| on), on, "mesh records already decided otherwise");
 }
 
-/// Whether mesh programs run as records on this host ([`mesh_records`]); said once.
+/// Whether mesh programs run as records on this host: a compute program that writes what a mesh
+/// program outputs into memory, drawn by a vertex shader of ours (`larp_shader::emit::mesh_records`,
+/// `host::MeshRecords`). So on a host without mesh shaders (D3D12 mesh shader tier 0: AMD RDNA 1,
+/// NVIDIA before Turing), or with `LARP_MESH_RECORDS=1`. Said once.
 pub(crate) fn mesh_records_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
+    *MESH_RECORDS_ON.get_or_init(|| {
         let asked = std::env::var("LARP_MESH_RECORDS").is_ok_and(|v| v == "1");
         let without = crate::host::host().is_some_and(|h| !h.mesh_shaders());
         let on = asked || without;
@@ -445,27 +478,12 @@ pub(crate) fn mesh_records_on() -> bool {
     })
 }
 
-/// [`Translated`] of `host` and the console programs of its container.
-fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::NativeProgram>) -> Translated {
-    use larp_shader::HwStage;
-    let stores = programs.is_empty() || programs.iter().any(stores);
-    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
-    let stores_images = programs.is_empty() || programs.iter().any(stores_images);
-    let threads = programs.iter().find_map(|p| match p.io {
-        larp_shader::native::StageIo::Cs(cs) => Some(cs.threads),
-        _ => None,
-    });
-    let used = programs
-        .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
-            )
-        })
-        .map(|p| p.used)
-        .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+impl Translated {
+    /// The translation `host` with the facts of its container's console programs.
+    pub(crate) fn of(host: larp_shader::emit::HostShader, facts: crate::shader_cache::Facts) -> Translated {
+        let crate::shader_cache::Facts { used, stores, stores_by_address, stores_images, threads, .. } = facts;
+        Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+    }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -491,69 +509,6 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
 /// Whether the title's pipeline `this` is one of the structure builder's.
 pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
-}
-
-/// Whether a console program can store to buffer memory: it has a buffer,
-/// typed-buffer, scalar-memory, flat or global store or atomic, or code
-/// that is not all known (an instruction of those kinds outside our table,
-/// an indirect jump, code that does not decode). Stores to textures
-/// (image instructions) and to the program's own scratch memory do not
-/// count: neither reaches a buffer's host copy. After upstream #413,
-/// which leaves scalar-memory stores out and counts image stores.
-fn stores(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Mubuf
-            | Encoding::Mtbuf
-            | Encoding::Smem
-            | Encoding::Flat
-            | Encoding::Global => name.is_none_or(|n| {
-                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-            }),
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
-        }
-    })
-}
-
-/// Whether a console program can store to a texture through unordered
-/// access: an image store or atomic, or code that does not decode. With
-/// [`stores`] these are all of a program's unordered-access writes.
-fn stores_images(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        matches!(i.encoding, Encoding::Mimg) && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
-    })
-}
-
-/// Whether a console program can store through a raw address (title
-/// memory by address, `memory.rs`): a flat, global or scalar-memory store
-/// or atomic, or code that is not all known. A program that reads by
-/// address and stores only through its views writes no copy of title
-/// memory by address.
-fn stores_by_address(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Smem | Encoding::Flat | Encoding::Global => {
-                name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
-            }
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
-        }
-    })
 }
 
 #[repr(C)]
@@ -591,6 +546,13 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
+    if crate::ahead::on() {
+        crate::ahead::lines(Arc::as_ptr(&p.host) as usize, size_of::<make::Pending>());
+        // (Read first: every recording thread's write took the line from the others.)
+        if p.bound.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+    }
     if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
@@ -998,6 +960,7 @@ mod blobs;
 mod created;
 pub(crate) mod host;
 mod make;
+pub(crate) use make::{CardWaitFeed, card_wait_feeds};
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
@@ -1024,10 +987,56 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     blobs::use_pipeline_cache(dir);
 }
 
+/// The pipeline cache's folder, if the run keeps one (`crate::ours` keeps our
+/// passes' code beside it).
+pub(crate) fn cache_dir() -> Option<&'static std::path::PathBuf> {
+    blobs::dir()
+}
+
+/// One of our own compute pipelines (`crate::ours`): `code` with `root`, whose
+/// serialized description is `root_bytes`, kept with the title's pipelines'
+/// blobs so the driver's compile of it is kept across runs too.
+pub(crate) fn ours_compute(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    root: &windows::Win32::Graphics::Direct3D12::ID3D12RootSignature,
+    root_bytes: &[u8],
+    code: &[u8],
+) -> windows::core::Result<windows::Win32::Graphics::Direct3D12::ID3D12PipelineState> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let name = blobs::name("ours compute", root_bytes, &[code], "");
+    blobs::pipeline(&name, "compute", |cached| {
+        // SAFETY: the description points at live code, our root signature
+        // (borrowed, never released by the copy) and the cached blob, which
+        // outlive the call.
+        unsafe {
+            device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                CachedPSO: cached.map_or(D3D12_CACHED_PIPELINE_STATE::default(), |b| D3D12_CACHED_PIPELINE_STATE {
+                    pCachedBlob: b.as_ptr().cast(),
+                    CachedBlobSizeInBytes: b.len(),
+                }),
+                ..Default::default()
+            })
+        }
+    })
+}
+
 /// The title's watchdog heartbeat is at `at` (`larp_loader::watchdog_heartbeat`):
 /// while the title's threads wait for pipelines it is fed ([`make`]).
 pub fn feed_watchdog_at(at: usize) {
     make::feed_watchdog_at(at);
+}
+
+
+/// Asks for what a bind reads of the host pipeline of `this`, the pipeline a list has set
+/// (`crate::ahead`): called at the title's first root argument after it.
+pub(crate) fn ahead(this: This) {
+    if !this.is_null()
+        && let Some(p) = pipeline(this).host.made_now()
+    {
+        crate::ahead::lines(std::ptr::from_ref(p) as usize, size_of::<host::HostPipeline>());
+    }
 }
 
 /// Whether the title is kept at its menu while its pipelines are made
@@ -1051,6 +1060,8 @@ pub(crate) fn prepare_host() {
 /// (`blobs::end`), and the title's creations the lists on disk lack
 /// (`created::save`).
 pub fn save_pipeline_cache() {
+    // The translations still on their way to disk first (3 s at most).
+    crate::shader_cache::drain("the process ends", std::time::Duration::from_secs(3));
     blobs::end();
     blobs::save_created();
 }

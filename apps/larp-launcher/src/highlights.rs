@@ -15,12 +15,6 @@ struct Feature {
 
 const FEATURES: &[Feature] = &[
     Feature {
-        page: 0,
-        key: "skip_intro",
-        revision: "3.0.4",
-        kind: ChangeKind::New,
-    },
-    Feature {
         page: 4,
         key: "extra",
         revision: "3.0.4",

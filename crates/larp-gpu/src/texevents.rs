@@ -254,10 +254,11 @@ fn runs(layout: &larp_formats::texture::Layout, first: u32) -> Option<Vec<(u64, 
     if first == 0 || first >= d.mips {
         return Some(vec![(0, layout.size)]);
     }
-    if layout.slices == 1 {
+    // Thick: the whole texture, each of its slabs holding every level.
+    if layout.slices == 1 || layout.thick {
         return Some(vec![(0, layout.bytes_from(first))]);
     }
-    if layout.thick || d.dimension == larp_formats::texture::Dimension::Tex3d || d.samples != 1 {
+    if d.dimension == larp_formats::texture::Dimension::Tex3d || d.samples != 1 {
         return None;
     }
     let end = layout.mips[first as usize..]
@@ -341,12 +342,7 @@ fn unaligned_blocks() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let Some(host) = crate::host::host() else { return false };
-        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS8::default();
-        // SAFETY: a plain query into a struct of its size.
-        let asked = unsafe {
-            host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS8, (&raw mut o).cast(), size_of_val(&o) as u32)
-        };
-        let on = asked.is_ok() && o.UnalignedBlockTexturesSupported.as_bool();
+        let on = host.caps.unaligned_blocks;
         tracing::debug!(
             unaligned_blocks = on,
             "texture events: block-compressed host textures that start at a level smaller than the block{}",
@@ -956,6 +952,51 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
+/// The texture thread's [`read_late`], surviving a panic in it. Without
+/// this the thread ended, its entry stayed `Reading`, and the next drain to
+/// need it (under the submissions' lock) waited forever. Now the entry is
+/// read with no copy, as when upload memory runs out: the drain goes without
+/// it and nothing is read twice. From ka1qux/clancy-larp e95627f.
+fn read_texture_kept(late: &Late) {
+    let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read_late(late, false)));
+    if read.is_err() {
+        abandon_read(&mut late.state());
+        late.settled.notify_all();
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::error!(
+                address = format_args!("{:#x}", late.address),
+                "texture events: the texture thread's read panicked; that texture goes without its copy (said once)"
+            );
+        }
+    }
+}
+
+/// After a read panicked: a read still marked `Reading` is done, with no copy.
+fn abandon_read(state: &mut Bytes) {
+    if matches!(*state, Bytes::Reading) {
+        *state = Bytes::Read(None, 0);
+    }
+}
+
+#[cfg(test)]
+mod abandon_read_tests {
+    use super::{Bytes, abandon_read};
+
+    #[test]
+    fn a_panicked_read_is_done_with_no_copy_and_nothing_else_changes() {
+        let mut reading = Bytes::Reading;
+        abandon_read(&mut reading);
+        assert!(matches!(reading, Bytes::Read(None, 0)));
+        let mut dropped = Bytes::Dropped;
+        abandon_read(&mut dropped);
+        assert!(matches!(dropped, Bytes::Dropped));
+        let mut waiting = Bytes::Waiting;
+        abandon_read(&mut waiting);
+        assert!(matches!(waiting, Bytes::Waiting));
+    }
+}
+
 /// Hands `late` to the texture thread, started at the first one. Without
 /// the thread the drain reads it.
 fn send_late(late: &Arc<Late>) {
@@ -965,7 +1006,7 @@ fn send_late(late: &Arc<Late>) {
         let work = move || {
             crate::host::frame_thread();
             for late in receive {
-                read_late(&late, false);
+                read_texture_kept(&late);
             }
         };
         match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
@@ -2213,6 +2254,119 @@ pub(crate) fn linger(handle: u64, hosted: Arc<Hosted>, number: u64) {
     LINGERING.fetch_add(1, Relaxed);
 }
 
+/// [`lingered`]'s pass with `LARP_SUBMIT_LINGER_ORDERED`: `all` holds the
+/// lingers in the order they began, their submissions and frames rising
+/// along it ([`linger`] is called by the submitting thread under the
+/// submission lock), so those whose time is over (their submission
+/// `finished` or before, [`LINGER_FRAMES`] frames before `frame`) are a
+/// prefix, found by a binary search. Of that prefix those not `held` go to
+/// `over` (slot, texture), in order; the held ones stay at the front, in
+/// order, and are asked again next time. Nothing after the prefix is looked
+/// at. The entries looked at.
+fn lingers_due<T>(
+    all: &mut Vec<(u64, u64, u64, T)>,
+    finished: u64,
+    frame: u64,
+    held: impl Fn(&u64) -> bool,
+    over: &mut Vec<(u64, T)>,
+) -> usize {
+    let due = all.partition_point(|(number, since, ..)| *number <= finished && since + LINGER_FRAMES <= frame);
+    if due == 0 {
+        return 0;
+    }
+    let mut kept = Vec::new();
+    for entry in all.drain(..due) {
+        if held(&entry.2) {
+            kept.push(entry);
+        } else {
+            over.push((entry.2, entry.3));
+        }
+    }
+    if !kept.is_empty() {
+        all.splice(0..0, kept);
+    }
+    due
+}
+
+#[cfg(test)]
+mod linger_tests {
+    use super::{LINGER_FRAMES, lingers_due};
+
+    /// The old pass: every entry looked at, those over taken out by swap.
+    fn walk(all: &mut Vec<(u64, u64, u64, u32)>, finished: u64, frame: u64, held: &dyn Fn(&u64) -> bool) -> Vec<(u64, u32)> {
+        let mut over = Vec::new();
+        let mut i = 0;
+        while i < all.len() {
+            let (number, since, handle, _) = &all[i];
+            if *number <= finished && since + LINGER_FRAMES <= frame && !held(handle) {
+                let (_, _, handle, t) = all.swap_remove(i);
+                over.push((handle, t));
+            } else {
+                i += 1;
+            }
+        }
+        over
+    }
+
+    fn sorted<T: Ord + Clone>(v: &[T]) -> Vec<T> {
+        let mut v = v.to_vec();
+        v.sort();
+        v
+    }
+
+    /// The same lingers end as with the walk over all of them, and the same
+    /// stay, over rising submissions and frames, lagging finishes and holds
+    /// that come and go; the order they began in is kept, and only the due
+    /// prefix is looked at.
+    #[test]
+    fn the_due_prefix_ends_what_the_walk_ends_and_keeps_the_order() {
+        let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (mut a, mut b): (Vec<(u64, u64, u64, u32)>, Vec<(u64, u64, u64, u32)>) = (Vec::new(), Vec::new());
+        let (mut number, mut finished, mut frame, mut tag) = (1u64, 0u64, 0u64, 0u32);
+        for _ in 0..5000 {
+            match next() % 6 {
+                0 => frame += 1,
+                1 => number += 1,
+                2 => finished = (finished + 1).min(number),
+                _ => {
+                    tag += 1;
+                    let entry = (number, frame, next() % 64, tag);
+                    a.push(entry);
+                    b.push(entry);
+                }
+            }
+            let mask = next();
+            let held = move |h: &u64| mask >> (h % 64) & 1 == 1 && mask % 3 == 0;
+            let old = walk(&mut a, finished, frame, &held);
+            let mut new = Vec::new();
+            let visited = lingers_due(&mut b, finished, frame, held, &mut new);
+            assert_eq!(sorted(&old), sorted(&new));
+            assert_eq!(sorted(&a), sorted(&b));
+            assert!(b.windows(2).all(|w| w[0].3 < w[1].3), "the order they began in is kept");
+            let due = b.iter().take_while(|e| e.0 <= finished && e.1 + LINGER_FRAMES <= frame).count();
+            assert!(visited <= due + new.len());
+        }
+    }
+
+    #[test]
+    fn nothing_due_is_nothing_looked_at() {
+        let mut all = vec![(5u64, 10u64, 1u64, ()), (6, 10, 2, ())];
+        let mut over = Vec::new();
+        assert_eq!(lingers_due(&mut all, 4, 100, |_| false, &mut over), 0);
+        assert_eq!(lingers_due(&mut all, 9, 10 + LINGER_FRAMES - 1, |_| false, &mut over), 0);
+        assert!(over.is_empty());
+        assert_eq!(lingers_due(&mut all, 5, 10 + LINGER_FRAMES, |_| false, &mut over), 1);
+        assert_eq!(over, vec![(1, ())]);
+        assert_eq!(all.len(), 1);
+    }
+}
+
 /// The slots of [`linger`] whose time is over (`finished`: the last
 /// submission finished), with the texture each showed: the drain makes
 /// each null if it still shows it and its linger is still over then
@@ -2232,20 +2386,25 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
         // A freed slot held on it stays until its hold ends ([`freed_held`]).
         let freed_holding = (FREED_COUNT.load(Relaxed) > 0).then(freed);
         let freed_held = |handle: &u64| freed_holding.as_ref().is_some_and(|f| f.contains_key(handle));
-        let mut i = 0;
-        while i < all.len() {
-            let (number, since, handle, _) = &all[i];
-            if *number <= finished
-                && since + LINGER_FRAMES <= frame
-                && !holding.as_ref().is_some_and(|h| h.contains_key(handle))
-                && !freed_held(handle)
-            {
-                let (_, _, handle, hosted) = all.swap_remove(i);
-                over.push((handle, hosted));
-            } else {
-                i += 1;
+        let held = |handle: &u64| holding.as_ref().is_some_and(|h| h.contains_key(handle)) || freed_held(handle);
+        let visited = if crate::submitwork::linger_ordered() {
+            lingers_due(&mut all, finished, frame, held, &mut over)
+        } else {
+            let visited = all.len();
+            let mut i = 0;
+            while i < all.len() {
+                let (number, since, handle, _) = &all[i];
+                if *number <= finished && since + LINGER_FRAMES <= frame && !held(handle) {
+                    let (_, _, handle, hosted) = all.swap_remove(i);
+                    over.push((handle, hosted));
+                } else {
+                    i += 1;
+                }
             }
-        }
+            visited
+        };
+        crate::submitwork::add(crate::submitwork::LINGER_VISITED, visited as u64);
+        crate::submitwork::add(crate::submitwork::LINGER_OVER, over.len() as u64);
     }
     drop(holding);
     if over.is_empty() {

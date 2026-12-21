@@ -728,7 +728,10 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     }
     add(READS, 1);
     add(READ_BYTES, len);
-    with_mips(|m| {
+    // Made (and zeroed) before the lock: every way through below keeps it,
+    // and zeroing megabytes under `MIPS` held up the other threads.
+    let memory = Memory::zeroed(len as usize);
+    with_mips(move |m| {
         let mut check = None;
         let change = match mip_record(m, handle) {
             Err(kind) => {
@@ -779,7 +782,6 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                 }
             }
         };
-        let memory = Memory::zeroed(len as usize);
         let at = memory.at;
         m.buffers.insert(
             at as usize,
@@ -1395,7 +1397,10 @@ fn detile(
 /// slices was detiled.
 fn cpu_image_of(r: &mut Record, shape: &Shape) -> Option<CpuImage> {
     let layout = shape.layout();
-    if (r.cpu_slices.len() as u32) < layout.slices {
+    // A volume is one image of all its depth.
+    let three_d = layout.desc.dimension == larp_formats::texture::Dimension::Tex3d;
+    let want = if three_d { 1 } else { layout.slices };
+    if (r.cpu_slices.len() as u32) < want {
         return None;
     }
     let m = layout.mips.first()?;
@@ -1405,7 +1410,7 @@ fn cpu_image_of(r: &mut Record, shape: &Shape) -> Option<CpuImage> {
         bytes: bytes.into(),
         width: layout.desc.width,
         height: layout.desc.height,
-        depth: layout.slices,
+        depth: if three_d { m.depth } else { want },
         row_bytes: m.width * layout.desc.element_bytes,
         rows: m.height,
     })
@@ -1696,10 +1701,14 @@ impl Store {
         };
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
-        // `LARP_KEPT_MIPS_MB`: no more than that kept, whatever the heaps'
-        // free space says (it counts every pool's holes, which a texture of
-        // another size does not fit: #889).
-        if let Some(cap) = kept_cap() {
+        // `LARP_KEPT_MIPS_MB`, or on a small card (or a launch's
+        // `--card-budget` as small) its default: no more than that kept,
+        // whatever the heaps' free space says (it counts every pool's holes,
+        // which a texture of another size does not fit: #889). With
+        // Windows' commit left low, the lower of that and the pressure's
+        // (`crate::commitmem`), until it eases.
+        let pressure = crate::commitmem::kept_cap_at(crate::commitmem::level());
+        if let Some(cap) = [kept_cap().or_else(|| small_card_kept_cap(f.budget)), pressure].into_iter().flatten().min() {
             while self.kept_bytes > cap {
                 if self.drop_oldest(frame).is_none() {
                     break;
@@ -1747,6 +1756,28 @@ fn kept_cap() -> Option<u64> {
     })
 }
 
+/// With `LARP_KEPT_MIPS_MB` unset, the store's cap on a card whose system
+/// budget is `budget`: 512 MiB at 8.5 GiB or less, none above. The heaps'
+/// free space counts holes no texture fits (#889), so on 8 GB cards the store
+/// grew to the edge and pushed the title's streaming out (larp-amd 5414ec2,
+/// larp-amd-rdna1's 512 MiB at 8 GiB for the RX 5700 XT, victory-bogdy's
+/// 8 GB script; upstream larp #1256).
+fn small_card_kept_cap(budget: u64) -> Option<u64> {
+    const SMALL: u64 = 8704 << 20;
+    let cap = (budget != 0 && budget <= SMALL).then_some(512 << 20);
+    if let Some(bytes) = cap {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                mb = bytes >> 20,
+                budget_mb = budget >> 20,
+                "kept mip levels: no more than this kept on a card this small (LARP_KEPT_MIPS_MB sets another)"
+            )
+        });
+    }
+    cap
+}
+
 fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
     let mb: u64 = value?.trim().parse().ok()?;
     Some(mb.min(1 << 20) << 20)
@@ -1754,7 +1785,16 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::parse_kept_cap;
+    use super::{parse_kept_cap, small_card_kept_cap};
+
+    #[test]
+    fn small_cards_keep_at_most_512_mib_by_default() {
+        assert_eq!(small_card_kept_cap(0), None);
+        assert_eq!(small_card_kept_cap(6 << 30), Some(512 << 20));
+        assert_eq!(small_card_kept_cap(7800 << 20), Some(512 << 20));
+        assert_eq!(small_card_kept_cap(12 << 30), None);
+        assert_eq!(small_card_kept_cap(30 << 30), None);
+    }
 
     #[test]
     fn the_cap_is_megabytes_and_unset_or_unreadable_is_no_cap() {

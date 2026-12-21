@@ -180,6 +180,13 @@ fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     Some((heap, heap.index(handle)?))
 }
 
+/// The shader-visible view heap (no sampler heap) that holds `handle`, and the descriptor's
+/// index there: for a table the title fills, where it publishes the table's list
+/// (`crate::tabledirect`).
+pub(crate) fn view_heap_of<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
+    shader_slot(handle).filter(|(heap, _)| !heap.samplers())
+}
+
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap.
 fn mirror(handle: u64, by: host::By) {
@@ -1254,13 +1261,25 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
 /// generation, as one aligned 16-byte load ([`read_words`]), which the
 /// processors with AVX the title needs carry out whole; against those
 /// stores it reads the record before or after, never a mix.
+///
+/// A write that does not end within a reader's spins was put off its
+/// processor half done. The reader then sleeps: for a millisecond at a
+/// time, or, where asked for ([`woken`]), until the stripe's last write
+/// under way ends and wakes it ([`wait_for_write`]).
 #[repr(align(128))]
 struct Stripe(std::sync::atomic::AtomicU64);
+// (4,096 stripes, with a slot's higher bits folded in, were measured against
+// these 64: fewer reads met a write, and the recording of a frame took 2 to
+// 4 % more of its threads' time, for the lines of memory the stripes took
+// from the processor's caches.)
 const STRIPES: usize = 64;
 static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
-/// A stripe's word: the writes under way below this, the writes done in
-/// units of it.
-const STRIPE_DONE: u64 = 1 << 16;
+/// A stripe's word: the writes under way in [`STRIPE_WRITING`]'s bits,
+/// [`STRIPE_WAITED`] while a reader sleeps for them to end, and the writes
+/// done above, in units of this.
+const STRIPE_DONE: u64 = STRIPE_WAITED << 1;
+const STRIPE_WAITED: u64 = 1 << 16;
+const STRIPE_WRITING: u64 = STRIPE_WAITED - 1;
 
 /// The stripe of the record at `handle`: by its 32-byte slot.
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
@@ -1273,8 +1292,20 @@ pub(crate) struct Writing(&'static std::sync::atomic::AtomicU64);
 impl Drop for Writing {
     fn drop(&mut self) {
         // The record's words are stored before the write counts done.
-        self.0.fetch_add(STRIPE_DONE - 1, std::sync::atomic::Ordering::Release);
+        let before = self.0.fetch_add(STRIPE_DONE - 1, std::sync::atomic::Ordering::Release);
+        if before & (STRIPE_WAITED | STRIPE_WRITING) == STRIPE_WAITED | 1 {
+            wake_readers(self.0);
+        }
     }
+}
+
+/// The last write under way in a stripe has ended and a reader sleeps for
+/// it. The mark goes before the waking, so a reader that has not gone to
+/// sleep yet finds the word changed and does not.
+#[cold]
+fn wake_readers(stripe: &std::sync::atomic::AtomicU64) {
+    stripe.fetch_and(!STRIPE_WAITED, std::sync::atomic::Ordering::Release);
+    crate::fence::wake_address(stripe.as_ptr().cast());
 }
 
 /// The layer is about to write the record at `handle` (its stores follow,
@@ -1290,22 +1321,73 @@ pub(crate) fn writing(handle: u64) -> Writing {
     Writing(stripe)
 }
 
+/// Whether a read that outlasted its spins sleeps until the write ends
+/// ([`wait_for_write`]) and not for a millisecond at a time.
+///
+/// `LARP_RECORD_WAIT` (on; `0` turns it off). The millisecond is the least the reader
+/// loses, and under load it is many: the reader is a recording thread,
+/// whose list the frame waits for, and it comes back to a processor only
+/// when one is given to it again.
+fn woken() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match WOKEN.load(Relaxed) {
+        0 => {
+            let on = crate::perf_flags::speed_on("LARP_RECORD_WAIT");
+            WOKEN.store(1 + u8::from(on), Relaxed);
+            on
+        }
+        state => state == 2,
+    }
+}
+/// 0 until asked for, 1 off, 2 on.
+static WOKEN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Sleeps until the writes under way in a stripe have ended, or for a
+/// millisecond; `seen` is the stripe's word as just read. Whether it slept.
+///
+/// The stripe is marked as waited for only as it was seen: if a write
+/// began or ended meanwhile the mark fails, and if the last one ended
+/// after it the sleep finds the word changed and does not begin. A sleep
+/// that began ends at [`wake_readers`].
+#[cold]
+fn wait_for_write(stripe: &std::sync::atomic::AtomicU64, seen: u64) -> bool {
+    use std::sync::atomic::Ordering;
+    if seen & STRIPE_WRITING == 0 {
+        // Writes ended between this reader's two looks: nothing to sleep for.
+        return false;
+    }
+    let marked = seen | STRIPE_WAITED;
+    if marked != seen && stripe.compare_exchange(seen, marked, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+        return false;
+    }
+    // SAFETY: the stripe is a static and `marked` lives over the call; both are aligned 8-byte words.
+    unsafe { crate::fence::wait_on_address(stripe.as_ptr().cast(), (&raw const marked).cast(), 8, 1) };
+    true
+}
+
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
+    read_record_by(handle, woken)
+}
+
+/// [`read_record`], sleeping as `woken` says where a write does not end.
+#[inline]
+fn read_record_by<const N: usize>(handle: u64, woken: impl Fn() -> bool) -> [u32; N] {
     #[cfg(test)]
     use read_tests::{read_words, sleep, spin_loop};
     #[cfg(not(test))]
     use std::{hint::spin_loop, thread::sleep};
     use std::sync::atomic::{Ordering, fence};
+    const SPINS: u32 = 32;
     let stripe = stripe(handle);
-    let mut spins_left = 32u32;
+    let mut spins_left = SPINS;
     #[cfg(feature = "diagnostics")]
     let mut again = false;
     loop {
         let before = stripe.load(Ordering::Acquire);
-        if before.is_multiple_of(STRIPE_DONE) {
+        if before & STRIPE_WRITING == 0 {
             let words = read_words::<N>(handle);
             // The words are read before the stripe is read again.
             fence(Ordering::Acquire);
@@ -1326,6 +1408,13 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
         if spins_left > 0 {
             spins_left -= 1;
             spin_loop();
+            continue;
+        }
+        if woken() {
+            spins_left = SPINS;
+            if !wait_for_write(stripe, before) {
+                continue;
+            }
         } else {
             sleep(std::time::Duration::from_millis(1));
         }
@@ -1527,6 +1616,12 @@ pub(crate) fn placed_address(i: u32, generation: u32) -> Option<u64> {
     (generation >> KIND_SHIFT == PLACED).then(|| payload(i, generation) & ((1 << PLACED_ADDRESS_BITS) - 1))
 }
 
+/// Whether record `r` names a view of a resource by its entry (no constants, no view of placed
+/// memory, no mip handle).
+pub(crate) fn of_entry(r: &Record) -> bool {
+    r.generation >> KIND_SHIFT == 0
+}
+
 /// A view's record as [`write_words`] wrote it into its 32-byte slot: the
 /// words `i` and `generation`, and the five after them. Those carry the
 /// staging slot of the host view of a view of per-frame memory, made when
@@ -1547,9 +1642,32 @@ pub(crate) struct Record {
 /// is no constant buffer view (those name host memory of the draw's own):
 /// what a staged view is found by (`stage`).
 pub(crate) fn staged_record(handle: u64) -> Option<Record> {
-    // (The handle is a view's descriptor slot the title passes back, 32
-    // bytes.)
-    let [tag, i, generation, a, b, c, d, e] = read_record::<8>(handle);
+    staged_in(read_record::<8>(handle))
+}
+
+/// The 32 bytes of the record at `handle`, never parts of two writes.
+pub(crate) fn whole_record(handle: u64) -> [u64; 4] {
+    let w = read_record::<8>(handle);
+    std::array::from_fn(|k| u64::from(w[2 * k]) | u64::from(w[2 * k + 1]) << 32)
+}
+
+/// [`view`] of a record's 32 bytes, read before (the record a published list was made from,
+/// `crate::tabledirect`): what it names now, by its words, whatever lies at its slot since.
+pub(crate) fn view_of(record: &[u64; 4]) -> Option<View> {
+    let [tag, i] = [record[0] as u32, (record[0] >> 32) as u32];
+    let generation = record[1] as u32;
+    if tag != VIEW_TAG {
+        return None;
+    }
+    view_at(i, generation)
+}
+
+/// [`staged_record`] of a record's 32 bytes.
+pub(crate) fn staged_of(record: &[u64; 4]) -> Option<Record> {
+    staged_in(std::array::from_fn(|k| (record[k / 2] >> (32 * (k % 2))) as u32))
+}
+
+fn staged_in([tag, i, generation, a, b, c, d, e]: [u32; 8]) -> Option<Record> {
     (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
 }
 
@@ -1747,6 +1865,9 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
     let step = u64::from(increment(kind).unwrap_or(0));
     let len = u64::from(count) * step;
     if dst != 0 && src != 0 {
+        // A copy into a persistent table under way, for a publisher of its list
+        // (`crate::tablefill::mark`), till after its count moves below.
+        let _busy = (kind == VIEWS_KIND && crate::tabledirect::on()).then(|| crate::tablefill::writing(dst, len));
         // Slot by slot, each write counted in its stripe ([`writing`]); from
         // the last slot back where the destination overlaps the source past
         // its start, as a copy of the whole range would.
@@ -1833,9 +1954,53 @@ fn tagged_record(handle: u64, tag: u32) -> Option<RtvRecord> {
     if handle == 0 {
         return None;
     }
-    // SAFETY: the handle is a descriptor slot the title passes back.
-    let record = unsafe { (handle as *const RtvRecord).read_unaligned() };
+    let record = match kept_view(handle) {
+        Some(record) => record,
+        // SAFETY: the handle is a descriptor slot the title passes back.
+        None => unsafe { (handle as *const RtvRecord).read_unaligned() },
+    };
     (record.tag == tag).then_some(record)
+}
+
+/// What lies at target or depth view slot `handle` now, whatever it is: for a call written
+/// down (`crate::thin`), which is recorded after the title may have written the slot again.
+pub(crate) fn view_now(handle: u64) -> RtvRecord {
+    // SAFETY: the handle is a descriptor slot the title passes to a list call.
+    unsafe { (handle as *const RtvRecord).read_unaligned() }
+}
+
+thread_local! {
+    /// While this thread records a call written down: the view slots the call names, as they
+    /// were at the call ([`view_now`]).
+    static KEPT_VIEWS: std::cell::Cell<(*const (u64, RtvRecord), usize)> = const { std::cell::Cell::new((std::ptr::null(), 0)) };
+}
+
+/// The view slots of the call this thread records next, as they were when the title made it;
+/// `None` once it is recorded. `views` outlives the call.
+pub(crate) fn keep_views(views: Option<&[(u64, RtvRecord)]>) {
+    KEPT_VIEWS.set(views.map_or((std::ptr::null(), 0), |v| (v.as_ptr(), v.len())));
+}
+
+/// The handles of the view slots [`keep_views`] was given, with their records' resources, for
+/// tests of `crate::thin`.
+#[cfg(test)]
+pub(crate) fn kept_handles() -> Vec<(u64, usize)> {
+    let (at, len) = KEPT_VIEWS.get();
+    if len == 0 {
+        return Vec::new();
+    }
+    // SAFETY: as in `kept_view`.
+    unsafe { std::slice::from_raw_parts(at, len) }.iter().map(|v| (v.0, v.1.resource as usize)).collect()
+}
+
+fn kept_view(handle: u64) -> Option<RtvRecord> {
+    let (at, len) = KEPT_VIEWS.get();
+    if len == 0 {
+        return None;
+    }
+    // SAFETY: the slice `keep_views` was given, which outlives the call being recorded.
+    let views = unsafe { std::slice::from_raw_parts(at, len) };
+    views.iter().find(|v| v.0 == handle).map(|v| v.1)
 }
 
 /// Device method.

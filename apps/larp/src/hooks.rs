@@ -1967,6 +1967,63 @@ pub fn bvh_memory(blake3_hex: &str, base: usize) -> bool {
     true
 }
 
+/// `rt_scene_fill` as it was, and the image's addresses of its two lists' counts.
+static SCENE_FILL: AtomicUsize = AtomicUsize::new(0);
+static SCENE_LISTS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+/// In place of `rt_scene_fill(context, a, b, c, d)`: nothing when the pass is left out
+/// (`larp_gpu::scenepass`), counted with the objects its lists hold; else the function as it was.
+/// Its two callers read nothing it returns.
+extern "system" fn scene_filled(context: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
+    if larp_hle::scenepass::left_out() {
+        // SAFETY: the dwords at +4 of two list heads in the title's mapped image.
+        let listed = SCENE_LISTS.iter().map(|at| u64::from(unsafe { ((at.load(Ordering::Relaxed) + 4) as *const u32).read_volatile() })).sum();
+        larp_hle::scenepass::counted(listed);
+        return 0;
+    }
+    // SAFETY: the function as it was, with the five arguments its callers pass.
+    let original: extern "system" fn(u64, u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(SCENE_FILL.load(Ordering::Acquire)) };
+    original(context, a, b, c, d)
+}
+
+/// Detours the ray-tracing scene's GPU pass in the image at `base` (`larp_gpu::scenepass`), with
+/// `LARP_RT_PHASE` `auto` (the default) or `skip` and a build we have it for, its entry and both
+/// calls compared first. Call before the title runs. The hook is inert (the pass runs) until the
+/// host device has said whether it builds ray-tracing structures; the decision's line comes then.
+pub fn rt_scene_pass(blake3_hex: &str, base: usize) {
+    let mode = larp_hle::scenepass::mode();
+    if mode == larp_hle::scenepass::Mode::Run {
+        tracing::info!("ray-tracing scene pass: runs (LARP_RT_PHASE=run): asked; the title's pass as before");
+        return;
+    }
+    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.rt_scene_pass) else {
+        tracing::warn!("ray-tracing scene pass: none for this build (LARP_RT_PHASE): it runs");
+        return;
+    };
+    // SAFETY: the image is mapped at `base`, with these offsets inside it (the table is for this
+    // exact image).
+    let read = |at: usize, len: usize| Some(unsafe { std::slice::from_raw_parts((base + at) as *const u8, len) }.to_vec());
+    if read(p.fill.rva, p.fill.entry.len()).as_deref() != Some(p.fill.entry) || !p.calls_hold(read) {
+        tracing::warn!("ray-tracing scene pass at title+{:#x}: not the code the table names (LARP_RT_PHASE): it runs", p.fill.rva);
+        return;
+    }
+    for (slot, rva) in SCENE_LISTS.iter().zip(p.lists) {
+        slot.store(base + rva, Ordering::Relaxed);
+    }
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, its entry and
+    // calls compared above, and no title code runs yet.
+    match unsafe { larp_loader::detour(base + p.fill.rva, p.fill.entry, p.fill.rip_relative, scene_filled as *const () as usize, &SCENE_FILL) } {
+        Ok(()) => tracing::debug!(
+            "ray-tracing scene pass at title+{:#x} (LARP_RT_PHASE={}): the skinning, instance rotation and top \
+             level of render phase 78 are left out {}; the phase's bookkeeping, wait and signal run",
+            p.fill.rva,
+            mode.name(),
+            if mode == larp_hle::scenepass::Mode::Skip { "always" } else { "once the host says it builds no ray-tracing structures" },
+        ),
+        Err(e) => tracing::warn!("ray-tracing scene pass at title+{:#x} not placed: {e} (LARP_RT_PHASE): it runs", p.fill.rva),
+    }
+}
+
 /// `desc_view_pool_free` as it was.
 static VIEW_POOL_FREE: AtomicUsize = AtomicUsize::new(0);
 
@@ -2398,6 +2455,150 @@ pub fn population(blake3_hex: &str, base: usize) {
         }
     }
     larp_hle::population::mark_hooked(ok);
+}
+
+/// The image's base and the shadow choice's table, for [`local_shadows_task`].
+static LOCAL_SHADOWS: std::sync::OnceLock<(usize, larp_game::hooks::LocalShadows)> = std::sync::OnceLock::new();
+
+/// In place of the task that runs the shadow manager's update and returns 1:
+/// the layer's cap is written first if one is set (the title writes its own
+/// when the settings are applied), then the update runs, then its slots and
+/// the lights that wanted one are counted (`larp_hle::shadowslots`), and the
+/// hold is told.
+extern "system" fn local_shadows_task() -> u8 {
+    use larp_game::hooks::{SLOT_FLAGS_AT, SLOT_KEY_AT, SLOT_SIZE, SLOTS};
+    use larp_hle::shadowslots as ss;
+    let Some(&(base, t)) = LOCAL_SHADOWS.get() else {
+        return 1;
+    };
+    // SAFETY: the table is for this image, mapped at `base`: the cap is a byte of its data and
+    // the update a function with no arguments.
+    unsafe {
+        if let Some(cap) = ss::cap() {
+            ((base + t.cap) as *mut u8).write_volatile(cap);
+        }
+        let update: extern "system" fn() = std::mem::transmute(base + t.update);
+        update();
+    }
+    if !ss::on() && ss::hold().is_none() {
+        return 1;
+    }
+    // SAFETY: the update just ran on this thread, which alone writes its slots and lists; the
+    // list's entries are its count of 24-byte records.
+    unsafe {
+        let mut slots = [ss::Slot::default(); SLOTS];
+        for (i, s) in slots.iter_mut().enumerate() {
+            let slot = base + t.slots + i * SLOT_SIZE;
+            let flags = ((slot + SLOT_FLAGS_AT) as *const u32).read();
+            if flags & 1 != 0 {
+                *s = ss::Slot {
+                    key: ((slot + SLOT_KEY_AT) as *const u64).read(),
+                    tier: ((slot + SLOT_TIER_AT) as *const u8).read(),
+                    flags,
+                };
+            }
+        }
+        let index = ((base + t.wanting_index) as *const u32).read() as usize & 1;
+        let list = base + t.wanting + 16 * index;
+        let entries = (list as *const usize).read();
+        let count = if entries == 0 { 0 } else { ((list + 8) as *const u16).read() as usize };
+        let states: Vec<(u64, u32)> = (0..count)
+            .map(|i| {
+                let e = entries + 24 * i;
+                ((e as *const u64).read(), ((e + 0xC) as *const u32).read())
+            })
+            .collect();
+        if ss::on() {
+            ss::note(&slots, states.iter().copied(), ((base + t.cap) as *const u8).read());
+        }
+        ss::after_update(&slots);
+    }
+    1
+}
+
+/// Offset in a slot record of its tier (u8, the update's per-rank pick).
+const SLOT_TIER_AT: usize = 0x254;
+
+/// The light score as it was (title+0x3281320).
+static ORIG_SHADOW_SCORE: AtomicUsize = AtomicUsize::new(0);
+
+/// The score's arguments, passed through unchanged (stack ones whole, as
+/// eight-byte words), its result in xmm0.
+type ShadowScore =
+    extern "system" fn(usize, usize, usize, usize, usize, *mut u8, *mut u8, *mut f32, u64, u64, u64, u64, u64, u64, usize) -> f32;
+
+/// The score of one light that wants a shadow: the title's, then with the
+/// hold a light that got its slot less than the hold ago and is still in
+/// view is ranked above the others (`held_score`).
+#[allow(clippy::too_many_arguments)]
+extern "system" fn local_shadow_score(
+    light: usize,
+    camera: usize,
+    view: usize,
+    view2: usize,
+    at2: usize,
+    in_view: *mut u8,
+    in_view2: *mut u8,
+    distance: *mut f32,
+    a9: u64,
+    last: u64,
+    a11: u64,
+    a12: u64,
+    a13: u64,
+    a14: u64,
+    rooms: usize,
+) -> f32 {
+    use larp_hle::shadowslots as ss;
+    // SAFETY: placed only with the slot holding the function as it was, of this type.
+    let original: ShadowScore = unsafe { std::mem::transmute(ORIG_SHADOW_SCORE.load(Ordering::Acquire)) };
+    let raw = original(light, camera, view, view2, at2, in_view, in_view2, distance, a9, last, a11, a12, a13, a14, rooms);
+    // SAFETY: the update passes its scene light and its own out-values, written by the call.
+    let (key, seen) = unsafe { (((light + 0x340) as *const u64).read(), in_view.read() & 1 != 0) };
+    ss::held_score(key, seen, raw)
+}
+
+/// Replaces the task of the local lights' shadow choice in the image at
+/// `base`, if it is a build we have it for and the choice is watched
+/// (`LARP_CARD_TIMES`), capped by the layer (`LARP_LOCAL_SHADOW_CAP`) or
+/// held (`LARP_SHADOW_HOLD`); the light score is detoured for the hold.
+/// Call before the title runs.
+pub fn local_shadows(blake3_hex: &str, base: usize) {
+    use larp_hle::shadowslots as ss;
+    let scores = ss::hold().is_some();
+    if !ss::on() && ss::cap().is_none() && !scores {
+        return;
+    }
+    let Some(t) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.local_shadows) else {
+        tracing::warn!("hook: none for this build (local shadow choice): not counted, cap as the title's, no hold");
+        return;
+    };
+    let _ = LOCAL_SHADOWS.set((base, t));
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, its entry compared by
+    // the call; the replacement does what the task did (the update, then 1) and no title code
+    // runs yet.
+    match unsafe { larp_loader::replace(base + t.task.rva, t.task.entry, local_shadows_task as *const () as usize) } {
+        Ok(()) => tracing::info!(
+            "hook: local shadow choice at title+{:#x} (counted: {}, cap: {}, hold: {})",
+            t.task.rva,
+            ss::on(),
+            ss::cap().map_or("the title's".to_owned(), |n| n.to_string()),
+            ss::hold().map_or("off".to_owned(), |ms| format!("{ms} ms")),
+        ),
+        Err(e) => {
+            tracing::warn!("hook: local shadow choice at title+{:#x} not replaced: {e}", t.task.rva);
+            return;
+        }
+    }
+    if scores {
+        let s = t.score;
+        // SAFETY: exact verified prologue (eight pushes) in the mapped image before title execution.
+        match unsafe {
+            larp_loader::detour(base + s.rva, s.entry, s.rip_relative, local_shadow_score as *const () as usize, &ORIG_SHADOW_SCORE)
+        } {
+            Ok(()) => tracing::info!("hook: local shadow score at title+{:#x}", s.rva),
+            Err(e) => tracing::warn!("hook: local shadow score at title+{:#x} not placed (no trace, no hold): {e}", s.rva),
+        }
+    }
 }
 
 /// Mip streaming's decisions as they were, for the diagnostics counts

@@ -30,9 +30,10 @@ struct Event {
 // One producer per buffer. Only the window drain shares its lock. Bound memory even if
 // presentation stalls, and retain the last events of threads which exit between windows.
 // One submission thread recorded 62,413 events in a five-second window, including
-// the GPU gaps appended at report time. Grow in blocks without copying earlier events.
+// the GPU gaps appended at report time; the settle trace (`crate::thin`) adds about one row
+// a list submitted, some 40,000 more. Grow in blocks without copying earlier events.
 const BLOCK: usize = 2_048;
-const LIMIT: usize = 131_072;
+const LIMIT: usize = 262_144;
 #[derive(Default)]
 struct Buffer {
     blocks: Vec<Vec<Event>>,
@@ -83,8 +84,31 @@ pub(crate) fn record(row: impl FnOnce() -> Row) {
     }
 }
 
+thread_local! {
+    /// The title submission (`execute` row's call) whose own sends this thread makes now.
+    static CALL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// While it lives, the thread's `submit`, `run`, `skip` and `send` rows that carry no call
+/// carry `call`: the title submission they were made for. Only around the sends made at once
+/// for that submission; a held submission sent later joins through its `part` rows.
+pub(crate) struct CallScope(u64);
+
+pub(crate) fn call_scope(call: u64) -> CallScope {
+    CallScope(if call == 0 { CALL.get() } else { CALL.replace(call) })
+}
+
+impl Drop for CallScope {
+    fn drop(&mut self) {
+        CALL.set(self.0);
+    }
+}
+
 #[cold]
-fn push(row: Row) {
+fn push(mut row: Row) {
+    if row.call == 0 && matches!(row.event, "submit" | "run" | "skip" | "send") {
+        row.call = CALL.get();
+    }
     let event = Event {
         ns: super::now(),
         tag: super::tag(),
@@ -100,7 +124,29 @@ fn output() -> std::io::Result<std::fs::File> {
     let mut f = std::fs::File::create(&name)?;
     writeln!(f, "event,tag,tid,cpu_ns,list,call,host,card,queue,x,y,z,w")?;
     tracing::info!(path = ?name, "CPU and GPU list links");
+    let (qpc, frequency) = clock_origin();
+    tracing::info!(
+        qpc_at_zero = qpc,
+        frequency,
+        "frame timeline clock: its 0 ns as a performance counter value (for joining a system trace)"
+    );
     Ok(f)
+}
+
+/// The performance counter's value at the timeline clock's 0 and its frequency: a system
+/// trace's times (which are on that counter) less the value, over the frequency, are the
+/// timeline's. Read once, with the counter and the clock read back to back.
+fn clock_origin() -> (i64, i64) {
+    use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+    let (mut count, mut frequency) = (0i64, 0i64);
+    // SAFETY: plain queries into locals.
+    unsafe {
+        QueryPerformanceFrequency(&mut frequency);
+        QueryPerformanceCounter(&mut count);
+    }
+    let ns = super::now() as i128;
+    let at_zero = i128::from(count) - ns * i128::from(frequency) / 1_000_000_000;
+    (at_zero as i64, frequency)
 }
 
 fn write_rows(out: &mut impl Write, batch: &Buffer) -> std::io::Result<()> {
@@ -181,6 +227,28 @@ mod tests {
         let text = std::str::from_utf8(&csv).unwrap();
         assert_eq!(text.lines().count(), 62_413);
         assert!(text.lines().last().unwrap().starts_with("gap,2,4,62412,"));
+    }
+
+    #[test]
+    fn a_submission_scope_names_its_own_sends_only() {
+        let mark = |event| Row { event, ..Row::default() };
+        push(mark("send"));
+        {
+            let _scope = call_scope(41);
+            push(mark("submit"));
+            push(mark("gap"));
+            push(Row { event: "send", call: 3, ..Row::default() });
+            {
+                // (A submission with no number of its own leaves the outer one.)
+                let _inner = call_scope(0);
+                push(mark("run"));
+            }
+        }
+        push(mark("skip"));
+        let calls: Vec<(&str, u64)> = LOCAL.with(|b| {
+            b.lock().unwrap().blocks.iter().flatten().map(|e| (e.row.event, e.row.call)).collect()
+        });
+        assert_eq!(calls, [("send", 0), ("submit", 41), ("gap", 0), ("send", 3), ("run", 41), ("skip", 0)]);
     }
 
     #[test]

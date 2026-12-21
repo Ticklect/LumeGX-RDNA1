@@ -61,82 +61,43 @@ const S_NOP: u32 = 0xBF80_0000;
 /// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
 /// order: a program may have several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
-    let (len, fnv) = (code.len(), code_key(code));
+    code_rules_of((code.len(), code_key(code)))
+}
+
+/// [`code_rules`] of the code whose length and key are `(len, fnv)`.
+fn code_rules_of((len, fnv): (usize, u64)) -> impl Iterator<Item = &'static Code> {
     CODE.iter()
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
 
-/// The phone screen's program (`PS_DeferredTextured`, 909d7b7af414d9e0): the length and key of
-/// its code.
-const PHONE_LEN: usize = 7040;
-const PHONE_FNV: u64 = 0x9d88_3fda_e7bb_eed0;
+/// The sun cascades' min/max pyramid (`CS_MinMaxGenerateMipMaps`, 52a86f2c41d1882b). It reads
+/// level 3 of its input with eight point samples at texel edges, each coordinate an integer
+/// times the reciprocal of the level's size; on the RX 5700 XT the product can land a hair
+/// short of the edge, and the sample reads the texel before it (80x320: 103 of 400 places of
+/// level 3; 160x640: 495 of 1600). The console reads the texel the integer names.
+pub const CASCADE_POINT_HASH: u64 = 0x52a8_6f2c_41d1_882b;
 
-/// The phone screen's brightness (`LARP_PHONE_SCREEN`: 1, 2 or 4, default 2; `0` or `off`:
-/// the title's code). The program scales the screen's colour by the reciprocal of the
-/// scene's brightness (dword 1 of its 16-byte buffer, slot 41). Outdoors the colour it
-/// scales already carries about 1/exposure; indoors and in cutscenes it does not, and the
-/// screen is black. With the factor, a screen colour of at most 2 is also
-/// divided by the frame's exposure, the 1x1 texture the program already reads (t0+138, the
-/// one the composite reads), and every screen colour is scaled by the factor.
-pub fn phone_screen() -> Option<f32> {
-    static GAIN: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
-    *GAIN.get_or_init(|| {
-        let v = std::env::var("LARP_PHONE_SCREEN").unwrap_or_else(|_| "2".to_owned());
+/// `LARP_CASCADE_POINT` (default on; `0` or `off`: the title's coordinates): the program's
+/// point samples at a whole level move by 1/512 of a texel of the level sampled, toward the
+/// texel the coordinate's integer names (`Lower::point_rounded`).
+pub fn cascade_point() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let v = std::env::var("LARP_CASCADE_POINT").unwrap_or_default();
         let v = v.trim();
-        if v.eq_ignore_ascii_case("off") {
-            return None;
-        }
-        v.parse::<f32>().ok().filter(|k| [1.0, 2.0, 4.0].contains(k))
+        !(v == "0" || v.eq_ignore_ascii_case("off"))
     })
 }
 
-/// The phone screen's words for factor `k` (1, 2 or 4), the screen path (material 24) only;
-/// the other path (material 4, lamps and other glowing surfaces) keeps the title's code.
-/// The screen colour's lower clamp at 0 goes (there is no room for both bounds): the colour
-/// is a texture's, scaled by positive factors.
-fn phone_rules(k: f32) -> [(usize, Vec<u32>); 7] {
-    let (omod, konst) = match k as u32 {
-        4 => (2u32, 0xF6u32),
-        2 => (1, 0xF4),
-        _ => (0, 0xF2),
-    };
-    [
-        // v_subrev_f32 v28, 0.5, v9; v_mov_b32 v36, 0 (was s_mov_b32 s5, 0x3d842108)
-        (0x1738, vec![0x0A38_12F0, 0x7E48_0280]),
-        // image_load v34, v36, s[8:15] dmask:1 (the exposure); s_nop (was v_fma v28, v9, s5, ..)
-        (0x1748, vec![0xF000_1108, 0x4002_2224, 0xBF80_0000]),
-        // v_max3_f32 v35, v19, v20, v22; v_mul_f32 v28, 0x3d842108, v28
-        // (was s_waitcnt and the three products with s4)
-        (0x176c, vec![0xD554_0023, 0x045A_2913, 0x1038_38FF, 0x3D84_2108]),
-        // s_waitcnt vmcnt(0) lgkmcnt(0); v_rcp_f32 v34, v34 omod; v_cmp_gt_f32 vcc, 2.0, v35;
-        // v_cndmask_b32 v34, k, v34, vcc; v_mul_legacy_f32 v34, s4, v34 (was the clamps to 65000)
-        (0x1780, vec![0xBF8C_0070, 0xD5AA_0022, 0x0000_0122 | (omod << 27), 0x7C08_46F4, 0x0244_4400 | konst, 0x0E44_4404]),
-        // v *= v34; v_min_f32 v, 65408 (was v_med3_f32 v, 0, v, 65408)
-        (0x17ac, vec![0x0E26_2722, 0x1E26_26FF, 0x477F_8000]),
-        (0x17b8, vec![0x0E28_2922, 0x1E28_28FF, 0x477F_8000]),
-        (0x17c4, vec![0x0E2C_2D22, 0x1E2C_2CFF, 0x477F_8000]),
-    ]
-}
-
-/// Whether `code` is the phone screen's program.
-fn is_phone(code: &[u8]) -> bool {
-    code.len() == PHONE_LEN && code_key(code) == PHONE_FNV
+/// Whether the program of hash `h` has its point samples moved ([`cascade_point`]).
+pub(super) fn point_rounded_of(h: u64) -> bool {
+    h == CASCADE_POINT_HASH && cascade_point()
 }
 
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
 /// this host.
 pub(crate) fn replace_code(code: &mut [u8]) {
-    if let Some(k) = phone_screen() {
-        if is_phone(code) {
-            for (at, words) in phone_rules(k) {
-                for (i, word) in words.iter().enumerate() {
-                    code[at + 4 * i..at + 4 * i + 4].copy_from_slice(&word.to_le_bytes());
-                }
-            }
-            return;
-        }
-    }
     let rules: Vec<&Code> = code_rules(code).collect();
     for rule in rules {
         let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
@@ -520,6 +481,22 @@ pub const NO_RULES: [u8; 32] = [0; 32];
 /// entry edited, added or removed changes the key of the programs it applies to and of no
 /// other. What an entry's fields mean is this file's and the lowering's code, which are.
 pub fn rules_for(container: &[u8]) -> [u8; 32] {
+    rules_for_code(container, code_identity(container))
+}
+
+/// The length and key ([`code_key`]) of the code of the program `translate` builds from, which
+/// the rules of [`CODE`] are found by; none for a container without one. Decodes the
+/// container's programs: a cache keeps it with what it made, for [`rules_for_code`].
+pub fn code_identity(container: &[u8]) -> Option<(usize, u64)> {
+    let c = Container::parse(container).ok()?;
+    let p = super::translated_program(&c).ok()?;
+    Some((p.code.len(), code_key(&p.code)))
+}
+
+/// [`rules_for`] of a container whose program's code is `code` ([`code_identity`]), without
+/// decoding its programs. With `None`, the digest of the rules that are found by the
+/// container's hashes alone, every rule but those of [`CODE`].
+pub fn rules_for_code(container: &[u8], code: Option<(usize, u64)>) -> [u8; 32] {
     let Ok(c) = Container::parse(container) else {
         return NO_RULES;
     };
@@ -528,18 +505,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let mut any = false;
     // [`CODE`], by the code of the program `translate` builds from
     // (`NativeProgram::patched_code`), on this host
-    let program = super::translated_program(&c).ok();
-    if let (Some(k), Some(p)) = (phone_screen(), program.as_ref()) {
-        if is_phone(&p.code) {
-            for (at, words) in phone_rules(k) {
-                f.u64(4);
-                f.usize(at);
-                f.list(&words, |f, &w| f.u32(w));
-            }
-            any = true;
-        }
-    }
-    for rule in program.iter().flat_map(|p| code_rules(&p.code)) {
+    for rule in code.into_iter().flat_map(code_rules_of) {
         let Code { len, fnv, from, to, words, every_host } = rule;
         f.u64(1);
         f.usize(*len);
@@ -612,6 +578,12 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     }
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
+    // [`point_rounded_of`]: 1/512 of a texel
+    if point_rounded_of(h) {
+        f.u64(9);
+        f.u32(512);
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
@@ -663,38 +635,16 @@ impl Feed {
 }
 
 #[cfg(test)]
-mod phone_tests {
+mod cascade_tests {
     use super::*;
 
-    /// The phone's words decode as the loads of dword 3 and the products with the factor,
-    /// each in the place and length of what it replaces.
+    /// The cascade's point samples are moved for its program alone.
     #[test]
-    fn phone_rules_decode_in_place() {
-        let want: [&[&str]; 7] = [
-            &["v_subrev_f32", "v_mov_b32"],
-            &["image_load", "s_nop"],
-            &["v_max3_f32", "v_mul_f32"],
-            &["s_waitcnt", "v_rcp_f32", "v_cmp_gt_f32", "v_cndmask_b32", "v_mul_legacy_f32"],
-            &["v_mul_legacy_f32", "v_min_f32"],
-            &["v_mul_legacy_f32", "v_min_f32"],
-            &["v_mul_legacy_f32", "v_min_f32"],
-        ];
-        // The stretches each replace as many bytes as they write.
-        let stock = [8, 12, 16, 24, 12, 12, 12];
-        for k in [1.0, 2.0, 4.0] {
-            for (i, (at, words)) in phone_rules(k).iter().enumerate() {
-                assert_eq!(words.len() * 4, stock[i], "stretch at {at:#x}");
-                let bytes: Vec<u8> = words.iter().copied().chain([0xBF81_0000]).flat_map(u32::to_le_bytes).collect();
-                let decoded = crate::gfx10::decode(&bytes).unwrap();
-                let names: Vec<&str> = decoded[..decoded.len() - 1].iter().map(|i| i.name().unwrap()).collect();
-                assert_eq!(names, want[i], "stretch at {at:#x}");
-            }
+    fn cascade_point_is_for_its_program_alone() {
+        assert_eq!(point_rounded_of(CASCADE_POINT_HASH), cascade_point());
+        for h in [0, 0x9991_e29f_eaa2_6e3e, CASCADE_POINT_HASH ^ 1] {
+            assert!(!point_rounded_of(h));
         }
-        // v_max3_f32 v35, v19, v20, v22
-        let s = phone_rules(2.0)[2].1[1];
-        assert_eq!([s & 0x1ff, (s >> 9) & 0x1ff, (s >> 18) & 0x1ff], [0x113, 0x114, 0x116]);
-        assert_eq!(phone_rules(4.0)[3].1[2], 0x1000_0122);
-        assert_eq!(phone_rules(4.0)[3].1[4], 0x0244_44F6);
     }
 
 

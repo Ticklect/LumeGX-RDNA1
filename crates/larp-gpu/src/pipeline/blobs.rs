@@ -39,6 +39,7 @@
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
@@ -218,6 +219,61 @@ pub(crate) fn label(text: String) {
 /// The pipeline this thread is making ([`label`]).
 fn label_now() -> String {
     LABEL.with(|l| l.borrow().clone())
+}
+
+/// What a caught fault was (`d3d12ma/guard.c`).
+#[repr(C)]
+#[derive(Default)]
+struct Fault {
+    code: u32,
+    pad: u32,
+    at: u64,
+}
+
+unsafe extern "C" {
+    fn larp_guarded(call: unsafe extern "C" fn(*mut c_void), context: *mut c_void, fault: *mut Fault) -> i32;
+}
+
+/// Runs `call`; a processor fault inside it is an `Err`.
+fn catch_fault<T, F: FnOnce() -> T>(call: F) -> Result<T, Fault> {
+    struct Context<T, F>(Option<F>, Option<T>);
+    unsafe extern "C" fn run<T, F: FnOnce() -> T>(context: *mut c_void) {
+        // SAFETY: the `Context` below, alive and not used by its owner during the call.
+        let context = unsafe { &mut *context.cast::<Context<T, F>>() };
+        context.1 = context.0.take().map(|call| call());
+    }
+    let mut context = Context(Some(call), None);
+    let mut fault = Fault::default();
+    // SAFETY: `run` takes the context it is given here, on this thread, before this returns.
+    unsafe { larp_guarded(run::<T, F>, (&raw mut context).cast(), &raw mut fault) };
+    context.1.ok_or(fault)
+}
+
+/// `create`, with a fault of the driver's shader compiler in it turned into a refusal: that
+/// pipeline is left out and named in the log, and the title goes on. On by default on AMD cards,
+/// whose compiler (`amdxc64`) reads a null pointer on some programs; `LARP_COMPILER_GUARD=0` or
+/// `1` says it for any card. What the compiler held when it faulted is not given back.
+fn guarded(
+    create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| match std::env::var("LARP_COMPILER_GUARD").as_deref().map(str::trim) {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => crate::host::host().is_some_and(|h| h.is_amd()),
+    });
+    if !on {
+        return create();
+    }
+    catch_fault(create).unwrap_or_else(|fault| {
+        tracing::error!(
+            pipeline = %label_now(),
+            code = format_args!("{:#010x}", fault.code),
+            at = format_args!("{:#x}", fault.at),
+            "pipelines: the driver's shader compiler faulted, this pipeline is left out (LARP_COMPILER_GUARD)"
+        );
+        Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
+    })
 }
 
 /// A creation of this thread, listed in [`CALLS`] until dropped.
@@ -470,7 +526,7 @@ pub(crate) fn pipeline(
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
-                create(Some(&blob))
+                guarded(|| create(Some(&blob)))
             };
             match made {
                 Ok(pso) => {
@@ -517,7 +573,7 @@ pub(crate) fn pipeline(
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);
-        create(None)?
+        guarded(|| create(None))?
     };
     COUNTS.without[kind].add(created.elapsed());
     MADE.fetch_add(1, Relaxed);
@@ -739,4 +795,19 @@ fn say(at: &str) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
     say("the diagnostics report");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fault_in_a_guarded_call_is_an_error() {
+        assert_eq!(catch_fault(|| 7).ok(), Some(7));
+        let null = std::hint::black_box(8usize) as *const u32;
+        // SAFETY: none: the read faults, which is what is tested.
+        let fault = catch_fault(|| unsafe { null.read_volatile() }).err().expect("a fault");
+        assert_eq!(fault.code, 0xc000_0005);
+        assert_ne!(fault.at, 0);
+    }
 }

@@ -10,7 +10,7 @@ pub fn run(
     strict: bool,
     execute: bool,
     console: Option<Console>,
-    stream_budget: Option<u64>,
+    stream_budget: Option<StreamBudget>,
     card_budget: Option<u64>,
     title_args: &[String],
 ) -> Result<()> {
@@ -220,7 +220,7 @@ pub fn run(
     crate::hooks::capacities(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
-    crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
+    crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(StreamBudget::bytes)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
     crate::hooks::render_phases(&hash, image.base());
@@ -231,11 +231,13 @@ pub fn run(
     crate::hooks::wcheap_final(&hash, image.base());
     dlss(&hash, &image)?;
     crate::hooks::view_pool_free(&hash, image.base());
+    crate::hooks::rt_scene_pass(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::population(&hash, image.base());
+    crate::hooks::local_shadows(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
@@ -362,7 +364,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     }
     // Each upscaler readied by itself: one missing leaves the other.
     let mut ready = false;
-    for (upscaler, name, prepared) in [(dlss::DLSS, "DLSS", dlss::prepare()), (dlss::FSR, "FSR", larp_hle::fsr::prepare())] {
+    for (upscaler, name, prepared) in [(dlss::DLSS, "DLSS", dlss::prepare()), (dlss::FSR, "FSR", larp_hle::fsr::prepare()), (dlss::XESS, "XeSS", larp_hle::xess::prepare())] {
         match prepared {
             Ok(line) => {
                 println!("dlss           {name}: {line}");
@@ -709,7 +711,7 @@ mod quiet_title_watchdog_tests {
 /// environment does not set is set from it, each budget the command line
 /// does not give is taken from it. Also reads NVIDIA's shader heap for the
 /// menu. Run before anything reads them (the advisor, the mods, the title).
-pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
+pub fn menu_choices(exe: &Path, stream: Option<StreamBudget>, card: Option<u64>) -> (Option<StreamBudget>, Option<u64>) {
     #[cfg(windows)]
     larp_hle::settings::shader_heap_is(crate::nvprofile::query_heap_mb("larp.exe"));
     let Ok(cfg) = larp_core::Config::load() else { return (stream, card) };
@@ -744,7 +746,55 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         }
     }
     let budget = |key: &str| value(key).and_then(|v| v.parse::<u64>().ok()).filter(|&mb| mb > 0);
-    (stream.or_else(|| budget("stream_budget")), card.or_else(|| budget("card_budget")))
+    // A number on the command line wins; then the menu's; `auto` only where neither gives one.
+    let stream = match stream {
+        Some(StreamBudget::Mb(mb)) => Some(StreamBudget::Mb(mb)),
+        auto => budget("stream_budget").map(StreamBudget::Mb).or(auto),
+    };
+    (stream, card.or_else(|| budget("card_budget")))
+}
+
+/// `larp run --stream-budget`: a number of MB, or `auto`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamBudget {
+    /// Chosen by the dedicated memory of the card the layer runs on
+    /// (`larp_gpu::pager::auto_budget_mb`).
+    Auto,
+    Mb(u64),
+}
+
+impl StreamBudget {
+    /// In bytes, as the pager takes it (`larp_gpu::pager::install`).
+    fn bytes(self) -> u64 {
+        match self {
+            StreamBudget::Auto => larp_hle::pager::AUTO_BUDGET,
+            StreamBudget::Mb(mb) => mb << 20,
+        }
+    }
+}
+
+/// Parses `--stream-budget`.
+pub fn stream_budget_arg(text: &str) -> std::result::Result<StreamBudget, String> {
+    let text = text.trim();
+    if text.eq_ignore_ascii_case("auto") {
+        return Ok(StreamBudget::Auto);
+    }
+    text.parse::<u64>().map(StreamBudget::Mb).map_err(|_| format!("`{text}` is neither a number of MB nor auto"))
+}
+
+#[cfg(test)]
+mod stream_budget_tests {
+    use super::{StreamBudget, stream_budget_arg};
+
+    #[test]
+    fn a_number_or_auto() {
+        assert_eq!(stream_budget_arg("3000"), Ok(StreamBudget::Mb(3000)));
+        assert_eq!(stream_budget_arg("auto"), Ok(StreamBudget::Auto));
+        assert_eq!(stream_budget_arg(" AUTO "), Ok(StreamBudget::Auto));
+        assert!(stream_budget_arg("3 GB").is_err());
+        assert_eq!(StreamBudget::Mb(3000).bytes(), 3000 << 20);
+        assert_eq!(StreamBudget::Auto.bytes(), larp_hle::pager::AUTO_BUDGET);
+    }
 }
 
 /// Whether the last entry of `crashes.log` (`text`) is a host GPU failure of

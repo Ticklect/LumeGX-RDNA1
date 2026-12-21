@@ -119,7 +119,6 @@ $vars['LARP_MNK'] = '0'
 $vars['LARP_FRAME_GENERATION'] = 'off'
 if ($Iluminacao -ne 'Original') {
     $vars['LARP_AMBIENT_DAYLIGHT'] = '1'
-    $vars['LARP_AMBIENT_ROOMS'] = if ($Iluminacao -eq 'Mapa') { 'show' } else { '1' }
 }
 if ($Qualidade -ne 'Original') { $vars.Remove('LARP_UPSCALER_SCALE') }
 $vars.Remove('LARP_XESS_FG')
@@ -129,21 +128,8 @@ $vars['LARP_DSTORAGE_WORKERS'] = '4'
 $vars['LARP_SUBRENDER_WORKERS'] = '5'
 $vars['LARP_MESH_RECORDS_BATCH'] = '32'
 $vars['LARP_TABLE_SHELF'] = [string]$Historico
-$vars['LARP_TABLE_PRUNE'] = [string][int]($Modo -in @('Tabelas', 'Ambos'))
-$vars['LARP_MESH_COMPACT_ARGS'] = [string][int]($Modo -in @('Lotes', 'Ambos'))
-$vars['LARP_MESH_GROUP_DRAWS'] = switch ($Modo) {
-    'Comparar' { 'alternate' }
-    'Agrupar' { '1' }
-    default { '0' }
-}
-$vars['LARP_MESH_REUSE_ARGS'] = switch ($Modo) {
-    'CompararCPU' { 'alternate' }
-    { $estadoFixo -or $_ -in @('Reusar','CompararEnvio','CompararEstado') } { '1' }
-    default { '0' }
-}
 $vars['LARP_TEXTURE_SUBMIT'] = if ($Modo -eq 'CompararEnvio') { 'alternate' } else { '0' }
 $vars['LARP_MESH_SKIP_BINDS'] = if ($Modo -eq 'CompararEstado') { 'alternate' } elseif ($estadoFixo) { '1' } else { '0' }
-$vars['LARP_MESH_REUSE_CLAMP'] = if ($Modo -eq 'CompararClamp') { 'alternate' } else { '0' }
 $vars['LARP_MESH_DEFER_PIPELINE'] = if ($Modo -eq 'CompararPipeline') { 'alternate' } else { '0' }
 # Keep scheduling local to the child. Both sides of the experiment use the
 # same five recorders, four storage workers, mesh pool and fixed state reuse.

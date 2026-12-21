@@ -75,7 +75,75 @@ struct Waiting {
     stamp: u64,
 }
 
-static QUEUE: Mutex<VecDeque<Waiting>> = Mutex::new(VecDeque::new());
+/// The slots waiting, oldest first, and how many at its front are stamped
+/// (with `LARP_SUBMIT_SLOTFREE_CURSOR`): stamping goes from the front and
+/// stops at the first too young, and pushes go from the front, so the
+/// stamped entries are always a prefix.
+struct Queue {
+    q: VecDeque<Waiting>,
+    stamped: usize,
+}
+
+static QUEUE: Mutex<Queue> = Mutex::new(Queue { q: VecDeque::new(), stamped: 0 });
+
+/// What one pass over the queue did: the slots to push, those of them
+/// pushed early for the limit, and the entries looked at and stamped.
+#[derive(Default, Debug, PartialEq)]
+struct Pass {
+    ready: Vec<u64>,
+    early: u64,
+    visited: u64,
+    stamped: u64,
+    waited_frames: u64,
+}
+
+/// One pass at frame `frame`, with `started` and `finished` the host's last
+/// submission started and finished: the entries [`FRAMES`] frames old are
+/// stamped, and those whose stamp has finished (or over [`LIMIT`]) leave
+/// the front. With `cursor`, stamping begins after the stamped prefix;
+/// without, at the front, passing over the stamped ones.
+fn pass(queue: &mut Queue, frame: u64, started: u64, finished: u64, cursor: bool) -> Pass {
+    let mut out = Pass::default();
+    let Queue { q, stamped } = queue;
+    if cursor {
+        let mut at = (*stamped).min(q.len());
+        while let Some(w) = q.get_mut(at) {
+            out.visited += 1;
+            if frame < w.frame + FRAMES {
+                break;
+            }
+            w.stamp = started.max(1);
+            out.stamped += 1;
+            at += 1;
+        }
+        *stamped = at;
+    } else {
+        // Oldest first, so the frames and the stamps rise along the queue.
+        for w in q.iter_mut() {
+            out.visited += 1;
+            if w.stamp != 0 {
+                continue;
+            }
+            if frame < w.frame + FRAMES {
+                break;
+            }
+            w.stamp = started.max(1);
+            out.stamped += 1;
+        }
+    }
+    while let Some(w) = q.front() {
+        let over = q.len() > LIMIT;
+        if !over && (w.stamp == 0 || finished < w.stamp) {
+            break;
+        }
+        out.early += u64::from(over && (w.stamp == 0 || finished < w.stamp));
+        out.waited_frames += frame.saturating_sub(w.frame);
+        out.ready.push(w.slot);
+        q.pop_front();
+        *stamped = stamped.saturating_sub(1);
+    }
+    out
+}
 
 /// `desc_view_pool_free` as it was (`apps/larp` `hooks`), as an address;
 /// 0 until the detour is placed.
@@ -132,8 +200,8 @@ pub fn defer(slot: u64) {
     let frame = crate::frame::current();
     {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        q.push_back(Waiting { slot, frame, stamp: 0 });
-        MOST.fetch_max(q.len() as u64, Relaxed);
+        q.q.push_back(Waiting { slot, frame, stamp: 0 });
+        MOST.fetch_max(q.q.len() as u64, Relaxed);
     }
     send();
 }
@@ -149,34 +217,17 @@ pub(crate) fn send() {
     }
     let frame = crate::frame::current();
     let (started, finished) = (crate::host::started(), crate::host::finished());
-    let mut ready = Vec::new();
-    let mut early = 0u64;
-    {
+    let Pass { ready, early, visited, stamped, waited_frames } = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        if q.is_empty() {
+        if q.q.is_empty() {
             return;
         }
-        // Oldest first, so the frames and the stamps rise along the queue.
-        for w in q.iter_mut() {
-            if w.stamp != 0 {
-                continue;
-            }
-            if frame < w.frame + FRAMES {
-                break;
-            }
-            w.stamp = started.max(1);
-        }
-        while let Some(w) = q.front() {
-            let over = q.len() > LIMIT;
-            if !over && (w.stamp == 0 || finished < w.stamp) {
-                break;
-            }
-            early += u64::from(over && (w.stamp == 0 || finished < w.stamp));
-            FRAME[WAITED_FRAMES].fetch_add(frame.saturating_sub(w.frame), Relaxed);
-            ready.push(w.slot);
-            q.pop_front();
-        }
-    }
+        pass(&mut q, frame, started, finished, crate::submitwork::slotfree_cursor())
+    };
+    FRAME[WAITED_FRAMES].fetch_add(waited_frames, Relaxed);
+    crate::submitwork::add(crate::submitwork::SLOTS_VISITED, visited);
+    crate::submitwork::add(crate::submitwork::SLOTS_STAMPED, stamped);
+    crate::submitwork::add(crate::submitwork::SLOTS_PUSHED, ready.len() as u64);
     if early > 0 {
         FRAME[EARLY].fetch_add(early, Relaxed);
         if EARLY_SAID.swap(1, Relaxed) == 0 {
@@ -267,7 +318,7 @@ pub(crate) fn line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     {
         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64);
-        let waiting = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let waiting = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).q.len();
         if c[DEFERRED] > 0.0 || waiting > 0 {
             tracing::debug!(
                 "freed view slots per frame: {:.1} held back from the title's pool, {:.1} given back (after {:.1} frames \
@@ -298,4 +349,101 @@ pub(crate) fn line(frames: f64) {
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = frames;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FRAMES, LIMIT, Pass, Queue, Waiting, pass};
+    use std::collections::VecDeque;
+
+    fn state(q: &Queue) -> Vec<(u64, u64, u64)> {
+        q.q.iter().map(|w| (w.slot, w.frame, w.stamp)).collect()
+    }
+
+    /// The cursor's pass gives what the walk from the front gives: the same
+    /// slots pushed in the same order, the same stamps, the same queue left,
+    /// over frees whose frames are a little out of order (threads that read
+    /// the frame and push in another order), finishes that lag, and the limit.
+    #[test]
+    fn the_cursor_stamps_and_pushes_as_the_walk_from_the_front() {
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..40 {
+            let mut walk = Queue { q: VecDeque::new(), stamped: 0 };
+            let mut cursor = Queue { q: VecDeque::new(), stamped: 0 };
+            let (mut frame, mut started, mut finished, mut slot) = (10u64, 1u64, 0u64, 0u64);
+            let (mut visits_walk, mut visits_cursor) = (0, 0);
+            for _ in 0..4000 {
+                match next() % 8 {
+                    0 => frame += 1,
+                    1 | 2 => started += 1,
+                    3 => finished = (finished + 1 + next() % 2).min(started),
+                    _ => {
+                        let n = if round % 10 == 0 { 40 } else { 1 + next() % 4 };
+                        for _ in 0..n {
+                            slot += 1;
+                            let f = frame.saturating_sub(next() % 2);
+                            for q in [&mut walk, &mut cursor] {
+                                q.q.push_back(Waiting { slot, frame: f, stamp: 0 });
+                            }
+                        }
+                    }
+                }
+                let a = pass(&mut walk, frame, started, finished, false);
+                let b = pass(&mut cursor, frame, started, finished, true);
+                visits_walk += a.visited;
+                visits_cursor += b.visited;
+                assert_eq!((&a.ready, a.early, a.stamped, a.waited_frames), (&b.ready, b.early, b.stamped, b.waited_frames));
+                assert_eq!(state(&walk), state(&cursor));
+                let prefix = cursor.q.iter().take_while(|w| w.stamp != 0).count();
+                assert_eq!(cursor.stamped, prefix, "the count is the stamped prefix");
+                assert!(cursor.q.iter().skip(prefix).all(|w| w.stamp == 0), "nothing stamped past the prefix");
+            }
+            assert!(visits_cursor <= visits_walk);
+        }
+    }
+
+    /// A slot leaves only once FRAMES frames have begun since its free and the
+    /// submission started by then has finished; the cursor's pass looks at a
+    /// stamped entry no more after it was stamped.
+    #[test]
+    fn a_slot_waits_its_frames_and_its_submission_and_is_looked_at_once() {
+        let mut q = Queue { q: VecDeque::new(), stamped: 0 };
+        for slot in 1..=1000 {
+            q.q.push_back(Waiting { slot, frame: 5, stamp: 0 });
+        }
+        // Too young: one look, nothing stamped.
+        let p = pass(&mut q, 5 + FRAMES - 1, 7, 6, true);
+        assert_eq!((p.visited, p.stamped, p.ready.len()), (1, 0, 0));
+        // Old enough: all stamped with the last started, none pushed (7 not finished).
+        let p = pass(&mut q, 5 + FRAMES, 7, 6, true);
+        assert_eq!((p.stamped, p.ready.len()), (1000, 0));
+        // Further passes look at nothing stamped again, while 7 runs.
+        for _ in 0..100 {
+            assert_eq!(pass(&mut q, 5 + FRAMES, 8, 6, true), Pass::default());
+        }
+        // 7 finished: all go, oldest first.
+        let p = pass(&mut q, 5 + FRAMES, 8, 7, true);
+        assert_eq!(p.ready, (1..=1000).collect::<Vec<_>>());
+        assert_eq!((q.q.len(), q.stamped), (0, 0));
+    }
+
+    /// Over the limit the oldest go early, stamped or not, and the count follows.
+    #[test]
+    fn over_the_limit_the_oldest_go_early_and_the_count_stays_the_prefix() {
+        let mut q = Queue { q: VecDeque::new(), stamped: 0 };
+        for slot in 0..(LIMIT as u64 + 10) {
+            q.q.push_back(Waiting { slot, frame: if slot < 4 { 0 } else { 100 }, stamp: 0 });
+        }
+        let p = pass(&mut q, FRAMES, 3, 0, true);
+        assert_eq!(p.ready, (0..10).collect::<Vec<_>>());
+        assert_eq!(p.early, 10);
+        assert_eq!(q.stamped, 0);
+        assert_eq!(q.q.len(), LIMIT);
+    }
 }

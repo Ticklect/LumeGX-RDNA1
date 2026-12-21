@@ -267,6 +267,10 @@ float3 water_sigma(uint ta, uint tb, float3 P)
     }
 }
 
+#ifdef TL_GLINT
+#include "tl_pbr_glint.hlsli"
+#endif
+
 PSOut tl_main(float4 frag)
 {
     const uint ta = ud[2].x;
@@ -285,11 +289,17 @@ PSOut tl_main(float4 frag)
 #ifdef TL_SHEEN
     float3 gfa = tex2(ta, 0xfa0).Load(xy).yzw;
     float2 g125 = gfa.yz;
+#elif defined(TL_GLINT)
+    float3 gfa = tex2(ta, 0xfa0).Load(xy).yzw;
+    float2 g125 = gfa.yz;
 #else
     float2 g125 = tex2(ta, 0xfa0).Load(xy).zw;
 #endif
     uint stencil = asuint(tex2(ta, 0x6c0).Load(xy).y);
 #ifdef TL_SHEEN
+    float4 c94w = tex2(ta, 0xbc0).Load(xy);
+    float3 c94 = c94w.xyz;
+#elif defined(TL_GLINT)
     float4 c94w = tex2(ta, 0xbc0).Load(xy);
     float3 c94 = c94w.xyz;
 #else
@@ -324,8 +334,15 @@ PSOut tl_main(float4 frag)
     F0.y = (c94.y * c94.y) * mad(-c94.y, c94.y, 2.0f);
     F0.z = (c94.z * c94.z) * mad(-c94.z, c94.z, 2.0f);
 
+#ifdef TL_GLINT
+    // The glint variant lights the unjittered pixel: the water camera's +0x60 holds the jitter (0x16c-0x298).
+    const float2 jit = asfloat(ld2(cb_view(tb, B_WATERCAM), 0x60));
+    float ndcx = mad((0.5f + fx) + (0.5f + fx), c44.z, -1.0f - jit.x);
+    float ndcy = mad(-((0.5f + fy) + (0.5f + fy)), c44.w, 1.0f) - jit.y;
+#else
     float ndcx = mad((0.5f + fx) + (0.5f + fx), c44.z, -1.0f);
     float ndcy = mad(-((0.5f + fy) + (0.5f + fy)), c44.w, 1.0f);
+#endif
     float r0 = mad(c10.x, ndcx, mad(ndcy, c10.y, c10.z));
     float r1 = mad(c1c.x, ndcx, mad(c1c.y, ndcy, c1c.z));
     float r2 = mad(c1c.w, ndcx, mad(c2c.x, ndcy, c2c.y));
@@ -389,6 +406,12 @@ PSOut tl_main(float4 frag)
     float4 f634 = ldf4(fr, 0x634);
     float rr = saturate(rough0 + f634.x);
     rr = mad(f634.z, f634.y - rr, rr);
+#endif
+#ifdef TL_GLINT
+    // ---- glint state (0x510-0x5b4, 0xab0-0x1b94) ----
+    const bool nonterr = (uint(255.0f * g73.w) & 31u) != 26u;
+    const Glint gl = glint_setup(ta, fx, fy, float3(r0, r1, r2), ndcx, jit.y, c44.w, c2c, wc.xyz, g73, rr, gfa.x,
+                                 glint_byte(c94w.w, !nonterr), nonterr);
 #endif
     float vinv = rsqrt(mad(r2, r2, mad(r0, r0, r1 * r1)));
     const float3 Vr = float3(vinv * r0, vinv * r1, vinv * r2);

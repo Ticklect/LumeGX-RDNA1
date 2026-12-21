@@ -418,8 +418,10 @@ pub(crate) fn second() {
     let passed = over && !was_over;
     if let Some([own, _]) = groups {
         crate::cardmem::second(own[1], own[0]);
+        crate::cardmem::reserve_second(own);
     }
     crate::poolheap::let_go_stale();
+    crate::commitmem::second();
     if passed || now >= CARD_WRITTEN.load(Ordering::Relaxed) + CARD_EVERY.as_millis() as u64 {
         CARD_WRITTEN.store(now, Ordering::Relaxed);
         card_line(groups, passed);
@@ -460,18 +462,20 @@ fn card_line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
     by.sort_by_key(|&(_, b)| std::cmp::Reverse(b));
     let rounded = by.iter().take(4).map(|&(p, b)| format!("{} {}", p.name(), mb(b))).collect::<Vec<_>>().join(", ");
     tracing::info!(
-        "card memory{}: the card's own {} MB in use of a budget of {} MB; the PC's shared with the card {} MB in use; \
+        "card memory{}: the card's own {} MB in use of a budget of {} MB{}; the PC's shared with the card {} MB in use; \
          the layer's account on the card {} MB, largest: {pools}; committed of 64 KiB or more {}, rounded to 256 KiB \
-         steps about {} MB more ({rounded}); free in the layer's heaps {} MB (of it streamed textures' {}){}{}",
+         steps about {} MB more ({rounded}); free in the layer's heaps {} MB (of it streamed textures' {}); {}{}{}",
         if passed { ", as its use passes the budget" } else { "" },
         mb(own[1]),
         mb(own[0]),
+        if own[3] == 0 { String::new() } else { format!(" ({} MB of it reserved for the process)", mb(own[3])) },
         mb(shared[1]),
         mb(a.total(Place::Card)),
         ROUNDED[0].load(Ordering::Relaxed),
         mb(ROUNDED[1].load(Ordering::Relaxed)),
         mb(a.free[Place::Card as usize]),
         mb(a.streamed_free),
+        crate::heaps::line(),
         crate::poolheap::earlier_alive().map_or(String::new(), |s| format!("; {s}")),
         crate::uppack::counts().map_or(String::new(), |[n, live, backing, fallbacks]| format!(
             "; uploaded copies packed {n}, {} MB in {} MB of heaps, {fallbacks} committed instead",

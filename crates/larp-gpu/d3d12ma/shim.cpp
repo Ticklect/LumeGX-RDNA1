@@ -164,11 +164,9 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
 
 // The bytes of the allocator's heaps of the card's own memory, and those of them in pieces taken (the
 // allocator's own counts; no pass over its heaps).
+extern "C" void larp_d3d12ma_local_bytes(D3D12MA::Allocator* allocator, UINT64* all, UINT64* taken);
 extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {
-    D3D12MA::Budget own = {};
-    heaps->allocator->GetBudget(&own, nullptr);
-    *all = own.Stats.BlockBytes;
-    *taken = own.Stats.AllocationBytes;
+    larp_d3d12ma_local_bytes(heaps->allocator, all, taken);
 }
 
 // The pools' heaps: their count and bytes (a pass over them, for a line said now and then). What
