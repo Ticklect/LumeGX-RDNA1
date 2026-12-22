@@ -537,7 +537,7 @@ impl App {
                 p.rect_filled(cell, 6., (if i == 2 { c::ACCENT } else { c::FIELD }).gamma_multiply(f));
             }
             center(p, cell.center(), glyph, icon(8.), c::TEXT);
-            if h.clicked() && (i!=2||!self.updating()) {
+            if h.clicked() {
                 ctx.send_viewport_cmd(action);
             }
         }
@@ -632,7 +632,7 @@ impl App {
             level = (((at.x - track.left()) / track.width()) * 100.).clamp(0., 100.).round();
             self.s.set("music_volume", &format!("{level:.0}"));
             let gain = music_gain(&self.s);
-            let playing = self.s.on("music");
+            let playing = self.s.on("music") && !self.game_was_running;
             if let Some(audio) = self.audio.as_mut() {
                 audio.set_music_volume(gain, playing);
             }
@@ -794,13 +794,19 @@ impl App {
         let scale = (h / 460.).clamp(0.68, 1.35).min(w / 1060.);
         let y = hero.center().y - 155. * scale;
         let ok = self.ok();
-        let col = if ok { c::GOOD } else { GOLD };
+        // The game can start, but not with the upscaler chosen: said here, not only in Quality.
+        let without = if ok { play::missing_upscaler(&self.s, self.root.layer.as_ref()) } else { None };
+        let says = match without {
+            Some(name) => fmt(self.t("ready_without"), &[name]),
+            None => self.t(if ok { "ready" } else { "missing" }).to_owned(),
+        };
+        let col = if ok && without.is_none() { c::GOOD } else { GOLD };
         p.circle_filled(pos2(l + 5., y), 8., col.gamma_multiply(0.14));
         p.circle_filled(pos2(l + 5., y), 4., col);
         let status = txt(
             &p,
             pos2(l + 19., y),
-            &self.t(if ok { "ready" } else { "missing" }).to_uppercase(),
+            &says.to_uppercase(),
             face("head", 12.5),
             c::TEXT,
         );
@@ -935,7 +941,8 @@ impl App {
             // Quiet by default: the slider's 60 % is about a fifth of full, and the intro sound keeps
             // the balance with it that the sound's author set (0.9 to 0.8).
             let mut audio = crate::launcher_audio::LauncherAudio::start(0.24, music_gain(&self.s));
-            if !self.s.on("music") {
+            // Nor over a game that runs already (`poll` has looked by now).
+            if !self.s.on("music") || self.game_was_running {
                 audio.mute_music_now();
             }
             self.audio = Some(audio);
@@ -943,10 +950,13 @@ impl App {
         let t = (now - *self.intro.get_or_insert(now)) as f32;
         // Skipped only by Esc, Enter or Space: not by a click (one to bring the window forward,
         // or to take a screenshot of it) nor by other keys (Win+Shift+S).
-        let skip = ctx.input(|i| {
-            i.events.iter().any(|e| {
-                matches!(e, egui::Event::Key { key: egui::Key::Escape | egui::Key::Enter | egui::Key::Space, pressed: true, .. })
-            })
+        // The key is the opening's alone: a question that waits behind it does not see it.
+        let skip = ctx.input_mut(|i| {
+            let before = i.events.len();
+            i.events.retain(|e| {
+                !matches!(e, egui::Event::Key { key: egui::Key::Escape | egui::Key::Enter | egui::Key::Space, pressed: true, .. })
+            });
+            i.events.len() < before
         });
         if t >= END || skip {
             self.intro_done = true;

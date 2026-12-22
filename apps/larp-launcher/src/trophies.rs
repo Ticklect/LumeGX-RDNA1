@@ -105,6 +105,16 @@ enum SteamWork {
     Open,
 }
 
+/// How a Steam button's work went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SteamDone {
+    Done,
+    /// The store's pictures could not be fetched: the ones there stay.
+    NoPictures,
+    /// All of it was as it should be: Steam was left open.
+    UpToDate,
+}
+
 /// How often the page looks at the achievements' file and at Steam: as often as Steam's page is seen to.
 const TROPHIES_LOOK: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -125,7 +135,9 @@ struct Trophies {
     steam_look: Option<Receiver<InSteam>>,
     /// The process that fills the game's page has been started by this window.
     attended: bool,
-    work: Option<(SteamWork, Receiver<Result<(), String>>)>,
+    work: Option<(SteamWork, Receiver<Result<SteamDone, String>>)>,
+    /// The window was asked to close during `work`: it closes when that is done.
+    close_after: bool,
 }
 
 impl Trophies {
@@ -156,7 +168,7 @@ fn steam_pictures(game_dir: &str, new: bool) -> Vec<crate::steam_art::Picture> {
     fetched.or_else(|| art::own().ok().filter(|_| new)).unwrap_or_default()
 }
 
-fn do_steam(work: SteamWork, layer: Option<&paths::Layer>, game_dir: &str) -> anyhow::Result<()> {
+fn do_steam(work: SteamWork, layer: Option<&paths::Layer>, game_dir: &str) -> anyhow::Result<SteamDone> {
     use anyhow::Context;
     let steam = Steam::find().context("Steam was not found, or nobody has logged in to it")?;
     let exe = std::env::current_exe()?;
@@ -168,6 +180,13 @@ fn do_steam(work: SteamWork, layer: Option<&paths::Layer>, game_dir: &str) -> an
         (SteamWork::Open, Some(id)) if !steam.pictured(id) => steam_pictures(game_dir, false),
         _ => Vec::new(),
     };
+    let update = work == SteamWork::Add && there.is_some();
+    let told = if update && pictures.is_empty() { SteamDone::NoPictures } else { SteamDone::Done };
+    if update && !steam.would_change(&exe, &pictures)? {
+        return Ok(if pictures.is_empty() { told } else { SteamDone::UpToDate });
+    }
+    // The question may have waited, and the pictures take a while.
+    anyhow::ensure!(!paths::game_running(), "Close the game first");
     steam.close()?;
     let backups = layer.map(|l| l.home.join("steam-backup")).context("larp.exe not found");
     let done = match work {
@@ -184,7 +203,7 @@ fn do_steam(work: SteamWork, layer: Option<&paths::Layer>, game_dir: &str) -> an
             attend_steam()?;
         }
     }
-    done
+    done.map(|()| told)
 }
 
 impl App {
@@ -236,18 +255,35 @@ impl App {
     }
 
     /// Takes the end of a Steam button's work.
-    fn poll_steam(&mut self) {
+    fn poll_steam(&mut self, ctx: &egui::Context) {
         let Some((work, rx)) = &self.trophies.work else { return };
         let Ok(done) = rx.try_recv() else { return };
         let work = *work;
         self.trophies.work = None;
         self.trophies.looked = None;
+        // The window was asked to close meanwhile; an error is shown first.
+        if std::mem::take(&mut self.trophies.close_after) && done.is_ok() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         match (work, done) {
             (_, Err(e)) => {
                 let text = fmt(self.tr("Steam: no se pudo.\n\n{0}", "Steam: não deu certo.\n\n{0}", "Steam: that did not work.\n\n{0}"), &[&e]);
                 self.say(text, Kind::Error);
             }
-            (SteamWork::Add, Ok(())) if !steam::running() => {
+            (_, Ok(SteamDone::NoPictures)) => {
+                let text = self.tr(
+                    "No se pudieron descargar las imágenes de la tienda. Las que ya estaban en Steam se quedan.",
+                    "Não deu para baixar as imagens da loja. As que já estavam na Steam ficam.",
+                    "The store's pictures could not be downloaded. The ones already in Steam stay.",
+                );
+                self.say(text, Kind::Warning);
+            }
+            (_, Ok(SteamDone::UpToDate)) => {
+                let text = self.tr("El acceso y las imágenes ya están al día.", "O atalho e as imagens já estão atualizados.", "The shortcut and its pictures are up to date.");
+                self.say(text, Kind::Info);
+            }
+            (SteamWork::Add, Ok(SteamDone::Done)) if !steam::running() => {
                 let text = self.tr(
                     "El juego está en tu biblioteca de Steam.\n\n¿Abrir Steam ahora, con los logros en su página?",
                     "O jogo está na sua biblioteca da Steam.\n\nAbrir a Steam agora, com as conquistas na página dele?",
@@ -257,6 +293,42 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// The window does not close while an update moves files, nor while Steam is closed for one of its buttons:
+    /// the thread that opens it again would end with the window. It closes after that by itself.
+    fn hold_close(&mut self, ctx: &egui::Context) {
+        let steam = self.trophies.work.is_some();
+        let installing = matches!(self.task.as_ref().map(|t| &t.work), Some(Work::Deps(_)));
+        if self.leaving || !(steam || installing || self.updating()) || !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        if steam && !std::mem::replace(&mut self.trophies.close_after, true) {
+            self.say(self.steam_busy(), Kind::Info);
+        }
+        // An update that moves files already ends in a moment, and opens the launcher again.
+        let updating = self.updating() && !crate::recovery::moving();
+        if (installing || updating) && !steam && !self.dialogs.iter().any(|d| matches!(d.yes, Then::CloseAnyway)) {
+            let text = if updating { self.tr(
+                "Hay una actualización en curso. Si cierras ahora se cancela y no cambia nada.\n\n¿Cerrar de todos modos?",
+                "Há uma atualização em andamento. Se fechar agora, ela é cancelada e nada muda.\n\nFechar mesmo assim?",
+                "An update is under way. Closing now cancels it, and nothing changes.\n\nClose anyway?",
+            ) } else { self.tr(
+                "Hay una instalación en curso. Si cierras ahora se cancela y habrá que empezar de nuevo.\n\n¿Cerrar de todos modos?",
+                "Há uma instalação em andamento. Se fechar agora, ela é cancelada e terá de recomeçar.\n\nFechar mesmo assim?",
+                "An install is under way. Closing now cancels it, and it has to start again.\n\nClose anyway?",
+            ) };
+            self.ask(text, Kind::Warning, Then::CloseAnyway);
+        }
+    }
+
+    fn steam_busy(&self) -> &'static str {
+        self.tr(
+            "Steam se está cerrando y abriendo de nuevo. Espera a que termine: puede tardar un minuto.",
+            "A Steam está fechando e abrindo de novo. Espere terminar: pode levar um minuto.",
+            "Steam is closing and opening again. Wait for it to finish: it can take a minute.",
+        )
     }
 
     /// A Steam button: asked about first where Steam has to close for it.
@@ -272,11 +344,20 @@ impl App {
             self.start_steam(work);
             return;
         }
+        if steam::game_running() {
+            self.say(self.steam_game(), Kind::Warning);
+            return;
+        }
         let why = match work {
             SteamWork::Open => self.tr(
                 "Para mostrar los logros en la página del juego, Steam tiene que cerrarse y abrirse de nuevo desde aquí.",
                 "Para mostrar as conquistas na página do jogo, a Steam precisa fechar e abrir de novo por aqui.",
                 "To show the achievements on the game's page, Steam has to close and open again from here.",
+            ),
+            SteamWork::Add => self.tr(
+                "Steam guarda sus accesos al cerrarse, así que tiene que cerrarse para este cambio. Después se abre de nuevo, con los logros en la página del juego: para eso deja abierto, hasta que cierres Steam, un puerto de depuración (48763) que solo este PC alcanza. Mientras tanto, otro programa de este PC también podría controlar la ventana de Steam.",
+                "A Steam grava os atalhos dela ao fechar, então precisa fechar para esta mudança. Depois ela abre de novo, com as conquistas na página do jogo: para isso fica aberta, até você fechar a Steam, uma porta de depuração (48763) que só este PC alcança. Enquanto isso, outro programa deste PC também poderia controlar a janela da Steam.",
+                "Steam writes its shortcuts as it closes, so it has to close for this change. It opens again after, with the achievements on the game's page: for that, a debugging port (48763) that only this PC can reach stays open until you close Steam. Meanwhile another program on this PC could steer Steam's window too.",
             ),
             _ => self.tr(
                 "Steam guarda sus accesos al cerrarse, así que tiene que cerrarse para este cambio. Después se abre de nuevo.",
@@ -292,8 +373,21 @@ impl App {
         self.ask(format!("{why}\n\n{ask}"), Kind::Question, Then::Steam(work));
     }
 
+    fn steam_game(&self) -> &'static str {
+        self.tr(
+            "Hay un juego de Steam abierto. Ciérralo primero: Steam tiene que cerrarse para esto.",
+            "Há um jogo da Steam aberto. Feche ele primeiro: a Steam precisa fechar para isto.",
+            "A Steam game is open. Close it first: Steam has to close for this.",
+        )
+    }
+
     fn start_steam(&mut self, work: SteamWork) {
         if self.trophies.work.is_some() {
+            return;
+        }
+        // One may have been opened while the question stood.
+        if steam::running() && steam::game_running() {
+            self.say(self.steam_game(), Kind::Warning);
             return;
         }
         let layer = self.root.layer.clone();

@@ -22,12 +22,38 @@ struct Hub {
     vista_error: Option<String>,
     backup: Option<Release>,
     vista_backup: Option<Release>,
-    notified: String,
+    /// What was told of last, and when.
+    notified: Option<(String, std::time::Instant)>,
+    /// When this window opened (none in a test's).
+    opened: Option<std::time::Instant>,
+    /// The checks in a row that got no answer.
+    failures: u32,
+    /// Files of this release are missing; and the player was asked about it.
+    damaged: bool,
+    repair_asked: bool,
+    /// The update under way came by itself, not by a button.
+    by_itself: bool,
+    cancelled: bool,
+    /// Opened again by an update.
+    updated: bool,
 }
 impl Hub {
     fn check_due(&self) -> bool {
+        // No answer (the PC has just woken, the network is not up yet): asked again soon.
+        let wait = match self.failures {
+            0 => 3600,
+            1 => 120,
+            2 => 300,
+            _ => 900,
+        };
         self.checked
-            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(3600))
+            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(wait))
+    }
+    /// Whether the notice of `info` is due: once, and again a day later in a window left open.
+    fn notice_due(&self, info: &str) -> bool {
+        self.notified
+            .as_ref()
+            .is_none_or(|(told, when)| told != info || when.elapsed() >= std::time::Duration::from_secs(24 * 3600))
     }
     fn new(root: &Root) -> Self {
         Self {
@@ -35,6 +61,7 @@ impl Hub {
                 .is_ok_and(|s| s.trim() == "beta"),
             backup: crate::recovery::previous(root, false),
             vista_backup: crate::recovery::previous(root, true),
+            opened: Some(std::time::Instant::now()),
             ..Default::default()
         }
     }
@@ -46,8 +73,78 @@ impl App {
     fn updating(&self) -> bool {
         matches!(self.task.as_ref().map(|t| &t.work), Some(Work::Update(_)))
     }
+    pub fn updated(&mut self, yes: bool) {
+        self.hub.updated = yes;
+    }
+    fn skipped(&self, r: &Release) -> bool {
+        self.s.get("update_skip").split_whitespace().any(|t| t == r.tag)
+    }
+    fn skip_versions(&mut self, releases: &[Release]) {
+        // Only the newest matter: an older one is not offered again.
+        let tags: Vec<&str> = releases.iter().map(|r| r.tag.as_str()).collect();
+        self.s.set("update_skip", tags.join(" "));
+    }
+    /// An update asked for by its button, or `by_itself` as the launcher opened.
+    fn begin_update(&mut self, r: Release, by_itself: bool) {
+        if self.task.is_some() || !r.ready {
+            return;
+        }
+        if paths::game_running() {
+            self.say(fmt(self.t("m_update_bad"), &[self.t("m_close_game")]), Kind::Warning);
+            return;
+        }
+        self.page = 5;
+        self.hub.jump = true;
+        self.hub.by_itself = by_itself;
+        self.hub.cancelled = false;
+        self.hub.updated = false;
+        self.start_task(Work::Update(r));
+    }
+    /// `r` is in place: what the next window is to know of it.
+    fn installed(&mut self, r: &Release) {
+        self.s.set("update_done", r.tag.clone());
+        if r.restore.is_some() {
+            // Gone back from: neither told of nor installed by itself again.
+            let left = if r.vista { update::VISTA } else { &self.root.version };
+            let left = format!("v{}", left.trim_start_matches('v'));
+            self.s.set("update_skip", left);
+        }
+    }
+    /// The one to install with nothing asked: as the launcher opens, where the player wants that,
+    /// and with nothing else going on.
+    fn to_install_now(&self, releases: &[Release]) -> Option<Release> {
+        let opening = self.hub.opened.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(60));
+        let free = self.root.packaged && self.task.is_none() && self.dialogs.is_empty() && !self.play_first && !self.game_was_running;
+        if !(self.s.on("auto_install") && opening && free) {
+            return None;
+        }
+        releases.iter().find(|r| r.ready && r.tag != self.s.get("update_done")).cloned()
+    }
+    /// Files of the installed version are missing: they are offered again from its package.
+    fn offer_repair(&mut self) {
+        if self.hub.repair_asked || self.updating() || !self.hub.damaged {
+            return;
+        }
+        let Some(r) = self.same_version() else { return };
+        self.hub.repair_asked = true;
+        let text = fmt(
+            self.tr(
+                "Faltan archivos de LumeGX; quizá los quitó un antivirus.\n\n¿Descargar de nuevo la versión {0} y reponerlos? Tus partidas y ajustes se quedan.",
+                "Faltam arquivos do LumeGX; talvez um antivírus tenha removido.\n\nBaixar de novo a versão {0} e repor os arquivos? Seus saves e ajustes ficam.",
+                "Some of LumeGX's files are missing; an antivirus may have removed them.\n\nDownload version {0} again and put them back? Your saves and settings stay.",
+            ),
+            &[&r.version_text()],
+        );
+        self.ask(text, Kind::Warning, Then::Update(r));
+    }
+    fn same_version(&self) -> Option<Release> {
+        self.hub.port.history.iter().find(|r| r.ready && r.version_text() == self.root.version).cloned()
+    }
     fn on_catalog(&mut self, lookup: Lookup) {
-        self.hub.port = Catalog::default();
+        self.hub.failures = if lookup.port.is_err() { self.hub.failures + 1 } else { 0 };
+        self.hub.damaged = crate::recovery::damaged(&self.root);
+        // What an earlier check found still stands where this one got no answer.
+        let known = std::mem::take(&mut self.hub.port);
         self.check = match lookup.port {
             Ok(cat) => {
                 self.hub.port = cat;
@@ -64,7 +161,11 @@ impl App {
                     ),
                 }
             }
-            Err(err) => Check::Failed(err),
+            Err(err) => {
+                let found = known.candidate(self.hub.beta).filter(|r| r.newer(&self.root.version)).cloned();
+                self.hub.port = known;
+                found.map_or(Check::Failed(err), Check::New)
+            }
         };
         self.hub.vista_error = None;
         self.hub.vista = Catalog::default();
@@ -85,13 +186,21 @@ impl App {
         {
             releases.push(r.clone());
         }
+        releases.retain(|r| !self.skipped(r));
+        if let Some(r) = self.to_install_now(&releases) {
+            self.begin_update(r, true);
+            return;
+        }
+        if !matches!(self.check, Check::New(_)) {
+            self.offer_repair();
+        }
         let info = releases
             .iter()
             .map(|r| format!("{}:{}", r.vista, r.tag))
             .collect::<Vec<_>>()
             .join("\n");
-        if !info.is_empty() && self.hub.notified != info && !self.updating() {
-            self.hub.notified = info;
+        if !info.is_empty() && self.hub.notice_due(&info) && !self.updating() {
+            self.hub.notified = Some((info, std::time::Instant::now()));
             let title = if releases.len() == 1 {
                 self.tr(
                     "Hay una actualización disponible",
@@ -132,6 +241,14 @@ impl App {
                                     .font(body())
                                     .color(c::TEXT),
                             );
+                            if r.ready {
+                                let how = self.tr(
+                                    "Descargar y verificar con SHA-256",
+                                    "Baixar e verificar com SHA-256",
+                                    "Download and verify with SHA-256",
+                                );
+                                ui.label(RichText::new(format!("{how}{}", size_of_package(r))).font(small()).color(c::SUB));
+                            }
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if r.ready {
@@ -165,7 +282,8 @@ impl App {
             "Package or SHA-256 unavailable.",
         ));
     }
-    fn confirm_release(&mut self, r: Release) {
+    /// Going back to a backup is asked about; a new version's button names it, and is enough.
+    fn confirm_restore(&mut self, r: Release) {
         if self.task.is_some() || !r.ready {
             return;
         }
@@ -174,30 +292,17 @@ impl App {
         } else {
             ("LumeGX", self.root.version.as_str())
         };
-        let action = if r.restore.is_some() {
-            self.tr(
-                "Restaurar copia local",
-                "Restaurar cópia local",
-                "Restore local backup",
-            )
-        } else {
-            self.tr(
-                "Descargar y verificar con SHA-256",
-                "Baixar e verificar com SHA-256",
-                "Download and verify with SHA-256",
-            )
-        };
-        let size = if r.bytes > 0 {
-            format!(" · {:.1} MB", r.bytes as f64 / 1048576.)
-        } else {
-            String::new()
-        };
+        let action = self.tr(
+            "Restaurar copia local",
+            "Restaurar cópia local",
+            "Restore local backup",
+        );
         let note=self.tr("Se guardará una copia en Vista-backups antes de sustituir archivos. Vista se reiniciará. ¿Continuar?",
  "Uma cópia será salva em Vista-backups antes de substituir os arquivos. O Vista será reiniciado. Continuar?",
  "A backup will be saved in Vista-backups before replacing files. Vista will restart. Continue?");
         self.ask(
             format!(
-                "{name}   {old}   →   {}\n{action}{size}\n\n{note}",
+                "{name}   {old}   →   {}\n{action}\n\n{note}",
                 r.version_text()
             ),
             Kind::Question,
@@ -326,6 +431,16 @@ impl App {
         if !was_enabled && self.s.on("update_check") && !busy {
             self.start_check();
         }
+        let was_enabled = was_enabled && !self.s.on("update_check");
+        let was_auto = self.s.on("auto_install");
+        let row = slot(ui, 60.);
+        self.switch(ui, row, "auto_install", "auto_install", "auto_install_note", "\u{e896}");
+        // Nothing is installed by itself without the check that finds it.
+        if was_enabled {
+            self.s.set("auto_install", "off");
+        } else if !was_auto && self.s.on("auto_install") {
+            self.s.set("update_check", "on");
+        }
         let mut selected = None;
         let status = match &self.check {
             Check::Dev => self.t("upd_dev"),
@@ -366,6 +481,44 @@ impl App {
         if let Check::Failed(e) = &self.check {
             ui.small(e);
         }
+        let told = match &self.check {
+            _ if self.updating() => None,
+            _ if self.hub.cancelled => Some((
+                self.tr("Actualización cancelada. No cambió nada.", "Atualização cancelada. Nada mudou.", "Update cancelled. Nothing was changed.").to_owned(),
+                c::SUB,
+            )),
+            _ if self.hub.updated => Some((fmt(self.tr("Actualizado a la versión {0}", "Atualizado para a versão {0}", "Updated to version {0}"), &[&self.root.version]), c::GOOD)),
+            Check::New(r) if self.skipped(r) => Some((
+                self.tr(
+                    "Omitiste esta versión. Aún puedes instalarla aquí.",
+                    "Você pulou esta versão. Ainda dá para instalar por aqui.",
+                    "You skipped this version. It can still be installed here.",
+                )
+                .to_owned(),
+                c::SUB,
+            )),
+            _ => None,
+        };
+        if let Some((text, color)) = told {
+            ui.label(RichText::new(text).font(desc()).color(color));
+        }
+        if self.hub.damaged
+            && !matches!(self.check, Check::New(_))
+            && let Some(r) = self.same_version()
+        {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(self.tr("Faltan archivos en esta instalación", "Faltam arquivos nesta instalação", "Files are missing from this installation"))
+                        .font(strong())
+                        .color(c::WARN),
+                );
+                ui.add_enabled_ui(active, |ui| {
+                    if button(ui, self.tr("Reparar", "Reparar", "Repair"), true, 110., 32.).clicked() {
+                        selected = Some(r);
+                    }
+                });
+            });
+        }
         if self.hub.port.fallback {
             ui.small(self.tr(
                 "Consulta alternativa de GitHub. Las notas completas se abren en el navegador.",
@@ -383,6 +536,13 @@ impl App {
                     "{}   {progress}",
                     self.tr("Actualizando", "Atualizando", "Updating")
                 ));
+                // Once it moves files it has to end.
+                let open = !crate::recovery::moving() && !crate::recovery::cancelled();
+                ui.add_enabled_ui(open, |ui| {
+                    if button(ui, self.tr("Cancelar", "Cancelar", "Cancel"), false, 110., 30.).clicked() {
+                        crate::recovery::cancel();
+                    }
+                });
             });
         }
         self.group(
@@ -482,7 +642,11 @@ impl App {
             }
         }
         if let Some(r) = selected {
-            self.confirm_release(r)
+            if r.restore.is_some() {
+                self.confirm_restore(r)
+            } else {
+                self.begin_update(r, false)
+            }
         }
         self.pad(ui);
     }
@@ -574,10 +738,7 @@ impl App {
                     ui.label(RichText::new(summary).font(desc()).color(c::SUB));
                 }
                 if !r.body.is_empty() {
-                    let body = match self.lang {
-                        Lang::Es | Lang::Pt => r.body.split_once("## English").map_or(&*r.body, |(s, _)| s),
-                        _ => r.body.split_once("## English").map_or(&*r.body, |(_, s)| s),
-                    };
+                    let body = crate::notes::part(&r.body, matches!(self.lang, Lang::Es | Lang::Pt));
                     ui.push_id((&url, ui.next_auto_id()), |ui| {
                         egui::CollapsingHeader::new(self.tr(
                             "Notas originales",
@@ -587,17 +748,61 @@ impl App {
                         .default_open(summary.is_empty())
                         .show(ui, |ui| {
                             egui::ScrollArea::vertical()
-                                .max_height(155.)
+                                .max_height(320.)
                                 .show(ui, |ui| {
-                                    ui.add(
-                                        egui::Label::new(RichText::new(body.trim()).font(desc()))
-                                            .wrap(),
-                                    );
+                                    show_notes(ui, body);
                                 });
                         });
                     });
                 }
             });
+    }
+}
+
+fn size_of_package(r: &Release) -> String {
+    if r.bytes > 0 { format!(" · {:.1} MB", r.bytes as f64 / 1048576.) } else { String::new() }
+}
+/// A release's notes, drawn as GitHub does: headings, lists, bold, code and links.
+fn show_notes(ui: &mut egui::Ui, body: &str) {
+    use crate::notes::{Bit, Kind, bits, lines};
+    fn line(ui: &mut egui::Ui, text: &str, head: bool) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.;
+            for bit in bits(text) {
+                let rich = |t: &str| RichText::new(t).font(if head { head_font(14.) } else { desc() }).color(if head { c::WHITE } else { c::TEXT });
+                match bit {
+                    Bit::Text(t) => drop(ui.label(rich(t))),
+                    Bit::Bold(t) => drop(ui.label(rich(&t.replace('`', "")).font(if head { head_font(14.) } else { face("semibold", 12.7) }).color(c::WHITE))),
+                    Bit::Code(t) => drop(ui.label(rich(t).color(CORAL))),
+                    Bit::Link(t, url) => {
+                        if ui.link(rich(&t.replace("**", "")).color(CORAL).underline()).on_hover_text(url).clicked() {
+                            paths::open(url);
+                        }
+                    }
+                }
+            }
+        });
+    }
+    // Else a line's first row is as tall as a button.
+    ui.spacing_mut().interact_size.y = 0.;
+    for (i, (kind, text)) in lines(body).into_iter().enumerate() {
+        match kind {
+            Kind::Head => {
+                if i > 0 {
+                    ui.add_space(8.);
+                }
+                line(ui, text, true);
+            }
+            Kind::Text => line(ui, text, false),
+            Kind::Item { depth, number } => {
+                ui.horizontal_top(|ui| {
+                    ui.add_space(6. + 14. * f32::from(depth));
+                    let mark = number.map_or_else(|| "•".to_owned(), |n| format!("{n}."));
+                    ui.label(RichText::new(mark).font(desc()).color(c::SUB));
+                    ui.vertical(|ui| line(ui, text, false));
+                });
+            }
+        }
     }
 }
 
@@ -613,6 +818,23 @@ mod recurring_checks {
         assert!(!hub.check_due());
         hub.checked = Some(now - std::time::Duration::from_secs(3601));
         assert!(hub.check_due());
+    }
+    #[test]
+    fn a_check_with_no_answer_is_made_again_within_minutes() {
+        let ago = |s| Some(std::time::Instant::now() - std::time::Duration::from_secs(s));
+        for (failures, wait) in [(1, 120), (2, 300), (3, 900), (40, 900)] {
+            let hub = |s| Hub { failures, checked: ago(s), ..Default::default() };
+            assert!(!hub(wait - 5).check_due() && hub(wait + 5).check_due(), "{failures}");
+        }
+    }
+    #[test]
+    fn a_notice_put_off_comes_back_the_next_day() {
+        let mut hub = Hub::default();
+        assert!(hub.notice_due("a"));
+        hub.notified = Some(("a".into(), std::time::Instant::now()));
+        assert!(!hub.notice_due("a") && hub.notice_due("b"));
+        hub.notified = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(24 * 3600 + 1)).map(|t| ("a".into(), t));
+        assert!(hub.notice_due("a"));
     }
 }
 
@@ -656,8 +878,12 @@ mod notification_tests {
         };
         let mut out = ctx.run_ui(input, |_| {
             if let Some(action) = app.show_dialog(ctx) {
-                assert!(!matches!(action, Then::Update(_)), "must confirm first");
-                app.run(action, ctx);
+                // Kept to be looked at: run, it would fetch the package.
+                if matches!(action, Then::Update(_)) {
+                    app.dialogs.push_front(Dialog { text: String::new(), kind: Kind::Info, ask: Ask::Ok, yes: action, no: Then::Nothing });
+                } else {
+                    app.run(action, ctx);
+                }
             }
         });
         out.textures_delta.clear();
@@ -701,7 +927,7 @@ mod notification_tests {
     }
 
     #[test]
-    fn click_targets_only_the_selected_package_and_asks_first() {
+    fn click_starts_only_the_selected_package() {
         for (lang, label, port, vista, index, launcher) in [
             ("es", "Actualizar ahora", Some(true), None, 0, false),
             ("pt", "Atualizar agora", None, Some(true), 0, true),
@@ -721,6 +947,61 @@ mod notification_tests {
             );
             assert!(app.task.is_none());
         }
+    }
+
+    #[test]
+    fn a_skipped_version_is_not_told_of_again_but_a_later_one_is() {
+        let (mut app, ctx) = notice("pt", Some(true), None);
+        let pos = positions(&mut app, &ctx, "Pular esta versão")[0];
+        click(&mut app, &ctx, pos);
+        assert!(app.dialogs.is_empty());
+        let offer = |app: &mut App, tag: &str| {
+            app.hub.notified = None;
+            let r = update::from_tag(tag).unwrap();
+            app.on_catalog(Lookup { port: Ok(Catalog { history: vec![r], fallback: false }), vista: None });
+            app.dialogs.drain(..).filter(|d| matches!(d.yes, Then::ShowCenter(_))).count()
+        };
+        assert_eq!(offer(&mut app, "v2.0.0"), 0);
+        assert!(matches!(app.check, Check::New(_)), "still in the update center");
+        assert_eq!(offer(&mut app, "v2.0.1"), 1);
+        // Gone back from by the player: the same.
+        app.root.version = "2.0.1".into();
+        let mut back = update::from_tag("v2.0.0").unwrap();
+        back.restore = Some(PathBuf::new());
+        app.installed(&back);
+        app.root.version = "2.0.0".into();
+        assert_eq!(offer(&mut app, "v2.0.1"), 0);
+    }
+
+    #[test]
+    fn only_an_opening_launcher_with_nothing_else_going_on_installs_by_itself() {
+        let (mut app, _) = notice("pt", None, None);
+        app.dialogs.clear();
+        app.game_was_running = false;
+        let r = update::from_tag("v2.0.0").unwrap();
+        let some = [r.clone()];
+        assert!(app.to_install_now(&some).is_none(), "off until the player turns it on");
+        app.s.set("auto_install", "on");
+        assert_eq!(app.to_install_now(&some), Some(r.clone()));
+        app.play_first = true;
+        assert!(app.to_install_now(&some).is_none());
+        app.play_first = false;
+        app.say("a question", Kind::Info);
+        assert!(app.to_install_now(&some).is_none());
+        app.dialogs.clear();
+        app.hub.opened = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(61));
+        assert!(app.to_install_now(&some).is_none(), "not over a window in use");
+        app.hub.opened = Some(std::time::Instant::now());
+        app.installed(&r);
+        assert!(app.to_install_now(&some).is_none(), "never the same one twice");
+    }
+
+    #[test]
+    fn a_check_with_no_answer_keeps_what_was_found() {
+        let (mut app, _) = notice("pt", Some(true), None);
+        app.on_catalog(Lookup { port: Err("offline".into()), vista: None });
+        assert!(matches!(&app.check, Check::New(r) if r.tag == "v2.0.0"));
+        assert_eq!(app.hub.failures, 1);
     }
 
     #[test]

@@ -33,6 +33,12 @@ const FEATURES: &[Feature] = &[
         kind: ChangeKind::Improved,
     },
     Feature {
+        page: 5,
+        key: "auto_install",
+        revision: "3.1.1",
+        kind: ChangeKind::New,
+    },
+    Feature {
         page: 9,
         key: "achievement_popup",
         revision: "3.1.0",

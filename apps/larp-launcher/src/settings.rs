@@ -26,7 +26,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("mouse_sens", "1.0"),
     ("invert_y", "off"),
     ("prompts", "auto"),
-    ("ds_triggers", "off"),
+    ("ds_triggers", "on"),
     ("first_person", "off"),
     ("perf_panel", "off"),
     ("audio_lock", "auto"),
@@ -53,9 +53,18 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("nv_heap", "ask"),
     ("nv_heap_crash", "0"),
     ("update_check", "on"),
+    // A new version is installed by itself as the launcher opens.
+    ("auto_install", "off"),
+    // Hidden: the versions not to be told of again, and the last one installed, which is not
+    // installed by itself a second time (the player may have gone back from it).
+    ("update_skip", ""),
+    ("update_done", ""),
     // LumeGX and the game on the player's Discord profile, with nothing to set up, as on a console.
     ("discord", "on"),
     ("saves_import", "ask"),
+    // Hidden: what the game's own files held of these choices when they were last written or read
+    // here (`play::sync_from_game`), so that only what F10 changed since is taken from them.
+    ("game_seen", ""),
     ("crash_seen", "0"),
     // Off until the player says yes (see `support::may_send`).
     ("share_logs", "off"),
@@ -66,9 +75,9 @@ pub const DEFAULTS: &[(&str, &str)] = &[
 ];
 
 /// The keys a Reset puts back to their defaults: every choice of the pages (the game folder is
-/// kept by the caller); the hidden keys are not touched. Nor is the player's answer about
+/// kept by the caller) but the language, as its question says; the hidden keys are not touched. Nor is the player's answer about
 /// automated logs, nor a Discord profile turned off: a Reset must not turn them back on.
-pub const RESET_KEEPS: &[&str] = &["music", "music_volume", "music_cap", "game_dir", "nv_heap", "nv_heap_crash", "update_check", "saves_import", "crash_seen", "share_logs", "install_id", "logs_sent", "logs_notice", "discord"];
+pub const RESET_KEEPS: &[&str] = &["music", "music_volume", "music_cap", "game_dir", "language", "nv_heap", "nv_heap_crash", "update_check", "auto_install", "update_skip", "update_done", "saves_import", "crash_seen", "share_logs", "install_id", "logs_sent", "logs_notice", "discord", "game_seen"];
 
 /// Keys of earlier launchers that nothing reads any more: a file that has them loads as without
 /// them, and the next save leaves them out (they are not kept as another launcher's options).
@@ -119,6 +128,7 @@ impl Settings {
     pub fn parse(text: &str) -> Settings {
         let mut s = Settings::default();
         let mut keyboard = false;
+        let mut seen = false;
         for line in text.lines() {
             let line = line.trim_start_matches('\u{feff}');
             let Some((key, value)) = line.split_once('=') else { continue };
@@ -127,11 +137,17 @@ impl Settings {
                 continue;
             }
             keyboard |= key == "keyboard";
+            seen |= key == "game_seen";
             s.set(key, value.trim());
         }
         // A file from before the keyboard's scheme was chosen: Darner's where its switch was on.
         if !keyboard && !text.trim().is_empty() {
             s.set("keyboard", if s.on("darner_mouse") { "darner" } else { "classic" });
+        }
+        // Before `game_seen`, "off" was the default and did nothing: the game used the triggers with a
+        // DualSense all the same. Now that off is off, what the player had stays.
+        if !seen && !text.trim().is_empty() {
+            s.set("ds_triggers", "on");
         }
         // Older files keep "32" for the batch's first choice, the layer's own 128; 32 itself is kept as "032".
         if s.get("mesh_batch") == "32" {
@@ -141,7 +157,25 @@ impl Settings {
     }
 
     pub fn load(path: &Path) -> Settings {
-        std::fs::read_to_string(path).map(|t| Settings::parse(&t)).unwrap_or_default()
+        Settings::on_disk(path).unwrap_or_default()
+    }
+
+    /// The file's choices, whatever it was saved as (UTF-8, UTF-16, Windows' own code page); none
+    /// where there is no file, it cannot be read now, or it is blank.
+    pub fn on_disk(path: &Path) -> Option<Settings> {
+        let text = crate::play::read_text(path).ok()?;
+        (!text.trim_matches(|c: char| c.is_whitespace() || c == '\0' || c == '\u{feff}').is_empty()).then(|| Settings::parse(&text))
+    }
+
+    /// Takes in what another window of the launcher wrote: `disk` is the file now, `base` as this
+    /// one last knew it. A choice changed here since stays; the others are the file's.
+    pub fn take_in(&mut self, base: &mut Settings, disk: Settings) {
+        for (i, (_, theirs)) in disk.values.iter().enumerate() {
+            if self.values[i].1 == base.values[i].1 {
+                self.values[i].1.clone_from(theirs);
+            }
+        }
+        *base = disk;
     }
 
     pub fn text(&self) -> String {
@@ -158,7 +192,7 @@ impl Settings {
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         // Keep future upstream options on disk without evaluating them in Vista.
         let mut output = self.text();
-        match std::fs::read_to_string(path) {
+        match crate::play::read_text(path) {
             Ok(raw) => {
                 for line in raw.lines() {
                     let Some((key,_)) = line.trim_start_matches('\u{feff}').split_once('=') else {continue};
@@ -170,7 +204,6 @@ impl Settings {
                     }
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
         crate::paths::write_whole(path, output)
@@ -214,11 +247,13 @@ mod tests {
         s.set("logs_notice", "answered");
         assert!(s.on("discord"), "on without a word from the player");
         s.set("discord", "off");
+        s.set("language", "pt-BR");
         s.reset("C:\\g");
         assert!(!s.on("discord"), "a Reset does not put a profile turned off back on Discord");
         assert_eq!(s.get("share_logs"), "off", "a Reset does not turn automated logs on");
         assert_eq!(s.get("logs_notice"), "answered", "nor ask again");
         assert_eq!(s.get("upscaler"), "fsr balanced");
+        assert_eq!(s.get("language"), "pt-BR", "the question says it is kept");
         assert_eq!(s.get("crash_seen"), "42");
         assert_eq!(s.get("nv_heap"), "2048");
         assert_eq!(s.get("game_dir"), "C:\\g");
@@ -227,6 +262,61 @@ mod tests {
         let mut fresh = Settings::default();
         fresh.apply_16gb(false);
         assert_eq!(fresh.get("pipelines_all"), Settings::default().get("pipelines_all"));
+    }
+
+    #[test]
+    fn a_file_in_another_encoding_is_read_whole_and_saved_again() {
+        let path = std::env::temp_dir().join(format!("vista-encodings-{}.ini", std::process::id()));
+        let text = "game_dir = D:\\Jogos\\\u{c1}rea\r\nupscaler = fsr quality\r\nfuture_4 = kept\r\n";
+        let utf16: Vec<u8> = [0xFF, 0xFE].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        // SAFETY: a plain query.
+        let western = unsafe { windows_sys::Win32::Globalization::GetACP() } == 1252;
+        let ansi: Vec<u8> = text.chars().map(|c| c as u8).collect();
+        let marked = format!("\u{feff}{text}").into_bytes();
+        for (bytes, whole) in [(utf16, true), (marked, true), (ansi, western)] {
+            std::fs::write(&path, bytes).unwrap();
+            let mut s = Settings::load(&path);
+            assert_eq!(s.get("upscaler"), "fsr quality");
+            if whole {
+                assert_eq!(s.get("game_dir"), "D:\\Jogos\\\u{c1}rea");
+            }
+            s.set("console", "series-x");
+            s.save(&path).unwrap();
+            let now = std::fs::read_to_string(&path).unwrap();
+            assert!(now.contains("future_4 = kept") && now.contains("console = series-x"), "{now}");
+            assert_eq!(Settings::load(&path), s);
+        }
+        std::fs::write(&path, [0; 64]).unwrap();
+        assert!(Settings::on_disk(&path).is_none(), "blanked by a power cut");
+        std::fs::remove_file(&path).unwrap();
+        assert!(Settings::on_disk(&path).is_none());
+    }
+
+    #[test]
+    fn two_windows_keep_each_others_changes() {
+        let path = std::env::temp_dir().join(format!("vista-windows-{}.ini", std::process::id()));
+        Settings::default().save(&path).unwrap();
+        let open = || (Settings::load(&path), Settings::load(&path));
+        let ((mut a, mut a_base), (mut b, mut b_base)) = (open(), open());
+        a.set("upscaler", "fsr quality");
+        a.set("console", "series-x");
+        crate::play::keep(&mut a, &mut a_base, &path).unwrap();
+        b.set("frame_rate", "60");
+        b.set("console", "series-s");
+        b.set("exposure", "1");
+        crate::play::keep(&mut b, &mut b_base, &path).unwrap();
+        let now = Settings::load(&path);
+        assert_eq!((now.get("upscaler"), now.get("frame_rate"), now.get("exposure")), ("fsr quality", "60", "1"));
+        assert_eq!(b, now, "and the window shows it");
+        // Changed in both: the last one to change it.
+        a.set("frame_rate", "30");
+        crate::play::keep(&mut a, &mut a_base, &path).unwrap();
+        assert_eq!((a.get("frame_rate"), a.get("exposure")), ("30", "1"));
+        // The file gone meanwhile: nothing here is lost.
+        std::fs::remove_file(&path).unwrap();
+        crate::play::keep(&mut b, &mut b_base, &path).unwrap();
+        assert_eq!(Settings::load(&path).get("frame_rate"), "60");
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

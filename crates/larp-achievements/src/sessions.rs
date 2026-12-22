@@ -15,6 +15,10 @@ const SHORT: u64 = 60;
 /// The runs kept one by one; the time of older ones is kept as a sum.
 const KEPT: usize = 400;
 
+/// The seconds between two notes of a run (one a minute) past which the PC slept, or its clock
+/// was set: nobody played meanwhile.
+const GAP: u64 = 300;
+
 /// The runs, the oldest first, in Unix seconds.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Sessions {
@@ -27,6 +31,11 @@ impl Sessions {
     /// The file's runs; none where there is no file or it cannot be read as one.
     pub fn load(file: &Path) -> Sessions {
         std::fs::read(file).ok().and_then(|bytes| Sessions::parse(&bytes)).unwrap_or_default()
+    }
+
+    /// [`Sessions::load`] for a run that will write the file (see [`crate::Progress::open`]).
+    pub fn open(file: &Path) -> std::io::Result<(Sessions, Option<std::path::PathBuf>)> {
+        crate::progress::open(file, Sessions::parse)
     }
 
     pub fn parse(bytes: &[u8]) -> Option<Sessions> {
@@ -51,9 +60,12 @@ impl Sessions {
         self.list.push((now, now));
     }
 
-    /// The open run goes on until `now` (never back: the clock may be set).
+    /// The open run goes on until `now` (never back: the clock may be set). After a long gap
+    /// another one starts at `now`.
     pub fn going_on(&mut self, now: u64) {
-        if let Some((from, to)) = self.list.last_mut() {
+        if self.list.last().is_some_and(|&(_, to)| now.saturating_sub(to) > GAP) {
+            self.begin(now);
+        } else if let Some((from, to)) = self.list.last_mut() {
             *to = now.max(*to).max(*from);
         }
     }
@@ -68,6 +80,25 @@ impl Sessions {
 mod tests {
     use super::*;
 
+    /// The open run noted every minute until `until`.
+    fn play(s: &mut Sessions, until: u64) {
+        let mut at = s.list.last().unwrap().1;
+        while at < until {
+            at = (at + 60).min(until);
+            s.going_on(at);
+        }
+    }
+
+    #[test]
+    fn a_night_asleep_is_not_played() {
+        let mut s = Sessions::default();
+        s.begin(1000);
+        play(&mut s, 4600);
+        s.going_on(4600 + 8 * 3600);
+        play(&mut s, 4600 + 8 * 3600 + 1800);
+        assert_eq!((s.list.len(), s.minutes()), (2, 90));
+    }
+
     #[test]
     fn a_run_goes_on_and_a_short_one_is_dropped_at_the_next() {
         let mut s = Sessions::default();
@@ -76,11 +107,11 @@ mod tests {
         assert_eq!(s.list, [(1000, 1030)]);
         s.begin(2000);
         assert_eq!(s.list, [(2000, 2000)], "30 seconds are no time of play");
-        s.going_on(2600);
+        play(&mut s, 2600);
         s.going_on(100);
         assert_eq!(s.list, [(2000, 2600)], "a clock set back takes nothing away");
         s.begin(9000);
-        s.going_on(9000 + 3600);
+        play(&mut s, 9000 + 3600);
         assert_eq!((s.list.len(), s.minutes()), (2, 70));
         assert_eq!(Sessions { before: 0, list: vec![(0, 282)] }.minutes(), 5);
     }
@@ -90,7 +121,7 @@ mod tests {
         let mut s = Sessions::default();
         for n in 0..KEPT as u64 + 50 {
             s.begin(n * 10_000);
-            s.going_on(n * 10_000 + 600);
+            play(&mut s, n * 10_000 + 600);
         }
         assert_eq!(s.list.len(), KEPT);
         assert_eq!(s.minutes(), (KEPT as u64 + 50) * 10);

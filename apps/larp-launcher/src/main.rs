@@ -9,11 +9,12 @@
 //! Steam asks; the window opens only where something is in the way); `--steam-page` (no window: the
 //! achievements kept on the game's page in Steam until Steam closes); `--dry-run` (no window: prints what PLAY would write and start, to the
 //! console it was started from); `--update` (no window: what the update button does, told
-//! there); `--get-deps` (no window: the DLLs a new folder is offered, fetched and checked).
+//! there); `--updated` (the window, opened again by an update); `--get-deps` (no window: the DLLs a new folder is offered, fetched and checked).
 #![windows_subsystem = "windows"]
 
 mod community;
 mod lab;
+mod notes;
 mod deps;
 mod paths;
 mod play;
@@ -33,9 +34,17 @@ fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let lang = args.iter().position(|a| a == "--lang").and_then(|i| args.get(i + 1)).cloned();
     let page = args.iter().position(|a| a == "--page").and_then(|i| args.get(i + 1)).and_then(|p| p.parse::<usize>().ok());
-    let root = paths::Root::find();
+    let mut root = paths::Root::find();
     if args.iter().any(|a| a == "--dry-run") {
         std::process::exit(dry_run(&root));
+    }
+    // An update another window makes is moving the files (Steam's shortcut, a second window): what
+    // was found above may be half of each version.
+    let waited = std::time::Instant::now();
+    drop(recovery::hold(&root.dir, std::time::Duration::from_secs(20)));
+    let recovered = recovery::recover(&root.dir);
+    if recovered.is_some() || waited.elapsed().as_millis() > 90 {
+        root = paths::Root::find();
     }
     if args.iter().any(|a| a == "--update") {
         std::process::exit(update_now(&root));
@@ -45,6 +54,9 @@ fn main() -> eframe::Result<()> {
     }
     if args.iter().any(|a| a == "--steam-page") {
         std::process::exit(steam_page(&root));
+    }
+    if args.iter().any(|a| a == steam::REOPEN) {
+        std::process::exit(steam::reopen());
     }
     let play_first = args.iter().any(|a| a == steam::PLAY);
     if play_first && let Some(code) = play_now(&root) {
@@ -73,6 +85,8 @@ fn main() -> eframe::Result<()> {
             cc.egui_ctx.set_zoom_factor(zoom);
             let mut app = ui::App::new(root, lang, page);
             app.play_first = play_first;
+            app.updated(args.iter().any(|a| a == ui::UPDATED));
+            app.say_recovered(recovered);
             Ok(Box::new(app))
         }),
     )
@@ -111,6 +125,7 @@ fn steam_page(root: &paths::Root) -> i32 {
 fn play_now(root: &paths::Root) -> Option<i32> {
     let layer = root.layer.as_ref()?;
     let mut s = play::load_settings(&root.ini(), Some(layer));
+    let mut on_disk = s.clone();
     play::sync_from_game(&mut s, Some(layer));
     let ready = paths::game_exe(s.get("game_dir")) == paths::GameExe::Ok
         && play::has_agility(Some(layer))
@@ -119,7 +134,10 @@ fn play_now(root: &paths::Root) -> Option<i32> {
     if !ready {
         return None;
     }
-    let game = std::cell::RefCell::new(play::start(&s, layer).ok()?);
+    let game = play::start(&mut s, layer);
+    // What the game's files hold now is kept with the choices.
+    let _ = play::keep(&mut s, &mut on_disk, &root.ini());
+    let game = std::cell::RefCell::new(game.ok()?);
     if steam::running() {
         attend_page(root, &s, false, || matches!(game.borrow_mut().try_wait(), Ok(None)));
     }
@@ -145,7 +163,7 @@ fn dry_run(root: &paths::Root) -> i32 {
         return 1;
     }
     if let Some(id) = paths::title_id(s.get("game_dir")) {
-        let (file, menu) = play::menu_choices(&s, Some(layer));
+        let (file, menu) = play::to_write(&s, layer, &id);
         let data = layer.home.join("data").join(&id);
         for (name, values) in [("settings.ini", &file), ("menu_style.ini", &menu)] {
             for (k, v) in values {
@@ -185,8 +203,11 @@ fn update_now(root: &paths::Root) -> i32 {
     };
     println!("installed {}, latest {}", root.version, release.version_text());
     if !update::newer_stable(&root.version, release.version) {
-        println!("up to date");
-        return 0;
+        if release.version_text() != root.version || !recovery::damaged(root) {
+            println!("up to date");
+            return 0;
+        }
+        println!("files are missing: the same version is put there again");
     }
     let progress: update::Progress = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     match update::install(root, &release, &progress) {
@@ -212,7 +233,7 @@ fn get_deps(root: &paths::Root) -> i32 {
         return 1;
     };
     let mut sets = vec![deps::Set::Agility, deps::Set::Fsr];
-    if system::has_nvidia() {
+    if system::has_rtx() {
         sets.push(deps::Set::Dlss);
     }
     let progress: update::Progress = std::sync::Arc::new(std::sync::Mutex::new(String::new()));

@@ -163,14 +163,15 @@ impl Popups {
 
 /// The time of this run, written down every [`NOTED`].
 struct Clock {
-    file: PathBuf,
+    /// None: the file there could not be read, and is left alone.
+    file: Option<PathBuf>,
     sessions: Sessions,
     next: Instant,
 }
 
 impl Clock {
     fn start(file: PathBuf) -> Clock {
-        let mut sessions = Sessions::load(&file);
+        let (mut sessions, file) = opened(Sessions::open(&file), file);
         sessions.begin(now());
         Clock { file, sessions, next: Instant::now() + NOTED }
     }
@@ -181,8 +182,26 @@ impl Clock {
         }
         self.next = Instant::now() + NOTED;
         self.sessions.going_on(now());
-        if let Err(e) = self.sessions.save(&self.file) {
+        if let Some(file) = &self.file
+            && let Err(e) = self.sessions.save(file)
+        {
             tracing::debug!(error = %e, "sessions: not written");
+        }
+    }
+}
+
+/// What a file's opening gave, and the file if it may be written.
+fn opened<T: Default>(read: std::io::Result<(T, Option<PathBuf>)>, file: PathBuf) -> (T, Option<PathBuf>) {
+    match read {
+        Ok((read, aside)) => {
+            if let Some(aside) = aside {
+                tracing::warn!(file = %file.display(), aside = %aside.display(), "achievements: a file that could not be read was put aside");
+            }
+            (read, Some(file))
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, file = %file.display(), "achievements: the file could not be opened, so this run does not write it");
+            (T::default(), None)
         }
     }
 }
@@ -190,7 +209,7 @@ impl Clock {
 fn keep(updates: &Receiver<Update>, folder: &Path, on: bool, sound: bool, samples: Vec<u32>) {
     let file = folder.join(larp_achievements::FILE);
     let mut clock = Clock::start(folder.join(larp_achievements::sessions::FILE));
-    let mut progress = Progress::load(&file);
+    let (mut progress, writes) = opened(Progress::open(&file), file.clone());
     let (earned, points) = progress.earned();
     tracing::info!(earned, points, file = %file.display(), "achievements: kept on this PC");
     let first = progress.entries.values().all(|e| !e.earned);
@@ -222,7 +241,7 @@ fn keep(updates: &Receiver<Update>, folder: &Path, on: bool, sound: bool, sample
                 tracing::info!(id = update.id, name, "achievements: unlocked");
                 popups.earned(update.id, Instant::now());
             }
-            if unsaved {
+            if unsaved && writes.is_some() {
                 // One that could not be written is tried again with the next.
                 match progress.save(&file) {
                     Ok(()) => unsaved = false,

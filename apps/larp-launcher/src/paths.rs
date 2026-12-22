@@ -74,7 +74,8 @@ impl Root {
                 false,
             )
         } else {
-            (None, false)
+            // A release whose larp.exe is gone (an antivirus took it): an update puts it back.
+            (None, dir.join("VERSION").is_file() && (dir.join("bin").join("shader-replace").is_dir() || dir.join(LAUNCHER_EXE).is_file()))
         };
         let version = [dir.join("VERSION"), dir.join("..").join("..").join("VERSION"), dir.join("..").join("VERSION")]
             .iter()
@@ -88,6 +89,13 @@ impl Root {
     pub fn ini(&self) -> PathBuf {
         self.dir.join("launcher.ini")
     }
+}
+
+/// A folder's path with no `\` at its end, but for a drive's top: `D:\` stays, and `D:`, which is
+/// the current folder of that drive, becomes it.
+pub fn tidy_dir(dir: &str) -> String {
+    let dir = dir.trim().trim_end_matches('\\');
+    if dir.len() == 2 && dir.ends_with(':') { format!("{dir}\\") } else { dir.to_owned() }
 }
 
 /// What the game folder holds of the game's executable.
@@ -216,12 +224,57 @@ pub fn helper_output(cmd: &mut std::process::Command) -> std::io::Result<std::pr
         h.push(id);
     }
     STARTING.fetch_sub(1, Ordering::SeqCst);
+    // A helper that hangs (a driver that does not answer) would hold whoever asked for good.
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if wait.recv_timeout(HELPER_TIME) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            end_processes(&[id]);
+        }
+    });
     let out = child.wait_with_output();
+    drop(done);
     if let Ok(mut h) = HELPERS.lock() {
         h.retain(|&p| p != id);
     }
     out
 }
+
+/// `exe` (`larp.exe`) run with `args` as administrator, with no window, to its end: Windows asks
+/// the player first. Nothing is said of how it went; the caller looks at what it was to do.
+pub fn helper_elevated(exe: &Path, args: &str) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{GetProcessId, WaitForSingleObject};
+    use windows_sys::Win32::UI::Shell::{SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    let (verb, file, args) = (wide("runas"), wide(&exe.display().to_string()), wide(args));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+        lpVerb: verb.as_ptr(),
+        lpFile: file.as_ptr(),
+        lpParameters: args.as_ptr(),
+        nShow: SW_HIDE,
+        ..Default::default()
+    };
+    // SAFETY: terminated texts that outlive the call; the process's handle is closed after.
+    unsafe {
+        if ShellExecuteExW(&mut info) == 0 || info.hProcess.is_null() {
+            return;
+        }
+        let id = GetProcessId(info.hProcess);
+        if let Ok(mut h) = HELPERS.lock() {
+            h.push(id);
+        }
+        WaitForSingleObject(info.hProcess, HELPER_TIME.as_millis() as u32);
+        if let Ok(mut h) = HELPERS.lock() {
+            h.retain(|&p| p != id);
+        }
+        CloseHandle(info.hProcess);
+    }
+}
+
+/// The longest a helper may take: zipping big logs on a slow disk stays well under it.
+const HELPER_TIME: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// Helpers being started whose id is not listed yet.
 static STARTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -235,7 +288,8 @@ pub fn game_started(id: u32) {
 
 /// Whether a process named `larp.exe` (the game) runs; the launcher's own helpers
 /// ([`helper_output`]) are not the game. While one is being started, a `larp.exe` of the
-/// launcher's own that is not the game it started is that helper.
+/// launcher's own that is not the game it started is that helper. Another window's helpers are told
+/// by what they were asked ([`HELPER_COMMANDS`]).
 pub fn game_running() -> bool {
     use std::sync::atomic::Ordering;
     let helpers = HELPERS.lock().map(|h| h.clone()).unwrap_or_default();
@@ -243,7 +297,61 @@ pub fn game_running() -> bool {
     let (me, game) = (std::process::id(), GAME.load(Ordering::SeqCst));
     larp_processes()
         .iter()
-        .any(|&(id, parent)| !helpers.contains(&id) && !(starting && parent == me && id != game))
+        .any(|&(id, parent)| !helpers.contains(&id) && !(starting && parent == me && id != game) && !asks_a_question(id))
+}
+
+/// What `larp.exe` is asked by a launcher, any of them, that is not to run the game.
+const HELPER_COMMANDS: &[&str] = &["adapter", "zip-logs", "nv-profile", "settings"];
+
+/// Whether the process `id`, a `larp.exe`, was started for one of [`HELPER_COMMANDS`]. One whose
+/// command line cannot be read is taken for the game.
+fn asks_a_question(id: u32) -> bool {
+    command_line(id).is_some_and(|line| first_argument(&line).is_some_and(|a| HELPER_COMMANDS.contains(&a.as_str())))
+}
+
+/// The first argument after the program's name, past the language ([`crate::play::share_args`]).
+fn first_argument(line: &str) -> Option<String> {
+    let line = line.trim_start();
+    let rest = match line.strip_prefix('"') {
+        Some(r) => r.split_once('"')?.1,
+        None => line.split_once(char::is_whitespace)?.1,
+    };
+    let mut args = rest.split_whitespace();
+    let first = args.next()?;
+    let command = if first == "--lang" { args.nth(1)? } else { first };
+    Some(command.trim_matches('"').to_owned())
+}
+
+/// The command line the process `id` was started with.
+fn command_line(id: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, UNICODE_STRING};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationProcess(process: HANDLE, class: i32, out: *mut core::ffi::c_void, len: u32, needed: *mut u32) -> i32;
+    }
+    const COMMAND_LINE: i32 = 60;
+    // Its header and the text after it: 32767 characters at most. In u64s, for the alignment.
+    let mut buf = vec![0u64; (size_of::<UNICODE_STRING>() + 65536).div_ceil(8)];
+    // SAFETY: opened for a query only and closed; the buffer holds what is said to be its size, and
+    // the text the answer points to is in it.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
+        if process.is_null() {
+            return None;
+        }
+        let mut needed = 0;
+        let status = NtQueryInformationProcess(process, COMMAND_LINE, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32, &mut needed);
+        CloseHandle(process);
+        if status < 0 {
+            return None;
+        }
+        let text = &*buf.as_ptr().cast::<UNICODE_STRING>();
+        if text.Buffer.is_null() {
+            return None;
+        }
+        Some(String::from_utf16_lossy(std::slice::from_raw_parts(text.Buffer, usize::from(text.Length) / 2)))
+    }
 }
 
 /// Every process named `larp.exe`: its id and its parent's, the launcher's helpers included.
@@ -302,7 +410,7 @@ pub fn game_processes_of(exe: &Path) -> Vec<u32> {
                     let mut n = buf.len() as u32;
                     if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut n) != 0 {
                         let path = PathBuf::from(String::from_utf16_lossy(&buf[..n as usize]));
-                        if path.canonicalize().unwrap_or(path) == want {
+                        if path.canonicalize().unwrap_or(path) == want && !asks_a_question(entry.th32ProcessID) {
                             found.push(entry.th32ProcessID);
                         }
                     }
@@ -654,6 +762,23 @@ mod tests {
         STARTING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         assert!(!in_gap, "a helper not yet listed counted as the game");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn another_windows_helper_is_told_by_its_command_line() {
+        let first = |l: &str| first_argument(l);
+        assert_eq!(first(r#""C:\Meus jogos\bin\larp.exe" adapter"#).as_deref(), Some("adapter"));
+        assert_eq!(first(r#"larp.exe  nv-profile --mb 2048"#).as_deref(), Some("nv-profile"));
+        assert_eq!(first(r#""C:\a\larp.exe" run "D:\adapter""#).as_deref(), Some("run"));
+        assert_eq!(first("larp.exe"), None);
+        assert_eq!(first("larp.exe --lang pt settings export").as_deref(), Some("settings"));
+        assert_eq!(first("larp.exe --lang pt run D:\\x").as_deref(), Some("run"));
+        // Read from a process that runs: under another name, so that no other test takes it for a game.
+        let mut wait = std::process::Command::new("cmd").args(["/c", "ping -n 3 127.0.0.1 >nul"]).spawn().unwrap();
+        let line = command_line(wait.id());
+        let _ = wait.kill();
+        let _ = wait.wait();
+        assert_eq!(first(&line.unwrap()).as_deref(), Some("/c"));
     }
 
     #[test]

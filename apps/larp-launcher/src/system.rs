@@ -5,9 +5,9 @@
 use crate::paths::{Layer, wide};
 use crate::texts::{Lang, fmt, text};
 
-/// The sizes `larp.exe` takes (`larp-game`'s resolution option): 16:9, then wide and 16:10.
-pub const RES_SIZES: [&str; 12] =
-    ["3840x2160", "2560x1440", "1920x1080", "1664x936", "1600x900", "1280x720", "5120x2160", "3840x1600", "3440x1440", "2560x1080", "5120x1440", "3840x1080"];
+/// The sizes `larp.exe` takes (`larp-game`'s resolution option), all 16:9: the title has no other,
+/// and the layer leaves any other out, so the game would run at its own size.
+pub const RES_SIZES: [&str; 5] = ["3840x2160", "2560x1440", "1920x1080", "1664x936", "1280x720"];
 
 #[derive(Clone, Debug)]
 pub struct Hardware {
@@ -48,12 +48,32 @@ fn reg_u64(key: &str, name: &str) -> Option<u64> {
 
 const DISPLAY_CLASS: &str = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
 
-/// The display adapters the registry lists: (name, provider, memory bytes).
+/// A device id's vendor and device (`VEN_1002&DEV_731F`), upper case.
+fn vendor_device(id: &str) -> Option<String> {
+    let id = id.to_ascii_uppercase();
+    let at = id.find("VEN_")?;
+    id.get(at..at + 17).filter(|s| s[8..].starts_with("&DEV_")).map(str::to_owned)
+}
+
+/// Whether the registry's entry for a card (its `MatchingDeviceId`) is of one of the devices in
+/// the PC now; where either says nothing, it may be.
+fn is_present(entry: &str, present: &[String]) -> bool {
+    let Some(card) = vendor_device(entry) else { return true };
+    let mut here = present.iter().filter_map(|id| vendor_device(id)).peekable();
+    here.peek().is_none() || here.any(|id| id == card)
+}
+
+/// The display adapters the registry lists for cards in the PC now (it keeps the entries of cards
+/// taken out): (name, provider, memory bytes).
 fn adapters() -> Vec<(String, String, u64)> {
+    let present = present_displays().unwrap_or_default();
     (0..32)
         .filter_map(|i| {
             let key = format!(r"{DISPLAY_CLASS}\{i:04}");
             let name = reg_text(&key, "DriverDesc")?;
+            if !is_present(&reg_text(&key, "MatchingDeviceId").unwrap_or_default(), &present) {
+                return None;
+            }
             let provider = reg_text(&key, "ProviderName").unwrap_or_default();
             let mem = reg_u64(&key, "HardwareInformation.qwMemorySize").or_else(|| reg_u64(&key, "HardwareInformation.MemorySize")).unwrap_or(0);
             Some((name, provider, mem))
@@ -108,6 +128,25 @@ pub fn has_nvidia() -> bool {
     }
 }
 
+/// An NVIDIA card with DLSS in this PC now: an RTX. A GeForce GTX has none, and DLSS offered there
+/// gave the game's own anti-aliasing in its place, with HelixSR, which runs on it, not offered.
+pub fn has_rtx() -> bool {
+    if std::env::var("LARP_LAUNCHER_NVIDIA").is_ok_and(|v| v.trim() == "1") {
+        return true;
+    }
+    if !has_nvidia() {
+        return false;
+    }
+    let mut names = adapters().into_iter().filter(|(n, p, _)| format!("{n} {p}").to_ascii_uppercase().contains("NVIDIA")).map(|a| a.0).peekable();
+    // No name to go by: taken to have it, as the game finds out.
+    names.peek().is_none() || names.any(|n| dlss_by_name(&n))
+}
+
+fn dlss_by_name(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    name.contains("RTX") || !["GEFORCE", "GTX", "QUADRO", "TITAN"].iter().any(|old| name.contains(old))
+}
+
 /// The RAM in bytes, and the commit limit (RAM and page files) in bytes.
 pub fn memory() -> (u64, u64) {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -128,6 +167,13 @@ fn screen() -> (u32, u32, u32) {
         return (1920, 1080, 60);
     }
     (mode.dmPelsWidth.max(1), mode.dmPelsHeight.max(1), if mode.dmDisplayFrequency > 1 { mode.dmDisplayFrequency } else { 60 })
+}
+
+impl Hardware {
+    /// The card the game runs on is one of Intel's.
+    pub fn is_intel(&self) -> bool {
+        self.gpu.to_ascii_uppercase().contains("INTEL")
+    }
 }
 
 /// What `larp.exe adapter` says: the card the layer runs on (`name\tMiB\t0xVVVV`).
@@ -399,6 +445,31 @@ mod tests {
     }
 
     #[test]
+    fn only_rtx_cards_have_dlss() {
+        for (name, has) in [
+            ("NVIDIA GeForce RTX 4060", true),
+            ("NVIDIA RTX A2000", true),
+            ("Quadro RTX 4000", true),
+            ("NVIDIA GeForce GTX 1660 SUPER", false),
+            ("NVIDIA GeForce MX450", false),
+            ("Quadro P2000", false),
+        ] {
+            assert_eq!(dlss_by_name(name), has, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_card_taken_out_is_not_this_pcs() {
+        let present = [r"PCI\VEN_1002&DEV_731F&SUBSYS_57011682&REV_C1\6&2D5F1E3&0&00000019".to_owned(), r"ROOT\BasicDisplay\0000".to_owned()];
+        assert!(is_present(r"pci\ven_1002&dev_731f&rev_c1", &present));
+        assert!(!is_present(r"pci\ven_10de&dev_2204", &present));
+        // Nothing to go by: kept.
+        assert!(is_present("", &present));
+        assert!(is_present(r"pci\ven_10de&dev_2204", &[]));
+        assert_eq!(vendor_device("VEN_10"), None);
+    }
+
+    #[test]
     fn present_displays_lists_this_pcs_card() {
         // Windows always has a display device here, the basic driver at least.
         assert!(present_displays().is_some_and(|ids| !ids.is_empty()));
@@ -441,6 +512,13 @@ mod tests {
         let r = recommendation(&hw("AMD", 12.0, 2560, 1600, 60), false);
         assert_eq!(r[0].1, "2560x1440");
         assert_eq!(r[1].1, "fsr quality");
+    }
+
+    #[test]
+    fn a_wide_screen_is_suggested_a_size_the_game_takes() {
+        for (w, h, want) in [(3440, 1440, "2560x1440"), (2560, 1080, "1920x1080"), (5120, 1440, "2560x1440"), (1600, 900, "1280x720")] {
+            assert_eq!(recommendation(&hw("AMD Radeon RX 6800", 16.0, w, h, 144), false)[0].1, want, "{w}x{h}");
+        }
     }
 
     #[test]

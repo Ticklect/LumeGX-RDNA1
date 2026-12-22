@@ -176,6 +176,10 @@ enum Command {
         #[command(subcommand)]
         action: SettingsAction,
     },
+    /// Print the graphics card a run uses: its name, its memory in MiB and its
+    /// vendor, a tab between them (the launcher reads it).
+    #[cfg(windows)]
+    Adapter,
     /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
     /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
     #[cfg(windows)]
@@ -303,6 +307,12 @@ fn main() -> Result<()> {
             }
             .map_err(|e| anyhow::anyhow!(e))?;
             println!("{note}");
+            Ok(())
+        }
+        #[cfg(windows)]
+        Command::Adapter => {
+            let card = larp_gpu::host_adapter()?;
+            println!("{}\t{}\t{:#06x}", card.name, card.memory_mb, card.vendor);
             Ok(())
         }
         #[cfg(windows)]

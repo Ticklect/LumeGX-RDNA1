@@ -189,6 +189,9 @@ fn dark_title_bar() {
     unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(each), 0) };
 }
 
+/// The launcher's argument as an update opens it again.
+pub const UPDATED: &str = "--updated";
+
 enum Check {
     Idle,
     Checking(Receiver<Lookup>),
@@ -215,7 +218,6 @@ struct Task {
 enum Then {
     LabProgress(Box<lab::progress::Plan>),
     ShowCenter(Vec<Release>),
-    ReviewUpdate(Release),
     Profile16,
     Nothing,
     /// The DLLs of a new folder.
@@ -226,11 +228,13 @@ enum Then {
     Report(services::Crash, String),
     /// The suggestion's changes, applied.
     Reco(Vec<(&'static str, String)>),
+    /// A quality preset's upscaler, set, and the FSR it needs, fetched.
+    Preset(&'static str),
     /// PLAY again from its check number `n` (see [`App::play`]).
     Play(u8),
     /// This folder's game left running (`pids`), ended; then PLAY goes on.
     EndGame(Vec<u32>),
-    /// NVIDIA's shader heap: its file shown (true) or declined; then PLAY goes on.
+    /// NVIDIA's shader heap: set (true) or declined; then PLAY goes on.
     NvHeap(bool),
     Update(Release),
     ClearCache,
@@ -239,6 +243,8 @@ enum Then {
     Relaunch,
     /// The game put in the player's Steam library, taken out of it, or Steam opened for it.
     Steam(SteamWork),
+    /// The window closed though DLLs are being installed.
+    CloseAnyway,
 }
 
 /// A question or a note, shown in the launcher's own window. Not Windows' message box:
@@ -288,7 +294,13 @@ pub struct App {
     lang: Lang,
     s: Settings,
     saved: Settings,
+    /// `launcher.ini` as this window last read or wrote it: what differs there now is another
+    /// window's.
+    on_disk: Settings,
+    focused: bool,
     has_nvidia: bool,
+    /// One of them has DLSS (an RTX); elsewhere HelixSR's is offered.
+    has_rtx: bool,
     hw: Option<Hardware>,
     hw_rx: Option<Receiver<Hardware>>,
     page: usize,
@@ -321,7 +333,19 @@ pub struct App {
     notice: bool,
     /// The game the launcher started, while it runs: a thread waits on its process and says
     /// when it ends (see [`App::watch_game`]). Meanwhile nothing else is looked at.
-    game_rx: Option<Receiver<()>>,
+    /// Its exit code, if it has one.
+    game_rx: Option<Receiver<Option<i32>>>,
+    /// When that game was started, and whether the window closes once it stays up ([`STAYS_UP`]).
+    game_started: Option<std::time::Instant>,
+    close_when_up: bool,
+    /// The window closes whatever is under way: the player said so.
+    leaving: bool,
+    /// A report's zip (none: no logs) and its address, while they are made.
+    report_rx: Option<Receiver<(Option<PathBuf>, String)>>,
+    /// NVIDIA's shader heap being set: its size after, in MiB.
+    nv_rx: Option<Receiver<Option<u32>>>,
+    /// Another folder's saves being copied: robocopy's code, and that folder.
+    saves_rx: Option<(PathBuf, Receiver<i32>)>,
     /// LumeGX on the player's Discord profile while this window is open (`App::on_discord`).
     discord: larp_net::discord::Presence,
 }
@@ -329,6 +353,10 @@ pub struct App {
 /// How often the launcher looks for a game it did not start itself (one started from
 /// elsewhere, or running when the launcher opened). A game it started tells it when it ends.
 const GAME_LOOK: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// A game that ends sooner than this did not start, and is said so: with "close on play" the
+/// window waits for it before it closes.
+const STAYS_UP: std::time::Duration = std::time::Duration::from_secs(6);
 
 impl App {
     pub fn new(root: Root, lang_arg: Option<String>, page_arg: Option<usize>) -> App {
@@ -369,16 +397,25 @@ impl App {
             zoom_base: None,
             reco_offer: None,
             saved: s.clone(),
+            on_disk: loaded,
+            focused: true,
             game_was_running: false,
             game_checked: None,
             logs_rx: None,
             logs_stop: Arc::default(),
             notice,
             game_rx: None,
+            game_started: None,
+            close_when_up: false,
+            leaving: false,
+            report_rx: None,
+            nv_rx: None,
+            saves_rx: None,
             discord: Default::default(),
             s,
             lang,
             has_nvidia: system::has_nvidia(),
+            has_rtx: system::has_rtx(),
             hw: None,
             hw_rx: Some(rx),
             page,
@@ -468,6 +505,7 @@ impl App {
             }
         };
         let mut selected = None;
+        let mut skip = false;
         let (mark, color) = match d.kind {
             Kind::Info => ("i", c::SUB),
             Kind::Question => ("?", c::SUB),
@@ -495,6 +533,11 @@ impl App {
             ui.add_space(16.0);
             if let Then::ShowCenter(releases) = &d.yes {
                 selected = self.update_choices(ui, releases);
+                ui.label(RichText::new(self.tr(
+                    "La versión anterior queda en Vista-backups. El lanzador se vuelve a abrir solo.",
+                    "A versão anterior fica em Vista-backups. O launcher abre de novo sozinho.",
+                    "The previous version stays in Vista-backups. The launcher opens again by itself.",
+                )).font(desc()).color(c::SUB));
                 ui.add_space(12.);
             }
             // As tall as the buttons (a layout of its own would take the height left).
@@ -508,14 +551,26 @@ impl App {
                 if button(ui, yes_label, !notice, 96.0, 32.0).clicked() {
                     answer = Some(true);
                 }
+                if notice {
+                    ui.add_space(8.0);
+                    skip = ui.link(RichText::new(self.tr("Omitir esta versión", "Pular esta versão", "Skip this version")).font(desc()).color(c::SUB)).clicked();
+                }
             });
         });
+        if skip {
+            if let Some(Dialog { yes: Then::ShowCenter(releases), .. }) = self.dialogs.pop_front() {
+                self.skip_versions(&releases);
+            }
+            return None;
+        }
         if let Some(release) = selected {
             self.dialogs.pop_front();
-            return Some(Then::ReviewUpdate(release));
+            return Some(Then::Update(release));
         }
         if answer.is_none() {
-            let enter = !matches!(d.yes,Then::Update(_) | Then::LabProgress(_)) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+            // What cannot be taken back is answered by its button only.
+            let by_button = matches!(d.yes, Then::Update(_) | Then::LabProgress(_) | Then::EndGame(_) | Then::Reset | Then::ClearCache | Then::CloseAnyway);
+            let enter = ctx.input_mut(take_enter) && !by_button;
             if enter {
                 answer = Some(true);
             } else if shown.should_close() && !shown.backdrop_response.clicked() {
@@ -533,9 +588,17 @@ impl App {
         match then {
             Then::LabProgress(plan) => self.apply_progress(&plan),
             Then::ShowCenter(_) => {self.page=5;self.hub.jump=true;}
-            Then::ReviewUpdate(release) => self.confirm_release(release),
             Then::Nothing => {}
             Then::Steam(work) => self.start_steam(work),
+            Then::CloseAnyway => {
+                // It moves files by now: it ends in a moment, and opens the launcher again.
+                if self.updating() && !crate::recovery::cancel() {
+                    return;
+                }
+                self.leaving = true;
+                deps::stop();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
             Then::Deps(sets) => self.start_task(Work::Deps(sets)),
             Then::Saves(None) => self.s.set("saves_import", "declined"),
             Then::Saves(Some(folder)) => self.import_saves(&folder),
@@ -544,6 +607,10 @@ impl App {
                 for (k, v) in changes {
                     self.s.set(k, v);
                 }
+            }
+            Then::Preset(upscaler) => {
+                self.apply_preset(upscaler);
+                self.start_task(Work::Deps(vec![deps::Set::Fsr]));
             }
             Then::Play(n) => self.play(ctx, n),
             Then::EndGame(pids) => {
@@ -554,28 +621,19 @@ impl App {
                     self.say(self.t("m_running_stuck").to_owned(), Kind::Error);
                 }
             }
-            Then::NvHeap(show) => {
-                if show {
-                    let cmd = self.root.dir.join("nvidia-shader-heap.cmd");
-                    if cmd.is_file() {
-                        paths::show_in_folder(&cmd);
-                    } else {
-                        paths::open(&self.root.dir.display().to_string());
-                    }
-                } else {
-                    self.s.set("nv_heap", "declined");
-                }
+            Then::NvHeap(true) => {
+                let Some(layer) = self.root.layer.clone() else { return };
+                let (tx, rx) = channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(services::set_nv_heap(&layer));
+                });
+                self.nv_rx = Some(rx);
+            }
+            Then::NvHeap(false) => {
+                self.s.set("nv_heap", "declined");
                 self.play(ctx, 5);
             }
-            Then::Update(rel) => {
-                if paths::game_running() {
-                    self.say(fmt(self.t("m_update_bad"), &[self.t("m_close_game")]), Kind::Warning);
-                } else {
-                    self.page = 5;
-                    self.hub.jump = true;
-                    self.start_task(Work::Update(rel));
-                }
-            }
+            Then::Update(rel) => self.begin_update(rel, false),
             Then::ClearCache => self.start_task(Work::ClearCache),
             Then::Profile16 => self.s.apply_16gb(play::dlss_runs(self.root.layer.as_ref())),
             Then::Reset => {
@@ -583,10 +641,37 @@ impl App {
                 self.s.reset(&dir);
             }
             Then::Relaunch => {
-                let _ = std::process::Command::new(std::env::current_exe().unwrap_or_else(|_| self.root.dir.join(paths::LAUNCHER_EXE))).current_dir(&self.root.dir).spawn();
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                // The new one reads them.
+                let _ = self.keep();
+                let mut next = std::process::Command::new(std::env::current_exe().unwrap_or_else(|_| self.root.dir.join(paths::LAUNCHER_EXE)));
+                next.current_dir(&self.root.dir).arg(UPDATED);
+                // Where the update was asked for; one that came by itself opens as ever.
+                if !self.hub.by_itself {
+                    next.args(["--page", "5"]);
+                }
+                match next.spawn() {
+                    Ok(_) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                    Err(e) => {
+                        let text = self.tr(
+                            "La actualización está instalada, pero el lanzador no se abrió solo. Ciérralo y ábrelo de nuevo.",
+                            "A atualização foi instalada, mas o launcher não abriu sozinho. Feche e abra de novo.",
+                            "The update is installed, but the launcher did not open by itself. Close it and open it again.",
+                        );
+                        self.say(format!("{text}\n\n{e}"), Kind::Warning);
+                    }
+                }
             }
         }
+    }
+
+    /// What a quality preset sets: its upscaler, on the newest FSR (HelixSR's FSR 4 stays where it
+    /// is chosen and there: "newest" is FSR 3.1 on the cards it is for), a little sharpened.
+    fn apply_preset(&mut self, upscaler: &'static str) {
+        self.s.set("upscaler", upscaler);
+        if !play::helix_fsr_chosen(&self.s, self.root.layer.as_ref()) {
+            self.s.set("fsr_version", "newest");
+        }
+        self.s.set("sharpening", "0.2");
     }
 
     fn num(&self, v: &str) -> String {
@@ -623,6 +708,9 @@ impl App {
         if self.frames == 2 {
             dark_title_bar();
             update::tidy(&self.root);
+            if self.root.packaged && let Some(layer) = self.root.layer.clone() {
+                std::thread::spawn(move || deps::tidy(&layer.bin));
+            }
         }
         if self.frames != 3 {
             return;
@@ -647,7 +735,7 @@ impl App {
         if !play::has_fsr(layer) {
             sets.push(deps::Set::Fsr);
         }
-        if self.has_nvidia && !play::has_dlss(layer) {
+        if self.has_rtx && !play::has_dlss(layer) {
             sets.push(deps::Set::Dlss);
         }
         self.ask(self.t("m_deps_first"), Kind::Question, Then::Deps(sets));
@@ -668,12 +756,60 @@ impl App {
             return;
         }
         let Some(layer) = self.root.layer.clone() else { return };
-        let code = services::robocopy(&folder.join("data"), &layer.home.join("data"), &["/E"]);
+        if self.saves_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        let (from, to) = (folder.join("data"), layer.home.join("data"));
+        // Not the game's own `temp`: crash dumps, gigabytes at times.
+        std::thread::spawn(move || {
+            let _ = tx.send(services::robocopy(&from, &to, &["/E", "/XD", "temp"]));
+        });
+        self.saves_rx = Some((folder.to_path_buf(), rx));
+    }
+
+    /// NVIDIA's shader heap set, or not (the player told Windows no): PLAY goes on.
+    fn poll_nv(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.nv_rx else { return };
+        let mb = match rx.try_recv() {
+            Ok(mb) => mb,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(_) => None,
+        };
+        self.nv_rx = None;
+        if mb.is_some_and(|mb| mb >= 1024) {
+            self.s.set("nv_heap", "done");
+            self.play(ctx, 5);
+            return;
+        }
+        let text = self.tr(
+            "La memoria para shaders de NVIDIA no se cambió: Windows no dio permiso o el controlador lo rechazó.\n\n¿Jugar de todos modos?",
+            "O espaço de shaders da NVIDIA não foi alterado: o Windows não deu permissão ou o driver recusou.\n\nJogar mesmo assim?",
+            "NVIDIA's shader heap was not changed: Windows gave no permission, or the driver refused.\n\nPlay anyway?",
+        );
+        self.ask(text, Kind::Warning, Then::Play(5));
+    }
+
+    /// The end of [`App::import_saves`].
+    fn poll_saves(&mut self) {
+        let Some((folder, rx)) = &self.saves_rx else { return };
+        let code = match rx.try_recv() {
+            Ok(code) => code,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(_) => 16,
+        };
+        let folder = folder.clone();
+        self.saves_rx = None;
         if code >= 8 {
             self.say(fmt(self.t("m_saves_failed"), &[&format!("robocopy {code}")]), Kind::Warning);
             return;
         }
         self.s.set("saves_import", "done");
+        // The settings that came along are the player's too, and their keys, kept beside `data`.
+        if let Some(layer) = &self.root.layer {
+            play::import_keys(&folder.join("controls.ini"), layer);
+        }
+        play::take_from_game(&mut self.s, self.root.layer.as_ref());
         self.say(self.t("m_saves_copied"), Kind::Info);
     }
 
@@ -725,6 +861,13 @@ impl App {
         self.logs_rx = Some(rx);
     }
 
+    /// Writes the choices, with what another window of the launcher changed meanwhile.
+    fn keep(&mut self) -> std::io::Result<()> {
+        let done = play::keep(&mut self.s, &mut self.on_disk, &self.root.ini());
+        self.saved = self.s.clone();
+        done
+    }
+
     fn offer_crash(&mut self) {
         let Some(crash) = services::last_crash(self.root.layer.as_ref()) else { return };
         if self.s.get("crash_seen").parse::<i64>().unwrap_or(0) >= crash.when {
@@ -732,8 +875,7 @@ impl App {
         }
         // Kept at once: a launcher closed by force or by a crash would ask about it again.
         self.s.set("crash_seen", crash.when.to_string());
-        let _ = self.s.save(&self.root.ini());
-        self.saved = self.s.clone();
+        let _ = self.keep();
         let mut what = crash.what.clone();
         if what.chars().count() > 300 {
             what = what.chars().take(300).collect::<String>() + "...";
@@ -747,17 +889,77 @@ impl App {
     /// report form opened, filled in with this PC and, after a crash, the crash (`crash`).
     fn report(&mut self, crash: Option<(&services::Crash, &str)>) {
         let Some(layer) = self.root.layer.clone() else { return };
-        // The zip on the clipboard, for the form opened below (a URL can't carry a file).
-        match services::log_zip(&layer) {
+        if self.report_rx.is_some() {
+            return;
+        }
+        let crash = crash.map(|(crash, when)| (crash.clone(), when.to_owned()));
+        let (hw, version) = (self.hw.clone(), self.root.version.clone());
+        // The Status check's answer, or, while it still runs, the same check there.
+        let swaps = self.swaps_rx.is_none().then(|| self.swaps.clone());
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let zip = services::make_log_zip(&layer);
+            let hw = hw.unwrap_or_else(|| system::hardware(Some(&layer)));
+            let (card, pc) = system::report_lines(&hw);
+            let swaps = swaps.unwrap_or_else(|| deps::all_swapped(&layer.bin));
+            let crash = crash.as_ref().map(|(crash, when)| (crash, when.as_str()));
+            let _ = tx.send((zip, services::report_url(crash, &version, &card, &pc, &deps::report_line(&swaps))));
+        });
+        self.report_rx = Some(rx);
+    }
+
+    /// The report made: its zip shown and on the clipboard, for the form opened (a URL can't
+    /// carry a file).
+    fn poll_report(&mut self) {
+        let Some(rx) = &self.report_rx else { return };
+        let made = match rx.try_recv() {
+            Ok(made) => made,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(_) => {
+                self.report_rx = None;
+                return;
+            }
+        };
+        self.report_rx = None;
+        let (zip, url) = made;
+        if let Some(zip) = &zip {
+            paths::show_in_folder(zip);
+        }
+        match zip {
             None => self.say(self.t("m_no_zip"), Kind::Warning),
             Some(zip) if paths::copy_file(&zip) => self.say(self.t("m_zip_copied"), Kind::Info),
             Some(_) => {}
         }
-        let hw = self.hw.clone().unwrap_or_else(|| system::hardware(Some(&layer)));
-        let (card, pc) = system::report_lines(&hw);
-        // The Status check's answer, or, while it still runs, the same check here.
-        let swaps = if self.swaps_rx.is_some() { deps::all_swapped(&layer.bin) } else { self.swaps.clone() };
-        paths::open(&services::report_url(crash, &self.root.version, &card, &pc, &deps::report_line(&swaps)));
+        paths::open(&url);
+    }
+
+    /// What [`crate::recovery::recover`] did at the start.
+    pub fn say_recovered(&mut self, done: Option<anyhow::Result<String>>) {
+        match done {
+            None => {}
+            Some(Ok(version)) => {
+                let text = fmt(
+                    self.tr(
+                        "La última actualización se interrumpió. LumeGX volvió a la versión {0}; puedes actualizar de nuevo.",
+                        "A última atualização foi interrompida. O LumeGX voltou para a versão {0}; você pode atualizar de novo.",
+                        "The last update was cut short. LumeGX is back at version {0}; you can update again.",
+                    ),
+                    &[&version],
+                );
+                self.say(text, Kind::Info);
+            }
+            Some(Err(e)) => {
+                let text = fmt(
+                    self.tr(
+                        "La última actualización se interrumpió y no se pudo deshacer. Descarga LumeGX de nuevo y descomprímelo en esta carpeta; tus partidas y ajustes se quedan.\n\n{0}",
+                        "A última atualização foi interrompida e não deu para desfazer. Baixe o LumeGX de novo e extraia nesta pasta; seus saves e ajustes ficam.\n\n{0}",
+                        "The last update was cut short and could not be undone. Download LumeGX again and unpack it over this folder; your saves and settings stay.\n\n{0}",
+                    ),
+                    &[&format!("{e:#}")],
+                );
+                self.say(text, Kind::Error);
+            }
+        }
     }
 
     /// The suggestion against the choices now; applied if the player says so. `first`: the
@@ -791,7 +993,7 @@ impl App {
             lines.push(self.t("reco_ram").to_owned());
         }
         // No DLSS on this PC yet: where the cleaner picture is got.
-        if !self.has_nvidia && !helixsr {
+        if !self.has_rtx && !helixsr {
             lines.push(self.t("reco_helixsr").to_owned());
         }
         let pc = format!("{}, {:.0} GB", hw.gpu, hw.vram_gb);
@@ -839,12 +1041,7 @@ impl App {
             "window_mode" => vec![("borderless".into(), t("v_borderless")), ("fullscreen".into(), t("v_fullscreen")), ("windowed".into(), t("v_windowed"))],
             "resolution" => std::iter::once(("default".to_owned(), t("v_res_default")))
                 .chain(RES_SIZES.iter().map(|s| {
-                    let note = match *s {
-                        "3840x2160" => " (4K)",
-                        "5120x2160" | "3840x1600" | "3440x1440" | "2560x1080" => " (21:9)",
-                        "5120x1440" | "3840x1080" => " (32:9)",
-                        _ => "",
-                    };
+                    let note = if *s == "3840x2160" { " (4K)" } else { "" };
                     ((*s).to_owned(), format!("{}{note}", s.replace('x', " × ")))
                 }))
                 .collect(),
@@ -853,8 +1050,8 @@ impl App {
                 // Off first, as in the frame generation list.
                 let mut v = vec![("game taa".to_owned(), t("v_game_taa"))];
                 // HelixSR's DLSS on cards without NVIDIA's: the same modes, marked as its.
-                let helixsr = !self.has_nvidia && play::helixsr_dll(self.root.layer.as_ref()).is_some();
-                if self.has_nvidia || helixsr {
+                let helixsr = !self.has_rtx && play::helixsr_dll(self.root.layer.as_ref()).is_some();
+                if self.has_rtx || helixsr {
                     for m in ["native", "quality", "balanced", "performance"] {
                         let key = format!("v_dlss_{m}");
                         let text = self.t(&key).to_owned();
@@ -897,14 +1094,16 @@ impl App {
                     ("mvfg 3x".to_owned(), "MVFG 3×".to_owned()),
                     ("mvfg 4x".to_owned(), "MVFG 4×".to_owned()),
                 ];
-                if self.has_nvidia {
+                if self.has_rtx {
                     // What the card does not reach, the layer lowers and says.
                     for n in ["2", "3", "4"] {
                         v.push((format!("dlss {n}x"), format!("DLSS {n}×")));
                     }
                 }
                 if play::has_xess(self.root.layer.as_ref()) {
-                    for n in ["2", "3", "4"] {
+                    // Past 2× on Intel's cards only: the layer lowers it to 2× on any other.
+                    let most: &[&str] = if self.hw.as_ref().is_none_or(Hardware::is_intel) { &["2", "3", "4"] } else { &["2"] };
+                    for n in most {
                         v.push((format!("xess {n}x"), format!("Intel XeSS {n}×")));
                     }
                 }
@@ -919,7 +1118,7 @@ impl App {
                 ("custom".into(), t("v_kb_custom")),
                 ("darner".into(), t("v_kb_darner")),
             ],
-            "mouse_sens" => ["0.5", "0.75", "1.0", "1.25", "1.5", "2.0"]
+            "mouse_sens" => play::MOUSE_SENS
                 .iter()
                 .map(|v| ((*v).to_owned(), if *v == "1.0" { format!("{} ({})", self.num(v), t("v_sens_default")) } else { self.num(v) }))
                 .collect(),
@@ -938,8 +1137,22 @@ impl App {
     /// a game already running, 4 NVIDIA's shader heap, 5 the start. A question stops it; its
     /// Yes goes on from the next check.
     fn play(&mut self, ctx: &egui::Context, from: u8) {
-        
-        if self.updating() {return}
+        if self.updating() {
+            return;
+        }
+        // The window may close with the game's start, and Steam would stay closed.
+        if self.trophies.work.is_some() {
+            self.say(self.steam_busy(), Kind::Info);
+            return;
+        }
+        if self.nv_rx.is_some() {
+            return;
+        }
+        if self.saves_rx.is_some() {
+            let text = self.tr("Las partidas aún se están copiando.", "Os saves ainda estão sendo copiados.", "The saves are still being copied.");
+            self.say(text, Kind::Info);
+            return;
+        }
         let Some(layer) = self.root.layer.clone() else { return };
         if from == 0 {
             match self.game_state() {
@@ -981,22 +1194,21 @@ impl App {
         if from <= 4 && self.nv_heap(&layer) {
             return;
         }
-        let _ = self.s.save(&self.root.ini());
-        self.saved = self.s.clone();
+        let _ = self.keep();
         // Nothing is sent while the game runs: an upload under way ends here, and its session
         // is sent after this one.
         self.logs_stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        match play::start(&self.s, &layer) {
+        let started = play::start(&mut self.s, &layer);
+        // What the game's files hold now is kept with the choices.
+        let _ = self.keep();
+        match started {
             Ok(game) => {
                 // The music makes way for the game.
                 if let Some(audio) = self.audio.as_mut() {
                     audio.fade_out_music(1.5);
                 }
-                if self.s.on("close_on_play") {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                } else {
-                    self.watch_game(game, ctx);
-                }
+                self.close_when_up = self.s.on("close_on_play");
+                self.watch_game(game, ctx);
             }
             Err(e) => {
                 self.say(fmt(self.t("m_failed"), &[&e.to_string()]), Kind::Error);
@@ -1067,14 +1279,18 @@ impl App {
         if self.task.is_some() {
             return;
         }
-        let Some(layer) = self.root.layer.clone() else { return };
+        // An update also puts back a larp.exe that is gone.
+        let layer = self.root.layer.clone();
+        if layer.is_none() && !matches!(work, Work::Update(_)) {
+            return;
+        }
         let progress: Progress = Arc::new(Mutex::new(String::new()));
         let (tx, rx) = channel();
         let p = progress.clone();
         let root = self.root.clone();
         match &work {
             Work::Deps(sets) => {
-                let sets = sets.clone();
+                let (Some(layer), sets) = (layer, sets.clone()) else { return };
                 std::thread::spawn(move || {
                     let mut lines = Vec::new();
                     for set in sets {
@@ -1091,6 +1307,7 @@ impl App {
                 });
             }
             Work::ClearCache => {
+                let Some(layer) = layer else { return };
                 std::thread::spawn(move || {
                     services::clear_cache(&layer, &|n| {
                         if let Ok(mut s) = p.lock() {
@@ -1102,6 +1319,7 @@ impl App {
             }
             Work::Update(release) => {
                 let release = release.clone();
+                crate::recovery::begin();
                 std::thread::spawn(move || {
                     let _ = tx.send(update::install(&root, &release, &p).map(|()| Vec::new()).map_err(|e| format!("{e:#}")));
                 });
@@ -1116,12 +1334,39 @@ impl App {
         let (tx, rx) = channel();
         let wake = ctx.clone();
         std::thread::spawn(move || {
-            let _ = game.wait();
-            let _ = tx.send(());
+            let code = game.wait().ok().and_then(|e| e.code());
+            let _ = tx.send(code);
             wake.request_repaint();
         });
         self.game_rx = Some(rx);
+        self.game_started = Some(std::time::Instant::now());
         self.game_was_running = true;
+    }
+
+    /// The game just ended, with `code`: one that never came up is said so, with the last thing
+    /// it said; a crash it wrote down is offered as at the launcher's start.
+    fn game_ended(&mut self, code: Option<i32>) {
+        let short = self.game_started.take().is_some_and(|t| t.elapsed() < STAYS_UP);
+        self.close_when_up = false;
+        // F10's restart ends one game and starts another.
+        if self.game_was_running {
+            return;
+        }
+        let asked = self.dialogs.len();
+        self.offer_crash();
+        if short && code != Some(0) && self.dialogs.len() == asked {
+            let said = self.root.layer.as_ref().and_then(services::last_words).unwrap_or_default();
+            let code = code.map_or_else(|| "?".to_owned(), |c| format!("{:#x}", c as u32));
+            let text = fmt(
+                self.tr(
+                    "El juego se cerró nada más abrirse (código {0}).\n\n{1}\n\nEl registro está en logs\\play.log.",
+                    "O jogo fechou logo ao abrir (código {0}).\n\n{1}\n\nO registro está em logs\\play.log.",
+                    "The game closed as soon as it opened (code {0}).\n\n{1}\n\nIts log is logs\\play.log.",
+                ),
+                &[&code, &said],
+            );
+            self.say(text, Kind::Error);
+        }
     }
 
     /// What the player's Discord profile shows for the launcher: LumeGX, unless the player has
@@ -1138,18 +1383,27 @@ impl App {
         }
     }
 
-    fn poll(&mut self, ctx: &egui::Context) {
+    /// What [`App::poll`] and a minimized window look at alike.
+    fn look_at_game(&mut self, ctx: &egui::Context) {
         // The game ended since the last look? Then its F10 menu's changes are taken back. A game
         // the launcher started says so itself; any other is looked for every GAME_LOOK.
         if let Some(rx) = &self.game_rx {
-            if !matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+            let ended = rx.try_recv();
+            if !matches!(ended, Err(std::sync::mpsc::TryRecvError::Empty)) {
                 self.game_rx = None;
                 play::sync_from_game(&mut self.s, self.root.layer.as_ref());
                 // Another copy, started from elsewhere, may still run.
                 self.game_was_running = paths::game_running();
                 self.music_after_game(ctx);
                 self.game_checked = Some(std::time::Instant::now());
+                self.game_ended(ended.ok().flatten());
                 self.send_logs();
+            } else if self.close_when_up {
+                if self.game_started.is_none_or(|t| t.elapsed() >= STAYS_UP) {
+                    self.close_when_up = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
             }
         } else if self.game_checked.is_none_or(|t| t.elapsed() >= GAME_LOOK) {
             self.game_checked = Some(std::time::Instant::now());
@@ -1168,7 +1422,14 @@ impl App {
                 self.music_after_game(ctx);
             }
         }
-        self.poll_steam();
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        self.look_at_game(ctx);
+        self.poll_steam(ctx);
+        self.poll_report();
+        self.poll_saves();
+        self.poll_nv(ctx);
         if let Some(rx) = &self.logs_rx
             && let Ok(done) = rx.try_recv()
         {
@@ -1185,6 +1446,9 @@ impl App {
         if let Some(rx) = &self.hw_rx
             && let Ok(hw) = rx.try_recv()
         {
+            if !hw.is_intel() && matches!(self.s.get("frame_generation"), "xess 3x" | "xess 4x") {
+                self.s.set("frame_generation", "xess 2x");
+            }
             self.hw = Some(hw);
             self.hw_rx = None;
             if self.reco_pending_first {
@@ -1202,6 +1466,7 @@ impl App {
             match rx.try_recv() {
                 Ok(data) => self.on_catalog(data),
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.hub.failures += 1;
                     self.check = Check::Failed(self.tr("Consulta interrumpida", "Consulta interrompida", "Check interrupted").into());
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -1217,8 +1482,11 @@ impl App {
             let task = self.task.take();
             match (task.map(|t| t.work), result) {
                 (Some(Work::Update(rel)), Ok(_)) => {
-                    let msg=if rel.vista{format!("Vista {} · {}",rel.version_text(),self.tr("Se reiniciará Vista.","O Vista será reiniciado.","Vista will restart."))}else{fmt(self.t("m_update_done"), &[&rel.version_text()])};self.say_then(msg, Kind::Info, Then::Relaunch);
+                    self.installed(&rel);
+                    self.run(Then::Relaunch, ctx);
                 }
+                // The player's own doing: said where the button was, with nothing to answer.
+                (Some(Work::Update(_)), Err(_)) if crate::recovery::cancelled() => self.hub.cancelled = true,
                 (Some(Work::Update(_)), Err(e)) => {
                     self.say(fmt(self.t("m_update_bad"), &[&e]), Kind::Warning);
                 }
@@ -1250,7 +1518,7 @@ impl App {
                 }
                 Some((_, Ok(note))) => {
                     // What the files now hold becomes the launcher's, so that PLAY keeps it.
-                    play::sync_from_game(&mut self.s, self.root.layer.as_ref());
+                    play::take_from_game(&mut self.s, self.root.layer.as_ref());
                     self.say(fmt(self.t("m_imported"), &[&note]), Kind::Info);
                 }
                 Some((_, Err(None))) => self.say(self.t("m_share_no_game"), Kind::Warning),
@@ -1262,10 +1530,10 @@ impl App {
         {
             self.folder_rx = None;
             if let Some(p) = picked {
-                self.s.set("game_dir", p.display().to_string().trim_end_matches('\\'));
+                self.s.set("game_dir", paths::tidy_dir(&p.display().to_string()));
             }
         }
-        if self.task.is_some() || matches!(self.check, Check::Checking(_)) || self.hw_rx.is_some() || self.swaps_rx.is_some() || self.folder_rx.is_some() || self.share_rx.is_some() {
+        if self.task.is_some() || matches!(self.check, Check::Checking(_)) || self.hw_rx.is_some() || self.swaps_rx.is_some() || self.folder_rx.is_some() || self.share_rx.is_some() || self.report_rx.is_some() || self.saves_rx.is_some() || self.nv_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }
@@ -1276,7 +1544,7 @@ impl App {
             return;
         };
         if !rel.ready { self.page=5;self.hub.jump=true;return; }
-        self.confirm_release(rel.clone());
+        self.begin_update(rel.clone(), false);
     }
 
     fn keys(&mut self, ctx: &egui::Context) -> bool {
@@ -1298,12 +1566,25 @@ impl App {
                 if i.key_pressed(egui::Key::PageUp) {
                     self.page = [6, 0, 1, 2, 3, 4, TROPHIES, 5, 6, 7][self.page];
                 }
-            } else if i.key_pressed(egui::Key::Enter) && !i.modifiers.any() {
+            } else if i.events.iter().any(is_enter) {
                 play = true;
             }
         });
         play && !ctx.egui_wants_keyboard_input() && !egui::Popup::is_any_open(ctx) && self.task.is_none() && self.dialogs.is_empty() && self.folder_rx.is_none()
     }
+}
+
+/// Enter pressed, alone. Not one still held down from before: Windows repeats the key, and a held
+/// Enter answered each question as it came, the one that ends the running game too.
+fn is_enter(e: &egui::Event) -> bool {
+    matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, modifiers, .. } if !modifiers.any())
+}
+
+/// Whether Enter was pressed ([`is_enter`]); nothing after this sees it, nor its repeats.
+fn take_enter(i: &mut egui::InputState) -> bool {
+    let pressed = i.events.iter().any(is_enter);
+    i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, .. }));
+    pressed
 }
 
 // ---- widgets ----
@@ -1359,13 +1640,32 @@ impl eframe::App for App {
         if self.page == TROPHIES && ctx.input(|i| i.viewport().minimized) != Some(true) {
             ctx.request_repaint_after(TROPHIES_LOOK);
         }
+        // Minimized, only this runs: the music makes way for a game started from elsewhere, and one
+        // started here is seen to end.
+        if ctx.input(|i| i.viewport().minimized) == Some(true) && self.audio.is_some() {
+            self.hold_close(ctx);
+            self.look_at_game(ctx);
+            if self.audio.as_mut().is_some_and(|a| a.tick()) {
+                ctx.request_repaint_after(std::time::Duration::from_millis(30));
+            } else if self.game_rx.is_none() {
+                ctx.request_repaint_after(GAME_LOOK);
+            }
+        }
+        // Minimized, only this runs: a Steam button's work ends, and holds the window, here too.
+        if self.trophies.work.is_some() {
+            self.hold_close(ctx);
+            self.poll_steam(ctx);
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.first_frames(&ctx);
         self.poll(&ctx);
-        let enter = self.keys(&ctx);
+        // The Enter that ends the opening is the opening's: it is not PLAY too.
+        let opening = !self.intro_done;
+        let enter = self.keys(&ctx) && !opening;
         self.shell(ui,&ctx);
         if let Some(audio) = self.audio.as_mut()
             && audio.tick()
@@ -1373,7 +1673,7 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
         paint_glows(&ctx);
-        if self.updating() && ctx.input(|i|i.viewport().close_requested()){ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);}
+        self.hold_close(&ctx);
         let first = self.frames > 3 && std::mem::take(&mut self.play_first);
         if first || (enter && self.page!=7 && self.page!=5 && self.root.layer.is_some()) {
             self.play(&ctx, 0);
@@ -1386,8 +1686,15 @@ impl eframe::App for App {
             self.run(then, &ctx);
             ctx.request_repaint();
         }
+        let now = ctx.input(|i| i.focused);
+        let focused = now && !std::mem::replace(&mut self.focused, now);
         if self.s != self.saved {
-            if let Err(err)=self.s.save(&self.root.ini()){self.say(err.to_string(),Kind::Error);}
+            if let Err(err) = self.keep() {
+                self.say(err.to_string(), Kind::Error);
+            }
+        } else if focused {
+            // Back to this window: what another one changed meanwhile shows here.
+            play::take_in_others(&mut self.s, &mut self.on_disk, &self.root.ini());
             self.saved = self.s.clone();
         }
         self.discord.want(self.on_discord());
@@ -1397,6 +1704,68 @@ impl eframe::App for App {
 pub fn window_icon()->egui::IconData {
     let im=image::load_from_memory(include_bytes!("../assets/vista.png")).expect("embedded icon").into_rgba8();
     egui::IconData{width:im.width(),height:im.height(),rgba:im.into_raw()}
+}
+
+#[cfg(test)]
+mod enter_key {
+    use super::*;
+
+    fn app(name: &str) -> (App, egui::Context) {
+        let dir = std::env::temp_dir().join(format!("larp-enter-{name}-{}", std::process::id()));
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        (App::new(Root::at(&dir), Some("en".into()), None), ctx)
+    }
+
+    /// A frame at `time` of what `each` draws, with Enter let go and pressed (`Some(false)`) or still
+    /// held from an earlier frame (`Some(true)`): egui itself tells a repeat by that.
+    fn frame<T>(ctx: &egui::Context, time: f64, enter: Option<bool>, mut each: impl FnMut() -> T) -> T {
+        let key = |pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        let events = match enter {
+            None => vec![],
+            Some(true) => vec![key(true)],
+            Some(false) => vec![key(false), key(true)],
+        };
+        let input = egui::RawInput { screen_rect: Some(area(0., 0., 900., 560.)), time: Some(time), events, ..Default::default() };
+        let mut out = None;
+        ctx.run_ui(input, |_| out = Some(each())).textures_delta.clear();
+        out.unwrap()
+    }
+
+    #[test]
+    fn a_held_enter_answers_nothing_and_none_ends_the_running_game() {
+        let (mut app, ctx) = app("held");
+        assert!(frame(&ctx, 0., Some(false), || app.keys(&ctx)), "PLAY, and the key stays down");
+        app.ask("go on?", Kind::Question, Then::Play(3));
+        assert!(frame(&ctx, 0.05, Some(true), || app.show_dialog(&ctx)).is_none(), "a repeat is not an answer");
+        assert!(!frame(&ctx, 0.1, Some(true), || app.keys(&ctx)));
+        assert!(matches!(frame(&ctx, 0.2, Some(false), || app.show_dialog(&ctx)), Some(Then::Play(3))));
+        for then in [Then::EndGame(vec![1]), Then::Reset, Then::ClearCache, Then::CloseAnyway] {
+            app.ask("sure?", Kind::Warning, then);
+            assert!(frame(&ctx, 1., Some(false), || app.show_dialog(&ctx)).is_none(), "its button only");
+            assert_eq!(app.dialogs.len(), 1);
+            app.dialogs.clear();
+        }
+        assert!(frame(&ctx, 2., Some(false), || app.keys(&ctx)), "Enter on a page still plays");
+    }
+
+    #[test]
+    fn the_enter_that_skips_the_opening_answers_no_question() {
+        let (mut app, ctx) = app("opening");
+        app.s.set("music", "off");
+        // The opening is under way (begun here, so that no sound is started).
+        app.intro = Some(0.);
+        app.ask("go on?", Kind::Question, Then::Play(3));
+        assert!(frame(&ctx, 0.5, None, || app.intro(&ctx)));
+        let answered = frame(&ctx, 1., Some(false), || {
+            assert!(!app.intro(&ctx), "skipped");
+            app.show_dialog(&ctx)
+        });
+        assert!(answered.is_none() && app.dialogs.len() == 1);
+        // Still held down after it.
+        assert!(frame(&ctx, 1.5, Some(true), || app.show_dialog(&ctx)).is_none());
+    }
 }
 
 #[cfg(test)]

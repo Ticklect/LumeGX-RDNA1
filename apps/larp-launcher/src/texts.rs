@@ -64,7 +64,7 @@ impl Lang {
     }
 }
 
-static ES: [(&str, &str); 268] = [
+static ES: [(&str, &str); 271] = [
     ("achievement_popup", "Aviso en el juego"),
     ("achievement_popup_note", "Muestra un aviso con sonido sobre el juego al desbloquear un logro. Se guardan igual con esto apagado."),
     ("agility_missing", "Falta este componente obligatorio"),
@@ -73,7 +73,9 @@ static ES: [(&str, &str); 268] = [
     ("audio_lock", "Mantener el audio en memoria"),
     ("audio_lock_note", "Reserva hasta 1 GB para evitar cortes en sesiones largas. En automático queda desactivado."),
     ("auto_check", "Buscar actualizaciones al abrir y cada hora"),
-    ("auto_check_note", "Consulta Vista y LumeGX mientras el juego esté cerrado. Tú confirmas cada instalación."),
+    ("auto_check_note", "Consulta Vista y LumeGX mientras el juego esté cerrado."),
+    ("auto_install", "Instalar solo al abrir"),
+    ("auto_install_note", "Al abrir el lanzador, una versión nueva se descarga, se verifica y se instala sin preguntar; puedes cancelarla durante la descarga. Desactivado: eliges tú."),
     ("b_apply", "Aplicar"),
     ("b_check", "Buscar ahora"),
     ("b_clear", "Vaciar…"),
@@ -186,8 +188,9 @@ static ES: [(&str, &str); 268] = [
     ("m_memory_now", ", ampliable a {0:N0} GB"),
     ("m_no_layer", "No se encontró larp.exe."),
     ("m_no_zip", "No se creó el ZIP. Comprueba si hay registros."),
-    ("m_nv_heap", "La memoria para shaders de NVIDIA está en 512 MB. El juego podría cerrarse con el error Device Lost (0x887A0005).\n\nPara asignar 2048 MB solo a larp.exe, ejecuta nvidia-shader-heap.cmd como administrador una vez desde la carpeta de LumeGX.\n\n¿Abrir la carpeta? Si eliges No, se dejará de preguntar."),
+    ("m_nv_heap", "La memoria para shaders de NVIDIA está en 512 MB. El juego podría cerrarse con el error Device Lost (0x887A0005).\n\nLumeGX puede ponerla en 2048 MB, solo para larp.exe. Windows te pedirá permiso.\n\n¿Hacerlo ahora? Si eliges No, se dejará de preguntar."),
     ("m_nv_heap_crash", "Se perdió el dispositivo gráfico y la memoria para shaders de NVIDIA sigue en 512 MB, una causa frecuente de este error."),
+    ("m_preset_fsr", "{0} usa {1}, y FSR no está instalado.\n\n¿Descargarlo ahora y aplicar el ajuste?"),
     ("m_presetk", "¿Preparar el Preset K de HelixSR?\n\nEl Preset K es la red DLSS 4 de NVIDIA: más nítida que el Model E, un poco más lenta, y puede parpadear en la vegetación. HelixSR la prepara en este PC (probado en tarjetas AMD RDNA).\n\nEl lanzador:\n• volverá a descargar HelixSR 3.4.1 de GitHub (281 MB, SHA-256 verificado), porque su instalador necesita sus archivos;\n• ejecutará el instalador de HelixSR, que descarga la DLL de DLSS desde el GitHub de NVIDIA (56 MB, bajo la licencia de NVIDIA, usada una vez y borrada) y prepara el Preset K en este PC (muchos minutos; no podrás iniciar el juego hasta que termine).\n\nLa red que tienes ahora se mantiene. Lo generado es solo para este PC. No lo compartas."),
     ("m_reco", "Sugerencia para tu equipo ({0})\n\n{1}\n\n¿Aplicar estos ajustes? Podrás cambiarlos después."),
     ("m_reco_first", "LumeGX propone estos ajustes para tu equipo ({0})\n\n{1}\n\n¿Aplicarlos? Puedes volver a consultarlos en Juego."),
@@ -202,7 +205,6 @@ static ES: [(&str, &str); 268] = [
     ("m_share_failed", "No se completó la operación. {0}"),
     ("m_share_no_game", "Selecciona primero la carpeta en Juego. Los ajustes de F10 se guardan con los datos del juego."),
     ("m_update_bad", "No se instaló la actualización. {0}"),
-    ("m_update_done", "LumeGX se actualizó a v{0}. Se volverá a abrir el lanzador."),
     ("m_zip_copied", "El ZIP de los registros está copiado: pégalo con Ctrl+V en el formulario de GitHub o en Discord. También queda abierta la carpeta donde está."),
     ("mesh_batch", "Tamaño de lote de mallas"),
     ("mesh_batch_note", "128 es el predeterminado. 32 y 64 son para pruebas."),
@@ -230,6 +232,7 @@ static ES: [(&str, &str); 268] = [
     ("rate", "Límite de fotogramas"),
     ("rate_note", "Usa los límites disponibles en consola."),
     ("ready", "Listo para jugar"),
+    ("ready_without", "Listo para jugar, sin {0}"),
     ("reco", "Ajustes recomendados"),
     ("reco_helixsr", "DLSS mediante HelixSR ofrece una imagen más limpia con un rendimiento similar a FSR equilibrado. Instálalo desde Juego."),
     ("reco_note", "{0} · {1} GB de VRAM · {2} × {3} a {4} Hz · {5} GB de RAM"),
@@ -335,7 +338,7 @@ static ES: [(&str, &str); 268] = [
     ("xess_missing", "Sin instalar o incompleto. Descarga 73 MB para usar Intel XeSS (reescalado y generación de fotogramas)."),
 ];
 
-static EN: [(&str, &str); 268] = [
+static EN: [(&str, &str); 271] = [
     ("achievement_popup", "Popup in the game"),
     ("achievement_popup_note", "Shows a popup with a chime over the game when an achievement unlocks. They are kept all the same with this off."),
     ("agility_missing", "missing (required)"),
@@ -344,7 +347,9 @@ static EN: [(&str, &str); 268] = [
     ("audio_lock", "Keep the game's audio in memory"),
     ("audio_lock_note", "For sound that crackles or stutters in long sessions; keeps up to 1 GB of RAM for it. Automatic: off"),
     ("auto_check", "Check for updates at startup and hourly"),
-    ("auto_check_note", "Checks Vista and LumeGX while the game is closed. You confirm each installation."),
+    ("auto_check_note", "Checks Vista and LumeGX while the game is closed."),
+    ("auto_install", "Install by itself at startup"),
+    ("auto_install_note", "As the launcher opens, a new version is downloaded, checked and installed without asking; it can be cancelled while it downloads. Off: you choose."),
     ("b_apply", "Apply"),
     ("b_check", "Check now"),
     ("b_clear", "Clear..."),
@@ -457,8 +462,9 @@ static EN: [(&str, &str); 268] = [
     ("m_memory_now", ", which can grow to {0:N0} GB"),
     ("m_no_layer", "larp.exe was not found."),
     ("m_no_zip", "No zip was made (no logs yet?)."),
-    ("m_nv_heap", "Your NVIDIA card keeps compiled shaders in a heap of 512 MB by default, too small for this game: it can crash with \"Device Lost\" (0x887A0005) after a while.\n\nTo set it to 2048 MB (for larp.exe only), right-click nvidia-shader-heap.cmd in the LumeGX folder > Run as administrator. Once is enough.\n\nOpen the folder now? (No: not asked again.)"),
+    ("m_nv_heap", "Your NVIDIA card keeps compiled shaders in a heap of 512 MB by default, too small for this game: it can crash with \"Device Lost\" (0x887A0005) after a while.\n\nLumeGX can set it to 2048 MB, for larp.exe only. Windows will ask for your permission.\n\nSet it now? (No: not asked again.)"),
     ("m_nv_heap_crash", "The game closed with the graphics card stopped (\"Device Lost\"), and the NVIDIA shader heap is still at 512 MB: a common cause of that crash on NVIDIA."),
+    ("m_preset_fsr", "{0} uses {1}, and FSR is not installed.\n\nDownload it now and apply the preset?"),
     ("m_presetk", "Build HelixSR's Preset K?\n\nPreset K is NVIDIA's DLSS 4 network: sharper than Model E, a little slower, and it can sparkle on foliage. HelixSR builds it on this PC (tested on AMD RDNA cards).\n\nThe launcher will:\n• download HelixSR 3.4.1 again from its GitHub release (281 MB, SHA-256 checked), as its setup needs its files;\n• run HelixSR's setup, which downloads NVIDIA's DLSS DLL from NVIDIA's GitHub (56 MB, under NVIDIA's license, used once and deleted) and builds Preset K on this PC (many minutes; PLAY waits until it ends).\n\nThe network you have now stays as it is. What is built is for this PC only: do not share it."),
     ("m_reco", "For this PC ({0}):\n\n{1}\n\nApply these? (A starting point by the card's memory and the screen; change anything afterwards.)"),
     ("m_reco_first", "LumeGX can set its options for this PC ({0}):\n\n{1}\n\nApply them now? (The Game page keeps the suggestion: Recommended settings.)"),
@@ -473,7 +479,6 @@ static EN: [(&str, &str); 268] = [
     ("m_share_failed", "Not done: {0}"),
     ("m_share_no_game", "Choose the game folder first (Game tab): F10's settings are kept with the game's data."),
     ("m_update_bad", "The update was not installed: {0}"),
-    ("m_update_done", "LumeGX is now v{0}. The launcher opens again."),
     ("m_zip_copied", "The logs' zip is copied: paste it with Ctrl+V into the GitHub form or into Discord. The folder holding it is open too."),
     ("mesh_batch", "Mesh draw batch"),
     ("mesh_batch_note", "128 is the default. 32 and 64 are for testing"),
@@ -501,6 +506,7 @@ static EN: [(&str, &str); 268] = [
     ("rate", "Frame rate cap"),
     ("rate_note", "The console's own steps"),
     ("ready", "Ready to play"),
+    ("ready_without", "Ready to play, without {0}"),
     ("reco", "Recommended settings"),
     ("reco_helixsr", "DLSS by HelixSR (Game page, Status: Get it) gives a cleaner picture at the frame rate of FSR balanced."),
     ("reco_note", "For {0} ({1} GB), a {2}x{3} screen at {4} Hz and {5} GB of RAM"),
@@ -606,7 +612,7 @@ static EN: [(&str, &str); 268] = [
     ("xess_missing", "not there or incomplete: Get it (73 MB) for the Intel XeSS upscaler and frame generation choices"),
 ];
 
-static PT: [(&str, &str); 268] = [
+static PT: [(&str, &str); 271] = [
     ("achievement_popup", "Aviso no jogo"),
     ("achievement_popup_note", "Mostra um aviso com som sobre o jogo quando uma conquista desbloqueia. Elas são guardadas mesmo com isto desligado."),
     ("agility_missing", "faltando (obrigatório)"),
@@ -615,7 +621,9 @@ static PT: [(&str, &str); 268] = [
     ("audio_lock", "Manter o áudio do jogo na memória"),
     ("audio_lock_note", "Para som que picota ou engasga em sessões longas; reserva até 1 GB de RAM para ele. Automático: desligado"),
     ("auto_check", "Buscar atualizações ao abrir e a cada hora"),
-    ("auto_check_note", "Verifica o Vista e o LumeGX com o jogo fechado. Você confirma cada instalação."),
+    ("auto_check_note", "Verifica o Vista e o LumeGX com o jogo fechado."),
+    ("auto_install", "Instalar sozinho ao abrir"),
+    ("auto_install_note", "Ao abrir o launcher, uma versão nova é baixada, conferida e instalada sem perguntar; dá para cancelar durante o download. Desligado: você escolhe."),
     ("b_apply", "Aplicar"),
     ("b_check", "Procurar agora"),
     ("b_clear", "Limpar..."),
@@ -728,8 +736,9 @@ static PT: [(&str, &str); 268] = [
     ("m_memory_now", ", que pode crescer até {0:N0} GB"),
     ("m_no_layer", "O larp.exe não foi encontrado."),
     ("m_no_zip", "Nenhum zip foi gerado (ainda não há logs?)."),
-    ("m_nv_heap", "A sua placa NVIDIA guarda os shaders compilados num espaço de 512 MB por padrão, pequeno demais para este jogo: ele pode fechar com \"Device Lost\" (0x887A0005) depois de um tempo.\n\nPara ajustar para 2048 MB (só para o larp.exe), clique com o botão direito em nvidia-shader-heap.cmd, na pasta do LumeGX > Executar como administrador. Uma vez basta.\n\nAbrir a pasta agora? (Não: não pergunta de novo.)"),
+    ("m_nv_heap", "A sua placa NVIDIA guarda os shaders compilados num espaço de 512 MB por padrão, pequeno demais para este jogo: ele pode fechar com \"Device Lost\" (0x887A0005) depois de um tempo.\n\nO LumeGX pode ajustar para 2048 MB, só para o larp.exe. O Windows vai pedir sua permissão.\n\nAjustar agora? (Não: não pergunta de novo.)"),
     ("m_nv_heap_crash", "O jogo fechou com a placa de vídeo parada (\"Device Lost\"), e o espaço de shaders da NVIDIA continua em 512 MB: uma causa comum desse crash na NVIDIA."),
+    ("m_preset_fsr", "{0} usa {1}, e o FSR não está instalado.\n\nBaixar agora e aplicar a predefinição?"),
     ("m_presetk", "Montar o Preset K do HelixSR?\n\nO Preset K é a rede do DLSS 4 da NVIDIA: mais nítida que a Model E, um pouco mais lenta, e pode cintilar na folhagem. O HelixSR monta neste PC (testado em placas AMD RDNA).\n\nO launcher vai:\n• baixar o HelixSR 3.4.1 de novo da release no GitHub (281 MB, SHA-256 conferido), porque o setup precisa dos arquivos dele;\n• rodar o setup do HelixSR, que baixa a DLL do DLSS do GitHub da NVIDIA (56 MB, sob a licença da NVIDIA, usada uma vez e apagada) e monta o Preset K neste PC (muitos minutos; o JOGAR espera terminar).\n\nA rede que você tem agora continua como está. O que for montado serve só para este PC: não compartilhe."),
     ("m_reco", "Para este PC ({0}):\n\n{1}\n\nAplicar? (Um ponto de partida pela memória da placa e pela tela; dá para mudar qualquer coisa depois.)"),
     ("m_reco_first", "O LumeGX pode ajustar as opções para este PC ({0}):\n\n{1}\n\nAplicar agora? (A sugestão fica na página Jogo: Configurações recomendadas.)"),
@@ -744,7 +753,6 @@ static PT: [(&str, &str); 268] = [
     ("m_share_failed", "Não deu certo: {0}"),
     ("m_share_no_game", "Escolha a pasta do jogo primeiro (aba Jogo): os ajustes do F10 ficam junto dos dados do jogo."),
     ("m_update_bad", "A atualização não foi instalada: {0}"),
-    ("m_update_done", "O LumeGX agora está na v{0}. O launcher vai abrir de novo."),
     ("m_zip_copied", "O zip dos logs foi copiado: cole com Ctrl+V no formulário do GitHub ou no Discord. A pasta onde ele está também fica aberta."),
     ("mesh_batch", "Lote de desenho de malhas"),
     ("mesh_batch_note", "128 é o padrão. 32 e 64 são para teste"),
@@ -772,6 +780,7 @@ static PT: [(&str, &str); 268] = [
     ("rate", "Limite de FPS"),
     ("rate_note", "Os passos do próprio console"),
     ("ready", "Pronto para jogar"),
+    ("ready_without", "Pronto para jogar, sem {0}"),
     ("reco", "Configurações recomendadas"),
     ("reco_helixsr", "O DLSS pelo HelixSR (página Jogo, Status: Baixar) dá uma imagem mais limpa no frame rate do FSR Equilibrado."),
     ("reco_note", "Para {0} ({1} GB), tela de {2}x{3} a {4} Hz e {5} GB de RAM"),

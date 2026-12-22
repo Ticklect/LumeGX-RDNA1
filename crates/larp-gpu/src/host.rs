@@ -2520,6 +2520,26 @@ fn say_features(caps: &crate::caps::Caps, native_half: bool, rdna2: bool) {
 /// that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`. Falls back to the
 /// default adapter if `IDXGIFactory6` enumeration yields none.
 unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
+    unsafe { pick_host_device() }.map(|(device, _)| device)
+}
+
+/// The card a run uses (`larp adapter`).
+#[derive(Clone, Debug)]
+pub struct HostAdapter {
+    pub name: String,
+    pub memory_mb: u64,
+    /// Its PCI vendor.
+    pub vendor: u32,
+}
+
+/// The card [`create_host_device`] picks, by making the device as a run does.
+pub fn host_adapter() -> windows::core::Result<HostAdapter> {
+    // SAFETY: makes a device and lets it go.
+    unsafe { pick_host_device() }?.1.ok_or_else(windows::core::Error::empty)
+}
+
+/// The device, and its card where the enumeration named it (not for the default adapter).
+unsafe fn pick_host_device() -> windows::core::Result<(ID3D12Device, Option<HostAdapter>)> {
     let mut last_err: Option<windows::core::Error> = None;
     if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
         let mut idx = 0u32;
@@ -2554,7 +2574,7 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
                             vram_mb,
                             "host device: selected high-performance adapter"
                         );
-                        return Ok(dev);
+                        return Ok((dev, Some(HostAdapter { name, memory_mb: vram_mb as u64, vendor })));
                     }
                     Err(e) => {
                         tracing::info!(
@@ -2584,7 +2604,7 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.map_err(|e| last_err.clone().unwrap_or(e))?;
     let device = device.ok_or_else(|| last_err.clone().unwrap_or_else(windows::core::Error::empty))?;
     enhanced_barriers(&device).map_err(|e| last_err.unwrap_or(e))?;
-    Ok(device)
+    Ok((device, None))
 }
 
 /// What the host device must have for the layer's barriers: D3D12 enhanced

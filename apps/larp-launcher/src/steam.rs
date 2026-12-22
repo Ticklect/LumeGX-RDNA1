@@ -216,7 +216,10 @@ pub fn put_shortcut(root: &mut List, exe: &Path) -> Result<u32> {
             set(s, key, text(""));
         }
     }
-    set(s, "LaunchOptions", text(PLAY));
+    // What the player added beside it stays.
+    if !text_of(s, "LaunchOptions").split_whitespace().any(|w| w == PLAY) {
+        set(s, "LaunchOptions", text(PLAY));
+    }
     // The overlay is off to begin with: it puts a DLL of Steam's into the game, between it and
     // the card, which this layer has not been tried with. The player can turn it on in Steam
     // (the shortcut's properties), and that stays.
@@ -367,8 +370,8 @@ impl Steam {
         Ok(())
     }
 
-    /// Adds the game (or brings its shortcut up to date) with `pictures`; its id.
-    pub fn add(&self, exe: &Path, backups: &Path, pictures: &[Picture]) -> Result<u32> {
+    /// The library's shortcuts with the game's put there or brought up to date; its id.
+    fn with_game(&self, exe: &Path, pictures: &[Picture]) -> Result<(List, u32)> {
         let mut root = self.read()?;
         let id = put_shortcut(&mut root, exe)?;
         // The small picture of the lists is named in the shortcut itself.
@@ -383,6 +386,27 @@ impl Steam {
                 }
             }
         }
+        Ok((root, id))
+    }
+
+    /// Whether [`Steam::add`] would change anything: Steam need not close for nothing.
+    pub fn would_change(&self, exe: &Path, pictures: &[Picture]) -> Result<bool> {
+        let (root, id) = self.with_game(exe, pictures)?;
+        if encode(&root) != encode(&self.read()?) {
+            return Ok(true);
+        }
+        let ours = Ours::load(&self.grid());
+        let there = self.pictures_of(id);
+        Ok(pictures.iter().any(|(name, bytes)| {
+            let file = self.grid().join(format!("{id}{name}"));
+            let theirs = there.iter().any(|f| same_place(f, &file, name) && !ours.has(f));
+            !theirs && std::fs::read(&file).ok().as_deref() != Some(bytes.as_slice())
+        }))
+    }
+
+    /// Adds the game (or brings its shortcut up to date) with `pictures`; its id.
+    pub fn add(&self, exe: &Path, backups: &Path, pictures: &[Picture]) -> Result<u32> {
+        let (root, id) = self.with_game(exe, pictures)?;
         self.write(&root, backups)?;
         // A missing picture is no reason to call the shortcut failed.
         let _ = self.put_pictures(id, pictures);
@@ -428,11 +452,8 @@ impl Steam {
         let there = self.pictures_of(id);
         for (name, bytes) in pictures {
             let file = self.grid().join(format!("{id}{name}"));
-            // The same picture under another ending is the same place in Steam. The logo's place
-            // (a file of its own) is told apart by its ending only.
-            let same = |f: &PathBuf| f.file_stem() == file.file_stem() && (f.extension() == Some("json".as_ref())) == (*name == steam_art::PLACE);
             let (mut old, mut theirs) = (Vec::new(), false);
-            for f in there.iter().filter(|f| same(f)) {
+            for f in there.iter().filter(|f| same_place(f, &file, name)) {
                 if ours.has(f) { old.push(f) } else { theirs = true }
             }
             if theirs {
@@ -467,13 +488,48 @@ impl Steam {
         std::process::Command::new(self.exe()).arg("-shutdown").current_dir(&self.dir).spawn().context("Steam did not take the request to close")?;
         let until = Instant::now() + Duration::from_secs(60);
         while running() {
-            ensure!(Instant::now() < until, "Steam did not close within a minute");
+            if Instant::now() >= until {
+                // It was asked to and may still close (a slow cloud save): opened again then.
+                let _ = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg(REOPEN).spawn());
+                bail!("Steam did not close within a minute");
+            }
             std::thread::sleep(Duration::from_millis(250));
         }
         // It writes its files as it ends.
         std::thread::sleep(Duration::from_millis(500));
         Ok(())
     }
+}
+
+/// Whether `f` is the picture `file` (its ending `name`) is: the same one under another ending is
+/// the same place in Steam. The logo's place (a file of its own) is told apart by its ending only.
+fn same_place(f: &Path, file: &Path, name: &str) -> bool {
+    f.file_stem() == file.file_stem() && (f.extension() == Some("json".as_ref())) == (name == steam_art::PLACE)
+}
+
+/// Whether Steam runs a game now (it names the one it does in its registry key).
+pub fn game_running() -> bool {
+    registry_number("Software\\Valve\\Steam", "RunningAppID") != 0
+}
+
+/// `--steam-reopen` (no window): Steam, asked to close and slow at it, is opened again once it
+/// has closed. After ten minutes it is taken to stay open.
+pub const REOPEN: &str = "--steam-reopen";
+
+pub fn reopen() -> i32 {
+    let until = Instant::now() + Duration::from_secs(600);
+    while running() {
+        if Instant::now() >= until {
+            return 0;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    // Opened by the player meanwhile: nothing to do.
+    if running() {
+        return 0;
+    }
+    i32::from(Steam::find().is_none_or(|s| s.start(false).is_err()))
 }
 
 /// Whether Steam runs (the process its registry key names is there, and is Steam's).
@@ -592,12 +648,14 @@ mod tests {
             set(s, "AllowOverlay", number(1));
             set(s, "AppName", Node::Text(b"GTA".to_vec()));
             set(s, "icon", Node::Text(b"C:\\mine.ico".to_vec()));
+            set(s, "LaunchOptions", Node::Text(b"--play --lang en".to_vec()));
         }
         assert_eq!(put_shortcut(&mut root, Path::new("D:\\LumeGX\\LumeGX Launcher.exe")).unwrap(), id, "its hours and pictures go by the id");
         let s = ours(&mut root);
         assert_eq!((number_of(&s, "AllowOverlay"), text_of(&s, "AppName").as_str()), (Some(1), "GTA"));
         assert!(text_of(&s, "exe").contains("D:\\LumeGX"));
         assert_eq!(text_of(&s, "icon"), "C:\\mine.ico");
+        assert_eq!(text_of(&s, "LaunchOptions"), "--play --lang en");
     }
 
     #[test]
@@ -638,6 +696,27 @@ mod tests {
     }
 
     #[test]
+    fn steam_is_closed_only_for_a_change() {
+        let d = scratch("change");
+        let steam = Steam { dir: d.clone(), account: d.join("userdata").join("1") };
+        let exe = Path::new("D:\\LumeGX\\LumeGX Launcher.exe");
+        let pictures: Vec<Picture> = vec![(steam_art::COVER, b"a".to_vec()), (steam_art::HERO, b"b".to_vec())];
+        assert!(steam.would_change(exe, &[]).unwrap(), "not there yet");
+        // As `add` leaves it, which asks for Steam to be closed.
+        let (root, id) = steam.with_game(exe, &pictures).unwrap();
+        std::fs::create_dir_all(steam.grid()).unwrap();
+        std::fs::write(steam.shortcuts_file(), encode(&root)).unwrap();
+        assert!(!steam.would_change(exe, &[]).unwrap(), "no pictures were got");
+        assert!(steam.would_change(exe, &pictures).unwrap());
+        steam.put_pictures(id, &pictures).unwrap();
+        assert!(!steam.would_change(exe, &pictures).unwrap());
+        std::fs::write(steam.grid().join(format!("{id}{}", steam_art::COVER)), b"chosen").unwrap();
+        assert!(!steam.would_change(exe, &pictures).unwrap(), "the player's own stays");
+        assert!(steam.would_change(Path::new("E:\\LumeGX\\LumeGX Launcher.exe"), &[]).unwrap(), "the folder moved");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
     fn pictures_take_the_place_of_ours_and_never_of_the_players() {
         let d = scratch("pictures");
         let steam = Steam { dir: d.clone(), account: d.join("userdata").join("1") };
@@ -668,6 +747,8 @@ mod tests {
         let bytes = std::fs::read(std::env::var_os("LUMEGX_SHORTCUTS").expect("LUMEGX_SHORTCUTS")).unwrap();
         let mut root = parse(&bytes).unwrap();
         assert_eq!(encode(&root), bytes);
+        // The game may be in that library already.
+        take_shortcut(&mut root, Path::new("D:\\LumeGX\\LumeGX Launcher.exe")).unwrap();
         let n = shortcuts(&mut root).unwrap().len();
         put_shortcut(&mut root, Path::new("D:\\LumeGX\\LumeGX Launcher.exe")).unwrap();
         take_shortcut(&mut root, Path::new("D:\\LumeGX\\LumeGX Launcher.exe")).unwrap();

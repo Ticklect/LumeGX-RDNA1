@@ -35,6 +35,12 @@ impl Progress {
         std::fs::read(file).ok().and_then(|bytes| Progress::parse(&bytes)).unwrap_or_default()
     }
 
+    /// [`Progress::load`] for a run that will write the file: one that cannot be read as states is
+    /// put aside first (where to is told), not written over. An error: leave the file alone.
+    pub fn open(file: &Path) -> std::io::Result<(Progress, Option<PathBuf>)> {
+        open(file, Progress::parse)
+    }
+
     /// A file's text as states; `None` if it is no JSON object.
     pub fn parse(bytes: &[u8]) -> Option<Progress> {
         let json: Value = serde_json::from_slice(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)).ok()?;
@@ -130,6 +136,29 @@ pub fn write_definitions(folder: &Path) -> std::io::Result<()> {
     write_whole(&file, text.as_bytes())
 }
 
+/// The file as `parse` reads it, and where it was put aside if that could not read it. Nothing
+/// where there is no file or it is blank.
+pub(crate) fn open<T: Default>(file: &Path, parse: fn(&[u8]) -> Option<T>) -> std::io::Result<(T, Option<PathBuf>)> {
+    let bytes = match std::fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((T::default(), None)),
+        Err(e) => return Err(e),
+    };
+    if let Some(read) = parse(&bytes) {
+        return Ok((read, None));
+    }
+    if bytes.iter().all(|b| *b == 0 || b.is_ascii_whitespace()) {
+        return Ok((T::default(), None));
+    }
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let aside = (1..)
+        .map(|n| file.with_file_name(if n == 1 { format!("{name}.unreadable") } else { format!("{name}.unreadable{n}") }))
+        .find(|p| !p.exists())
+        .unwrap_or_default();
+    std::fs::rename(file, &aside)?;
+    Ok((T::default(), Some(aside)))
+}
+
 pub(crate) fn write_whole(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(folder) = file.parent() {
@@ -194,6 +223,27 @@ mod tests {
         assert!(p.entries[&1].earned && p.entries[&2].percent == 25);
         assert!(Progress::parse(b"").is_none() && Progress::parse(b"[1]").is_none());
         assert_eq!(Progress::load(Path::new("Z:\\none\\achievements.json")), Progress::default());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_put_aside_and_not_written_over() {
+        let d = folder("aside");
+        std::fs::create_dir_all(&d).unwrap();
+        let file = d.join(FILE);
+        assert_eq!(Progress::open(&file).unwrap(), (Progress::default(), None));
+        for (text, kept) in [("{\"1\": {\"earned\": tr", "achievements.json.unreadable"), ("other", "achievements.json.unreadable2")] {
+            std::fs::write(&file, text).unwrap();
+            let (p, aside) = Progress::open(&file).unwrap();
+            assert_eq!((p, aside.as_deref()), (Progress::default(), Some(d.join(kept).as_path())));
+            assert_eq!(std::fs::read_to_string(d.join(kept)).unwrap(), text);
+            assert!(!file.exists());
+        }
+        std::fs::write(&file, [0; 8]).unwrap();
+        assert_eq!(Progress::open(&file).unwrap(), (Progress::default(), None), "nothing in it to keep");
+        std::fs::write(&file, r#"{"1":{"earned":true,"earned_time":5}}"#).unwrap();
+        let (p, aside) = Progress::open(&file).unwrap();
+        assert!(p.entries[&1].earned && aside.is_none() && file.is_file());
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
