@@ -614,6 +614,10 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if let size @ ("small" | "large") = s.get("achievement_size") {
         set(&mut e, "LARP_ACHIEVEMENT_SIZE", size.into());
     }
+    // The game on the player's Discord profile; the layer shows nothing unless asked.
+    if s.on("discord") {
+        set(&mut e, "LARP_DISCORD", "1".into());
+    }
     for piece in s.get("extra").split(';') {
         let Some((name, value)) = piece.split_once('=') else { continue };
         let name = name.trim();
@@ -1094,6 +1098,16 @@ mod tests {
         }
         assert_eq!(told("middle", "huge", "off"), [None, None, Some("0".to_owned())]);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_game_shows_on_discord_unless_turned_off() {
+        let dir = scratch("discord");
+        let layer = layer_in(&dir, false, false);
+        let asked = |s: &Settings| environment(s, &layer, true, "").into_iter().find(|(k, _)| k == "LARP_DISCORD").map(|(_, v)| v);
+        assert_eq!(asked(&Settings::default()).as_deref(), Some("1"));
+        assert_eq!(asked(&Settings::parse("discord = off\n")), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

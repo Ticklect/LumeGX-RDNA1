@@ -64,7 +64,7 @@ impl Lang {
     }
 }
 
-static ES: [(&str, &str); 265] = [
+static ES: [(&str, &str); 268] = [
     ("achievement_popup", "Aviso en el juego"),
     ("achievement_popup_note", "Muestra un aviso con sonido sobre el juego al desbloquear un logro. Se guardan igual con esto apagado."),
     ("agility_missing", "Falta este componente obligatorio"),
@@ -109,6 +109,9 @@ static ES: [(&str, &str); 265] = [
     ("close_on_play", "Cerrar el lanzador al jugar"),
     ("console", "Consola"),
     ("console_note", "Series S reduce el consumo de memoria y el detalle gráfico."),
+    ("discord", "Mostrar GTA VI en mi Discord"),
+    ("discord_here", "En el lanzador"),
+    ("discord_note", "Con el lanzador abierto, tu perfil de Discord muestra LumeGX; al jugar, Grand Theft Auto VI y el tiempo jugado. Lo ven tus amigos y servidores. La app de Discord tiene que estar abierta en este PC."),
     ("dll_other_version", "Otra versión de su fabricante"),
     ("dll_replaced", "Sustituido por otra compilación"),
     ("dll_swap_tip", "Estos archivos no son los que instala y comprueba el launcher. Haz clic para volver a poner los comprobados."),
@@ -332,7 +335,7 @@ static ES: [(&str, &str); 265] = [
     ("xess_missing", "Sin instalar o incompleto. Descarga 73 MB para usar Intel XeSS (reescalado y generación de fotogramas)."),
 ];
 
-static EN: [(&str, &str); 265] = [
+static EN: [(&str, &str); 268] = [
     ("achievement_popup", "Popup in the game"),
     ("achievement_popup_note", "Shows a popup with a chime over the game when an achievement unlocks. They are kept all the same with this off."),
     ("agility_missing", "missing (required)"),
@@ -377,6 +380,9 @@ static EN: [(&str, &str); 265] = [
     ("close_on_play", "Close this window when the game starts"),
     ("console", "Console"),
     ("console_note", "Series S: less memory, lower settings"),
+    ("discord", "Show GTA VI on my Discord"),
+    ("discord_here", "In the launcher"),
+    ("discord_note", "With the launcher open, your Discord profile shows LumeGX; while you play, Grand Theft Auto VI and the time played. Your friends and servers see it. The Discord app has to be open on this PC."),
     ("dll_other_version", "another version from its maker"),
     ("dll_replaced", "replaced by another build"),
     ("dll_swap_tip", "These files are not the ones the launcher installs and checks. Click to put the checked ones back."),
@@ -600,7 +606,7 @@ static EN: [(&str, &str); 265] = [
     ("xess_missing", "not there or incomplete: Get it (73 MB) for the Intel XeSS upscaler and frame generation choices"),
 ];
 
-static PT: [(&str, &str); 265] = [
+static PT: [(&str, &str); 268] = [
     ("achievement_popup", "Aviso no jogo"),
     ("achievement_popup_note", "Mostra um aviso com som sobre o jogo quando uma conquista desbloqueia. Elas são guardadas mesmo com isto desligado."),
     ("agility_missing", "faltando (obrigatório)"),
@@ -645,6 +651,9 @@ static PT: [(&str, &str); 265] = [
     ("close_on_play", "Fechar esta janela quando o jogo abrir"),
     ("console", "Console"),
     ("console_note", "Series S: menos memória, ajustes menores"),
+    ("discord", "Mostrar GTA VI no meu Discord"),
+    ("discord_here", "No launcher"),
+    ("discord_note", "Com o launcher aberto, seu perfil do Discord mostra LumeGX; jogando, Grand Theft Auto VI e o tempo de jogo. Seus amigos e servidores veem. O app do Discord precisa estar aberto neste PC."),
     ("dll_other_version", "outra versão do fabricante"),
     ("dll_replaced", "substituído por outra compilação"),
     ("dll_swap_tip", "Estes arquivos não são os que o launcher instala e confere. Clique para recolocar os conferidos."),

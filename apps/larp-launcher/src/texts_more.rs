@@ -3,7 +3,7 @@
 //! key, as `texts.rs`'s own; the second (`_INLINE`) by the English of a text written in the code.
 //! Machine translated, not yet read by a native speaker. A text missing here shows in English.
 #![allow(clippy::all)]
-pub static FR: [(&str, &str); 287] = [
+pub static FR: [(&str, &str); 290] = [
     ("agility_missing", "manquant (requis)"),
     ("all_pipes", "Créer tous les pipelines au menu"),
     ("all_pipes_note", "Activé : tous les pipelines sont créés au menu avant de jouer ; premier lancement plus long, plus rien à créer en jeu. Désactivé : seulement ceux des parties précédentes ; le reste est créé en jouant"),
@@ -49,6 +49,9 @@ pub static FR: [(&str, &str); 287] = [
     ("close_on_play", "Fermer cette fenêtre au démarrage du jeu"),
     ("console", "Console"),
     ("console_note", "Series S : moins de mémoire, réglages plus bas"),
+    ("discord", "Afficher GTA VI sur mon Discord"),
+    ("discord_here", "Dans le lanceur"),
+    ("discord_note", "Lanceur ouvert, votre profil Discord affiche LumeGX ; en jeu, Grand Theft Auto VI et le temps de jeu. Vos amis et serveurs le voient. L'application Discord doit être ouverte sur ce PC."),
     ("dll_other_version", "autre version du même éditeur"),
     ("dll_replaced", "remplacé par un autre build"),
     ("dll_swap_tip", "Ces fichiers ne sont pas ceux que le lanceur installe et vérifie. Cliquez pour remettre les fichiers vérifiés."),
@@ -426,7 +429,7 @@ pub static FR_INLINE: [(&str, &str); 132] = [
     ("With confirmation and backup", "Avec confirmation et copie de secours"),
     ("Your version is newer and will be kept.", "Votre version est plus récente et sera conservée."),
 ];
-pub static PL: [(&str, &str); 287] = [
+pub static PL: [(&str, &str); 290] = [
     ("agility_missing", "brak (wymagane)"),
     ("all_pipes", "Twórz wszystkie potoki w menu"),
     ("all_pipes_note", "Wł.: wszystkie potoki powstają w menu przed grą; dłuższe pierwsze uruchomienie, nic do tworzenia w trakcie gry. Wył.: tylko te z wcześniejszych sesji; reszta powstaje podczas gry"),
@@ -472,6 +475,9 @@ pub static PL: [(&str, &str); 287] = [
     ("close_on_play", "Zamknij to okno po uruchomieniu gry"),
     ("console", "Konsola"),
     ("console_note", "Series S: mniej pamięci, niższe ustawienia"),
+    ("discord", "Pokazuj GTA VI na moim Discordzie"),
+    ("discord_here", "W launcherze"),
+    ("discord_note", "Przy otwartym launcherze Twój profil na Discordzie pokazuje LumeGX, a podczas gry Grand Theft Auto VI i czas gry. Widzą to znajomi i serwery. Aplikacja Discord musi być otwarta na tym komputerze."),
     ("dll_other_version", "inna wersja od producenta"),
     ("dll_replaced", "zastąpiony inną kompilacją"),
     ("dll_swap_tip", "To nie są pliki, które launcher instaluje i sprawdza. Kliknij, aby przywrócić sprawdzone."),
@@ -849,7 +855,7 @@ pub static PL_INLINE: [(&str, &str); 132] = [
     ("With confirmation and backup", "Z potwierdzeniem i kopią zapasową"),
     ("Your version is newer and will be kept.", "Zainstalowana wersja jest nowsza i zostanie zachowana."),
 ];
-pub static RU: [(&str, &str); 287] = [
+pub static RU: [(&str, &str); 290] = [
     ("agility_missing", "нет (обязателен)"),
     ("all_pipes", "Создавать все конвейеры в меню"),
     ("all_pipes_note", "Вкл.: все конвейеры создаются в меню до игры; первый запуск дольше, во время игры создавать нечего. Выкл.: только те, что были в прошлых сессиях; остальные создаются во время игры"),
@@ -895,6 +901,9 @@ pub static RU: [(&str, &str); 287] = [
     ("close_on_play", "Закрывать это окно при запуске игры"),
     ("console", "Консоль"),
     ("console_note", "Series S: меньше памяти, ниже настройки"),
+    ("discord", "Показывать GTA VI в моём Discord"),
+    ("discord_here", "В лаунчере"),
+    ("discord_note", "Когда открыт лаунчер, в вашем профиле Discord виден LumeGX, а во время игры — Grand Theft Auto VI и время игры. Это видят друзья и серверы. Приложение Discord должно быть открыто на этом ПК."),
     ("dll_other_version", "другая версия от производителя"),
     ("dll_replaced", "заменено другой сборкой"),
     ("dll_swap_tip", "Это не те файлы, которые устанавливает и проверяет лаунчер. Нажмите, чтобы вернуть проверенные."),
@@ -1272,7 +1281,7 @@ pub static RU_INLINE: [(&str, &str); 132] = [
     ("With confirmation and backup", "С подтверждением и резервной копией"),
     ("Your version is newer and will be kept.", "Ваша версия новее и будет сохранена."),
 ];
-pub static DE: [(&str, &str); 287] = [
+pub static DE: [(&str, &str); 290] = [
     ("agility_missing", "fehlt (erforderlich)"),
     ("all_pipes", "Alle Pipelines im Menü erstellen"),
     ("all_pipes_note", "An: Alle Pipelines werden vor dem Spielen im Menü erstellt; längerer erster Start, im Spiel bleibt nichts zu erstellen. Aus: nur die früherer Sitzungen; der Rest entsteht beim Spielen"),
@@ -1318,6 +1327,9 @@ pub static DE: [(&str, &str); 287] = [
     ("close_on_play", "Dieses Fenster beim Spielstart schließen"),
     ("console", "Konsole"),
     ("console_note", "Series S: weniger Speicher, niedrigere Einstellungen"),
+    ("discord", "GTA VI in meinem Discord anzeigen"),
+    ("discord_here", "Im Launcher"),
+    ("discord_note", "Bei offenem Launcher zeigt dein Discord-Profil LumeGX, beim Spielen Grand Theft Auto VI und die Spielzeit. Freunde und Server sehen es. Die Discord-App muss auf diesem PC geöffnet sein."),
     ("dll_other_version", "andere Version des Herstellers"),
     ("dll_replaced", "durch einen anderen Build ersetzt"),
     ("dll_swap_tip", "Diese Dateien sind nicht die, die der Launcher installiert und prüft. Klicken, um die geprüften wiederherzustellen."),
@@ -1695,7 +1707,7 @@ pub static DE_INLINE: [(&str, &str); 132] = [
     ("With confirmation and backup", "Mit Bestätigung und Sicherung"),
     ("Your version is newer and will be kept.", "Die eigene Version ist neuer und bleibt erhalten."),
 ];
-pub static TR: [(&str, &str); 287] = [
+pub static TR: [(&str, &str); 290] = [
     ("agility_missing", "eksik (gerekli)"),
     ("all_pipes", "Tüm boru hatlarını menüde oluştur"),
     ("all_pipes_note", "Açık: tüm boru hatları oyundan önce menüde oluşturulur; ilk açılış daha uzun, oyun sırasında oluşturulacak bir şey kalmaz. Kapalı: yalnızca önceki oturumlardakiler; geri kalanı oynarken oluşturulur"),
@@ -1741,6 +1753,9 @@ pub static TR: [(&str, &str); 287] = [
     ("close_on_play", "Oyun başlayınca bu pencereyi kapat"),
     ("console", "Konsol"),
     ("console_note", "Series S: daha az bellek, daha düşük ayarlar"),
+    ("discord", "GTA VI'yı Discord'umda göster"),
+    ("discord_here", "Başlatıcıda"),
+    ("discord_note", "Başlatıcı açıkken Discord profilin LumeGX'i, oynarken Grand Theft Auto VI'yı ve oynama süresini gösterir. Arkadaşların ve sunucuların bunu görür. Discord uygulaması bu bilgisayarda açık olmalıdır."),
     ("dll_other_version", "yapımcısının başka bir sürümü"),
     ("dll_replaced", "başka bir derlemeyle değiştirilmiş"),
     ("dll_swap_tip", "Bu dosyalar başlatıcının kurup denetledikleri değil. Denetlenmiş olanları geri koymak için tıklayın."),
@@ -2118,7 +2133,7 @@ pub static TR_INLINE: [(&str, &str); 132] = [
     ("With confirmation and backup", "Onay ve yedekle"),
     ("Your version is newer and will be kept.", "Sürümünüz daha yeni ve korunacak."),
 ];
-pub static ZH_CN: [(&str, &str); 287] = [
+pub static ZH_CN: [(&str, &str); 290] = [
     ("agility_missing", "缺失（必需）"),
     ("all_pipes", "在菜单中创建全部管线"),
     ("all_pipes_note", "开启：所有管线在游戏前于菜单中创建；首次启动更久，游戏中不再需要创建。关闭：只创建以往运行用到的；其余在游戏中创建"),
@@ -2164,6 +2179,9 @@ pub static ZH_CN: [(&str, &str); 287] = [
     ("close_on_play", "游戏启动后关闭此窗口"),
     ("console", "主机"),
     ("console_note", "Series S：内存占用更少，设置更低"),
+    ("discord", "在我的 Discord 上显示 GTA VI"),
+    ("discord_here", "在启动器中"),
+    ("discord_note", "打开启动器时，你的 Discord 个人资料会显示 LumeGX；游戏时会显示 Grand Theft Auto VI 和游戏时长。好友和服务器成员都能看到。需要在这台电脑上打开 Discord 应用。"),
     ("dll_other_version", "来自其发行方的其他版本"),
     ("dll_replaced", "已被其他版本替换"),
     ("dll_swap_tip", "这些文件不是启动器安装并校验的文件。点击可换回已校验的文件。"),
@@ -2541,7 +2559,7 @@ pub static ZH_CN_INLINE: [(&str, &str); 132] = [
     ("With confirmation and backup", "需确认并备份"),
     ("Your version is newer and will be kept.", "你的版本更新，将予以保留。"),
 ];
-pub static ZH_TW: [(&str, &str); 287] = [
+pub static ZH_TW: [(&str, &str); 290] = [
     ("agility_missing", "缺少（必要）"),
     ("all_pipes", "在選單中建立所有管線"),
     ("all_pipes_note", "開啟：所有管線在遊戲前於選單中建立；首次啟動較久，遊戲中不再需要建立。關閉：只建立先前執行用到的；其餘在遊戲中建立"),
@@ -2587,6 +2605,9 @@ pub static ZH_TW: [(&str, &str); 287] = [
     ("close_on_play", "遊戲啟動後關閉此視窗"),
     ("console", "主機"),
     ("console_note", "Series S：記憶體用量較少，設定較低"),
+    ("discord", "在我的 Discord 上顯示 GTA VI"),
+    ("discord_here", "在啟動器中"),
+    ("discord_note", "開啟啟動器時，你的 Discord 個人檔案會顯示 LumeGX；遊戲時會顯示 Grand Theft Auto VI 和遊戲時間。好友和伺服器成員都看得到。需要在這台電腦上開啟 Discord 應用程式。"),
     ("dll_other_version", "來自其發行者的其他版本"),
     ("dll_replaced", "已被其他版本取代"),
     ("dll_swap_tip", "這些檔案不是啟動器安裝並驗證的檔案。按一下即可換回已驗證的檔案。"),

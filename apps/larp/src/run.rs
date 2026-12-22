@@ -274,6 +274,8 @@ pub fn run(
     // Start only after setup succeeds, immediately before title code can run.
     // The guard joins its worker before the mapped image is released.
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
+    // The game on the player's Discord profile (`LARP_DISCORD=1`), until this process ends.
+    crate::discord::start(larp_hle::runtime::title().id);
     // SAFETY: imports are bound; from here on we run title code.
     let main =
         unsafe { image.clone().spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
