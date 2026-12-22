@@ -84,8 +84,17 @@ const FILTER: &str = "8cb27ccf2d50c606";
 const MISSED: u32 = 0x003f_003f;
 /// A probe's age byte after the spatial filter.
 const AGES: u32 = 0x1010_1010;
-/// Probes in a row of tiles' first slots: the activation's base probes come first, then three more sets.
-const SETS: u64 = 4;
+/// The title's probe grids by its global illumination quality: a tile's side in pixels and the probes a tile has (the
+/// activation's base probes come first, then the other sets). Medium and high, low, ultra (its table of levels).
+const GRIDS: [(u32, u32); 3] = [(32, 4), (32, 2), (8, 1)];
+
+/// The grid (tile, sets) of `probes` probes over a view of `width` x `height`. A count none of [`GRIDS`] gives is
+/// taken for the first's, if it can be: the view may be smaller than the one the title sized its buffers for.
+fn grid(probes: u64, width: u32, height: u32) -> Option<(u32, u32)> {
+    let of = |(tile, sets): (u32, u32)| u64::from(width.div_ceil(tile)) * u64::from(height.div_ceil(tile)) * u64::from(sets);
+    let found = GRIDS.into_iter().find(|g| of(*g) == probes);
+    found.or((probes % u64::from(GRIDS[0].1) == 0).then_some(GRIDS[0]))
+}
 
 mod histfill;
 mod lampterm;
@@ -143,7 +152,7 @@ pub(crate) fn watched(hash: &str) -> bool {
         && trace()
         && (hash == ACTIVATE
             || (lamp_term() && hash == LAMPS)
-            || ((loop_share() > 0.0 || sky::refl_share() > 0.0 || lamp_term()) && (hash == GATHER || hash == RESOLVE))
+            || ((loop_share() > 0.0 || sky::refl_share() > 0.0 || lamp_term()) && (hash == GATHER || resolves(hash)))
             || ((sky_cube() || sky::wants_cube()) && hash == RAY_MISS)
             || lampterm::watched(hash)
             || worldcache::watched(hash))
@@ -154,6 +163,12 @@ const GATHER: &str = "940c2635dc1312f4";
 /// `CS_ScreenProbes_TemporalResolve_ReflectiveCaustics`: writes the resolved diffuse light (t1+22, R9G9B9E5 in
 /// 32-bit words), which the next frame's resolve reads as its history and the tiled light as its ambient diffuse.
 const RESOLVE: &str = "34fb51b8a0312e82";
+/// `CS_ScreenProbes_TemporalResolve`: the same without the caustics, in its place at the low quality.
+const RESOLVE_PLAIN: &str = "2fc5d11ece80c884";
+
+fn resolves(hash: &str) -> bool {
+    hash == RESOLVE || hash == RESOLVE_PLAIN
+}
 
 /// `CS_RayMiss`: runs without ray tracing too, and binds the title's sky cubes; the one of sky plus ground
 /// (128 x 128 x 6, R11G11B10F) is what [`sky_cube`] reads.
@@ -205,7 +220,7 @@ fn held(slot: &Mutex<Option<Held>>) -> Option<(This, Arc<crate::resource::HostTe
 
 /// The views of the final gather or the probes' resolve: what the loop's break reads ([`loop_share`]).
 fn noted_loop(hash: &str, views: &Views) {
-    let found = if hash == RESOLVE {
+    let found = if resolves(hash) {
         texture(views, 1, 22).filter(|(_, t)| {
             // SAFETY: a live resource.
             let d = unsafe { t.texture.GetDesc() };
@@ -220,7 +235,7 @@ fn noted_loop(hash: &str, views: &Views) {
                 .then_some((r, t))
         })
     };
-    let slot = if hash == RESOLVE { &RESOLVED } else { &ALBEDO };
+    let slot = if resolves(hash) { &RESOLVED } else { &ALBEDO };
     let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
     let new = found.as_ref().is_some_and(|(_, t)| !kept.as_ref().is_some_and(|h| h.copy.upgrade().is_some_and(|k| Arc::ptr_eq(&k, t))));
     *kept = found.map(|(resource, t)| Held { resource, copy: Arc::downgrade(&t) });
@@ -317,7 +332,7 @@ pub(crate) fn lamp_term() -> bool {
 
 /// A dispatch of ActivateProbes ([`watched`]) with the views of its tables.
 pub(crate) fn noted(hash: &str, views: &Views) {
-    if hash == GATHER || hash == RESOLVE {
+    if hash == GATHER || resolves(hash) {
         noted_loop(hash, views);
         return;
     }
@@ -374,6 +389,8 @@ struct Plan {
 
 /// The trace's inputs and outputs.
 struct Trace {
+    /// The title's grid of these probes: a tile's side in pixels, the probes a tile has ([`grid`]).
+    grid: (u32, u32),
     records: Words,
     k_now: Words,
     k_before: Words,
@@ -425,8 +442,12 @@ fn traced(views: &Views, probes: u64, flags: &Words, means: &Words) -> Option<Tr
     }
     let k_now = words(views, 0, 23, false).filter(|w| w.len >= 16)?;
     let k_before = words(views, 0, 38, false).filter(|w| w.len >= 16)?;
-    if probes % SETS != 0 {
-        return None;
+    // SAFETY: a live resource.
+    let d = unsafe { seen.depth_copy.texture.GetDesc() };
+    let grid = grid(probes, d.Width as u32, d.Height)?;
+    static GRID: Mutex<Option<(u64, (u32, u32))>> = Mutex::new(None);
+    if GRID.lock().unwrap_or_else(|e| e.into_inner()).replace((probes, grid)) != Some((probes, grid)) {
+        tracing::info!(probes, tile = grid.0, sets = grid.1, width = d.Width, height = d.Height, "screen probes: the title's probe grid");
     }
     let lamps = LAMPS_SEEN
         .lock()
@@ -435,6 +456,7 @@ fn traced(views: &Views, probes: u64, flags: &Words, means: &Words) -> Option<Tr
         .filter(|l| lamp_term() && crate::frame::current().saturating_sub(l.3) <= 1)
         .map(|l| (l.0.clone(), l.1.clone(), l.2));
     Some(Trace {
+        grid,
         records,
         k_now,
         k_before,
@@ -1372,7 +1394,8 @@ fn traced_pass(
     // nothing to light the probes by.
     let have_history = (!cut || simple::on()) && history.is_some_and(|h| crate::queue::presented().saturating_sub(h.frame) <= 2);
     let (history_w, history_h) = history.map_or((0, 0), |h| (h.width, h.height));
-    let tiles = (probes / SETS) as u32;
+    let (tile, sets) = t.grid;
+    let tiles = (probes / u64::from(sets)) as u32;
     let mut hygiene = if cut { HY_RESET } else { 0 };
     if mean_expire() > 0 {
         hygiene |= HY_EXPIRE;
@@ -1506,9 +1529,9 @@ fn traced_pass(
         u32::from(exit_frame()),
         u32::from(exit_cap()),
         u32::from(exit_outdoors()),
-        // Slots the trace no longer reads, kept so the layout stays.
-        0,
+        tile,
         u32::from(exit_deep()),
+        // Slots the trace no longer reads, kept so the layout stays.
         0,
         0,
         0,
@@ -1516,7 +1539,7 @@ fn traced_pass(
         worldcache::trace_bits(device, t.globals.is_some()),
         // The probes' light by term counted this trace (LARP_PROBE_TERMS_LOG; 0 without the switch).
         terms::bit(),
-        0,
+        sets,
         hygiene,
         mean_expire(),
         loop_share().to_bits(),
@@ -1792,6 +1815,23 @@ fn history_texture(device: &ID3D12Device, width: u32, height: u32) -> Option<ID3
 #[cfg(test)]
 mod tests {
     use windows::core::s;
+
+    /// The title's grids at its global illumination qualities, by the probes its buffers hold (1920 x 1072 on screen);
+    /// a count of another view's size is read as medium's.
+    #[test]
+    fn the_grid_follows_the_probes_count() {
+        for (probes, grid) in [(8160, (32, 4)), (4080, (32, 2)), (32160, (8, 1))] {
+            assert_eq!(super::grid(probes, 1920, 1072), Some(grid), "{probes}");
+        }
+        for (w, h) in [(1280u32, 720u32), (1600, 896), (2560, 1440), (3840, 2160)] {
+            for (tile, sets) in super::GRIDS {
+                let probes = u64::from(w.div_ceil(tile) * h.div_ceil(tile) * sets);
+                assert_eq!(super::grid(probes, w, h), Some((tile, sets)), "{w} x {h}");
+            }
+        }
+        assert_eq!(super::grid(8160, 1280, 720), Some((32, 4)));
+        assert_eq!(super::grid(8161, 1920, 1072), None);
+    }
 
     /// Every entry of the pass compiles for the profile the pass makes it with (one that does not gives the pass up
     /// for the run, only in a game).

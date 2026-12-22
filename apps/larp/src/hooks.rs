@@ -318,6 +318,29 @@ pub fn ps5_pro_preset(blake3_hex: &str, base: usize) {
     }
 }
 
+/// The screen probes' working tile follows the global illumination quality both ways, in the image at `base`.
+///
+/// The title works its probes out on the smaller of the quality's tile and the one it used last, so after ultra
+/// (8 pixels) every other quality kept ultra's small tiles until the next start: up to sixteen times the probes, with
+/// buffers of two sizes. Changed to take the quality's own tile, as after a fresh start.
+/// `LARP_PROBE_TILE_KEPT=1` leaves the title as it is.
+pub fn probe_tile_follows_quality(blake3_hex: &str, base: usize) {
+    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    const PICK: usize = 0x1EE_8061;
+    // cmovae r15d, esi: the quality's tile only where the kept one is not smaller.
+    const WAS: [u8; 4] = [0x44, 0x0F, 0x43, 0xFE];
+    // mov r15d, esi; nop
+    const OWN: [u8; 4] = [0x41, 0x89, 0xF7, 0x90];
+    if blake3_hex != RETAIL_BUILD || std::env::var("LARP_PROBE_TILE_KEPT").is_ok_and(|v| v.trim() == "1") {
+        return;
+    }
+    // SAFETY: the build is the one the site is of, and the bytes are compared before the write.
+    match unsafe { larp_loader::patch(base + PICK, &WAS, &OWN) } {
+        Ok(()) => tracing::info!("hook: the screen probes' tile follows the global illumination quality"),
+        Err(e) => tracing::warn!("hook: the screen probes' tile at title+{PICK:#x} not patched: {e}; after ultra it stays small until the next start"),
+    }
+}
+
 #[cfg(test)]
 mod ui_pool_tests {
     use super::ui_pool_bytes_for;

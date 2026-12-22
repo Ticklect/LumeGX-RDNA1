@@ -3,9 +3,10 @@ cbuffer C : register(b0) {
     uint probes; uint tiles; uint have_history; uint has_stencil;
     uint steps; float reach; uint history_w; uint history_h;
     uint stencil_bits; uint exit_frame; uint exit_cap; uint exit_outdoors;
-    uint unused0; uint exit_deep; uint unused1; uint unused2;
+    // The title's probe grid: a tile's side in pixels, and the probes a tile has (its global illumination quality).
+    uint probe_tile; uint exit_deep; uint unused1; uint unused2;
     uint unused3; uint unused4;
-    uint unused5; uint unused6;
+    uint unused5; uint probe_sets;
     // The pass's hygiene by bit (`HY_*`), the frames a kept mean lasts unrefreshed, and the share of our own
     // indirect light taken out of what a ray reads back; the frames at 30 a second this trace stands for.
     uint hygiene; uint expire_frames; float loop_share; float frame_steps;
@@ -386,7 +387,8 @@ float3 depth_normal(float3x3 r, int2 c, float3 p, float z, float2 size) {
 }
 
 // The probes placed as the activation of rays placed them: a thread a tile. The base probe (slot t) is marked
-// traced; up to three more (slots t + tiles x k) at the centres of the tile's quarters no probe of it represents.
+// traced; up to the grid's sets (three more on a grid of four, slots t + tiles x k) at the centres of the tile's
+// quarters no probe of it represents.
 [numthreads(64, 1, 1)]
 void place(uint3 id : SV_DispatchThreadID)
 {
@@ -398,15 +400,15 @@ void place(uint3 id : SV_DispatchThreadID)
     records.Store(t * 12, b.x | 0x80000000u);
     float2 size = render_size();
     float3x3 r = basis();
-    uint across = (uint(size.x) + 31) / 32;
+    uint across = (uint(size.x) + probe_tile - 1) / probe_tile;
     uint2 tile = uint2(t % across, t / across);
     float3 ps[4];
     float3 ns[4];
     ps[0] = position(r, float2(b.x & 0x1fff, (b.x >> 13) & 0x1fff), zb, size);
     ns[0] = unpack_normal(b.z);
     uint have = 1;
-    for (uint k = 0; k < 4 && have < 4; k++) {
-        int2 c = int2(tile * 32 + uint2(8 + (k & 1) * 16, 8 + (k >> 1) * 16));
+    for (uint k = 0; k < 4 && have < min(probe_sets, 4u); k++) {
+        int2 c = int2(tile * probe_tile + probe_tile / 4 + uint2(k & 1, k >> 1) * (probe_tile / 2));
         if (c.x >= int(size.x) || c.y >= int(size.y)) continue;
         float d = depth[c];
         if (d <= 0) continue;
@@ -885,14 +887,14 @@ void filter(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     float3 x = position(r, pixel, z, size);
     bool inside = has_stencil != 0 && (stencil[clamp(pixel, 0, hi)].g & stencil_bits) != 0;
     bool figure = on_figure(clamp(pixel, 0, hi));
-    uint across = (uint(size.x) + 31) / 32;
+    uint across = (uint(size.x) + probe_tile - 1) / probe_tile;
     uint t = p % tiles;
     int2 tile = int2(t % across, t / across);
     uint side = min(filter_radius(), 2u) * 2 + 1;
     uint area = side * side;
     if (gi == 0) near_count = 0;
     GroupMemoryBarrierWithGroupSync();
-    for (uint e = gi; e < (active ? area * 4 : 0); e += 64) {
+    for (uint e = gi; e < (active ? area * min(probe_sets, 4u) : 0); e += 64) {
         uint k = e / area, j = e % area;
         int2 c = tile + int2(int(j % side), int(j / side)) - int(side / 2);
         uint q = uint(c.y) * across + uint(c.x) + tiles * k;

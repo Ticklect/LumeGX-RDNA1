@@ -901,16 +901,16 @@ mod tests {
         camera[18] = (H as f32).to_bits();
         bytes32(&camera)
     }
-    /// The base probes at the tiles' centres at depth `z`, normal `normal` (bytes), the other sets none.
-    fn base_records(z: f32, normal: u32) -> (Vec<u32>, u32, u32) {
-        let across = W.div_ceil(32);
-        let tiles = across * H.div_ceil(32);
-        let probes = tiles * SETS as u32;
+    /// The base probes at the tiles' centres of `grid` at depth `z`, normal `normal` (bytes), the other sets none.
+    fn base_records(z: f32, normal: u32, (tile, sets): (u32, u32)) -> (Vec<u32>, u32, u32) {
+        let across = W.div_ceil(tile);
+        let tiles = across * H.div_ceil(tile);
+        let probes = tiles * sets;
         let mut records = vec![0u32; (probes * 3) as usize];
         for p in 0..probes {
             let at = (p * 3) as usize;
             if p < tiles {
-                records[at] = ((p % across) * 32 + 16) | (((p / across) * 32 + 16) << 13);
+                records[at] = ((p % across) * tile + tile / 2) | (((p / across) * tile + tile / 2) << 13);
                 records[at + 1] = z.to_bits();
                 records[at + 2] = normal;
             } else {
@@ -959,10 +959,17 @@ mod tests {
     #[test]
     #[ignore = "needs a D3D12 device: cargo test --release -p larp-gpu --lib -- --ignored worldcache"]
     fn the_store_keeps_a_cell_off_screen() {
+        for grid in super::super::GRIDS {
+            println!("grid {grid:?}");
+            keeps_a_cell(grid);
+        }
+    }
+
+    fn keeps_a_cell(grid: (u32, u32)) {
         let text = super::super::source_with(false, false, &["WORLD_CACHE"]);
         let card = Card::new();
         let [room, fill, clear] = [s!("cache_room"), s!("cache_fill"), s!("clear")].map(|e| card.pso(&text, e));
-        let (records, tiles, probes) = base_records(3.0, 127 | (127 << 16));
+        let (records, tiles, probes) = base_records(3.0, 127 | (127 << 16), grid);
         let (k, eighth) = (2.0f32, 0.125f32);
         let colour = [1.0f32, 0.5, 0.25];
         let colour_word = 256u32 | 128 << 9 | 64 << 18 | 16 << 27; // (1, 0.5, 0.25)
@@ -1002,6 +1009,8 @@ mod tests {
         c[3] = H;
         c[4] = probes;
         c[5] = tiles;
+        c[16] = grid.0;
+        c[23] = grid.1;
         c[7] = 1;
         c[12] = INTERIOR_BITS;
         c[21] = WC_READ;
@@ -1055,6 +1064,62 @@ mod tests {
         let gone = frame(&turned, colour2_word, 30 + 901);
         println!("past its lifetime: {gone:?}");
         assert!(gone.1 != tag, "held past its lifetime: {gone:?}");
+    }
+
+    /// On the card: the placement keeps to the title's grid. Each quarter of a tile of 32 lies at its own depth, none of
+    /// them the base probe's: a grid of four probes a tile gets three more at the first quarters' centres, one of two
+    /// gets one, one of a probe a tile (of 8 pixels) none, and nothing is written past the grid's probes.
+    #[test]
+    #[ignore = "needs a D3D12 device: cargo test --release -p larp-gpu --lib -- --ignored placement"]
+    fn the_placement_keeps_to_the_grid() {
+        let text = super::super::source_with(false, false, &[]);
+        let card = Card::new();
+        let place = card.pso(&text, s!("place"));
+        let depth: Vec<u8> = (0..W * H)
+            .flat_map(|i| {
+                let quarter = (i % W % 32) / 16 + 2 * ((i / W % 32) / 16);
+                (1.0 - 1.5f32 / (6.0 + 3.0 * quarter as f32)).to_le_bytes()
+            })
+            .collect();
+        let depth_t = card.texture(W, H, DXGI_FORMAT_R32_FLOAT, 4, &depth, false);
+        let camera = card.input(&camera_of(rows(), [1.5, 0.0]));
+        const GUARD: u32 = 0x5a5a_5a5a;
+        for (tile, sets) in super::super::GRIDS {
+            let (mut records, tiles, probes) = base_records(3.0, 127 | (127 << 16), (tile, sets));
+            let before = records.clone();
+            records.extend([GUARD; 3 * 1024]);
+            let records_d = card.buffer(&bytes32(&records));
+            let (cpu, table) = card.pass.table(&card.device);
+            // SAFETY: a slot of our heap; a live texture.
+            unsafe { card.device.CreateShaderResourceView(&depth_t, Some(&srv(DXGI_FORMAT_R32_FLOAT, 0)), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu }) };
+            let mut c = [0u32; CONSTANTS as usize];
+            c[2] = W;
+            c[3] = H;
+            c[4] = probes;
+            c[5] = tiles;
+            c[16] = tile;
+            c[23] = sets;
+            // SAFETY: live buffers.
+            let gpu = |r: &ID3D12Resource| unsafe { r.GetGPUVirtualAddress() };
+            card.go(table, &[(P_CAMERA, gpu(&camera)), (P_RECORDS, gpu(&records_d))], &c, &place, tiles.div_ceil(64));
+            card.run();
+            let after: Vec<u32> = card.read(&records_d, 0, 4 * records.len() as u64).chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+            let across = W.div_ceil(tile);
+            for p in 0..probes {
+                let at = 3 * p as usize;
+                let (t, set) = (p % tiles, p / tiles);
+                if set == 0 {
+                    assert_eq!(after[at], before[at] | 0x8000_0000, "grid {tile}/{sets}: base probe {p}");
+                    assert_eq!(after[at + 1..at + 3], before[at + 1..at + 3], "grid {tile}/{sets}: base probe {p}");
+                    continue;
+                }
+                let k = set - 1;
+                let want = [(t % across) * 32 + 8 + (k & 1) * 16, (t / across) * 32 + 8 + (k >> 1) * 16];
+                assert_eq!([after[at] & 0x1fff, (after[at] >> 13) & 0x1fff], want, "grid {tile}/{sets}: probe {p}");
+                assert!((f32::from_bits(after[at + 1]) - (6.0 + 3.0 * k as f32)).abs() < 0.01, "grid {tile}/{sets}: probe {p}'s depth {}", f32::from_bits(after[at + 1]));
+            }
+            assert!(after[3 * probes as usize..].iter().all(|w| *w == GUARD), "grid {tile}/{sets}: written past its probes");
+        }
     }
 
     /// The luminance that makes the title's curve give `w` at base `base` (exposure `e`), by bisection.
@@ -1244,7 +1309,7 @@ mod tests {
         let card = Card::new();
         let [trace_p, room, fill] = [s!("trace"), s!("cache_room"), s!("cache_fill")].map(|e| card.pso(&text, e));
         // Probes 1.5 m ahead, normal +y (away from the camera, toward the wall).
-        let (records, tiles, probes) = base_records(1.5, 127 | (255 << 8) | (127 << 16));
+        let (records, tiles, probes) = base_records(1.5, 127 | (255 << 8) | (127 << 16), (32, 4));
         let (k, eighth) = (2.0f32, 0.125f32);
         let cells0 = NXY * NXY * NZ;
         let sh_probes = cells0;
@@ -1294,6 +1359,8 @@ mod tests {
         c[3] = H;
         c[4] = probes;
         c[5] = tiles;
+        c[16] = 32;
+        c[23] = 4;
         c[6] = 1;
         c[7] = 1;
         c[8] = 16;
