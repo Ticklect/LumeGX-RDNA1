@@ -6,20 +6,10 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 pub const VISTA: &str = "3.1.0";
-/// Vista's own update channel: this project's repository (the engine's too) unless a build
-/// pins another one (`VISTA_RELEASE_REPO`). What it offers is an executable for every player, so
-/// it stays where the engine's updates come from.
-pub const PUBLISHER: Option<&str> = match option_env!("VISTA_RELEASE_REPO") {
-    Some(repo) => Some(repo),
-    None => Some("gabztoo/LumeGX-RDNA1"),
-};
-/// With a branch named here (`VISTA_RELEASE_BRANCH`), the launcher takes only the publisher's
-/// releases made from it (GitHub's `target_commitish`), for a repository that also keeps others.
-/// Any branch unless a build names one: each channel already takes only its own file.
-pub const PUBLISHER_BRANCH: Option<&str> = match option_env!("VISTA_RELEASE_BRANCH") {
-    Some(branch) if !branch.is_empty() => Some(branch),
-    _ => None,
-};
+/// Vista's own update channel, off unless a build names its repository (`VISTA_RELEASE_REPO`).
+/// The launcher comes with every update of the game, which replaces it too, so it does not look
+/// for a release of its own: no release has ever carried one.
+pub const PUBLISHER: Option<&str> = option_env!("VISTA_RELEASE_REPO");
 pub type Progress = std::sync::Arc<std::sync::Mutex<String>>;
 type Base = (u32, u32, u32);
 type Rank = (Base, Option<u32>);
@@ -126,16 +116,11 @@ impl Catalog {
         self.history.iter().find(|r| beta || !r.beta())
     }
 }
-fn decode(json: &str, vista: bool, branch: Option<&str>) -> anyhow::Result<Catalog> {
+fn decode(json: &str, vista: bool) -> anyhow::Result<Catalog> {
     let data: Vec<Value> = serde_json::from_str(json)?;
     let mut history = Vec::new();
     for row in data {
         if row["draft"] == true {
-            continue;
-        }
-        if let Some(branch) = branch
-            && row["target_commitish"].as_str() != Some(branch)
-        {
             continue;
         }
         let Some(mut item) = row["tag_name"].as_str().and_then(from_tag) else {
@@ -192,15 +177,11 @@ pub fn catalog(vista: bool, beta: bool) -> anyhow::Result<Catalog> {
     } else {
         "gabztoo/LumeGX-RDNA1"
     };
-    let result = larp_net::text(&format!(
+    larp_net::text(&format!(
         "https://api.github.com/repos/{repo}/releases?per_page=30"
     ))
-    .and_then(|s| decode(&s, vista, if vista { PUBLISHER_BRANCH } else { None }));
-    // The public feed says nothing of a release's branch: with one pinned, there is no fallback.
-    if vista && PUBLISHER_BRANCH.is_some() {
-        return result;
-    }
-    result.or_else(|err| public_feed(repo, vista, beta).map_err(|_| err))
+    .and_then(|s| decode(&s, vista))
+    .or_else(|err| public_feed(repo, vista, beta).map_err(|_| err))
 }
 // Atom provides the release list without the API's request budget. Only
 // include stable versions up to the independently confirmed latest redirect.
@@ -319,35 +300,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_launcher_and_the_engine_update_from_the_same_repository() {
-        // Unless the build itself names another.
+    fn the_launcher_has_no_update_channel_of_its_own() {
+        // Unless the build itself names one: it comes with the game's updates.
+        assert_eq!(PUBLISHER, option_env!("VISTA_RELEASE_REPO"));
         if option_env!("VISTA_RELEASE_REPO").is_none() {
-            let base = format!("https://github.com/{}/releases/download", PUBLISHER.unwrap());
-            assert_eq!(base, RELEASE_DOWNLOAD);
+            assert!(catalog(true, false).is_err(), "nothing is asked of GitHub for the launcher");
         }
-        if option_env!("VISTA_RELEASE_BRANCH").is_none() {
-            assert_eq!(PUBLISHER_BRANCH, None);
-        }
-    }
-
-    #[test]
-    fn the_launcher_takes_only_releases_from_its_branch() {
-        let json = r#"[
-            {"tag_name":"v3.2.0","target_commitish":"community-builds","assets":[{"name":"LumeGX-Vista-3.2.0.exe","size":20},{"name":"LumeGX-Vista-3.2.0.exe.sha256"}]},
-            {"tag_name":"v3.1.5","target_commitish":"launcher","assets":[{"name":"LumeGX-Vista-3.1.5.exe","size":20},{"name":"LumeGX-Vista-3.1.5.exe.sha256"}]}
-        ]"#;
-        let c = decode(json, true, Some("launcher")).unwrap();
-        assert_eq!(c.history.len(), 1);
-        assert_eq!(c.history[0].tag, "v3.1.5");
-        assert!(decode(json, true, Some("nowhere")).is_err());
-        assert_eq!(decode(json, true, None).unwrap().history.len(), 2);
     }
 
     #[test]
     fn a_vista_release_with_only_the_old_lab_zip_is_not_listed() {
         // The Lab is retired: its zip no longer makes a release worth listing, whatever the tag.
         let json=serde_json::json!([{"tag_name":"v3.1.0","assets":[{"name":"Vista-Lab-SonicRaT-2d0f590.zip","size":21244130}]}]).to_string();
-        assert!(decode(&json,true,None).is_err());
+        assert!(decode(&json,true).is_err());
     }
 
     #[test]
@@ -357,10 +322,10 @@ mod tests {
             {"tag_name":"v1.0.9","assets":[{"name":"LumeGX-1.0.9.zip","size":30},{"name":"LumeGX-1.0.9.zip.sha256"}]}
         ])
         .to_string();
-        let vista = decode(&json, true, None).unwrap();
+        let vista = decode(&json, true).unwrap();
         assert_eq!(vista.history.iter().map(|r| r.tag.as_str()).collect::<Vec<_>>(), ["v3.1.1"]);
         assert!(vista.history[0].ready);
-        let engine = decode(&json, false, None).unwrap();
+        let engine = decode(&json, false).unwrap();
         assert_eq!(engine.history.iter().map(|r| r.tag.as_str()).collect::<Vec<_>>(), ["v1.0.9"]);
     }
 
@@ -405,7 +370,7 @@ mod channel_tests {
     #[test]
     fn channels_filter_drafts_and_require_matching_assets() {
         let data = r#"[{"tag_name":"v1.0.9","draft":true},{"tag_name":"v1.0.7"},{"tag_name":"v1.0.8-beta.1","prerelease":true,"assets":[{"name":"LumeGX-1.0.8-beta.1.zip","size":20},{"name":"LumeGX-1.0.8-beta.1.zip.sha256"}]}]"#;
-        let c = decode(data, false, None).unwrap();
+        let c = decode(data, false).unwrap();
         assert_eq!(c.candidate(false).unwrap().tag, "v1.0.7");
         assert!(!c.candidate(false).unwrap().ready);
         let beta = c.candidate(true).unwrap();
@@ -415,7 +380,7 @@ mod channel_tests {
 
     #[test]
     fn launcher_release_uses_a_separate_executable() {
-        let c=decode(r#"[{"tag_name":"v3.0.1","assets":[{"name":"LumeGX-Vista-3.0.1.exe","size":20},{"name":"LumeGX-Vista-3.0.1.exe.sha256"}]}]"#,true,None).unwrap();
+        let c=decode(r#"[{"tag_name":"v3.0.1","assets":[{"name":"LumeGX-Vista-3.0.1.exe","size":20},{"name":"LumeGX-Vista-3.0.1.exe.sha256"}]}]"#,true).unwrap();
         let item = c.candidate(false).unwrap();
         assert!(item.ready && item.vista && item.newer("3.0.0"));
     }
