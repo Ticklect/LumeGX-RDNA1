@@ -144,6 +144,13 @@ fn exposure(value: &str) -> String {
     format!("{}{shown}", if near < 0.0 { '-' } else { '+' })
 }
 
+/// The launcher's keys that are the title's own world-load options, with the steps each takes.
+pub const WORLD_LOAD: &[(&str, &[&str])] = &[
+    ("draw_scale", crate::settings::DRAW_STEPS),
+    ("crowd_density", crate::settings::DENSITY_STEPS),
+    ("traffic_density", crate::settings::DENSITY_STEPS),
+];
+
 /// What `settings.ini` (`file`) and `menu_style.ini` (`menu`) of the title's data take.
 pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
     let mut file: Values = Vec::new();
@@ -191,6 +198,18 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
         file.push(("lod_scale", s.get("world_lod").into()));
     }
     file.push(("texture_detail", s.get("texture_detail").into()));
+    // The world's load, only where a choice was made (`keep`: the title's own, F10's).
+    for &(key, _) in WORLD_LOAD {
+        if s.get(key) != "keep" {
+            file.push((key, s.get(key).into()));
+        }
+    }
+    // The title's own options the console set (the launcher's record of them).
+    for (key, value) in crate::profiles::decode(s.get("title_options")) {
+        if let Some(&known) = crate::profiles::title_keys().iter().find(|k| **k == key) {
+            file.push((known, value));
+        }
+    }
     file.push(("first_person", s.get("first_person").into()));
     // The F10 menu keeps its own switch in the same file and applies it over LARP_MNK: the
     // launcher's choice goes there too.
@@ -199,7 +218,12 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
     menu.push(("prompts", s.get("prompts").into()));
     menu.push(("controls", s.get("input").into()));
     menu.push(("ds_triggers", if s.on("ds_triggers") { "1" } else { "0" }.into()));
-    menu.push(("perf_overlay", if s.on("perf_panel") { "1" } else { "0" }.into()));
+    let meter = match s.get("perf_panel") {
+        "compact" => "compact",
+        "on" => "1",
+        _ => "0",
+    };
+    menu.push(("perf_overlay", meter.into()));
     (file, menu)
 }
 
@@ -336,9 +360,11 @@ fn ini_values(path: &Path) -> std::collections::HashMap<String, String> {
 /// What the game's own files hold of the launcher's choices ([`menu_choices`] in reverse): a
 /// change made in the F10 menu, which writes them while the game runs, is taken into `s`, so
 /// that the launcher shows it and PLAY does not write it back over. A value the launcher has no
-/// choice for (a sharpening of 0.3, an upscaler mode of ultra performance, `default`) leaves the
-/// launcher's own. Intel XeSS frame generation, which the game's files do not hold, stays while
-/// they say the game's own is off. The keys changed, in order.
+/// choice for (a sharpening of 0.3, an upscaler mode of ultra performance) leaves the launcher's
+/// own. `default` in the world's load is `keep`, so that a profile's value does not come back;
+/// in the options PS5 Pro holds it is no choice of the player's, and they stay held. Intel XeSS
+/// frame generation, which the game's files do not hold, stays while they say the game's own is
+/// off. The keys changed, in order.
 pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static str> {
     let Some(layer) = layer else { return Vec::new() };
     let Some(id) = crate::paths::title_id(s.get("game_dir")) else { return Vec::new() };
@@ -398,6 +424,26 @@ pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static s
             }
         }
     }
+    for &(key, steps) in WORLD_LOAD {
+        if s.get(key) != "keep" && let Some(v) = get(&file, key).filter(|v| *v == "default" || steps.contains(v)) {
+            put(s, key, if v == "default" { "keep" } else { v }.to_owned());
+        }
+    }
+    // A title option the console set that the file now holds differently is the player's: dropped
+    // from the record, so that PLAY does not write it back and a change of console does not take it.
+    // Not so `default` in one held on every card (F10's built-in defaults, or a file the game wrote
+    // before it knew of them): the title's own value there is the preset's unfinished shadows.
+    let held = |k: &str| crate::profiles::PS5_PRO_HELD.iter().any(|(n, _)| *n == k);
+    let recorded = crate::profiles::decode(s.get("title_options"));
+    if !recorded.is_empty() {
+        let kept: Vec<(&str, &str)> = recorded
+            .iter()
+            .filter(|(k, v)| get(&file, k).is_none_or(|now| now == v || (now == "default" && held(k))))
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let text = crate::profiles::encode(&kept);
+        put(s, "title_options", text);
+    }
     if let Some(v) = get(&file, "texture_detail") {
         match v {
             "default" | "full" => put(s, "texture_detail", "full".to_owned()),
@@ -442,10 +488,38 @@ pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static s
     }
     match get(&menu, "perf_overlay") {
         Some("0") => put(s, "perf_panel", "off".to_owned()),
-        Some("1" | "mini") => put(s, "perf_panel", "on".to_owned()),
+        Some("compact" | "mini") => put(s, "perf_panel", "compact".to_owned()),
+        Some("1") => put(s, "perf_panel", "on".to_owned()),
         _ => {}
     }
     changed
+}
+
+/// The console's title options in the title's `settings.ini` now, where the file exists (PLAY
+/// writes them otherwise): `set` as written, and `default` over the keys of `gone` the file holds
+/// (the options an earlier console set that the new one does not name). Every other line stays.
+pub fn write_title_options(s: &Settings, layer: &Layer, gone: &[String]) -> std::io::Result<bool> {
+    let Some(id) = crate::paths::title_id(s.get("game_dir")) else { return Ok(false) };
+    let path = layer.home.join("data").join(id).join("settings.ini");
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let held = ini_values(&path);
+    let mut values: Values = Vec::new();
+    for key in gone {
+        if let Some(&known) = crate::profiles::title_keys().iter().find(|k| **k == key.as_str())
+            && held.contains_key(known)
+        {
+            values.push((known, "default".to_owned()));
+        }
+    }
+    for (key, value) in crate::profiles::decode(s.get("title_options")) {
+        if let Some(&known) = crate::profiles::title_keys().iter().find(|k| **k == key) {
+            values.push((known, value));
+        }
+    }
+    set_ini_values(&path, &values)?;
+    Ok(true)
 }
 
 /// `values` set in the ini file at `path`, every other line kept: the last line of a key
@@ -533,6 +607,9 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
             ("frame_generation", "LARP_FRAME_GENERATION"),
             ("frame_generator", "LARP_FRAME_GENERATOR"),
             ("texture_detail", "LARP_TEXTURE_DETAIL"),
+            ("draw_scale", "LARP_DRAW_SCALE"),
+            ("crowd_density", "LARP_CROWD_DENSITY"),
+            ("traffic_density", "LARP_TRAFFIC_DENSITY"),
             ("first_person", "LARP_FIRST_PERSON"),
             ("display_mode", "LARP_DISPLAY_MODE"),
             ("prompts", "LARP_PROMPTS"),
@@ -574,19 +651,16 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         _ => {}
     }
     let _ = stamp;
-    // The pipelines: the menu waits for every one of them (the default), or only for the ones
-    // earlier runs drew while the layer's background workers make the rest beside the game. The
+    // The pipelines: the menu waits only for the ones play is known to ask for (the default)
+    // while the layer's background workers make the rest beside the game, or for every one of them. The
     // storage workers and the background workers are the layer's own choice.
-    set(&mut e, "LARP_PIPELINE_HOLD", if s.on("pipelines_all") { "all" } else { "drawn" }.into());
-    if s.get("pipeline_wait") != "off" {
-        set(&mut e, "LARP_PIPELINE_WAIT_MS", s.get("pipeline_wait").into());
-    }
-    // Mesh records gathered into batches (`LARP_MESH_RECORDS_BATCH`). 128 is the layer's own and
-    // sends nothing.
-    match s.get("mesh_batch") {
-        "032" => set(&mut e, "LARP_MESH_RECORDS_BATCH", "32".into()),
-        "64" => set(&mut e, "LARP_MESH_RECORDS_BATCH", "64".into()),
-        _ => {}
+    set(&mut e, "LARP_PIPELINE_HOLD", if s.on("pipelines_at_menu") { "all" } else { "drawn" }.into());
+    // Whether a draw waits for its new pipeline: the layer's own choice (nothing sent; for now
+    // always), always, or so long.
+    match s.get("pipeline_wait") {
+        "auto" | "off" => {}
+        "never" => set(&mut e, "LARP_PIPELINE_WAIT_MS", "0".into()),
+        ms => set(&mut e, "LARP_PIPELINE_WAIT_MS", ms.into()),
     }
     // Both are on in the layer unless `0`: on sends nothing, off turns them off.
     if !s.on("cpu_reuse") {
@@ -600,21 +674,32 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if s.on("simple_light") {
         set(&mut e, "LARP_SCREEN_PROBES_LIGHT", "simple".into());
     }
-    // The title's recording threads: the layer takes five (the game's own) to eight.
-    if let Ok(n @ 5..=8) = s.get("cpu_workers").parse::<u8>() {
+    // The title's recording threads: five (the game's own) to eight. Automatic sends nothing: the
+    // layer goes by the processors itself.
+    // Its async compute is off in the layer unless asked for, and runs only with five.
+    if let Ok(n @ 5..=8) = s.get("recording_threads").parse::<u8>() {
         set(&mut e, "LARP_SUBRENDER_WORKERS", n.to_string());
+        if n == 5 && s.on("async_compute") {
+            set(&mut e, "LARP_ASYNC_COMPUTE", "1".into());
+        }
     }
-    for piece in s.get("extra").split(';') {
-        let Some((name, value)) = piece.split_once('=') else { continue };
+    for (name, value) in extra_variables(s.get("extra")) {
+        set(&mut e, &name, value.to_owned());
+    }
+    e
+}
+
+/// The `LARP_NAME=value` pairs of the Environment variables field, names in capitals; of a name
+/// given twice the last counts.
+pub fn extra_variables(extra: &str) -> impl Iterator<Item = (String, &str)> {
+    extra.split(';').filter_map(|piece| {
+        let (name, value) = piece.split_once('=')?;
         let name = name.trim();
         let ok = name.len() > 5
             && name.as_bytes()[..5].eq_ignore_ascii_case(b"LARP_")
             && name[5..].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-        if ok {
-            set(&mut e, &name.to_ascii_uppercase(), value.trim().to_owned());
-        }
-    }
-    e
+        ok.then(|| (name.to_ascii_uppercase(), value.trim()))
+    })
 }
 
 /// The game's command line after `larp.exe`.
@@ -738,6 +823,95 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn a_consoles_title_options_reach_the_file_and_leave_with_it_only() {
+        use crate::profiles::{Host, Id, PS5_PRO, apply, set_console};
+        let d = scratch("title-options");
+        let game = d.join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("MicrosoftGame.config"), "<Game><TitleId>7952987A</TitleId></Game>").unwrap();
+        let layer = layer_in(&d, true, false);
+        let ini = layer.home.join("data").join("7952987A").join("settings.ini");
+        std::fs::create_dir_all(ini.parent().unwrap()).unwrap();
+        std::fs::write(&ini, "; my notes\r\n[picture]\r\ngamma = 12\r\nmotion_blur = on\r\n\r\n; a comment\r\n[untested]\r\nwater_quality = low\r\n").unwrap();
+        let mut s = Settings::default();
+        s.set("game_dir", game.display().to_string());
+        let host = Host { fsr: true, vram_gb: 16.0, ..Host::default() };
+        let line = |k: &str| ini_values(&ini).get(k).cloned();
+        // PS5 Pro on a card without ray queries: the options held for it are written, the rest of
+        // the file stays.
+        apply(&mut s, Id::High, &host);
+        let gone = set_console(&mut s, PS5_PRO, &host);
+        assert!(arguments(&s).contains(&"ps5-pro".to_owned()));
+        assert!(write_title_options(&s, &layer, &gone).unwrap());
+        assert_eq!(line("motion_blur").as_deref(), Some("on"));
+        assert_eq!(line("rt_local_shadows").as_deref(), Some("low"));
+        assert_eq!(line("bvh_quality").as_deref(), Some("high"));
+        assert_eq!(line("gamma").as_deref(), Some("12"));
+        let text = std::fs::read_to_string(&ini).unwrap();
+        assert!(text.contains("; my notes") && text.contains("; a comment") && text.contains("[untested]"), "{text}");
+        // The player changes one the profile set, in F10; the launcher takes it as theirs.
+        set_ini_values(&ini, &vec![("bvh_quality", "low".into())]).unwrap();
+        sync_from_game(&mut s, Some(&layer));
+        assert!(!crate::profiles::decode(s.get("title_options")).iter().any(|(k, _)| k == "bvh_quality"));
+        // Series S: PS5 Pro's options go back to the title's own; the player's bvh_quality and
+        // the unrelated keys stay.
+        let gone = set_console(&mut s, "series-s", &host);
+        assert!(write_title_options(&s, &layer, &gone).unwrap());
+        assert_eq!(line("rt_local_shadows").as_deref(), Some("default"));
+        assert_eq!(line("water_quality").as_deref(), Some("low"));
+        assert_eq!(line("bvh_quality").as_deref(), Some("low"));
+        assert_eq!(line("gamma").as_deref(), Some("12"));
+        assert_eq!(crate::profiles::detect(&s, &host), Some(Id::High), "the profile is another choice");
+        let text = std::fs::read_to_string(&ini).unwrap();
+        assert!(text.contains("; my notes") && text.contains("; a comment"), "{text}");
+        // A fresh install has no file yet: nothing is written, PLAY will.
+        let _ = std::fs::remove_file(&ini);
+        assert!(!write_title_options(&s, &layer, &[]).unwrap());
+        set_console(&mut s, PS5_PRO, &host);
+        let (file, _) = menu_choices(&s, Some(&layer));
+        assert!(file.contains(&("rt_local_shadows", "low".to_owned())));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn default_in_the_file_keeps_what_ps5_pro_holds_and_lets_the_worlds_load_go() {
+        use crate::profiles::{Host, PS5_PRO, decode, set_console};
+        let d = scratch("back-to-default");
+        let game = d.join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("MicrosoftGame.config"), "<Game><TitleId>7952987A</TitleId></Game>").unwrap();
+        let layer = layer_in(&d, true, false);
+        let ini = layer.home.join("data").join("7952987A").join("settings.ini");
+        let mut s = Settings::default();
+        s.set("game_dir", game.display().to_string());
+        set_console(&mut s, PS5_PRO, &Host { fsr: true, vram_gb: 16.0, ..Host::default() });
+        s.set("draw_scale", "60%");
+        s.set("crowd_density", "50%");
+        // Every option at `default`, as F10's built-in defaults leave the file, or a game that was
+        // running when PS5 Pro was chosen; one the launcher keeps out of stays so.
+        let mut all: Values = crate::profiles::title_keys().into_iter().map(|k| (k, "default".to_owned())).collect();
+        all.extend(WORLD_LOAD.iter().map(|&(k, _)| (k, "default".to_owned())));
+        set_ini_values(&ini, &all).unwrap();
+        let changed = sync_from_game(&mut s, Some(&layer));
+        assert!(changed.contains(&"draw_scale") && !changed.contains(&"traffic_density"));
+        for (key, _) in WORLD_LOAD {
+            assert_eq!(s.get(key), "keep", "{key}");
+        }
+        // The held ones stay and PLAY writes them again; the others are at the title's own.
+        let kept: Vec<String> = decode(s.get("title_options")).into_iter().map(|(k, _)| k).collect();
+        assert_eq!(kept, ["rt_local_shadows", "local_shadow_quality"]);
+        let (file, _) = menu_choices(&s, Some(&layer));
+        assert!(file.contains(&("rt_local_shadows", "low".to_owned())));
+        assert!(file.contains(&("local_shadow_quality", "high".to_owned())));
+        assert!(!file.iter().any(|(k, _)| *k == "draw_scale" || *k == "bvh_quality"));
+        // A value of the player's own is still theirs.
+        set_ini_values(&ini, &vec![("rt_local_shadows", "high".into())]).unwrap();
+        sync_from_game(&mut s, Some(&layer));
+        assert!(!decode(s.get("title_options")).iter().any(|(k, _)| k == "rt_local_shadows"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -946,7 +1120,8 @@ mod tests {
         for key in ["LARP_MESH_REUSE_ARGS", "LARP_MESH_SKIP_BINDS", "LARP_MESH_DEFER_PIPELINE"] {
             assert!(!env.iter().any(|(k, _)| k == key), "{key}");
         }
-        assert!(env.contains(&("LARP_SUBRENDER_WORKERS".into(), "5".into())));
+        assert!(!env.iter().any(|(k, _)| k == "LARP_SUBRENDER_WORKERS"));
+        assert!(!env.iter().any(|(k, _)| k == "LARP_ASYNC_COMPUTE"));
         assert!(!env.iter().any(|(k, v)| k.contains("ALTERNATE") || v == "alternate"));
         // Off turns each off in the layer.
         s.set("mesh_defer", "off");
@@ -985,8 +1160,15 @@ mod tests {
             assert!(file.contains(&(key, value.into())), "{key}");
         }
         let env = environment(&reference, &layer, true, "");
-        assert!(env.contains(&("LARP_PIPELINE_HOLD".into(), "all".into())));
-        assert!(env.contains(&("LARP_SUBRENDER_WORKERS".into(), "5".into())));
+        assert!(env.contains(&("LARP_PIPELINE_HOLD".into(), "drawn".into())));
+        // Whether draws wait for new pipelines is the layer's choice unless one was made here.
+        assert!(!env.iter().any(|(k, _)| k == "LARP_PIPELINE_WAIT_MS"));
+        for (chosen, sent) in [("never", "0"), ("8", "8")] {
+            let env = environment(&Settings::parse(&format!("pipeline_wait = {chosen}\n")), &layer, true, "");
+            assert!(env.contains(&("LARP_PIPELINE_WAIT_MS".into(), sent.into())), "{chosen}");
+        }
+        assert!(!env.iter().any(|(k, _)| k == "LARP_SUBRENDER_WORKERS"));
+        assert!(!env.iter().any(|(k, _)| k == "LARP_ASYNC_COMPUTE"));
         // A new profile asks for the budget by the card's memory; a saved one keeps its number.
         assert!(arguments(&reference).ends_with(&["--stream-budget".into(), "auto".into()]));
         assert_eq!(fresh.get("stream_budget"), "auto");
@@ -1016,12 +1198,25 @@ mod tests {
             env.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
         };
         assert_eq!(Settings::default().get("sharpening"), "0.2");
-        assert_eq!(of("", "LARP_SUBRENDER_WORKERS").as_deref(), Some("5"));
-        assert_eq!(of("cpu_workers = 8\n", "LARP_SUBRENDER_WORKERS").as_deref(), Some("8"));
-        assert_eq!(of("cpu_workers = 12\n", "LARP_SUBRENDER_WORKERS"), None);
-        for (ini, sent) in [("", None), ("mesh_batch = 32\n", None), ("mesh_batch = 032\n", Some("32")), ("mesh_batch = 64\n", Some("64"))] {
-            assert_eq!(of(ini, "LARP_MESH_RECORDS_BATCH").as_deref(), sent, "{ini}");
+        for (ini, threads, on) in [
+            // Automatic: the layer's own rule, nothing sent.
+            ("", None, None),
+            ("recording_threads = auto\nasync_compute = on\n", None, None),
+            ("cpu_workers = 5\n", None, None),
+            ("recording_threads = 5\n", Some("5"), None),
+            ("recording_threads = 5\nasync_compute = on\n", Some("5"), Some("1")),
+            ("recording_threads = 6\n", Some("6"), None),
+            ("recording_threads = 8\nasync_compute = on\n", Some("8"), None),
+            ("recording_threads = 12\n", None, None),
+        ] {
+            assert_eq!(of(ini, "LARP_SUBRENDER_WORKERS").as_deref(), threads, "{ini}");
+            assert_eq!(of(ini, "LARP_ASYNC_COMPUTE").as_deref(), on, "{ini}");
         }
+        // The mesh batch is the layer's own, whatever an older file kept; More variables still sets it.
+        for ini in ["", "mesh_batch = 32\n", "mesh_batch = 032\n", "mesh_batch = 64\n", "mesh_batch = 128\n"] {
+            assert_eq!(of(ini, "LARP_MESH_RECORDS_BATCH"), None, "{ini}");
+        }
+        assert_eq!(of("extra = LARP_MESH_RECORDS_BATCH=64\n", "LARP_MESH_RECORDS_BATCH").as_deref(), Some("64"));
         assert_eq!(of("", "LARP_LIST_THIN"), None);
         let _ = std::fs::remove_dir_all(d);
     }
@@ -1048,12 +1243,14 @@ mod tests {
     }
 
     #[test]
-    fn every_pipeline_is_made_at_the_menu_unless_turned_off() {
+    fn only_the_pipelines_play_needs_are_made_at_the_menu_unless_all_are_asked_for() {
         let dir = scratch("hold");
         let layer = layer_in(&dir, false, false);
         let hold = |s: &Settings| environment(s, &layer, true, "").into_iter().find(|(k, _)| k == "LARP_PIPELINE_HOLD").map(|(_, v)| v);
-        assert_eq!(hold(&Settings::default()).as_deref(), Some("all"));
-        assert_eq!(hold(&Settings::parse("pipelines_all = off\n")).as_deref(), Some("drawn"));
+        assert_eq!(hold(&Settings::default()).as_deref(), Some("drawn"));
+        // The old key was saved as `on` in every file: it no longer counts.
+        assert_eq!(hold(&Settings::parse("pipelines_all = on\n")).as_deref(), Some("drawn"));
+        assert_eq!(hold(&Settings::parse("pipelines_at_menu = on\n")).as_deref(), Some("all"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1119,7 +1316,7 @@ mod tests {
         assert_eq!(s.get("sharpening"), before_sharp, "0.3 is no launcher choice");
         assert_eq!(exposure(s.get("exposure")), "-1.0");
         assert_eq!(s.get("texture_detail"), "1 level down");
-        assert_eq!(s.get("perf_panel"), "on");
+        assert_eq!(s.get("perf_panel"), "compact");
         assert_eq!(s.get("prompts"), "xbox");
         assert!(changed.contains(&"upscaler") && !changed.contains(&"sharpening"));
         // Intel's frame generation is not in the game's files: kept while they say off.
@@ -1247,5 +1444,26 @@ mod xess_upscaler_tests {
         s.set("upscaler", "xess quality");
         let (file, _) = menu_choices(&s, None);
         assert!(file.contains(&("upscaler", "off".to_owned())), "{file:?}");
+    }
+}
+
+#[cfg(test)]
+mod world_load_tests {
+    use super::{WORLD_LOAD, menu_choices};
+    use crate::settings::Settings;
+
+    #[test]
+    fn the_world_load_is_written_only_where_a_choice_was_made() {
+        let mut s = Settings::default();
+        let (file, _) = menu_choices(&s, None);
+        for (key, _) in WORLD_LOAD {
+            assert!(!file.iter().any(|(k, _)| k == key), "{key} is `keep`: the title's own stays");
+        }
+        s.set("draw_scale", "60%");
+        s.set("crowd_density", "50%");
+        let (file, _) = menu_choices(&s, None);
+        assert!(file.contains(&("draw_scale", "60%".to_owned())));
+        assert!(file.contains(&("crowd_density", "50%".to_owned())));
+        assert!(!file.iter().any(|(k, _)| *k == "traffic_density"));
     }
 }

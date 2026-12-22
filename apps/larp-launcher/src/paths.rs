@@ -175,20 +175,15 @@ pub fn write_whole(path: &Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> 
     std::fs::write(path, bytes)
 }
 
-/// The size of a folder's files, in MB (rounded).
-pub fn folder_mb(dir: &Path) -> u64 {
-    fn walk(d: &Path) -> u64 {
-        let Ok(entries) = std::fs::read_dir(d) else { return 0 };
-        entries
-            .flatten()
-            .map(|e| match e.file_type() {
-                Ok(t) if t.is_dir() => walk(&e.path()),
-                Ok(_) => e.metadata().map_or(0, |m| m.len()),
-                Err(_) => 0,
-            })
-            .sum()
-    }
-    (walk(dir) + (1 << 19)) >> 20
+/// Whether there is a file in `dir` or below it: looks no further than the first.
+pub fn holds_files(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => holds_files(&e.path()),
+            Ok(_) => true,
+            Err(_) => false,
+        })
+    })
 }
 
 /// The `larp.exe` processes the launcher runs for a question of its own (`adapter`, `zip-logs`,
@@ -553,6 +548,16 @@ pub fn stamp_now() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_of_empty_folders_holds_no_files() {
+        let dir = std::env::temp_dir().join(format!("larp-holds-files-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("a").join("b")).unwrap();
+        assert!(!holds_files(&dir) && !holds_files(&dir.join("missing")));
+        std::fs::write(dir.join("a").join("b").join("c"), "x").unwrap();
+        assert!(holds_files(&dir));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     /// The zip on the clipboard reads back as that one file, as Explorer's Copy puts it. Ignored:
     /// it replaces what the clipboard holds. `cargo test -- --ignored copy_file` runs it.
