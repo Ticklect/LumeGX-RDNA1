@@ -89,6 +89,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     // installed by itself a second time (the player may have gone back from it).
     ("update_skip", ""),
     ("update_done", ""),
+    // The game's intro movie left out (`LARP_SKIP_INTRO`).
+    ("skip_intro", "off"),
     // LumeGX and the game on the player's Discord profile, with nothing to set up, as on a console.
     ("discord", "on"),
     ("saves_import", "ask"),
@@ -119,7 +121,7 @@ pub const RESET_KEEPS: &[&str] = &["music", "music_volume", "music_cap", "game_d
 
 /// Keys of earlier launchers that nothing reads any more: a file that has them loads as without
 /// them, and the next save leaves them out (they are not kept as another launcher's options).
-pub const RETIRED: &[&str] = &["ui_language", "skip_intro", "screen_size", "hdr", "metrics", "last_tab", "pipelines_all", "mesh_batch", "cpu_workers", "close_on_play"];
+pub const RETIRED: &[&str] = &["ui_language", "screen_size", "hdr", "metrics", "last_tab", "pipelines_all", "mesh_batch", "cpu_workers", "close_on_play"];
 
 /// `recording_threads` for the `cpu_workers` of an older file, which every launcher wrote whether
 /// the player chose it or not. A value that was once a default, or that the 16 GB profile set,
@@ -472,7 +474,7 @@ mod tests {
     #[test]
     fn retired_keys_load_as_if_absent_and_are_not_written_back() {
         let path = std::env::temp_dir().join(format!("vista-retired-{}.ini", std::process::id()));
-        let old = "ui_language = pt\r\nskip_intro = on\r\nscreen_size = off\r\nhdr = on\r\nmetrics = on\r\nlast_tab = advanced\r\nmesh_batch = 032\r\n\
+        let old = "ui_language = pt\r\nscreen_size = off\r\nhdr = on\r\nmetrics = on\r\nlast_tab = advanced\r\nmesh_batch = 032\r\n\
                    upscaler = fsr quality\r\nfuture_3 = kept\r\n";
         std::fs::write(&path, old).unwrap();
         let s = Settings::load(&path);

@@ -869,6 +869,17 @@ impl App {
         if access.clicked() {
             paths::open(&self.root.dir.display().to_string());
         }
+        // Under PLAY: the game's own startup video, skipped or not. The footer's kind of switch.
+        let sw = area(l + 1., b.bottom() + 19., 36., 18.);
+        let mut on = self.s.on("skip_intro");
+        let name = txt(&p, pos2(sw.right() + 11., sw.center().y), self.t("skip_intro"), body(), if on { c::TEXT } else { c::SUB });
+        let skip = hit(ui, sw.union(name).expand(5.), "skip_intro").on_hover_text(self.t("skip_intro_note"));
+        if skip.clicked() {
+            on = !on;
+            self.s.set("skip_intro", if on { "on" } else { "off" });
+        }
+        p.rect_filled(sw, 9., if on { c::ACCENT } else { c::OFF });
+        p.circle_filled(pos2(if on { sw.right() - 9. } else { sw.left() + 9. }, sw.center().y), 6., c::WHITE);
         let p = ui.painter();
         let top = hero.bottom() + 14.;
         let heading = self.tr("AJUSTES RÁPIDOS", "AJUSTES RÁPIDOS", "QUICK SETTINGS");

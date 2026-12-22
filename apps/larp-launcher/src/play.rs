@@ -1394,6 +1394,10 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
             set(&mut e, "LARP_ASYNC_COMPUTE", "1".into());
         }
     }
+    // The intro movie plays unless asked; the extra variables have the last word.
+    if s.on("skip_intro") {
+        set(&mut e, "LARP_SKIP_INTRO", "1".into());
+    }
     for (name, value) in extra_variables(s.get("extra")) {
         set(&mut e, &name, value.to_owned());
     }
@@ -2232,19 +2236,36 @@ mod tests {
         let dir = scratch("workers");
         let layer = layer_in(&dir, false, false);
         let mut s = Settings::default();
-        // An older file's switch for the intro movie, which nothing reads: not sent.
-        let old = Settings::parse("skip_intro = on\r\n");
         for files_written in [false, true] {
-            for env in [environment(&s, &layer, files_written, ""), environment(&old, &layer, files_written, "")] {
-                for key in ["LARP_DSTORAGE_WORKERS", "LARP_PIPELINE_BACKGROUND_THREADS", "LARP_SKIP_INTRO"] {
-                    assert!(!env.iter().any(|(k, _)| k == key), "{key}");
-                }
+            let env = environment(&s, &layer, files_written, "");
+            for key in ["LARP_DSTORAGE_WORKERS", "LARP_PIPELINE_BACKGROUND_THREADS"] {
+                assert!(!env.iter().any(|(k, _)| k == key), "{key}");
             }
         }
         s.set("extra", "LARP_DSTORAGE_WORKERS=4; LARP_PIPELINE_BACKGROUND_THREADS=3");
         let env = environment(&s, &layer, true, "");
         assert!(env.contains(&("LARP_DSTORAGE_WORKERS".into(), "4".into())));
         assert!(env.contains(&("LARP_PIPELINE_BACKGROUND_THREADS".into(), "3".into())));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_intro_movie_is_skipped_only_when_asked_and_extra_has_the_last_word() {
+        let dir = scratch("intro");
+        let layer = layer_in(&dir, false, false);
+        for (ini, sent) in [
+            ("", None),
+            ("skip_intro = off\r\n", None),
+            ("skip_intro = on\r\n", Some("1")),
+            ("skip_intro = on\r\nextra = LARP_SKIP_INTRO=0\r\n", Some("0")),
+            ("extra = LARP_SKIP_INTRO=1\r\n", Some("1")),
+        ] {
+            for files_written in [false, true] {
+                let env = environment(&Settings::parse(ini), &layer, files_written, "");
+                let values: Vec<_> = env.iter().filter(|(k, _)| k == "LARP_SKIP_INTRO").map(|(_, v)| v.as_str()).collect();
+                assert_eq!(values, Vec::from_iter(sent), "{ini}");
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2629,7 +2650,7 @@ mod tests {
         ("cpu_reuse", "off"), ("mesh_defer", "off"), ("simple_light", "on"), ("recording_threads", "5"), ("async_compute", "on"),
         ("world_lod", "keep"), ("draw_scale", "60%"), ("crowd_density", "50%"), ("traffic_density", "25%"),
         ("title_options", "rt_local_shadows=low;local_shadow_quality=high"), ("check_seen", "x"), ("mfg_seen", "on"), ("files_seen", "x"),
-        ("extra", "LARP_X=1"), ("hide_on_play", "off"), ("achievement_popup", "off"), ("achievement_place", "top"), ("achievement_size", "large"),
+        ("extra", "LARP_X=1"), ("hide_on_play", "off"), ("skip_intro", "on"), ("achievement_popup", "off"), ("achievement_place", "top"), ("achievement_size", "large"),
     ];
 
     /// The game's files as F10 leaves them with nothing at its default: every option of the

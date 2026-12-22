@@ -64,7 +64,7 @@ impl Lang {
     }
 }
 
-static ES: [(&str, &str); 339] = [
+static ES: [(&str, &str); 341] = [
     ("achievement_popup", "Aviso en el juego"),
     ("achievement_popup_note", "Muestra un aviso con sonido sobre el juego al desbloquear un logro. Se guardan igual con esto apagado."),
     ("agility_missing", "Falta este componente obligatorio"),
@@ -299,6 +299,8 @@ static ES: [(&str, &str); 339] = [
     ("sharpening_note", "Usa el ajuste de FSR."),
     ("simple_light", "Iluminación simple"),
     ("simple_light_note", "Una luz suave y sencilla en lugar de nuestra iluminación, para tarjetas sin trazado de rayos; se ignora donde se usa el trazado de rayos."),
+    ("skip_intro", "Omitir el vídeo de inicio"),
+    ("skip_intro_note", "El juego se inicia directo en el menú. Requiere un LumeGX posterior a 1.0.11."),
     ("st_agility", "Direct3D 12 Agility SDK"),
     ("st_cache", "Caché de shaders"),
     ("st_dlss", "NVIDIA DLSS · Opcional"),
@@ -406,7 +408,7 @@ static ES: [(&str, &str); 339] = [
     ("xess_missing", "Sin instalar o incompleto. Descarga 73 MB para usar Intel XeSS (reescalado y generación de fotogramas)."),
 ];
 
-static EN: [(&str, &str); 339] = [
+static EN: [(&str, &str); 341] = [
     ("achievement_popup", "Popup in the game"),
     ("achievement_popup_note", "Shows a popup with a chime over the game when an achievement unlocks. They are kept all the same with this off."),
     ("agility_missing", "missing (required)"),
@@ -641,6 +643,8 @@ static EN: [(&str, &str); 339] = [
     ("sharpening_note", "FSR's own"),
     ("simple_light", "Simple lighting"),
     ("simple_light_note", "A softer, simpler light instead of ours, for cards running without ray tracing; ignored where ray tracing is used"),
+    ("skip_intro", "Skip startup video"),
+    ("skip_intro_note", "The game starts straight at its menu. Needs a LumeGX newer than 1.0.11."),
     ("st_agility", "Direct3D 12 Agility SDK"),
     ("st_cache", "Shader cache"),
     ("st_dlss", "NVIDIA DLSS, optional"),
@@ -748,7 +752,7 @@ static EN: [(&str, &str); 339] = [
     ("xess_missing", "not there or incomplete: Get it (73 MB) for the Intel XeSS upscaler and frame generation choices"),
 ];
 
-static PT: [(&str, &str); 339] = [
+static PT: [(&str, &str); 341] = [
     ("achievement_popup", "Aviso no jogo"),
     ("achievement_popup_note", "Mostra um aviso com som sobre o jogo quando uma conquista desbloqueia. Elas são guardadas mesmo com isto desligado."),
     ("agility_missing", "faltando (obrigatório)"),
@@ -983,6 +987,8 @@ static PT: [(&str, &str); 339] = [
     ("sharpening_note", "A do próprio FSR"),
     ("simple_light", "Iluminação simples"),
     ("simple_light_note", "Uma luz suave e simples no lugar da nossa iluminação, para placas sem ray tracing; ignorada onde o ray tracing é usado"),
+    ("skip_intro", "Pular o vídeo inicial"),
+    ("skip_intro_note", "O jogo abre direto no menu. Requer um LumeGX mais novo que o 1.0.11."),
     ("st_agility", "Direct3D 12 Agility SDK"),
     ("st_cache", "Cache de shaders"),
     ("st_dlss", "NVIDIA DLSS, opcional"),
