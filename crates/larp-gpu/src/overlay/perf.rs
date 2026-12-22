@@ -1,6 +1,7 @@
 //! The performance panel, in the output's top left corner
 //! ([`super::show_in_corner`]): first the PC and the card (the processor's
-//! name with the process's memory and the frame time, the memory installed
+//! name with the process's memory and the frame time, under it how busy the
+//! whole PC keeps it, with a bar for each core ([`super::cpu`]), the memory installed
 //! with the share of it in use, the card's name with how busy it is and its
 //! memory in use) and the time since the start; then the title's frame rate and frame time over
 //! the last second (with the rate frame generation presents at, while it
@@ -17,39 +18,107 @@
 //! gameinput), shown from the start with `LARP_PERF_OVERLAY=1`. The
 //! settings menu, in the middle, shows beside it.
 //!
+//! F9 is a ladder ([`next`]): one press brings up the compact meter (the
+//! rate, the frame time, a short graph of the last frames' times and the
+//! processor's and the card's use, in the top left corner, [`sampler::compact`]); a second press within five
+//! seconds of the first brings up the full panel above; any press after
+//! that, or later than five seconds after the compact meter came up, hides
+//! it. `LARP_PERF_OVERLAY=compact` (or `mini`) starts with the compact one.
+//!
 //! Hidden, a present reads one atomic here. Shown, each of the title's
 //! frames at the host's present notes its time ([`frame`]), and four times a
 //! second the panel is made anew from counts kept elsewhere: atomics, the
 //! frame line's per-second figures ([`second`]) and the system's memory
 //! queries; no lock of the submission path is taken.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
-/// Toggles of the panel so far, odd while it shows; [`UNREAD`] until the
-/// environment was read.
-static TOGGLES: AtomicU32 = AtomicU32::new(UNREAD);
-const UNREAD: u32 = u32::MAX;
-
-/// [`TOGGLES`], read from the environment the first time.
-fn toggles() -> u32 {
-    let t = TOGGLES.load(Ordering::Acquire);
-    if t != UNREAD {
-        return t;
-    }
-    let on = std::env::var("LARP_PERF_OVERLAY").is_ok_and(|v| !matches!(v.trim(), "" | "0"));
-    let _ = TOGGLES.compare_exchange(UNREAD, u32::from(on), Ordering::AcqRel, Ordering::Acquire);
-    TOGGLES.load(Ordering::Acquire)
+/// What the frame readout shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    Off,
+    /// The rate, the frame time, a short graph, the processor's use and the card's.
+    Compact,
+    /// The whole panel.
+    Full,
 }
 
-/// Shows the panel if it is hidden, hides it if it shows.
+/// A press this soon after the compact meter came up brings up the full panel.
+pub const FULL_WITHIN: Duration = Duration::from_secs(5);
+
+/// What a press of F9 makes of `view` at `now`, given when the press that
+/// brought `view` up was (`None` when it was there from the start). A press
+/// (The input module gives a held key as one press, so two quick taps are two.)
+pub fn next(view: View, last_press: Option<Instant>, now: Instant) -> View {
+    let since = last_press.map(|at| now.saturating_duration_since(at));
+    match view {
+        View::Off => View::Compact,
+        View::Compact if since.is_some_and(|d| d <= FULL_WITHIN) => View::Full,
+        View::Compact | View::Full => View::Off,
+    }
+}
+
+/// What `LARP_PERF_OVERLAY` asks for at the start: nothing for empty or `0`,
+/// the compact meter for `compact` (or `mini`), else the full panel.
+pub fn parse_start(value: &str) -> View {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "0" => View::Off,
+        "compact" | "mini" => View::Compact,
+        _ => View::Full,
+    }
+}
+
+const UNREAD: u8 = u8::MAX;
+/// The [`View`] as a number; [`UNREAD`] until the environment was read.
+static VIEW: AtomicU8 = AtomicU8::new(UNREAD);
+/// Changes of the view so far: the sampler starts anew at each.
+static CHANGES: AtomicU32 = AtomicU32::new(0);
+/// When the last press that changed the view was.
+static PRESSED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+fn number(view: View) -> u8 {
+    view as u8
+}
+
+/// The view, read from the environment the first time.
+fn view() -> View {
+    let mut v = VIEW.load(Ordering::Acquire);
+    if v == UNREAD {
+        let start = std::env::var("LARP_PERF_OVERLAY").map_or(View::Off, |v| parse_start(&v));
+        let _ = VIEW.compare_exchange(UNREAD, number(start), Ordering::AcqRel, Ordering::Acquire);
+        v = VIEW.load(Ordering::Acquire);
+    }
+    match v {
+        1 => View::Compact,
+        2 => View::Full,
+        _ => View::Off,
+    }
+}
+
+/// F9 was pressed: one step of [`next`].
 pub fn toggle() {
-    toggles();
+    let now = Instant::now();
     // Under the sampler's lock, so that a panel being made as it is hidden
     // is not shown after.
-    let _sampler = sampler::lock();
-    if TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1) % 2 == 0 {
-        super::hide_corner();
+    let mut sampler = sampler::lock();
+    let mut pressed = PRESSED.lock().unwrap_or_else(|e| e.into_inner());
+    let was = view();
+    let to = next(was, *pressed, now);
+    if to == was {
+        return;
     }
+    *pressed = Some(now);
+    VIEW.store(number(to), Ordering::Release);
+    CHANGES.fetch_add(1, Ordering::AcqRel);
+    *sampler = None;
+    if to == View::Off {
+        super::reader::hide();
+    } else {
+        super::reader::show();
+    }
+    super::hide_corner();
+    super::hide_meter();
 }
 
 /// Swap chain presents so far, on either path (the title's frames, and
@@ -74,15 +143,71 @@ pub(crate) fn second(busy_percent: f64, copied_mb: f64) {
 }
 
 pub(crate) use sampler::frame;
+#[cfg(test)]
+pub(super) use sampler::{compact, full};
+
+#[cfg(test)]
+mod ladder_tests {
+    use super::*;
+
+    fn at(ms: u64) -> Instant {
+        // A base well inside the clock's range, so that earlier times exist.
+        static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        *BASE.get_or_init(Instant::now) + Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn a_first_press_brings_up_the_compact_meter() {
+        assert_eq!(next(View::Off, None, at(1000)), View::Compact);
+        // However long ago the last press was.
+        assert_eq!(next(View::Off, Some(at(0)), at(60_000)), View::Compact);
+    }
+
+    #[test]
+    fn a_second_press_within_five_seconds_brings_up_the_full_panel() {
+        assert_eq!(next(View::Compact, Some(at(1000)), at(2000)), View::Full);
+        assert_eq!(next(View::Compact, Some(at(1000)), at(6000)), View::Full);
+    }
+
+    #[test]
+    fn a_press_after_five_seconds_hides_the_compact_meter() {
+        assert_eq!(next(View::Compact, Some(at(1000)), at(6001)), View::Off);
+        // One that was there from the start has no press to count from.
+        assert_eq!(next(View::Compact, None, at(1000)), View::Off);
+    }
+
+    #[test]
+    fn any_press_hides_the_full_panel() {
+        assert_eq!(next(View::Full, Some(at(1000)), at(1300)), View::Off);
+        assert_eq!(next(View::Full, Some(at(1000)), at(600_000)), View::Off);
+    }
+
+    #[test]
+    fn a_quick_double_tap_brings_up_the_full_panel() {
+        assert_eq!(next(View::Compact, Some(at(1000)), at(1060)), View::Full);
+        assert_eq!(next(View::Compact, Some(at(1000)), at(1250)), View::Full);
+    }
+
+    #[test]
+    fn the_start_value_names_a_view() {
+        assert_eq!(parse_start(""), View::Off);
+        assert_eq!(parse_start("0"), View::Off);
+        assert_eq!(parse_start("1"), View::Full);
+        assert_eq!(parse_start("compact"), View::Compact);
+        assert_eq!(parse_start(" Compact "), View::Compact);
+        assert_eq!(parse_start("mini"), View::Compact);
+    }
+}
 
 mod sampler {
     use std::collections::VecDeque;
     use std::sync::{Mutex, MutexGuard, OnceLock};
     use std::time::{Duration, Instant};
 
-    use super::super::{Band, Panel, Row, Span, Tone};
+    use super::super::{Band, Panel, Row, Span, Tone, gpu, reader};
+    use super::super::reader::{Card, Figures};
     use crate::hostmem::{Place, Pool};
-    use super::{BUSY, COPIED, Ordering, PRESENTS, TOGGLES, toggles};
+    use super::{BUSY, CHANGES, COPIED, Ordering, PRESENTS, View, view};
 
     /// The panel's width in characters, enough for "resolution" and a
     /// render and output size of 4K. The graph has a bar for each three
@@ -129,8 +254,10 @@ mod sampler {
 
     /// What the panel is made from, kept while it shows.
     pub(super) struct Sampler {
-        /// The [`TOGGLES`] it was started at: shown again, it starts anew.
-        toggles: u32,
+        /// The [`CHANGES`] it was started at: shown again, it starts anew.
+        changes: u32,
+        /// What it makes: the compact meter keeps no minute of frames.
+        view: View,
         last: Instant,
         /// The last frames' times, milliseconds, oldest first.
         times: VecDeque<f32>,
@@ -145,6 +272,9 @@ mod sampler {
         /// the dispatches of the layer's upscaler.
         rt: Seen,
         upscales: Seen,
+        /// The processor's and the card's use as last taken from the thread
+        /// that reads them.
+        used: Figures,
     }
 
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
@@ -156,27 +286,18 @@ mod sampler {
     /// One of the title's frames reached the host's present (on either
     /// path).
     pub(crate) fn frame() {
-        if toggles() % 2 == 0 {
+        if view() == View::Off {
             return;
         }
         let mut held = lock();
-        let t = TOGGLES.load(Ordering::Acquire);
-        if t % 2 == 0 {
+        let shown = view();
+        if shown == View::Off {
             return;
         }
+        let t = CHANGES.load(Ordering::Acquire);
         let now = Instant::now();
-        if held.as_ref().is_none_or(|s| s.toggles != t) {
-            *held = Some(Sampler {
-                toggles: t,
-                last: now,
-                times: VecDeque::with_capacity(GRAPH + 1),
-                minute: VecDeque::new(),
-                minute_ms: 0.0,
-                refreshed: None,
-                presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
-                rt: Seen::new(crate::rt::activity().0),
-                upscales: Seen::new(crate::dlss::last_upscale().0),
-            });
+        if held.as_ref().is_none_or(|s| s.changes != t) {
+            *held = Some(Sampler::new(t, shown, now, if reader::show() { Figures::pending() } else { Figures::none() }));
         }
         let s = held.as_mut().expect("made above");
         if s.refreshed.is_some() {
@@ -185,10 +306,12 @@ mod sampler {
             if s.times.len() > GRAPH {
                 s.times.pop_front();
             }
-            s.minute.push_back(ms);
-            s.minute_ms += ms;
-            while s.minute.len() > 1 && s.minute_ms - s.minute[0] >= LOWS_OVER_MS {
-                s.minute_ms -= s.minute.pop_front().unwrap_or(0.0);
+            if s.view == View::Full {
+                s.minute.push_back(ms);
+                s.minute_ms += ms;
+                while s.minute.len() > 1 && s.minute_ms - s.minute[0] >= LOWS_OVER_MS {
+                    s.minute_ms -= s.minute.pop_front().unwrap_or(0.0);
+                }
             }
         }
         s.last = now;
@@ -200,9 +323,20 @@ mod sampler {
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
-        let panel = s.panel(now);
-        super::super::show_in_corner(panel);
+        reader::latest(&mut s.used);
+        if s.view == View::Compact {
+            super::super::show_meter(compact(&s.times, s.used.cpu.clone(), card_busy(s.used.card)));
+        } else {
+            let panel = s.panel(now);
+            super::super::show_in_corner(panel);
+        }
     }
+
+    /// The compact meter's width in characters: the rate in double size, "fps"
+    /// and the frame time. Its graph has a bar for each three pixels of it
+    /// before scaling.
+    pub(super) const COMPACT_COLUMNS: u16 = 18;
+    pub(super) const COMPACT_GRAPH: usize = COMPACT_COLUMNS as usize * 4;
 
     fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
         Span {
@@ -486,7 +620,82 @@ mod sampler {
         }
     }
 
+    /// The card's use in percent, the same in every place it shows: as
+    /// the system gives it ([`gpu`]), else the frame line's count of the
+    /// time something of ours was queued ([`BUSY`]). `None` before there is
+    /// a figure.
+    fn card_busy(card: Card) -> Option<u8> {
+        match card {
+            Card::Use(busy) => busy,
+            Card::NotGiven => {
+                let ours = f32::from_bits(BUSY.load(Ordering::Relaxed));
+                (!ours.is_nan()).then(|| ours.round().clamp(0.0, 100.0) as u8)
+            }
+        }
+    }
+
+    /// The compact meter: the last second's rate and frame time, and the
+    /// last [`COMPACT_GRAPH`] frames' times as bars (one more than half again
+    /// the median is a hitch, as in the full panel), the processor's
+    /// row and the card's use.
+    pub(in crate::overlay) fn compact(times: &VecDeque<f32>, cpu: Option<Row>, card: Option<u8>) -> Panel {
+        let (mut n, mut sum) = (0u32, 0.0f32);
+        for &ms in times.iter().rev() {
+            if sum >= RATE_OVER_MS {
+                break;
+            }
+            (n, sum) = (n + 1, sum + ms);
+        }
+        let mut head = Vec::with_capacity(3);
+        if n > 0 {
+            let rate = format!("{:.0}", n as f32 * 1000.0 / sum);
+            let after = rate.chars().count() as u16 * 2 + 1;
+            head.push(span(0, rate, Tone::Heading));
+            head.push(span(after, "fps", Tone::Dim));
+            let at = (sum / n as f32 * 10.0).round() / 10.0;
+            let text = if at < 99.95 { format!("{at:.1} ms") } else { format!("{at:.0} ms") };
+            head.push(span(COMPACT_COLUMNS.saturating_sub(text.len() as u16), text, Tone::Value));
+        } else {
+            head.push(span(0, "-", Tone::Dim));
+            head.push(span(3, "fps", Tone::Dim));
+        }
+        let shown = times.len().min(COMPACT_GRAPH);
+        let recent = times.iter().skip(times.len() - shown).copied();
+        let mut sorted: Vec<f32> = recent.clone().collect();
+        sorted.sort_by(f32::total_cmp);
+        let median = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
+        let top = sorted.last().copied().unwrap_or(0.0).max(1000.0 / 30.0);
+        let bars = recent
+            .map(|ms| {
+                let tone = if ms > 1.5 * median { Tone::Fixed } else { Tone::Value };
+                ((ms / top * 255.0).clamp(0.0, 255.0) as u8, tone)
+            })
+            .collect();
+        let mut rows = vec![Row { band: Band::Head, spans: head }, Row { band: Band::Bars(bars), spans: Vec::new() }];
+        // (Apart from the graph, whose bars stand right above.)
+        rows.push(Row { band: Band::Space, spans: Vec::new() });
+        rows.extend(cpu);
+        rows.push(gpu::row(card));
+        Panel { columns: COMPACT_COLUMNS, rows }
+    }
+
     impl Sampler {
+        fn new(changes: u32, view: View, now: Instant, used: Figures) -> Self {
+            Sampler {
+                changes,
+                view,
+                last: now,
+                times: VecDeque::with_capacity(GRAPH + 1),
+                minute: VecDeque::new(),
+                minute_ms: 0.0,
+                refreshed: None,
+                presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
+                rt: Seen::new(crate::rt::activity().0),
+                upscales: Seen::new(crate::dlss::last_upscale().0),
+                used,
+            }
+        }
+
         fn panel(&mut self, now: Instant) -> Panel {
             // The title's frames: the last second's rate, large, and its
             // frame time; after the rate, in brackets, what the swap chain
@@ -535,22 +744,25 @@ mod sampler {
                 head.push(span(3, "fps", Tone::Dim));
             }
             // The PC and the card: the processor with the process's private
-            // memory in the PC's physical memory and the frame time; the
+            // memory in the PC's physical memory and the frame time, and
+            // under it the whole PC's use of it with its cores; the
             // memory installed with the share of it in use and its use; the
-            // card with how busy it was in the frame line's last second and
+            // card with how busy the whole PC keeps it ([`card_busy`]) and
             // its own memory in use; and the time since the start.
             let mut rows = Vec::new();
             let groups = crate::host::host().and_then(|h| h.video_memory_groups());
-            let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
+            let busy = card_busy(self.used.card).map_or("-".to_owned(), |b| format!("{b}%"));
+            let copied = f32::from_bits(COPIED.load(Ordering::Relaxed));
             let frame_time = if n > 0 { format!("{:.1} ms", sum / n as f32) } else { "-".to_owned() };
             rows.push(device(cpu_name(), format!("{:.1} GB  {frame_time}", gb(crate::host::private_resident()))));
+            rows.extend(self.used.cpu.clone());
             if let Some((load, used, installed)) = ram() {
                 let total = format!("{:.0} GB RAM", gb(installed));
                 rows.push(pair(&total, Tone::Text, format!("{load}%  {:.1} GB", gb(used)), Tone::Value));
             }
             if let Some(name) = gpu_name() {
                 let figures = [
-                    (!busy.is_nan()).then(|| format!("{busy:.0}%")),
+                    Some(busy.clone()),
                     groups.map(|g| format!("{:.1} GB", gb(g[0][1]))),
                 ];
                 rows.push(device(name, figures.into_iter().flatten().collect::<Vec<_>>().join("  ")));
@@ -596,9 +808,9 @@ mod sampler {
                     rows.push(line(larp_core::i18n::text(key), "-", Tone::Dim));
                 }
             }
-            // The card's last second, from the frame line.
-            if !busy.is_nan() {
-                rows.push(line("GPU", format!("{busy:.0}%  {copied:.0} MB/frame"), Tone::Value));
+            // The card's use, and what a frame of the frame line's last second copied.
+            if !copied.is_nan() {
+                rows.push(line("GPU", format!("{busy}  {copied:.0} MB/frame"), Tone::Value));
             }
             // Memory: the process's private memory in the PC's physical
             // memory (`crate::host::private_resident`); the card's own memory in
@@ -714,9 +926,59 @@ mod sampler {
         }
     }
 
+    /// The full panel of frames of `times` with the processor's row `cpu` and the card's
+    /// use, for a picture of it.
+    #[cfg(test)]
+    pub(in crate::overlay) fn full(times: VecDeque<f32>, cpu: Row, card: Option<u8>) -> Panel {
+        let now = Instant::now();
+        let mut s = Sampler::new(0, View::Full, now, Figures { cpu: Some(cpu), card: Card::Use(card) });
+        s.minute.clone_from(&times);
+        s.times = times;
+        s.panel(now)
+    }
+
     #[cfg(test)]
     mod tests {
-        use super::{bare, fit, fsr, mode_key};
+        use super::super::super::{cpu, gpu};
+        use super::{COMPACT_COLUMNS, COMPACT_GRAPH, Card, bare, card_busy, compact, fit, fsr, mode_key};
+        use super::super::super::{Band, Tone};
+        use std::collections::VecDeque;
+
+        #[test]
+        fn the_compact_meter_is_the_rate_a_short_graph_the_processor_and_the_card() {
+            let times: VecDeque<f32> = (0..300).map(|i| if i % 50 == 0 { 40.0 } else { 16.7 }).collect();
+            // Without the processor's figures its row is left out.
+            assert_eq!(compact(&times, None, Some(50)).rows.len(), 4);
+            let panel = compact(&times, Some(cpu::row(Some(40), &[40; 6], 6)), Some(99));
+            assert_eq!(panel.columns, COMPACT_COLUMNS);
+            assert_eq!(panel.rows.len(), 5);
+            assert_eq!(panel.rows[4], gpu::row(Some(99)));
+            assert_eq!(panel.rows[4].spans[1].text, "99%");
+            assert!(matches!(&panel.rows[3].band, Band::Cores { loads, fast: 6 } if loads.len() == 6));
+            assert_eq!(panel.rows[0].band, Band::Head);
+            let rate: u32 = panel.rows[0].spans[0].text.parse().expect("a number");
+            assert!((55..=60).contains(&rate), "{rate}");
+            assert!(panel.rows[0].spans.iter().any(|s| s.text.ends_with(" ms")));
+            let Band::Bars(bars) = &panel.rows[1].band else { panic!("a graph") };
+            assert_eq!(bars.len(), COMPACT_GRAPH);
+            assert!(bars.iter().any(|b| b.1 == Tone::Fixed), "a hitch is marked");
+        }
+
+        #[test]
+        fn the_compact_meter_before_a_frame_has_dashes() {
+            let panel = compact(&VecDeque::new(), None, None);
+            assert_eq!(panel.rows[0].spans[0].text, "-");
+            assert_eq!(panel.rows.last().unwrap().spans[1].text, "-");
+        }
+
+        /// The system's figure wherever it gives one, else our own count.
+        #[test]
+        fn the_cards_use_is_the_systems_where_it_gives_it() {
+            super::super::second(88.4, 12.0);
+            assert_eq!(card_busy(Card::Use(Some(40))), Some(40));
+            assert_eq!(card_busy(Card::Use(None)), None);
+            assert_eq!(card_busy(Card::NotGiven), Some(88));
+        }
 
         #[test]
         fn names_lose_marks_clock_cores_and_graphics() {
