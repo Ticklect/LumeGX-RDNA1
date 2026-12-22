@@ -932,6 +932,8 @@ impl App {
         if paths::game_running() {
             return;
         }
+        // Read now: a PLAY pressed next begins the log anew.
+        let ended = support::ended(&layer, sent);
         let hw = self.hw.clone();
         let game = self.root.version.clone();
         let (tx, rx) = channel();
@@ -941,7 +943,7 @@ impl App {
         std::thread::spawn(move || {
             let hw = hw.unwrap_or_else(|| system::hardware(Some(&layer)));
             let (card, system) = system::report_lines(&hw);
-            let about = support::About { launcher: update::VISTA.to_owned(), game, card, system };
+            let about = support::About { launcher: update::VISTA.to_owned(), game, card, system, ended };
             let done = support::send(&layer, &install, reason, &about, &stop)
                 .map(|()| log_time)
                 .map_err(|e| format!("{e:#}"));

@@ -20,16 +20,7 @@ pub struct Crash {
 }
 
 pub fn last_crash(layer: Option<&Layer>) -> Option<Crash> {
-    let data = layer?.home.join("data");
-    let mut best: Option<Crash> = None;
-    for title in std::fs::read_dir(&data).ok()?.flatten() {
-        let Ok(text) = std::fs::read_to_string(title.path().join("crashes.log")) else { continue };
-        if let Some(c) = newest_in(&text)
-            && best.as_ref().is_none_or(|b| c.when > b.when)
-        {
-            best = Some(c);
-        }
-    }
+    let best = written_crash(layer?);
     // A full crash (the PC went down) leaves no line in `crashes.log`: the newer of the two.
     // A crash the game wrote in that same session keeps its own error line: `play.log` is
     // written a moment after `crashes.log`, which alone would make the full crash the newer.
@@ -38,6 +29,14 @@ pub fn last_crash(layer: Option<&Layer>) -> Option<Crash> {
         (c, f) => c.or(f),
     }?;
     (crate::paths::unix_now() - best.when <= 3 * 24 * 3600).then_some(best)
+}
+
+/// The newest crash the games' `crashes.log` hold, however old.
+pub fn written_crash(layer: &Layer) -> Option<Crash> {
+    let titles = std::fs::read_dir(layer.home.join("data")).ok()?.flatten();
+    let newest = titles.filter_map(|title| newest_in(&std::fs::read_to_string(title.path().join("crashes.log")).ok()?));
+    // (of two at the same second, the first)
+    newest.reduce(|best, c| if c.when > best.when { c } else { best })
 }
 
 /// What a full crash says in place of the error line.
@@ -66,7 +65,7 @@ fn ended(tail: &str) -> bool {
 }
 
 /// The last `most` bytes of the file at `path`, as text (bytes that are not UTF-8 replaced).
-fn log_tail(path: &Path, most: u64) -> Option<String> {
+pub fn log_tail(path: &Path, most: u64) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();

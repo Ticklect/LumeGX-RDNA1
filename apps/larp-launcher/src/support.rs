@@ -125,9 +125,60 @@ fn unsent_by(log_time: i64, start: Option<i64>, crash: Option<i64>, sent: i64) -
     if log_time <= sent {
         return None;
     }
-    let in_session = |when: i64| when > sent && start.is_none_or(|start| when >= start);
-    let reason = if crash.is_some_and(in_session) { Reason::Crash } else { Reason::Session };
+    let reason = if crash.is_some_and(|when| in_session(when, start, sent)) { Reason::Crash } else { Reason::Session };
     Some((log_time, reason))
+}
+
+fn in_session(when: i64, start: Option<i64>, sent: i64) -> bool {
+    when > sent && start.is_none_or(|start| when >= start)
+}
+
+/// How a session ended, as its files tell. It goes in the zip only ([`about_text`]): the intake
+/// knows no reason but [`Reason`]'s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ended {
+    /// The game was told to end, by its window or its menu, and did.
+    Closed,
+    /// It wrote a crash down.
+    Crashed,
+    /// Neither: its log just stops. The process was killed, the PC went down, or it never got as
+    /// far as either.
+    Stopped,
+}
+
+impl Ended {
+    fn word(self) -> &'static str {
+        match self {
+            Ended::Closed => "closed",
+            Ended::Crashed => "crashed",
+            Ended::Stopped => "stopped",
+        }
+    }
+}
+
+/// How the session `play.log` holds ended. `sent` is the last one sent, as for [`unsent`].
+pub fn ended(layer: &Layer, sent: i64) -> Ended {
+    let tail = crate::services::log_tail(&layer.home.join("logs").join("play.log"), 32 << 10).unwrap_or_default();
+    ended_by(&tail, play_log_start(layer), crate::services::written_crash(layer).map(|c| c.when), sent)
+}
+
+/// How many lines a `play.log` may have after `title: ending`. larp writes some three (the shader
+/// cache saved). F10's restart goes on in the same log, with far more, and that session is the
+/// one that ended.
+const AFTER_ENDING: usize = 20;
+
+/// `crash` is the newest one written down, and it counts as in [`unsent_by`]. With both, the later
+/// one is how it ended: larp also notes failures in `crashes.log` that the game lives through,
+/// and a game told to end can crash on its way out. In the same second it closed.
+fn ended_by(tail: &str, start: Option<i64>, crash: Option<i64>, sent: i64) -> Ended {
+    let closed = tail.lines().rev().take(AFTER_ENDING + 1).find(|l| l.contains("title: ending ("));
+    let crash = crash.filter(|&when| in_session(when, start, sent));
+    match (closed, crash) {
+        (Some(line), Some(when)) if line_time(line).is_some_and(|at| when > at) => Ended::Crashed,
+        (Some(_), _) => Ended::Closed,
+        (None, Some(_)) => Ended::Crashed,
+        (None, None) => Ended::Stopped,
+    }
 }
 
 /// What goes with the zip, besides it and in it ([`ABOUT`]): the launcher's and the game's versions, and the same card
@@ -137,19 +188,22 @@ pub struct About {
     pub game: String,
     pub card: String,
     pub system: String,
+    /// In the zip only.
+    pub ended: Ended,
 }
 
 /// The text file added to an upload's zip, so that a zip kept without what was sent beside it
 /// still says what it is of.
 pub const ABOUT: &str = "about.txt";
 
-/// What [`ABOUT`] says: the values sent beside the zip and nothing more, each as it is sent
+/// What [`ABOUT`] says: the values sent beside the zip and how the session ended, each as it is sent
 /// ([`header_safe`]). None of them holds the Windows user's or the computer's name.
 fn about_text(reason: Reason, about: &About) -> String {
     [
         ("LumeGX", about.game.as_str()),
         ("Launcher", about.launcher.as_str()),
         ("Reason", reason.word()),
+        ("Ended", about.ended.word()),
         ("Card", about.card.as_str()),
         ("System", about.system.as_str()),
     ]
@@ -288,14 +342,36 @@ mod tests {
             game: "1.0.11".into(),
             card: "AMD Radeon RX 5700 XT, 8 GB".into(),
             system: "AMD Ryzen 7 5800X, 32 GB,\r\nWindows 10 Pro 21H2 (19044)".into(),
+            ended: Ended::Stopped,
         }
+    }
+
+    #[test]
+    fn a_session_closed_crashed_or_just_stopped() {
+        // 2026-12-22T14:25:54Z
+        const AT: i64 = 1_797_949_554;
+        let line = |said: &str| format!("\u{1b}[2m2026-12-22T14:25:54.222986Z\u{1b}[0m \u{1b}[32m INFO\u{1b}[0m \u{1b}[2mlarp_hle::modules::lifecycle\u{1b}[0m\u{1b}[2m:\u{1b}[0m {said}\n");
+        let playing = line("frame threads window: on");
+        let closing = playing.clone() + &line("title: ending (suspended)") + &line("shader cache: the writer drained").repeat(2);
+        let start = Some(AT - 600);
+        assert_eq!(ended_by(&closing, start, None, 0), Ended::Closed);
+        assert_eq!(ended_by(&playing, start, None, 0), Ended::Stopped, "the log just stops");
+        assert_eq!(ended_by("", None, None, 0), Ended::Stopped);
+        assert_eq!(ended_by(&playing, start, Some(AT), 0), Ended::Crashed);
+        assert_eq!(ended_by(&playing, start, Some(AT - 601), 0), Ended::Stopped, "a crash of an earlier session");
+        assert_eq!(ended_by(&playing, None, Some(AT - 601), AT - 601), Ended::Stopped, "a crash already sent");
+        assert_eq!(ended_by(&closing, start, Some(AT - 300), 0), Ended::Closed, "a failure it lived through");
+        assert_eq!(ended_by(&closing, start, Some(AT), 0), Ended::Closed, "in the same second");
+        assert_eq!(ended_by(&closing, start, Some(AT + 2), 0), Ended::Crashed, "on its way out");
+        // F10's restart: the first game ended, and the one after it was killed.
+        assert_eq!(ended_by(&(closing + &playing.repeat(40)), start, None, 0), Ended::Stopped);
     }
 
     #[test]
     fn the_upload_says_what_it_is_of_a_line_each() {
         assert_eq!(
             about_text(Reason::Crash, &an_about()),
-            "LumeGX: 1.0.11\r\nLauncher: 3.1.2\r\nReason: crash\r\nCard: AMD Radeon RX 5700 XT, 8 GB\r\n\
+            "LumeGX: 1.0.11\r\nLauncher: 3.1.2\r\nReason: crash\r\nEnded: stopped\r\nCard: AMD Radeon RX 5700 XT, 8 GB\r\n\
              System: AMD Ryzen 7 5800X, 32 GB,Windows 10 Pro 21H2 (19044)\r\n"
         );
     }
