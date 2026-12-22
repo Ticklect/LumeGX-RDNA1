@@ -244,6 +244,14 @@ float3 lamps_at(float3 p, float3 n, bool inside, int2 pixel) {
     return sum;
 }
 
+#ifdef ROOM_PLACES
+// The level inside is made from places in the world (`screenprobes_room.hlsli`): this pass leaves the probes' sums inside
+// in that store's head (their lamps' light and count, their colour, the openings' sums) and only the level outside in `sky`.
+static const uint HY_PLACES = 1u << 27;
+static const uint RP_HEAD = 32768 * 64 + 512 * 80;
+static const uint RP_VIEW = RP_HEAD;
+bool places_on() { return (hygiene & HY_PLACES) != 0; }
+#endif
 groupshared float4 lamp_in[256];
 groupshared float4 lamp_out[256];
 groupshared float2 lamp_rho[256];
@@ -315,6 +323,13 @@ void lamp_level(uint3 tid : SV_GroupThreadID)
         GroupMemoryBarrierWithGroupSync();
     }
     if (tid.x != 0) return;
+#ifdef ROOM_PLACES
+    if (places_on()) {
+        words.Store4(RP_VIEW, asuint(lamp_in[0]));
+        words.Store(RP_VIEW + 16, asuint(lamp_rho[0].x));
+        words.Store4(RP_VIEW + 32, sky.Load4(OPEN_SUMS));
+    }
+#endif
     float4 age = asfloat(sky.Load4(LAMP_AT + 32));
     // HY_ROBUST: a cut takes this frame's level whole, not eased from the view before, and drops only what it has none of.
     bool fresh = (hygiene & (HY_RESET | HY_ROBUST)) == (HY_RESET | HY_ROBUST);
@@ -325,6 +340,9 @@ void lamp_level(uint3 tid : SV_GroupThreadID)
         uint b = LAMP_AT + 16 * o;
         float4 old = asfloat(sky.Load4(b));
         bool held = !fresh && old.w > 0 && all(abs(old) < 1e30);
+#ifdef ROOM_PLACES
+        if (o == 0 && places_on()) { sum.w = 0; held = false; }
+#endif
         if (sum.w >= 16) {
             refreshed[o] = true;
             float3 e = sum.rgb / sum.w;
@@ -341,6 +359,17 @@ void lamp_level(uint3 tid : SV_GroupThreadID)
             }
         }
     }
+#ifdef ROOM_PLACES
+    if (places_on()) {
+        sky.Store4(OPEN_SUMS, uint4(0, 0, 0, 0));
+        if ((hygiene & HY_RESET) != 0) {
+            if (!refreshed.y) sky.Store4(LAMP_AT + 16, uint4(0, 0, 0, 0));
+            age[1] = refreshed.y ? 1 : 0;
+        }
+        sky.Store(LAMP_AT + 36, asuint(age[1]));
+        return;
+    }
+#endif
     // The openings' light the last trace gave the probes inside (the player's figure left out), eased as the
     // lamps' light; dropped with the room's mean.
     uint4 sums = sky.Load4(OPEN_SUMS);

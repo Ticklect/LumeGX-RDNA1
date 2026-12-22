@@ -749,6 +749,12 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
         bool have_surf = aw > 0 && dot(surf, LUMA) > 0 && all(surf < 1e30);
         refilled = have_mean || have_surf;
         fill_light = have_mean && (!have_surf || dot(hit_mean, LUMA) >= dot(surf, LUMA)) ? hit_mean : surf;
+#ifdef ROOM_PLACES
+        // Inside, with the room's level known whatever the view, halfway between the two: the mean of the few rays that
+        // found last frame's colour runs high on what a turn has just brought into view, the level alone (none of the
+        // light a lamp or a window throws on that surface) low.
+        if (inside && have_mean && have_surf && places_on()) fill_light = 0.5 * (hit_mean + surf);
+#endif
     }
     // the set's openings: the room's openings' light on this ray (every thread: it has barriers).
     float3 opening_level;

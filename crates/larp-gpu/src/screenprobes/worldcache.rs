@@ -536,7 +536,7 @@ fn curve(l: f32, e: f32, s: [f32; 5]) -> f32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use windows::core::s;
 
@@ -636,7 +636,7 @@ mod tests {
     const NXY: u32 = 32;
     const NZ: u32 = 32;
     const LEVELS: u32 = 2;
-    const CELLS: u32 = NXY * NXY * NZ * LEVELS;
+    pub(in crate::screenprobes) const CELLS: u32 = NXY * NXY * NZ * LEVELS;
 
     /// The camera: forward +y, right +x, up +z; 0.7 across and 0.4 up per unit of depth.
     fn rows() -> [[f32; 3]; 3] {
@@ -648,7 +648,7 @@ mod tests {
         std::array::from_fn(|i| z * (r[i][0] * nx + r[i][1] * ny + r[i][2]))
     }
     /// The cache's constants: two levels centred on the camera, of half sizes 16 and 32 m.
-    fn consts() -> Vec<u8> {
+    pub(in crate::screenprobes) fn consts() -> Vec<u8> {
         let mut b = vec![0u8; 2048];
         let put = |b: &mut Vec<u8>, at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
         put(&mut b, 0x58c, NXY);
@@ -663,18 +663,18 @@ mod tests {
         b
     }
     /// A device, our pass and a list for the store's card tests, with the buffers and textures they make.
-    struct Card {
-        device: ID3D12Device,
-        pass: Pass,
-        queue: ID3D12CommandQueue,
+    pub(in crate::screenprobes) struct Card {
+        pub(in crate::screenprobes) device: ID3D12Device,
+        pub(in crate::screenprobes) pass: Pass,
+        pub(in crate::screenprobes) queue: ID3D12CommandQueue,
         alloc: ID3D12CommandAllocator,
-        list: ID3D12GraphicsCommandList,
+        pub(in crate::screenprobes) list: ID3D12GraphicsCommandList,
         fence: ID3D12Fence,
         value: std::cell::Cell<u64>,
     }
 
     impl Card {
-        fn new() -> Card {
+        pub(in crate::screenprobes) fn new() -> Card {
             use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
             // SAFETY: plain creations.
             unsafe {
@@ -691,7 +691,7 @@ mod tests {
             }
         }
 
-        fn pso(&self, text: &str, entry: windows::core::PCSTR) -> ID3D12PipelineState {
+        pub(in crate::screenprobes) fn pso(&self, text: &str, entry: windows::core::PCSTR) -> ID3D12PipelineState {
             let code = crate::host::compile(text, entry, s!("cs_5_1")).expect("compiles");
             // SAFETY: our root signature and code.
             unsafe {
@@ -705,7 +705,7 @@ mod tests {
             }
         }
 
-        fn made(&self, kind: D3D12_HEAP_TYPE, len: u64, uav: bool, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
+        pub(in crate::screenprobes) fn made(&self, kind: D3D12_HEAP_TYPE, len: u64, uav: bool, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
             let mut r: Option<ID3D12Resource> = None;
             // SAFETY: a plain creation.
             unsafe {
@@ -734,7 +734,7 @@ mod tests {
         }
 
         /// A buffer of the card's own holding `bytes` (copied in on the next run).
-        fn buffer(&self, bytes: &[u8]) -> ID3D12Resource {
+        pub(in crate::screenprobes) fn buffer(&self, bytes: &[u8]) -> ID3D12Resource {
             let up = self.made(D3D12_HEAP_TYPE_UPLOAD, bytes.len() as u64, false, D3D12_RESOURCE_STATE_GENERIC_READ);
             let target = self.made(D3D12_HEAP_TYPE_DEFAULT, bytes.len() as u64, true, D3D12_RESOURCE_STATE_COMMON);
             // SAFETY: an upload buffer of at least `bytes`; an open list.
@@ -750,7 +750,7 @@ mod tests {
         }
 
         /// An upload buffer read in place (root views of inputs).
-        fn input(&self, bytes: &[u8]) -> ID3D12Resource {
+        pub(in crate::screenprobes) fn input(&self, bytes: &[u8]) -> ID3D12Resource {
             let r = self.made(D3D12_HEAP_TYPE_UPLOAD, bytes.len() as u64, false, D3D12_RESOURCE_STATE_GENERIC_READ);
             // SAFETY: an upload buffer of at least `bytes`.
             unsafe {
@@ -763,7 +763,7 @@ mod tests {
         }
 
         /// A 2D texture of `format` holding `texels` (`pixel` bytes each), readable by shaders, or written by them.
-        fn texture(&self, w: u32, h: u32, format: DXGI_FORMAT, pixel: u32, texels: &[u8], uav: bool) -> ID3D12Resource {
+        pub(in crate::screenprobes) fn texture(&self, w: u32, h: u32, format: DXGI_FORMAT, pixel: u32, texels: &[u8], uav: bool) -> ID3D12Resource {
             let mut r: Option<ID3D12Resource> = None;
             // SAFETY: plain creations and a copy on an open list.
             unsafe {
@@ -819,7 +819,7 @@ mod tests {
             }
         }
 
-        fn run(&self) {
+        pub(in crate::screenprobes) fn run(&self) {
             // SAFETY: our list, queue and fence; waited for.
             unsafe {
                 self.list.Close().expect("closed");
@@ -829,7 +829,7 @@ mod tests {
                 self.queue.Signal(&self.fence, value).expect("signalled");
                 while self.fence.GetCompletedValue() < value {
                     assert!(self.device.GetDeviceRemovedReason().is_ok(), "the device stays");
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    std::thread::yield_now();
                 }
                 self.alloc.Reset().expect("reset");
                 self.list.Reset(&self.alloc, None).expect("reset");
@@ -837,7 +837,7 @@ mod tests {
         }
 
         /// `n` bytes of `b` from byte `at`, read back.
-        fn read(&self, b: &ID3D12Resource, at: u64, n: u64) -> Vec<u8> {
+        pub(in crate::screenprobes) fn read(&self, b: &ID3D12Resource, at: u64, n: u64) -> Vec<u8> {
             let back = self.made(D3D12_HEAP_TYPE_READBACK, n, false, D3D12_RESOURCE_STATE_COPY_DEST);
             // SAFETY: an open list; buffers of at least the bytes copied; mapped after the run.
             unsafe {
@@ -851,7 +851,7 @@ mod tests {
             }
         }
 
-        fn uav_barrier(&self) {
+        pub(in crate::screenprobes) fn uav_barrier(&self) {
             // SAFETY: an open list.
             unsafe {
                 self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
@@ -875,7 +875,7 @@ mod tests {
         }
     }
 
-    fn bytes32(w: &[u32]) -> Vec<u8> {
+    pub(in crate::screenprobes) fn bytes32(w: &[u32]) -> Vec<u8> {
         w.iter().flat_map(|v| v.to_le_bytes()).collect()
     }
     fn halves(b: &[u8]) -> Vec<f32> {
@@ -1454,7 +1454,7 @@ mod tests {
     }
 
     /// A float as a half's bits (for the test's textures; values well inside the half's range).
-    fn half_bits(v: f32) -> u16 {
+    pub(in crate::screenprobes) fn half_bits(v: f32) -> u16 {
         let b = v.to_bits();
         let sign = ((b >> 16) & 0x8000) as u16;
         let e = ((b >> 23) & 0xff) as i32 - 127 + 15;

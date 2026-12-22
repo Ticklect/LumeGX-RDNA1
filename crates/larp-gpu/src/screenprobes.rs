@@ -98,6 +98,7 @@ fn grid(probes: u64, width: u32, height: u32) -> Option<(u32, u32)> {
 
 mod histfill;
 mod lampterm;
+mod room;
 mod score;
 mod simple;
 mod terms;
@@ -535,6 +536,8 @@ struct Pass {
     /// The light store's room mean, fill, the log's zeroing and the adaptive emitters, made with
     /// `LARP_PROBE_WORLD_CACHE` on ([`worldcache`]).
     cache: Option<[ID3D12PipelineState; 4]>,
+    /// The places the room's level is made from, with `LARP_PROBE_ROOM_PLACES` ([`room`]).
+    places: Option<room::Places>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -595,7 +598,7 @@ const SOURCE: &str = include_str!("screenprobes.hlsl");
 fn source() -> &'static str {
     static S: OnceLock<String> = OnceLock::new();
     S.get_or_init(|| {
-        let defined: Vec<&str> = [(worldcache::switched(), "WORLD_CACHE"), (terms::on(), "PROBE_TERMS"), (sky::occ_own(), "OCC_OWN"), (sky::occ_no_bodies(), "OCC_NO_BODIES")]
+        let defined: Vec<&str> = [(worldcache::switched(), "WORLD_CACHE"), (terms::on(), "PROBE_TERMS"), (sky::occ_own(), "OCC_OWN"), (sky::occ_no_bodies(), "OCC_NO_BODIES"), (room::on(), "ROOM_PLACES")]
             .into_iter()
             .filter_map(|(on, name)| on.then_some(name))
             .collect();
@@ -631,6 +634,9 @@ fn source_with(plane: bool, log: bool, defined: &[&str]) -> String {
     head.push_str(&text);
     if defined.contains(&"WORLD_CACHE") {
         head.push_str(include_str!("screenprobes_cache.hlsli"));
+    }
+    if defined.contains(&"ROOM_PLACES") {
+        head.push_str(include_str!("screenprobes_room.hlsli"));
     }
     head
 }
@@ -1167,7 +1173,8 @@ impl Pass {
             let exits = buffer(device, EXITS_BYTES)?;
             let filtered = if filter_on() { Some(buffer(device, FILTER_PROBES * 64 * 8)?) } else { None };
             let cache = worldcache::pipelines(device, &root, &root_bytes);
-            Ok(Pass { root, root_bytes, fill, clear, lit, sky, place, trace, reflect, keep_view, lamp_level, filter, views, cpu, gpu, step, spare, sky_mean, exits, filtered, cache })
+            let places = room::places(device, &root, &root_bytes);
+            Ok(Pass { root, root_bytes, fill, clear, lit, sky, place, trace, reflect, keep_view, lamp_level, filter, views, cpu, gpu, step, spare, sky_mean, exits, filtered, cache, places })
         }
     }
 
@@ -1457,6 +1464,8 @@ fn traced_pass(
     if local_cap() {
         hygiene |= HY_LOCAL_CAP;
     }
+    // The room's level from places in the world: where the camera's own is known, and not away from the main view.
+    let places = pass.places.as_ref().filter(|_| !hold && t.globals.is_some());
     if steady_level() {
         hygiene |= HY_STEADY;
     }
@@ -1482,6 +1491,10 @@ fn traced_pass(
     let room_level = lamp_inputs.is_some() || (sky::openings_on() && cube.is_some());
     if room_level && (own.is_some() || held(&ALBEDO).is_some()) {
         hygiene |= lampterm::HY_ALBEDO;
+    }
+    let places = places.filter(|_| room_level);
+    if places.is_some() {
+        hygiene |= room::HY_PLACES;
     }
     {
         static SAID: std::sync::Once = std::sync::Once::new();
@@ -1638,6 +1651,9 @@ fn traced_pass(
         crate::cardzones::own(list, "layer: screen probes, room level");
         // SAFETY: as above.
         unsafe {
+            if let Some(p) = places {
+                l.SetComputeRootUnorderedAccessView(P_WORDS, p.store.GetGPUVirtualAddress());
+            }
             l.SetPipelineState(&pass.lamp_level);
             l.Dispatch(1, 1, 1);
         }
@@ -1645,6 +1661,14 @@ fn traced_pass(
     }
     crate::cardzones::own(list, "layer: screen probes, grids");
     sky::fill(&g4, list, list7, width, height, scroll, hygiene & HY_OCC_QUICK != 0);
+    if let Some(p) = places {
+        crate::cardzones::own(list, "layer: screen probes, room places");
+        p.record(l, || barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING));
+        list.keep(&p.store);
+        // The filter's buffer again, which the trace writes.
+        // SAFETY: an open list with our root signature bound; live buffers.
+        unsafe { l.SetComputeRootUnorderedAccessView(P_WORDS, filtered.unwrap_or(&pass.spare).GetGPUVirtualAddress()) };
+    }
     crate::cardzones::own(list, "layer: screen probes, trace");
     // The simple light writes every probe itself, in the trace's place.
     if let Some(pipes) = simple::pipes(device, pass) {
