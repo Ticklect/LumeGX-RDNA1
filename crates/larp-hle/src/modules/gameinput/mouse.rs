@@ -24,6 +24,8 @@ use std::sync::atomic::{
 };
 use std::time::Instant;
 
+use super::events::{Clicks, Motion};
+
 use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK,
     UP, VIEW, X, Y, KeyState,
@@ -62,10 +64,11 @@ pub fn mnk_enabled() -> bool {
     MNK_LIVE_ENABLED.load(Ordering::Relaxed)
 }
 
-static RAW_DX: AtomicI32 = AtomicI32::new(0);
-static RAW_DY: AtomicI32 = AtomicI32::new(0);
+static RAW_MOTION: Motion = Motion::new();
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
-static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
+/// The poll after a wheel notch's press shows none ([`wheel_press`]).
+static WHEEL_GAP: AtomicBool = AtomicBool::new(false);
+static MOUSE_BUTTONS: Clicks = Clicks::new();
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static RAW_INPUT_HWND: Mutex<usize> = Mutex::new(0);
 static CAPTURE_HWND: AtomicUsize = AtomicUsize::new(0);
@@ -144,6 +147,26 @@ static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as 
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
 /// The capture was let go because the world map opened; taken back when it closes.
 static MAP_RELEASED: AtomicBool = AtomicBool::new(false);
+/// Capture across a loss of the focus: the window lost it with the mouse taken (or let go for the
+/// map or the F10 menu), and has it again. The first move over the window then takes the mouse
+/// back; before, only a left click did, which the title never saw, and the right button did
+/// nothing until then.
+const FOCUS_KEPT: u8 = 0;
+const FOCUS_AWAY: u8 = 1;
+const FOCUS_BACK: u8 = 2;
+static FOCUS_CAPTURE: AtomicU8 = AtomicU8::new(FOCUS_KEPT);
+
+/// The window loses the focus: notes whether the mouse is to be taken back after.
+#[cfg(windows)]
+fn note_focus_loss() {
+    if is_captured() || MAP_RELEASED.load(Ordering::Relaxed) || MENU_CAPTURE.load(Ordering::Relaxed) != MENU_CAP_IDLE {
+        FOCUS_CAPTURE.store(FOCUS_AWAY, Ordering::Relaxed);
+    } else {
+        // (A loss may come as two messages; and a window left before the mouse was taken back.)
+        let _ = FOCUS_CAPTURE.compare_exchange(FOCUS_BACK, FOCUS_AWAY, Ordering::Relaxed, Ordering::Relaxed);
+    }
+}
+
 /// Capture handoff across the F10 settings menu open/close lifecycle (matching
 /// `MAP_RELEASED`): 0 = idle, 1 = F10 released capture before the 8 ms poll
 /// thread opened the menu, 2 = menu observed open (re-capture once it closes).
@@ -1996,9 +2019,10 @@ pub fn mouse_captured() -> bool {
 }
 
 pub(super) fn discard_motion() {
-    RAW_DX.store(0, Ordering::Relaxed);
-    RAW_DY.store(0, Ordering::Relaxed);
+    RAW_MOTION.clear();
     WHEEL_ACCUM.store(0, Ordering::Relaxed);
+    WHEEL_GAP.store(false, Ordering::Relaxed);
+    MOUSE_BUTTONS.forget_presses();
     // F10 / other blocked input stops calling `mnk_pad`, which is what
     // otherwise clears this. Leave it set and the F10 Controls row (and
     // `[` / `]` adjustment) would read the ADS-scaled sensitivity.
@@ -2431,27 +2455,87 @@ fn clear_raw_input_hwnd(hwnd: usize) -> bool {
 /// Raw Input deltas; centre-lock matches Darner/FPS relative-mouse behaviour (#1063).
 #[cfg(windows)]
 fn clip_cursor_to_client_center(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, SetCursorPos};
+    let Some(clip) = centre_clip(hwnd) else {
+        return;
+    };
+    // SAFETY: plain calls with a local rectangle.
+    unsafe {
+        let _ = SetCursorPos(clip.left, clip.top);
+        ClipCursor(&clip);
+    }
+}
+
+/// The centre of a client rectangle (client coordinates); `None` for an
+/// empty one (a minimized window).
+fn client_centre(left: i32, top: i32, right: i32, bottom: i32) -> Option<(i32, i32)> {
+    (right > left && bottom > top).then_some(((left + right) / 2, (top + bottom) / 2))
+}
+
+/// The 1×1 clip at the window's client centre on screen, where a captured
+/// cursor is kept ([`clip_cursor_to_client_center`]).
+#[cfg(windows)]
+fn centre_clip(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<windows_sys::Win32::Foundation::RECT> {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect, SetCursorPos};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+    let mut rc = RECT::default();
+    // SAFETY: plain calls on the title's window with local out values.
     unsafe {
-        let mut rc = RECT::default();
         if GetClientRect(hwnd, &mut rc) == 0 {
+            return None;
+        }
+        let (x, y) = client_centre(rc.left, rc.top, rc.right, rc.bottom)?;
+        let mut c = POINT { x, y };
+        ClientToScreen(hwnd, &mut c);
+        Some(RECT { left: c.x, top: c.y, right: c.x + 1, bottom: c.y + 1 })
+    }
+}
+
+/// When the captured cursor's clip was last checked (µs, `super::now`).
+static CLIP_CHECKED_AT: AtomicU64 = AtomicU64::new(0);
+/// How often [`keep_clipped`] checks the clip at most, unless forced.
+const CLIP_CHECK_US: u64 = 50_000;
+
+/// Whether a check of the clip is due at `now`, the last at `last` (µs).
+fn clip_check_due(now: u64, last: u64, force: bool) -> bool {
+    force || now.saturating_sub(last) >= CLIP_CHECK_US
+}
+
+/// Puts the captured cursor's clip back if it is not the window's any more,
+/// at most every [`CLIP_CHECK_US`] unless `force`, and only while the
+/// window is in front. `set_capture` clips the cursor once, and Windows
+/// drops or replaces a clip whenever another window takes the front even
+/// for a moment (a notification, an overlay, a launcher) or the window
+/// moves, resizes or changes display. The hidden cursor then went where
+/// the mouse took it, and clicks landed on the windows behind the game
+/// (whose button-up messages the game then never saw).
+#[cfg(windows)]
+fn keep_clipped(hwnd: windows_sys::Win32::Foundation::HWND, force: bool) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClipCursor, GetForegroundWindow};
+    if !CAPTURED.load(Ordering::Relaxed) {
+        return;
+    }
+    let now = super::now();
+    if !clip_check_due(now, CLIP_CHECKED_AT.load(Ordering::Relaxed), force) {
+        return;
+    }
+    CLIP_CHECKED_AT.store(now, Ordering::Relaxed);
+    // SAFETY: plain calls with local out values.
+    unsafe {
+        if GetForegroundWindow() != hwnd {
             return;
         }
-        let mut center = POINT {
-            x: (rc.left + rc.right) / 2,
-            y: (rc.top + rc.bottom) / 2,
+        let Some(want) = centre_clip(hwnd) else {
+            return;
         };
-        ClientToScreen(hwnd, &mut center);
-        let _ = SetCursorPos(center.x, center.y);
-        let clip = RECT {
-            left: center.x,
-            top: center.y,
-            right: center.x + 1,
-            bottom: center.y + 1,
-        };
-        ClipCursor(&clip);
+        let mut clip = RECT::default();
+        let same = GetClipCursor(&mut clip) != 0
+            && (clip.left, clip.top, clip.right, clip.bottom) == (want.left, want.top, want.right, want.bottom);
+        if !same {
+            clip_cursor_to_client_center(hwnd);
+        }
     }
 }
 
@@ -2473,6 +2557,7 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) ->
         if !register_raw_mouse_for(target) {
             return false;
         }
+        FOCUS_CAPTURE.store(FOCUS_KEPT, Ordering::Relaxed);
         let hidden_here = thread_hidden_by_hwnd();
         let prev_hwnd = CAPTURE_HWND.swap(target, Ordering::AcqRel);
         let prev = CAPTURED.swap(true, Ordering::AcqRel);
@@ -2523,7 +2608,7 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) ->
             if prev_hwnd != 0 && hidden_here != prev_hwnd {
                 os_post_cursor_sync(prev_hwnd);
             }
-            MOUSE_BUTTONS.store(0, Ordering::Relaxed);
+            MOUSE_BUTTONS.clear();
             RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
             discard_motion();
             tracing::debug!("mouse: released");
@@ -2652,9 +2737,11 @@ pub fn handle_window_message(
             crate::mapmouse::on_message(hwnd, message, wparam, lparam);
             return false;
         }
-    } else if (MAP_RELEASED.load(Ordering::Relaxed)
+    } else if ((MAP_RELEASED.load(Ordering::Relaxed)
         || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN)
         && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT)
+        // (Not on raw input, which comes for the title bar and the borders too.)
+        || FOCUS_CAPTURE.load(Ordering::Relaxed) == FOCUS_BACK && message == wm::WM_MOUSEMOVE)
         && !menu_open
         && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target)
         && set_capture(hwnd, true)
@@ -2664,9 +2751,9 @@ pub fn handle_window_message(
     }
 
     match message {
-        wm::WM_SIZE | wm::WM_MOVE => {
+        wm::WM_SIZE | wm::WM_MOVE | wm::WM_WINDOWPOSCHANGED | wm::WM_DISPLAYCHANGE => {
             if owns_capture(target) {
-                os_clip_center(hwnd);
+                keep_clipped(hwnd, true);
             }
             false
         }
@@ -2674,6 +2761,7 @@ pub fn handle_window_message(
             if target != 0 {
                 let _ = register_raw_mouse_for(target);
             }
+            let _ = FOCUS_CAPTURE.compare_exchange(FOCUS_AWAY, FOCUS_BACK, Ordering::Relaxed, Ordering::Relaxed);
             if owns_capture(target) {
                 os_clip_center(hwnd);
             }
@@ -2681,6 +2769,7 @@ pub fn handle_window_message(
         }
         wm::WM_KILLFOCUS => {
             if owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
+                note_focus_loss();
                 MAP_RELEASED.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
@@ -2691,6 +2780,7 @@ pub fn handle_window_message(
         wm::WM_ACTIVATE => {
             if (wparam & 0xFFFF) == 0 {
                 if owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
+                    note_focus_loss();
                     MAP_RELEASED.store(false, Ordering::Relaxed);
                     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                     crate::mapmouse::on_focus_lost();
@@ -2732,24 +2822,24 @@ pub fn handle_window_message(
                 }
                 return false;
             }
-            MOUSE_BUTTONS.fetch_or(MB_LEFT, Ordering::Relaxed);
+            MOUSE_BUTTONS.down(MB_LEFT);
             false
         }
         wm::WM_LBUTTONUP => {
             if !is_captured() || owns_capture(target) {
-                MOUSE_BUTTONS.fetch_and(!MB_LEFT, Ordering::Relaxed);
+                MOUSE_BUTTONS.up(MB_LEFT);
             }
             false
         }
         wm::WM_RBUTTONDOWN => {
             if owns_capture(target) {
-                MOUSE_BUTTONS.fetch_or(MB_RIGHT, Ordering::Relaxed);
+                MOUSE_BUTTONS.down(MB_RIGHT);
             }
             false
         }
         wm::WM_RBUTTONUP => {
             if !is_captured() || owns_capture(target) {
-                MOUSE_BUTTONS.fetch_and(!MB_RIGHT, Ordering::Relaxed);
+                MOUSE_BUTTONS.up(MB_RIGHT);
             }
             false
         }
@@ -2759,13 +2849,13 @@ pub fn handle_window_message(
                 return true;
             }
             if owns_capture(target) {
-                MOUSE_BUTTONS.fetch_or(MB_MIDDLE, Ordering::Relaxed);
+                MOUSE_BUTTONS.down(MB_MIDDLE);
             }
             false
         }
         wm::WM_MBUTTONUP => {
             if !is_captured() || owns_capture(target) {
-                MOUSE_BUTTONS.fetch_and(!MB_MIDDLE, Ordering::Relaxed);
+                MOUSE_BUTTONS.up(MB_MIDDLE);
             }
             false
         }
@@ -2782,9 +2872,9 @@ pub fn handle_window_message(
             }
             if owns_capture(target) {
                 if hi == 1 {
-                    MOUSE_BUTTONS.fetch_or(MB_X1, Ordering::Relaxed);
+                    MOUSE_BUTTONS.down(MB_X1);
                 } else if hi == 2 {
-                    MOUSE_BUTTONS.fetch_or(MB_X2, Ordering::Relaxed);
+                    MOUSE_BUTTONS.down(MB_X2);
                 }
             }
             false
@@ -2793,9 +2883,9 @@ pub fn handle_window_message(
             let hi = (wparam >> 16) as u16;
             if !is_captured() || owns_capture(target) {
                 if hi == 1 {
-                    MOUSE_BUTTONS.fetch_and(!MB_X1, Ordering::Relaxed);
+                    MOUSE_BUTTONS.up(MB_X1);
                 } else if hi == 2 {
-                    MOUSE_BUTTONS.fetch_and(!MB_X2, Ordering::Relaxed);
+                    MOUSE_BUTTONS.up(MB_X2);
                 }
             }
             false
@@ -2874,10 +2964,10 @@ pub fn handle_window_message(
             if !owns_capture(target) {
                 return false;
             }
+            keep_clipped(hwnd, false);
             if let Some((dx, dy)) = os_raw_mouse_delta(lparam) {
                 // Relative motion
-                RAW_DX.fetch_add(dx, Ordering::Relaxed);
-                RAW_DY.fetch_add(dy, Ordering::Relaxed);
+                RAW_MOTION.add(dx, dy);
                 if dx != 0 || dy != 0 {
                     crate::vehicle::note_mouse_motion();
                 }
@@ -3221,6 +3311,28 @@ fn apply_flight_overrides(
     }
 }
 
+/// One wheel notch (`WHEEL_DELTA`, 120) a press, and a poll with none between two, so that quick
+/// notches stay presses of their own (`super::taps` keeps them for the title) and do not merge
+/// into one long press. At most [`WHEEL_BACKLOG`] wait. Away from the player is positive.
+/// (As larpcity/larp has it, 7b047157.)
+fn wheel_press() -> i32 {
+    const NOTCH: i32 = 120;
+    if WHEEL_GAP.swap(false, Ordering::Relaxed) {
+        return 0;
+    }
+    let mut notch = 0;
+    let _ = WHEEL_ACCUM.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |acc| {
+        notch = acc.clamp(-NOTCH, NOTCH);
+        let most = WHEEL_BACKLOG * NOTCH;
+        Some((acc - notch).clamp(-most, most))
+    });
+    WHEEL_GAP.store(notch != 0, Ordering::Relaxed);
+    notch
+}
+
+/// Wheel notches kept for later presses: a quick spin's, not a long scroll's.
+const WHEEL_BACKLOG: i32 = 8;
+
 /// Of a key axis and a mouse axis, the one pushed further.
 fn stronger(key: f32, mouse: f32) -> f32 {
     if mouse.abs() > key.abs() { mouse } else { key }
@@ -3275,11 +3387,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
     let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
 
-    let mb = if captured {
-        MOUSE_BUTTONS.load(Ordering::Relaxed)
-    } else {
-        0
-    };
+    let clicked = MOUSE_BUTTONS.poll();
+    let mb = if captured { clicked } else { 0 };
     let on_any = |vks: &[u8]| -> f32 {
         if any_bound_vk_held(keys, mb, vks) {
             1.0
@@ -3327,7 +3436,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
     };
 
-    let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
+    let wheel = wheel_press();
     if wheel > 0 {
         buttons |= LEFT;
     } else if wheel < 0 {
@@ -3401,8 +3510,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         Ordering::Relaxed,
     );
 
-    let dx = RAW_DX.swap(0, Ordering::Relaxed) as f32;
-    let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
+    let (dx, dy) = RAW_MOTION.take();
+    let (dx, dy) = (dx as f32, dy as f32);
     let sens = camera_look_sensitivity();
     let invert_y = INVERT_Y.load(Ordering::Relaxed);
     let (left_drag, right_drag) = {
@@ -4496,8 +4605,7 @@ mod tests {
         menu_capture: u8,
         mouse_buttons: u32,
         right_stick_mouse_active: bool,
-        raw_dx: i32,
-        raw_dy: i32,
+        raw_motion: (i32, i32),
         wheel_accum: i32,
     }
 
@@ -4522,25 +4630,24 @@ mod tests {
                 map_released: MAP_RELEASED.load(Ordering::Relaxed),
                 menu_open: crate::settings::is_open(),
                 menu_capture: MENU_CAPTURE.load(Ordering::Relaxed),
-                mouse_buttons: MOUSE_BUTTONS.load(Ordering::Relaxed),
+                mouse_buttons: MOUSE_BUTTONS.held(),
                 right_stick_mouse_active: RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed),
-                raw_dx: RAW_DX.load(Ordering::Relaxed),
-                raw_dy: RAW_DY.load(Ordering::Relaxed),
+                raw_motion: RAW_MOTION.now(),
                 wheel_accum: WHEEL_ACCUM.load(Ordering::Relaxed),
             };
             MNK_LIVE_ENABLED.store(true, Ordering::Relaxed);
             REBIND_CAPTURING.store(false, Ordering::Relaxed);
             MAP_RELEASED.store(false, Ordering::Relaxed);
+            FOCUS_CAPTURE.store(FOCUS_KEPT, Ordering::Relaxed);
             crate::settings::set_menu_open_for_test(false);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             CAPTURED.store(false, Ordering::Relaxed);
             *RAW_INPUT_HWND.lock().unwrap_or_else(|e| e.into_inner()) = 0;
             CAPTURE_HWND.store(0, Ordering::Relaxed);
             set_thread_hidden_by_hwnd_for_test(0);
-            MOUSE_BUTTONS.store(0, Ordering::Relaxed);
+            MOUSE_BUTTONS.clear();
             RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
-            RAW_DX.store(0, Ordering::Relaxed);
-            RAW_DY.store(0, Ordering::Relaxed);
+            RAW_MOTION.clear();
             WHEEL_ACCUM.store(0, Ordering::Relaxed);
             saved
         }
@@ -4561,10 +4668,11 @@ mod tests {
             MAP_RELEASED.store(self.map_released, Ordering::Relaxed);
             crate::settings::set_menu_open_for_test(self.menu_open);
             MENU_CAPTURE.store(self.menu_capture, Ordering::Relaxed);
-            MOUSE_BUTTONS.store(self.mouse_buttons, Ordering::Relaxed);
+            MOUSE_BUTTONS.clear();
+            MOUSE_BUTTONS.down(self.mouse_buttons);
             RIGHT_STICK_MOUSE_ACTIVE.store(self.right_stick_mouse_active, Ordering::Relaxed);
-            RAW_DX.store(self.raw_dx, Ordering::Relaxed);
-            RAW_DY.store(self.raw_dy, Ordering::Relaxed);
+            RAW_MOTION.clear();
+            RAW_MOTION.add(self.raw_motion.0, self.raw_motion.1);
             WHEEL_ACCUM.store(self.wheel_accum, Ordering::Relaxed);
         }
     }
@@ -4766,7 +4874,7 @@ mod tests {
         assert!(mouse_captured());
         assert_eq!(CAPTURE_HWND.load(Ordering::Acquire), PRESENTER_RAW);
         assert_eq!(raw_input_hwnd(), PRESENTER_RAW);
-        assert_eq!(MOUSE_BUTTONS.load(Ordering::Relaxed) & MB_LEFT, 0);
+        assert_eq!(MOUSE_BUTTONS.held() & MB_LEFT, 0);
         assert_eq!(
             MockOsGuard::take_ops(),
             vec![
@@ -4783,14 +4891,14 @@ mod tests {
             1,
             0,
         ));
-        assert_ne!(MOUSE_BUTTONS.load(Ordering::Relaxed) & MB_LEFT, 0);
+        assert_ne!(MOUSE_BUTTONS.held() & MB_LEFT, 0);
         assert!(!larp_gpu::dispatch_presenter_message(
             presenter_hwnd,
             wm::WM_LBUTTONUP,
             0,
             0,
         ));
-        assert_eq!(MOUSE_BUTTONS.load(Ordering::Relaxed) & MB_LEFT, 0);
+        assert_eq!(MOUSE_BUTTONS.held() & MB_LEFT, 0);
         assert!(MockOsGuard::take_ops().is_empty());
 
         // (c) Background TITLE_HWND focus loss, deactivation, resize, or teardown must NOT
@@ -5280,7 +5388,7 @@ mod tests {
         assert_eq!(capture_hwnd(), HWND_A);
         assert_eq!(raw_input_hwnd(), HWND_A);
         assert_eq!(thread_hidden_by_hwnd(), HWND_A);
-        assert_eq!(MOUSE_BUTTONS.load(Ordering::Relaxed) & MB_LEFT, 0);
+        assert_eq!(MOUSE_BUTTONS.held() & MB_LEFT, 0);
         assert_eq!(
             MockOsGuard::take_ops(),
             vec![MockOsOp::RegisterRaw(HWND_B), MockOsOp::RegisterRaw(HWND_B)]
@@ -5288,8 +5396,7 @@ mod tests {
 
         // WM_INPUT arriving on non-owner hwnd_b (or null HWND) is ignored while hwnd_a owns capture.
         MockOsGuard::set_raw_mouse_delta(Some((18, -11)));
-        RAW_DX.store(0, Ordering::Relaxed);
-        RAW_DY.store(0, Ordering::Relaxed);
+        RAW_MOTION.clear();
 
         assert!(!handle_window_message(hwnd_b, wm::WM_INPUT, 0, 0xCAFE));
         assert!(!handle_window_message(
@@ -5298,13 +5405,11 @@ mod tests {
             0,
             0xCAFE,
         ));
-        assert_eq!(RAW_DX.load(Ordering::Relaxed), 0);
-        assert_eq!(RAW_DY.load(Ordering::Relaxed), 0);
+        assert_eq!(RAW_MOTION.now(), (0, 0));
 
         // WM_INPUT arriving on owning hwnd_a accumulates relative motion normally.
         assert!(!handle_window_message(hwnd_a, wm::WM_INPUT, 0, 0xCAFE));
-        assert_eq!(RAW_DX.load(Ordering::Relaxed), 18);
-        assert_eq!(RAW_DY.load(Ordering::Relaxed), -11);
+        assert_eq!(RAW_MOTION.now(), (18, -11));
 
         // Also verify uncaptured click when RegisterRawInputDevices fails falls through unhandled.
         assert!(!set_capture(hwnd_a, false));
@@ -5314,6 +5419,60 @@ mod tests {
         assert_eq!(capture_hwnd(), 0);
         assert_eq!(thread_hidden_by_hwnd(), 0);
         assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::RegisterRaw(HWND_B)]);
+    }
+
+    /// Alt-tab away and back: the mouse is taken back by the first move over the window, not by
+    /// one while another window has the focus, nor by raw input alone, nor after F6 let it go.
+    #[cfg(windows)]
+    #[test]
+    fn the_mouse_is_taken_back_after_the_focus_returns() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        const HWND: usize = 0x7101;
+        let hwnd = HWND as windows_sys::Win32::Foundation::HWND;
+
+        assert!(handle_window_message(hwnd, wm::WM_LBUTTONDOWN, 1, 0));
+        assert!(mouse_captured());
+        // Both messages of a loss.
+        handle_window_message(hwnd, wm::WM_ACTIVATE, 0, 0);
+        handle_window_message(hwnd, wm::WM_KILLFOCUS, 0, 0);
+        assert!(!mouse_captured());
+        handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0);
+        assert!(!mouse_captured(), "another window has the focus");
+        handle_window_message(hwnd, wm::WM_SETFOCUS, 0, 0);
+        handle_window_message(hwnd, wm::WM_INPUT, 0, 0);
+        assert!(!mouse_captured(), "raw input comes for the title bar too");
+        handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0);
+        assert!(mouse_captured(), "taken back");
+        handle_window_message(hwnd, wm::WM_RBUTTONDOWN, 0, 0);
+        assert_eq!(MOUSE_BUTTONS.held(), MB_RIGHT);
+
+        // Let go by the player, it stays so.
+        assert!(handle_window_message(hwnd, wm::WM_KEYDOWN, 0x75, 0));
+        assert!(!mouse_captured());
+        handle_window_message(hwnd, wm::WM_KILLFOCUS, 0, 0);
+        handle_window_message(hwnd, wm::WM_SETFOCUS, 0, 0);
+        handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0);
+        assert!(!mouse_captured());
+    }
+
+    #[test]
+    fn quick_wheel_notches_are_presses_of_their_own() {
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        WHEEL_GAP.store(false, Ordering::Relaxed);
+        WHEEL_ACCUM.store(-360, Ordering::Relaxed);
+        let seen: Vec<i32> = (0..7).map(|_| wheel_press()).collect();
+        assert_eq!(seen, [-120, 0, -120, 0, -120, 0, 0]);
+        WHEEL_ACCUM.store(120 * 40, Ordering::Relaxed);
+        let spun = (0..60).filter(|_| wheel_press() > 0).count();
+        assert_eq!(spun, 1 + WHEEL_BACKLOG as usize);
     }
 
     #[cfg(windows)]
