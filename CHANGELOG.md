@@ -3,6 +3,115 @@
 Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.0.11] - unreleased
+
+### In-game menu and meters
+
+#### Added
+- **A compact frame meter on F9:** the frame rate, the frame time, a short graph, and the use of the processor (with a bar for each core) and of the graphics card. A second press within 5 seconds shows the full performance panel, the next one hides it. `LARP_PERF_OVERLAY=compact` (F10: start option "Compact") shows it from the start. Processor and card use are the whole PC's, as in Task Manager.
+- **The mouse works in the F10 menu** (new look): point at a row and press its arrows, switch or value; the wheel scrolls, the right button goes back.
+- **Vignette, film grain and lens flares can be turned off** (F10 > Picture > Effects), taken from Larp-Navi (DrinkYourKoolAid, gamingwithhomie). For game build 1.0.2.1; film grain and lens flares are not yet confirmed in the game.
+- **Restore starting values and Restore built-in defaults** in F10, each asking for a second press. The first puts back what this session started with. Key bindings, the menu's looks and the shader heap are not touched.
+- **Start options that wait for a restart** are marked as such.
+
+#### Changed
+- **F10 opens in the new look** unless the classic panel was chosen. It has the launcher's colours and five tabs: Picture, Performance, Controls, Advanced and More. Values are in plain words, off and on are switches, and options that do nothing as things stand are not shown (they stay in `settings.ini` and the classic panel).
+- **Texture sharpness** (`manual_mip_bias`) moved from the untested options to Picture.
+- **The window's title and the F10 menu say LumeGX** in place of larp.
+
+#### Fixed
+- **F10 and the on-screen panels at small and large outputs** (720p to 4K, 16:10, 21:9, 4:3): texts no longer overlap at the large text sizes, and the corner panels fit a small output and grow with a large one.
+
+### Picture
+
+#### Fixed
+- **Photos taken with the phone's camera** no longer come out black or partly destroyed. Photos already saved damaged stay as they are.
+- **Black squares in sunlight** (found by frizzynero, Whiskey).
+- **Far street lamps** light the street, the mist and the water again (found by PandaChanMan).
+- **Black pixels that come and go on light hair:** the hair's shaders keep the console's rule for zero times infinity, as in AURIX RX.
+- **Far vegetation and other distant textures** have the sharpness the game asks for.
+- **Ray tracing on AMD cards** no longer reads a moving shape while it is being written.
+- **The game no longer freezes and closes when a graphics setting is changed in its menu** without ray tracing.
+- **"Global illumination quality" at low or ultra** without ray tracing: no more haze and glaring windows at low, or a burnt golden picture at ultra. The lighting follows the game's own grid at every quality, also after ultra.
+- **Dark streaks under and behind moving vehicles** in the shade of buildings, without ray tracing. `LARP_PROBE_OCC_OWN=0`, `LARP_PROBE_OCC_BODIES=1` and `LARP_PROBE_FILL_FAR=0` bring them back.
+- **A room's light no longer swings with the camera** as much, most in rooms with windows, without ray tracing. A room still settles a little while it is first looked round. `LARP_PROBE_ROOM_PLACES=0`: as before.
+- **The light at night no longer jumps** with single street lamps and headlights as the camera turns, without ray tracing (`LARP_PROBE_STEADY_LEVEL=0`, `LARP_PROBE_LAMP_OUTLIER=0`: as before).
+- **Reflections at "Global illumination quality" ultra:** no lines every 8 pixels, and none that stay behind (by zeldapkmn, MarkPorohnja, sov87, aqu1nex and Nerr).
+
+### Input
+
+#### Fixed
+- **Every key press, click and wheel notch reaches the game**, however short it is and however long a frame takes (from larpcity/larp). After Alt+Tab the first mouse move over the window takes the mouse back.
+
+### Launcher
+
+#### Added
+- **Console and Profile are two choices**, in Quick settings on Home. Console is how the game looks: Series S, Series X, or PS5 Pro, the graphics preset of that name in the game's own files (`--console ps5-pro`; found by Hufflez, by way of PengVIn). Profile is how fast it runs: Optimized, Balanced or High Quality, in place of the three upscaler presets. A profile sets the upscaler, the frame-rate cap, textures, draw distance, people and traffic, and simple lighting; Custom shows when the values match none. See `docs/launcher-profiles.md`.
+- **Draw distance, pedestrians and traffic** as launcher settings (default: what F10 has).
+- **Recommend for this PC** picks a profile by the card, processor, RAM and screen, says why, and applies it only when asked.
+- **A check of the settings files**, for players who bring files from another build: once per start, and with the "Check settings files" button. It lists what this build does not take and offers to clean it up, to reset to defaults or to leave it. The old files are kept. Also as `larp settings check`, `clean` and `reset`.
+- **A line on the Game page where Windows' Developer Mode is needed** for the faster memory access of Resizable BAR (Windows before 24H2), with a button to Windows' page for it. See `docs/faq.md`.
+
+#### Changed
+- **Starts wait at the menu only for the pipelines play needs**; the rest are made beside the game. "Make every pipeline at the menu" still waits for all; it is off now, also where an earlier launcher had saved it as on.
+- **Recording threads** have an Auto choice, the default. A 5 saved by an earlier version becomes Auto, since it was saved whether chosen or not; choose five again if you want it. 6, 7 and 8 are kept.
+- **Pipeline wait per frame** has an Automatic choice, the default: for now every draw waits, as with Off.
+
+#### Fixed
+- **The Game page no longer freezes the window** with a large shader cache: Status says whether there is one, without its size.
+
+#### Removed
+- **The mesh draw batch** on the Advanced page: 128, the default, stays. `LARP_MESH_RECORDS_BATCH` still sets it.
+
+### Speed
+
+#### Added
+- **Large cards get more memory for streamed textures** with `--stream-budget auto`: up to the game's own 3977 MB as a Series S (from 12 GB cards on) and 6236 MB as a Series X or PS5 Pro (from about 18 GB). Cards of up to 11 GB keep what they had.
+- **GPU upload heaps on Windows before 24H2**, with Developer Mode on (`LARP_UPLOAD_HEAPS_OPT_IN=0` turns it off). Not yet tested on these Windows versions.
+- **`LARP_PIPELINE_WAIT_MS=auto`** (off by default): where the graphics driver compiles slowly, an object is left out for a few frames until its pipeline is made, instead of freezing the picture.
+- **`LARP_STUTTER`** (off by default): counts late frames in the log and says what the layer was doing in them.
+
+#### Changed
+- **Shorter first starts:** the pipelines that take the driver longest are made first, two that took AMD's compiler over a minute each now take a fraction of a second, a list of the pipelines play needs ships with the build, and variants for fading objects are made only where they were needed before (`LARP_QUAD_PRELOAD=targets`: all of them, as before).
+- **Shorter loading:** the game's own reads of its archives go through Windows' file cache (`LARP_ARCHIVE_CACHE=0`: as before). Idea from Darner (aidanthehorrible).
+- **Less memory in use:** compiled shader code is let go once the start's pipelines are made, some 650 to 850 MB. The idea is clancy-larp's.
+- **Recording threads by the PC's processors:** six with 12 logical processors or fewer, eight with more, in place of the game's five (`LARP_SUBRENDER_WORKERS`).
+- **The game's async compute is off by default.** It can be turned on with five recording threads (`LARP_ASYNC_COMPUTE=1`).
+- **Streamed textures are made ahead of the frame that shows them** (`LARP_MIPS_PRECREATE=0`: as before). The way is larp-more-better's.
+- **DirectStorage on more than 12 logical processors:** 12 workers below normal priority, so that loading leaves processors to the game. `LARP_DSTORAGE_WORKERS` still sets any count.
+- **On 16 to 23 logical processors, short command lists are recorded by the game's own threads**, for more even frames (`LARP_LIST_THIN_SHARE`, `LARP_LIST_THIN_BOOST`).
+- **RX 5000 cards draw world geometry without a geometry shader step** however the game is started (`LARP_RECORDS_CORNER_WEIGHTS=0` turns it off).
+- **Cheaper mirror rays** on cards without ray queries; the picture is the same.
+- **Shaders in the cache are no longer decoded at a start.** This update translates all shaders once more, in the background; later updates do so only where a shader's output changed (RX 9000 and RX 5000 cards).
+
+#### Fixed
+- **Freezes in play after a graphics driver update, or when the driver's shader cache was cleared** (AMD): the start notices it and makes the lost pipelines again. To look at a few is larp-amd's idea.
+
+### Stability
+
+#### Changed
+- **Cards under 10 GB lose less memory to nearly empty blocks** of streamed textures (`LARP_SMALL_HEAPS`).
+- **Buffers for reading back from the card are released** when they have been idle for a few seconds.
+
+#### Fixed
+- **Lost graphics device on an RX 5700 XT:** copies back into depth textures are made at once again (`LARP_TWIN_LATE=1`: as before), and command lists with nothing in them are not sent to the card.
+- **A texture is never read as a constant buffer** by programs that pick buffers from the view heap (a page fault on AMD cards), and aliasing barriers the driver refuses are not sent.
+
+### Sound
+
+#### Changed
+- **Voices, music and calls are decoded on threads of the layer** (`LARP_OPUS_THREADS=0`: as before), and the reverb of speakers, TVs and phone calls takes about half to a fifth of the time: against sound that breaks up when the processor is busy (issue #182).
+
+#### Fixed
+- **Clicks where one sound goes on from another** (XMA): loud ones were cut at full scale at the seam. What is carried over also no longer runs past the end of the game's own buffer. Both found in larp (smacket, s3lverd).
+- **The end of a call's or a radio's sound** no longer has a made-up stretch after it.
+
+### Switches
+
+#### Removed
+- **On for good:** `LARP_SHADER_CACHE_FACTS`, `LARP_MIRROR_EXIT_FIRST`.
+- **Experiments that were off, taken out with their code:** `LARP_TEXTURE_SUBMIT`, `LARP_PLANE_VIEWS_HELD`, `LARP_PIPELINE_SELECTIVE`, `LARP_INDIRECT_CLAMP`, `LARP_SHADER_CACHE_REFUSALS`, `LARP_SMALL_CULL_ALTERNATE`, `LARP_ANTILAG2_ALTERNATE`, `LARP_STREAM_REFUSAL_WAIT`. Setting one does nothing now.
+
 ## [1.0.10] - 2026-12-21
 
 The stable release of the work in 1.0.9-beta1 and 1.0.9-beta2 below, with the new launcher.
