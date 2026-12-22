@@ -60,96 +60,6 @@ fn panel(p: &egui::Painter, r: Rect, tone: Color32, sel: bool, hover: bool) {
         ));
     }
 }
-/// The console of the picker's row `which`: Series S, Series X, a white tower with a dark band.
-fn console_art(p: &egui::Painter, pt: Pos2, which: usize, tone: Color32) {
-    if which == 2 {
-        let white = Color32::from_rgb(240, 239, 250);
-        p.circle_filled(pt, 35., tone.gamma_multiply(0.08));
-        p.rect_filled(area(pt.x - 7., pt.y - 22., 14., 44.), 2., Color32::from_rgb(35, 33, 48));
-        for side in [-1f32, 1.] {
-            let x = |d: f32| pt.x + side * d;
-            p.add(egui::Shape::convex_polygon(
-                vec![pos2(x(5.), pt.y - 24.), pos2(x(14.), pt.y - 28.), pos2(x(11.), pt.y + 26.), pos2(x(5.), pt.y + 24.)],
-                white,
-                Stroke::NONE,
-            ));
-            // The Pro's three dark lines across each plate.
-            for i in 0..3 {
-                let y = pt.y - 5. + 4. * i as f32;
-                p.line_segment([pos2(x(5.5), y), pos2(x(12.), y - 0.7)], Stroke::new(1.2, c::BASE));
-            }
-        }
-        p.rect_filled(area(pt.x - 0.6, pt.y - 17., 1.2, 12.), 0.6, tone);
-        return;
-    }
-    let s = which == 0;
-    let shell = if s {
-        Color32::from_rgb(240, 239, 250)
-    } else {
-        Color32::from_rgb(69, 68, 88)
-    };
-    let w = if s { 27. } else { 32. };
-    let (x, y) = (pt.x - w / 2., pt.y - 19.);
-    p.circle_filled(pt, 35., tone.gamma_multiply(0.08));
-    p.add(egui::Shape::convex_polygon(
-        vec![
-            pos2(x, y),
-            pos2(x + 9., y - 6.),
-            pos2(x + w + 9., y - 6.),
-            pos2(x + w, y),
-        ],
-        if s {
-            c::WHITE
-        } else {
-            Color32::from_rgb(61, 131, 106)
-        },
-        Stroke::NONE,
-    ));
-    p.add(egui::Shape::convex_polygon(
-        vec![
-            pos2(x + w, y),
-            pos2(x + w + 9., y - 6.),
-            pos2(x + w + 9., y + 35.),
-            pos2(x + w, y + 41.),
-        ],
-        if s { c::SUB } else { c::FIELD },
-        Stroke::NONE,
-    ));
-    p.rect_filled(area(x, y, w, 41.), 2., shell);
-    if s {
-        p.circle_filled(pos2(x + w / 2., y + 13.), 10., c::BASE);
-        for i in -3i32..=3 {
-            for j in -3i32..=3 {
-                if i * i + j * j <= 10 {
-                    p.circle_filled(
-                        pos2(x + w / 2. + 2.45 * i as f32, y + 13. + 2.45 * j as f32),
-                        0.65,
-                        c::FIELD_LINE,
-                    );
-                }
-            }
-        }
-    } else {
-        p.rect_filled(area(x + 4., y + 13., 1.7, 22.), 1., c::BASE);
-        for i in 0..7 {
-            for j in 0..2 {
-                p.circle_filled(
-                    pos2(
-                        x + 6. + 4. * i as f32 + j as f32 * 3.,
-                        y - 1.6 - j as f32 * 2.7,
-                    ),
-                    1.,
-                    c::BASE,
-                );
-            }
-        }
-    }
-    p.circle_filled(
-        pos2(x + w - 4., y + 36.),
-        1.8,
-        if s { c::BASE } else { c::WHITE },
-    );
-}
 fn monitor(p: &egui::Painter, pt: Pos2, mode: usize, tone: Color32) {
     let r = Rect::from_center_size(pt, vec2(42., 26.));
     p.rect_stroke(r, 4., Stroke::new(1.6, tone), StrokeKind::Inside);
@@ -562,6 +472,36 @@ impl App {
         let tip = self.t("prof_ps5pro_tip");
         if self.profile_host().rt { tip.to_owned() } else { format!("{tip}\n\n{}", self.t("prof_no_rt")) }
     }
+    /// Draw the console illustration without changing the card's hit area or selection tint.
+    fn console_art(&mut self, p: &egui::Painter, pt: Pos2, value: &str, tone: Color32) {
+        let column = match value {
+            "series-s" => 0.,
+            "series-x" => 1.,
+            profiles::PS5_PRO => 2.,
+            _ => return,
+        };
+        // The three 64-point SVGs are exported at 2× into one transparent PNG (S, X, Pro).
+        let sheet = self.console_icons.get_or_insert_with(|| {
+            let im = image::load_from_memory(include_bytes!("../assets/console/picker.png"))
+                .expect("embedded console illustrations")
+                .into_rgba8();
+            p.ctx().load_texture(
+                "console picker",
+                egui::ColorImage::from_rgba_unmultiplied(
+                    [im.width() as usize, im.height() as usize],
+                    im.as_raw(),
+                ),
+                egui::TextureOptions::LINEAR,
+            )
+        });
+        p.circle_filled(pt, 35., tone.gamma_multiply(0.08));
+        p.image(
+            sheet.id(),
+            Rect::from_center_size(pt, vec2(64., 64.)),
+            Rect::from_min_max(pos2(column / 3., 0.), pos2((column + 1.) / 3., 1.)),
+            Color32::WHITE,
+        );
+    }
     fn options(&mut self, ui: &mut egui::Ui, key: &str, items: &[(&str, &str, &str)], tip: &str) {
         let wide = key == "console";
         let r = slot(
@@ -590,10 +530,10 @@ impl App {
             if wide {
                 // Three across: in a small window the picture keeps its room and the texts shrink.
                 let art = (tile.width() * 0.16).max(35.);
-                console_art(
+                self.console_art(
                     &p.with_clip_rect(tile.intersect(p.clip_rect())),
                     pos2(tile.left() + art, pt.y + 2.),
-                    i,
+                    value,
                     col,
                 );
                 let x = tile.left() + (tile.width() * 0.31).max(art + 27.);
