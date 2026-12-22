@@ -1,8 +1,8 @@
 //! "Support us with automated logs": the same zip "Report a problem" makes (`larp.exe zip-logs`:
 //! logs, settings and crash notes, user and computer names stripped) is sent after a session to
 //! the project's log intake, a Cloudflare Worker that keeps it in R2, so that patterns across
-//! cards and settings show. Off until the player says yes ([`may_send`]): a build that names an
-//! intake asks with a card on Home, at each open until it is answered, and no answer is not a
+//! cards and settings show. Off until the player says yes ([`may_send`]): the launcher
+//! asks with a card on Home, at each open until it is answered, and no answer is not a
 //! yes. The switch on the Tools page changes the answer at any time, and a Reset
 //! leaves it alone. Nothing is sent while the game runs: PLAY stops an upload
 //! under way. Each upload carries a random install id, made at the first upload and kept only in
@@ -18,9 +18,19 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::paths::Layer;
 
-/// The intake's address (`https://…/v1/logs`), set when the launcher is built
-/// (`LUMEGX_LOGS_URL`). Without it the switch is not shown and nothing is ever sent.
-pub const URL: Option<&str> = option_env!("LUMEGX_LOGS_URL");
+/// The project's log intake. It is no secret: it only takes a zip, and the bucket's keys stay
+/// with the Worker.
+const INTAKE: &str = "https://lumegx-logs.lumeperformanceforeveryday.workers.dev/v1/logs";
+
+/// The intake's address. Every build has one, so a release needs nothing set to offer automated
+/// logs. `LUMEGX_LOGS_URL`, given when the launcher is built, names another intake for a test;
+/// given empty, it builds a launcher with no intake, where the switch is not shown and nothing
+/// is ever sent.
+pub const URL: Option<&str> = match option_env!("LUMEGX_LOGS_URL") {
+    None => Some(INTAKE),
+    Some(other) if other.is_empty() => None,
+    Some(other) => Some(other),
+};
 
 /// `logs_notice` once the player has answered, on the card or with the Tools switch.
 pub const ANSWERED: &str = "answered";

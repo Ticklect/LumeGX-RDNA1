@@ -1757,7 +1757,7 @@ impl App {
                 }
             }
         }
-        // Only in a build that names a log intake (LUMEGX_LOGS_URL): off until the player says yes,
+        // Automated logs (hidden only in a build made with no intake): off until the player says yes,
         // here or on Home's card; this switch is an answer too.
         if crate::support::URL.is_some() {
             self.group(ui, self.t("grp_support"));
