@@ -679,12 +679,14 @@ impl Channel {
 }
 
 /// What a [`Decoder`] carries from one frame into the next.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Carry {
     /// Each channel's last block length (unused channels as new).
     pub block_len: [u16; 2],
-    /// Half a frame per channel, interleaved.
-    pub samples: Vec<i16>,
+    /// Half a frame per channel, interleaved, as decoded: before the next
+    /// frame's window it may go past full scale, so it is not kept as 16-bit
+    /// samples, which would clip it.
+    pub samples: Vec<f32>,
 }
 
 /// Decodes the frames of one mono or stereo stream.
@@ -829,7 +831,7 @@ impl Decoder {
         let mut samples = Vec::with_capacity(FRAME_SAMPLES / 2 * self.channels);
         for i in 0..FRAME_SAMPLES / 2 {
             for c in 0..self.channels {
-                samples.push(to_i16(self.ch[c].out[i]));
+                samples.push(self.ch[c].out[i]);
             }
         }
         Carry {
@@ -852,7 +854,7 @@ impl Decoder {
             }
             self.ch[c].prev_block_len = len;
             for i in 0..FRAME_SAMPLES / 2 {
-                self.ch[c].out[i] = f32::from(carry.samples[i * self.channels + c]) / 32768.0;
+                self.ch[c].out[i] = carry.samples[i * self.channels + c];
             }
         }
         true
@@ -1372,8 +1374,8 @@ mod tests {
     use super::*;
 
     /// A decoder resumed from another's carry goes on as that one would:
-    /// the same overlap (to one 16-bit step) and block lengths, so the same
-    /// tail; other channel counts and bad block lengths are refused.
+    /// the same overlap and block lengths, so the same tail; other channel
+    /// counts and bad block lengths are refused.
     #[test]
     fn a_carried_stream_goes_on_in_another_decoder() {
         let mut first = Decoder::new(2, 48_000);
@@ -1391,12 +1393,35 @@ mod tests {
         let (mut a, mut b) = (Vec::new(), Vec::new());
         first.flush(&mut a);
         next.flush(&mut b);
-        assert!(a.iter().zip(&b).all(|(x, y)| x.abs_diff(*y) <= 1), "the same tail");
+        assert_eq!(a, b, "the same tail");
         assert!(a.iter().any(|&s| s != 0));
 
         assert!(!Decoder::new(1, 48_000).resume(&carry), "another channel count");
         let bad = Carry { block_len: [100, 256], ..carry };
         assert!(!Decoder::new(2, 48_000).resume(&bad), "not a block length");
+    }
+
+    /// The half frame a loud stream carries goes past full scale until the
+    /// next frame's window takes it down again. A decoder that goes on from
+    /// it must give the very samples the first one would have.
+    #[test]
+    fn a_carry_past_full_scale_goes_on_unclipped() {
+        let (mut first, frame, bits) = stereo_frame();
+        let mut before = Vec::new();
+        first.decode(&frame, bits, &mut before).unwrap();
+        for c in 0..2 {
+            for i in 0..FRAME_SAMPLES / 2 {
+                first.ch[c].out[i] = (i as f32 / 30.0).sin() * 1.3;
+            }
+        }
+        let mut next = Decoder::new(2, 48_000);
+        assert!(next.resume(&first.carry()));
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        first.decode(&frame, bits, &mut a).unwrap();
+        next.decode(&frame, bits, &mut b).unwrap();
+        assert!(a.iter().any(|&s| s != 0));
+        let worst = a.iter().zip(&b).map(|(x, y)| x.abs_diff(*y)).max().unwrap();
+        assert_eq!(worst, 0, "off by up to {worst} of 32768");
     }
 
     /// Writes `value` as `n` bits, MSB first, at bit `pos`.
