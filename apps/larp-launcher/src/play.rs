@@ -2629,7 +2629,7 @@ mod tests {
         ("cpu_reuse", "off"), ("mesh_defer", "off"), ("simple_light", "on"), ("recording_threads", "5"), ("async_compute", "on"),
         ("world_lod", "keep"), ("draw_scale", "60%"), ("crowd_density", "50%"), ("traffic_density", "25%"),
         ("title_options", "rt_local_shadows=low;local_shadow_quality=high"), ("check_seen", "x"), ("mfg_seen", "on"), ("files_seen", "x"),
-        ("extra", "LARP_X=1"), ("close_on_play", "off"), ("achievement_popup", "off"), ("achievement_place", "top"), ("achievement_size", "large"),
+        ("extra", "LARP_X=1"), ("hide_on_play", "off"), ("achievement_popup", "off"), ("achievement_place", "top"), ("achievement_size", "large"),
     ];
 
     /// The game's files as F10 leaves them with nothing at its default: every option of the

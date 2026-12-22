@@ -599,7 +599,7 @@ impl App {
             .unwrap_or_else(|| self.t("reco_wait").into());
         center(p, pos2(r.left() + 34., cy), "\u{e950}", icon(12.), c::SUB);
         let g = txt(p, pos2(r.left() + 52., cy), &gpu, strong(), c::SUB);
-        let label = self.t("close_on_play");
+        let label = self.t("hide_on_play");
         let text = p.text(
             pos2(r.right() - 30., cy),
             Align2::RIGHT_CENTER,
@@ -608,15 +608,15 @@ impl App {
             c::SUB,
         );
         let sw = area(text.left() - 47., cy - 9., 36., 18.);
-        let close = hit(
+        let hide = hit(
             ui,
             Rect::from_min_max(sw.left_top(), text.right_bottom()).expand(4.),
-            "close_after_play",
+            "hide_on_play",
         );
-        let mut on = self.s.on("close_on_play");
-        if close.clicked() {
+        let mut on = self.s.on("hide_on_play");
+        if hide.clicked() {
             on = !on;
-            self.s.set("close_on_play", if on { "on" } else { "off" });
+            self.s.set("hide_on_play", if on { "on" } else { "off" });
         }
         p.rect_filled(sw, 9., if on { c::ACCENT } else { c::OFF });
         p.circle_filled(

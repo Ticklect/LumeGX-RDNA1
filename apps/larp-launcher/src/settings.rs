@@ -68,7 +68,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     // The game's archives found missing or short that the player chose to start with (see `gamefiles`).
     ("files_seen", ""),
     ("extra", ""),
-    ("close_on_play", "on"),
+    // The window minimized while the game runs, back when it ends. (Was `close_on_play`: see `parse`.)
+    ("hide_on_play", "on"),
     // An achievement unlocked is shown over the game (`LARP_ACHIEVEMENT_POPUP`).
     ("achievement_popup", "on"),
     // Where it stands and how big it is (`LARP_ACHIEVEMENT_PLACE`, `LARP_ACHIEVEMENT_SIZE`).
@@ -118,7 +119,7 @@ pub const RESET_KEEPS: &[&str] = &["music", "music_volume", "music_cap", "game_d
 
 /// Keys of earlier launchers that nothing reads any more: a file that has them loads as without
 /// them, and the next save leaves them out (they are not kept as another launcher's options).
-pub const RETIRED: &[&str] = &["ui_language", "skip_intro", "screen_size", "hdr", "metrics", "last_tab", "pipelines_all", "mesh_batch", "cpu_workers"];
+pub const RETIRED: &[&str] = &["ui_language", "skip_intro", "screen_size", "hdr", "metrics", "last_tab", "pipelines_all", "mesh_batch", "cpu_workers", "close_on_play"];
 
 /// `recording_threads` for the `cpu_workers` of an older file, which every launcher wrote whether
 /// the player chose it or not. A value that was once a default, or that the 16 GB profile set,
@@ -181,7 +182,7 @@ impl Settings {
         let mut s = Settings::default();
         let (mut seen, mut limit) = (false, false);
         let (mut keyboard, mut threads, mut async_compute) = (false, false, false);
-        let mut old = None;
+        let (mut old, mut hide, mut close) = (None, false, None);
         for line in text.lines() {
             let line = line.trim_start_matches('\u{feff}');
             let Some((key, value)) = line.split_once('=') else { continue };
@@ -194,8 +195,12 @@ impl Settings {
             limit |= key == "texture_auto";
             threads |= key == "recording_threads";
             async_compute |= key == "async_compute";
+            hide |= key == "hide_on_play";
             if key == "cpu_workers" {
                 old = Some(value.trim());
+            }
+            if key == "close_on_play" {
+                close = Some(value.trim());
             }
             s.set(key, value.trim());
         }
@@ -216,6 +221,11 @@ impl Settings {
         if !limit && s.get("texture_memory") == "auto" {
             s.set("texture_memory", "off");
             s.set("texture_auto", "was");
+        }
+        // `close_on_play` was on by default, in every file whether chosen or not: those hide now.
+        // Off can only have been chosen, to keep the window where it is: it stays.
+        if !hide && close == Some("off") {
+            s.set("hide_on_play", "off");
         }
         // Older files hold "off", their default, whether it was chosen or not; "never" is chosen.
         if s.get("pipeline_wait") == "off" {
@@ -353,6 +363,19 @@ mod tests {
         let mut s = Settings::parse("texture_memory = auto\n");
         s.set("texture_memory", "auto");
         assert_eq!(Settings::parse(&s.text()).get("texture_memory"), "auto");
+    }
+
+    #[test]
+    fn a_window_kept_open_on_play_stays_and_any_other_hides() {
+        let of = |text: &str| Settings::parse(text).get("hide_on_play").to_owned();
+        assert_eq!(of(""), "on");
+        assert_eq!(of("close_on_play = on\r\n"), "on", "the old default, chosen or not");
+        assert_eq!(of("close_on_play = off\r\n"), "off", "chosen: the window stays");
+        // The new key wins, whatever an older launcher left beside it.
+        assert_eq!(of("close_on_play = off\r\nhide_on_play = on\r\n"), "on");
+        assert_eq!(of("hide_on_play = off\r\nclose_on_play = on\r\n"), "off");
+        // What it was taken as stays through a save.
+        assert_eq!(of(&Settings::parse("close_on_play = off\r\n").text()), "off");
     }
 
     #[test]

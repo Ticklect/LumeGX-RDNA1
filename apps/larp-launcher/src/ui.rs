@@ -1,5 +1,5 @@
 //! The window: the header (name, version, status, language), the pages on the left (Game,
-//! Display, Quality, Controls, Advanced, Tools), the footer (close on play, PLAY), as
+//! Display, Quality, Controls, Advanced, Tools), the footer (hide on play, PLAY), as
 //! `launcher.ps1` drew them, and the work behind them (the update check, the downloads, the
 //! update) on threads of their own so that the window is never held.
 
@@ -374,9 +374,11 @@ pub struct App {
     /// when it ends (see [`App::watch_game`]). Meanwhile nothing else is looked at.
     /// Its exit code, if it has one.
     game_rx: Option<Receiver<Option<i32>>>,
-    /// When that game was started, and whether the window closes once it stays up ([`STAYS_UP`]).
+    /// When that game was started, and whether the window hides once it stays up ([`STAYS_UP`]).
     game_started: Option<std::time::Instant>,
-    close_when_up: bool,
+    hide_when_up: bool,
+    /// The launcher minimized the window for the game: it comes back when the game is over.
+    hidden: bool,
     /// The window closes whatever is under way: the player said so.
     leaving: bool,
     /// A report's zip (none: no logs) and its address, while they are made.
@@ -393,8 +395,8 @@ pub struct App {
 /// elsewhere, or running when the launcher opened). A game it started tells it when it ends.
 const GAME_LOOK: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// A game that ends sooner than this did not start, and is said so: with "close on play" the
-/// window waits for it before it closes.
+/// A game that ends sooner than this did not start, and is said so: with "hide on play" the
+/// window waits for it before it hides.
 const STAYS_UP: std::time::Duration = std::time::Duration::from_secs(6);
 
 impl App {
@@ -446,7 +448,8 @@ impl App {
             notice,
             game_rx: None,
             game_started: None,
-            close_when_up: false,
+            hide_when_up: false,
+            hidden: false,
             leaving: false,
             report_rx: None,
             nv_rx: None,
@@ -911,8 +914,8 @@ impl App {
     }
 
     /// Once the player has said yes to automated logs: the last session, if not sent yet and the game
-    /// is closed, zipped and sent on a thread of its own. Called when the launcher opens (the
-    /// launcher closes on PLAY by default, or the PC went down) and when it sees the game end.
+    /// is closed, zipped and sent on a thread of its own. Called when the launcher opens (it
+    /// was closed while the game ran, or the PC went down) and when it sees the game end.
     fn send_logs(&mut self) {
         if support::URL.is_none() || !support::may_send(&self.s) || self.logs_rx.is_some() {
             return;
@@ -1388,7 +1391,7 @@ impl App {
         if self.updating() {
             return;
         }
-        // The window may close with the game's start, and Steam would stay closed.
+        // The game would start while Steam closes, and miss it.
         if self.trophies.work.is_some() {
             self.say(self.steam_busy(), Kind::Info);
             return;
@@ -1515,7 +1518,7 @@ impl App {
                 if let Some(audio) = self.audio.as_mut() {
                     audio.fade_out_music(1.5);
                 }
-                self.close_when_up = self.s.on("close_on_play");
+                self.hide_when_up = self.s.on("hide_on_play");
                 self.watch_game(game, ctx);
             }
             Err(e) => {
@@ -1758,13 +1761,14 @@ impl App {
 
     /// The game just ended, with `code`: one that never came up is said so, with the last thing
     /// it said; a crash it wrote down is offered as at the launcher's start.
-    fn game_ended(&mut self, code: Option<i32>) {
+    fn game_ended(&mut self, code: Option<i32>, ctx: &egui::Context) {
         let short = self.game_started.take().is_some_and(|t| t.elapsed() < STAYS_UP);
-        self.close_when_up = false;
+        self.hide_when_up = false;
         // F10's restart ends one game and starts another.
         if self.game_was_running {
             return;
         }
+        self.come_back(ctx);
         let asked = self.dialogs.len();
         self.offer_crash();
         if short && code != Some(0) && self.dialogs.len() == asked {
@@ -1781,6 +1785,16 @@ impl App {
             self.say(text, Kind::Error);
         }
         self.offer_lighter();
+    }
+
+    /// The window the launcher hid for the game, back and in front. One the player brought back
+    /// meanwhile is left where it is.
+    fn come_back(&mut self, ctx: &egui::Context) {
+        if std::mem::take(&mut self.hidden) && ctx.input(|i| i.viewport().minimized) == Some(true) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.request_repaint();
+        }
     }
 
     /// What the player's Discord profile shows for the launcher: LumeGX, unless the player has
@@ -1810,12 +1824,13 @@ impl App {
                 self.game_was_running = paths::game_running();
                 self.music_after_game(ctx);
                 self.game_checked = Some(std::time::Instant::now());
-                self.game_ended(ended.ok().flatten());
+                self.game_ended(ended.ok().flatten(), ctx);
                 self.send_logs();
-            } else if self.close_when_up {
+            } else if self.hide_when_up {
                 if self.game_started.is_none_or(|t| t.elapsed() >= STAYS_UP) {
-                    self.close_when_up = false;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    self.hide_when_up = false;
+                    self.hidden = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 }
                 ctx.request_repaint_after(std::time::Duration::from_millis(250));
             }
@@ -1834,6 +1849,10 @@ impl App {
             self.game_was_running = running;
             if ended {
                 self.music_after_game(ctx);
+                // The game F10's restart started in place of the one the window was hidden for.
+                if self.hidden {
+                    self.game_ended(None, ctx);
+                }
             }
         }
     }
@@ -2303,6 +2322,44 @@ mod game_watch {
         app.game_was_running = false;
         app.s.set("discord", "off");
         assert_eq!(app.on_discord(), None, "turned off by the player");
+    }
+
+    /// What `each` asks of the window, in a frame of one that is `minimized` or not.
+    fn asked(ctx: &egui::Context, minimized: bool, each: impl FnOnce()) -> Vec<egui::ViewportCommand> {
+        let mut input = egui::RawInput::default();
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(minimized);
+        let mut each = Some(each);
+        let mut out = ctx.run_ui(input, |_| if let Some(each) = each.take() { each() });
+        out.textures_delta.clear();
+        // (egui adds some of its own)
+        let of_hiding = |c: &egui::ViewportCommand| matches!(c, egui::ViewportCommand::Minimized(_) | egui::ViewportCommand::Focus | egui::ViewportCommand::Close);
+        out.viewport_output[&egui::ViewportId::ROOT].commands.iter().filter(|c| of_hiding(c)).cloned().collect()
+    }
+
+    #[test]
+    fn the_window_hides_for_the_game_and_comes_back_after_it() {
+        use egui::ViewportCommand::{Focus, Minimized};
+        let dir = std::env::temp_dir().join(format!("larp-hide-{}", std::process::id()));
+        let mut app = App::new(Root::at(&dir), Some("en".into()), None);
+        let ctx = egui::Context::default();
+        let (_game, rx) = channel();
+        app.game_rx = Some(rx);
+        app.hide_when_up = true;
+        app.game_started = Some(std::time::Instant::now());
+        assert!(asked(&ctx, false, || app.look_at_game(&ctx)).is_empty(), "it may not have started: its error is said here");
+        app.game_started = std::time::Instant::now().checked_sub(STAYS_UP);
+        assert_eq!(asked(&ctx, false, || app.look_at_game(&ctx)), [Minimized(true)]);
+        assert!(asked(&ctx, true, || app.look_at_game(&ctx)).is_empty(), "once");
+        // F10's restart: another game runs in its place.
+        app.game_was_running = true;
+        assert!(asked(&ctx, true, || app.game_ended(Some(0), &ctx)).is_empty());
+        app.game_was_running = false;
+        assert_eq!(asked(&ctx, true, || app.game_ended(Some(0), &ctx)), [Minimized(false), Focus]);
+        // Minimized by the player, or brought back by them: left as it is.
+        assert!(asked(&ctx, true, || app.game_ended(Some(0), &ctx)).is_empty());
+        app.hidden = true;
+        assert!(asked(&ctx, false, || app.game_ended(Some(0), &ctx)).is_empty());
+        assert!(!app.hidden);
     }
 
     #[test]

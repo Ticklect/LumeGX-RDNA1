@@ -8,8 +8,8 @@
 //! under way. Each upload carries a random install id, made at the first upload and kept only in
 //! `launcher.ini`: it groups this PC's uploads. The bucket keeps them 90 days.
 //!
-//! A session is sent when the game ends while the launcher watches, or, the launcher having
-//! closed on PLAY (the default) or the PC having gone down, the next time the launcher starts:
+//! A session is sent when the game ends while the launcher watches (hidden, by default), or, the
+//! launcher having been closed or the PC having gone down, the next time the launcher starts:
 //! whenever `play.log` is newer than the last one sent.
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
