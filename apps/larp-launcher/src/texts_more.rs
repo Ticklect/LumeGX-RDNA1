@@ -292,7 +292,7 @@ pub static FR: [(&str, &str); 287] = [
     ("window_note", "Alt+Enter bascule en jeu"),
     ("xess_missing", "absent ou incomplet : Obtenir (73 Mo) pour les choix d'upscaler et de génération d'images Intel XeSS"),
 ];
-pub static FR_INLINE: [(&str, &str); 131] = [
+pub static FR_INLINE: [(&str, &str); 132] = [
     ("\n\nSome official data differs at the same or a higher revision. Only confirm if you prefer the SonicRaT progress.", "\n\nCertaines données officielles diffèrent à révision égale ou supérieure. Ne confirmez que si vous préférez la progression SonicRaT."),
     ("\n\nVista will back up the official saves in Vista-Lab\\Backups first. SonicRaT stays unchanged.", "\n\nVista copiera d'abord les sauvegardes officielles dans Vista-Lab\\Backups. SonicRaT reste inchangé."),
     ("  ·  What's new", "  ·  Nouveautés"),
@@ -410,6 +410,7 @@ pub static FR_INLINE: [(&str, &str); 131] = [
     ("Translate notes", "Traduire les notes"),
     ("Unmerged", "Non fusionné"),
     ("Up to date", "À jour"),
+    ("Update Vista manually. The launcher channel has not been published yet.", "Mettez Vista à jour manuellement. Le canal du lanceur n'est pas encore publié."),
     ("Update available", "Mise à jour disponible"),
     ("Update center", "Centre de mise à jour"),
     ("Update from the notification, skip the intro on the Game tab and paste text with Ctrl+V.", "Mettez à jour depuis la notification, passez l'intro dans l'onglet Jeu et collez du texte avec Ctrl+V."),
@@ -714,7 +715,7 @@ pub static PL: [(&str, &str); 287] = [
     ("window_note", "Alt+Enter przełącza podczas gry"),
     ("xess_missing", "brak lub niekompletne: Pobierz (73 MB), aby mieć opcje skalowania i generowania klatek Intel XeSS"),
 ];
-pub static PL_INLINE: [(&str, &str); 131] = [
+pub static PL_INLINE: [(&str, &str); 132] = [
     ("\n\nSome official data differs at the same or a higher revision. Only confirm if you prefer the SonicRaT progress.", "\n\nCzęść oficjalnych danych różni się przy tej samej lub wyższej rewizji. Potwierdź tylko w przypadku preferowania postępu z SonicRaT."),
     ("\n\nVista will back up the official saves in Vista-Lab\\Backups first. SonicRaT stays unchanged.", "\n\nVista najpierw utworzy kopię oficjalnych zapisów w Vista-Lab\\Backups. SonicRaT pozostanie bez zmian."),
     ("  ·  What's new", "  ·  Co nowego"),
@@ -832,6 +833,7 @@ pub static PL_INLINE: [(&str, &str); 131] = [
     ("Translate notes", "Przetłumacz notatki"),
     ("Unmerged", "Niescalone"),
     ("Up to date", "Aktualne"),
+    ("Update Vista manually. The launcher channel has not been published yet.", "Zaktualizuj Vista ręcznie. Kanał launchera nie został jeszcze opublikowany."),
     ("Update available", "Dostępna aktualizacja"),
     ("Update center", "Centrum aktualizacji"),
     ("Update from the notification, skip the intro on the Game tab and paste text with Ctrl+V.", "Aktualizuj z powiadomienia, pomiń intro na karcie Gra i wklejaj tekst przez Ctrl+V."),
@@ -1136,7 +1138,7 @@ pub static RU: [(&str, &str); 287] = [
     ("window_note", "Alt+Enter переключает во время игры"),
     ("xess_missing", "нет или неполный: «Скачать» (73 МБ) для апскейлера и генерации кадров Intel XeSS"),
 ];
-pub static RU_INLINE: [(&str, &str); 131] = [
+pub static RU_INLINE: [(&str, &str); 132] = [
     ("\n\nSome official data differs at the same or a higher revision. Only confirm if you prefer the SonicRaT progress.", "\n\nЧасть официальных данных отличается при той же или более высокой ревизии. Подтверждайте, только если предпочитаете прогресс SonicRaT."),
     ("\n\nVista will back up the official saves in Vista-Lab\\Backups first. SonicRaT stays unchanged.", "\n\nСначала Vista сохранит резервную копию официальных сохранений в Vista-Lab\\Backups. SonicRaT не изменится."),
     ("  ·  What's new", "  ·  Что нового"),
@@ -1254,6 +1256,7 @@ pub static RU_INLINE: [(&str, &str); 131] = [
     ("Translate notes", "Перевести заметки"),
     ("Unmerged", "Не слито"),
     ("Up to date", "Обновлений нет"),
+    ("Update Vista manually. The launcher channel has not been published yet.", "Обновите Vista вручную. Канал лаунчера ещё не опубликован."),
     ("Update available", "Доступно обновление"),
     ("Update center", "Центр обновлений"),
     ("Update from the notification, skip the intro on the Game tab and paste text with Ctrl+V.", "Обновление из уведомления, пропуск вступления на вкладке «Игра» и вставка текста по Ctrl+V."),
@@ -1558,7 +1561,7 @@ pub static DE: [(&str, &str); 287] = [
     ("window_note", "Alt+Enter wechselt im Spiel"),
     ("xess_missing", "fehlt oder unvollständig: Holen (73 MB) für Intel-XeSS-Upscaler und Frame-Generierung"),
 ];
-pub static DE_INLINE: [(&str, &str); 131] = [
+pub static DE_INLINE: [(&str, &str); 132] = [
     ("\n\nSome official data differs at the same or a higher revision. Only confirm if you prefer the SonicRaT progress.", "\n\nEinige offizielle Daten weichen bei gleicher oder höherer Revision ab. Nur bestätigen, wenn der SonicRaT-Fortschritt bevorzugt wird."),
     ("\n\nVista will back up the official saves in Vista-Lab\\Backups first. SonicRaT stays unchanged.", "\n\nVista sichert zuerst die offiziellen Spielstände in Vista-Lab\\Backups. SonicRaT bleibt unverändert."),
     ("  ·  What's new", "  ·  Neuigkeiten"),
@@ -1676,6 +1679,7 @@ pub static DE_INLINE: [(&str, &str); 131] = [
     ("Translate notes", "Notizen übersetzen"),
     ("Unmerged", "Nicht gemergt"),
     ("Up to date", "Aktuell"),
+    ("Update Vista manually. The launcher channel has not been published yet.", "Vista manuell aktualisieren. Der Launcher-Kanal ist noch nicht veröffentlicht."),
     ("Update available", "Update verfügbar"),
     ("Update center", "Update-Center"),
     ("Update from the notification, skip the intro on the Game tab and paste text with Ctrl+V.", "Update über die Benachrichtigung, Intro im Tab Spiel überspringen und Text mit Ctrl+V einfügen."),
@@ -1980,7 +1984,7 @@ pub static TR: [(&str, &str); 287] = [
     ("window_note", "Oynarken Alt+Enter değiştirir"),
     ("xess_missing", "yok veya eksik: Intel XeSS ölçekleyici ve kare üretimi seçenekleri için İndir (73 MB)"),
 ];
-pub static TR_INLINE: [(&str, &str); 131] = [
+pub static TR_INLINE: [(&str, &str); 132] = [
     ("\n\nSome official data differs at the same or a higher revision. Only confirm if you prefer the SonicRaT progress.", "\n\nBazı resmî veriler aynı veya daha yüksek bir revizyonda farklı. Yalnızca SonicRaT ilerlemesini tercih ediyorsanız onaylayın."),
     ("\n\nVista will back up the official saves in Vista-Lab\\Backups first. SonicRaT stays unchanged.", "\n\nVista önce resmî kayıtları Vista-Lab\\Backups içine yedekler. SonicRaT değişmeden kalır."),
     ("  ·  What's new", "  ·  Yenilikler"),
@@ -2098,6 +2102,7 @@ pub static TR_INLINE: [(&str, &str); 131] = [
     ("Translate notes", "Notları çevir"),
     ("Unmerged", "Birleştirilmedi"),
     ("Up to date", "Güncel"),
+    ("Update Vista manually. The launcher channel has not been published yet.", "Vista'yı elle güncelleyin. Başlatıcı kanalı henüz yayımlanmadı."),
     ("Update available", "Güncelleme var"),
     ("Update center", "Güncelleme merkezi"),
     ("Update from the notification, skip the intro on the Game tab and paste text with Ctrl+V.", "Bildirimden güncelleyin, Oyun sekmesinde giriş videosunu atlayın ve Ctrl+V ile metin yapıştırın."),
@@ -2402,7 +2407,7 @@ pub static ZH_CN: [(&str, &str); 287] = [
     ("window_note", "游戏中按 Alt+Enter 切换"),
     ("xess_missing", "缺失或不完整：获取（73 MB）以使用 Intel XeSS 超分与帧生成选项"),
 ];
-pub static ZH_CN_INLINE: [(&str, &str); 131] = [
+pub static ZH_CN_INLINE: [(&str, &str); 132] = [
     ("\n\nSome official data differs at the same or a higher revision. Only confirm if you prefer the SonicRaT progress.", "\n\n部分官方数据的修订版本相同或更高。仅当你更想保留 SonicRaT 的进度时才确认。"),
     ("\n\nVista will back up the official saves in Vista-Lab\\Backups first. SonicRaT stays unchanged.", "\n\nVista 会先将官方存档备份到 Vista-Lab\\Backups。SonicRaT 保持不变。"),
     ("  ·  What's new", "  ·  更新内容"),
@@ -2520,6 +2525,7 @@ pub static ZH_CN_INLINE: [(&str, &str); 131] = [
     ("Translate notes", "翻译说明"),
     ("Unmerged", "未合并"),
     ("Up to date", "已是最新"),
+    ("Update Vista manually. The launcher channel has not been published yet.", "请手动更新 Vista。启动器频道尚未发布。"),
     ("Update available", "有可用更新"),
     ("Update center", "更新中心"),
     ("Update from the notification, skip the intro on the Game tab and paste text with Ctrl+V.", "从通知中更新，在“游戏”选项卡跳过片头，并用 Ctrl+V 粘贴文本。"),
@@ -2824,7 +2830,7 @@ pub static ZH_TW: [(&str, &str); 287] = [
     ("window_note", "遊戲中按 Alt+Enter 切換"),
     ("xess_missing", "缺少或不完整：取得（73 MB）以使用 Intel XeSS 超解析度與影格生成選項"),
 ];
-pub static ZH_TW_INLINE: [(&str, &str); 131] = [
+pub static ZH_TW_INLINE: [(&str, &str); 132] = [
     ("\n\nSome official data differs at the same or a higher revision. Only confirm if you prefer the SonicRaT progress.", "\n\n部分官方資料的修訂版本相同或更高。僅在你較想保留 SonicRaT 的進度時才確認。"),
     ("\n\nVista will back up the official saves in Vista-Lab\\Backups first. SonicRaT stays unchanged.", "\n\nVista 會先將官方存檔備份到 Vista-Lab\\Backups。SonicRaT 維持不變。"),
     ("  ·  What's new", "  ·  更新內容"),
@@ -2942,6 +2948,7 @@ pub static ZH_TW_INLINE: [(&str, &str); 131] = [
     ("Translate notes", "翻譯說明"),
     ("Unmerged", "未合併"),
     ("Up to date", "已是最新"),
+    ("Update Vista manually. The launcher channel has not been published yet.", "請手動更新 Vista。啟動器頻道尚未發行。"),
     ("Update available", "有可用更新"),
     ("Update center", "更新中心"),
     ("Update from the notification, skip the intro on the Game tab and paste text with Ctrl+V.", "從通知中更新、在「遊戲」分頁略過片頭，並以 Ctrl+V 貼上文字。"),
