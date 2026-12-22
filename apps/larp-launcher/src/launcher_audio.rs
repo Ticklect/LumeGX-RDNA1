@@ -228,6 +228,13 @@ impl LauncherAudio {
         }
     }
 
+    /// The intro sound's level, while its end still rings.
+    pub fn set_intro_volume(&mut self, volume: f32) {
+        if let Some(i) = &self.intro {
+            i.set_volume(volume);
+        }
+    }
+
     /// Music off or back on (the footer's switch): a short fade either way.
     pub fn set_music(&mut self, on: bool) {
         if on { self.fade_in_music(0.6) } else { self.fade_out_music(0.4) }
