@@ -189,6 +189,22 @@ fn dark_title_bar() {
     unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(each), 0) };
 }
 
+/// Whether Windows animates this window as it is minimized and brought back.
+fn animated(on: bool) {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::EnumThreadWindows;
+    unsafe extern "system" fn each(hwnd: HWND, off: LPARAM) -> windows_sys::core::BOOL {
+        let off = off as u32;
+        // SAFETY: a window of this thread; an attribute of four bytes.
+        unsafe { DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED as u32, (&raw const off).cast(), 4) };
+        1
+    }
+    // SAFETY: the windows of this thread, each given to `each`.
+    unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(each), isize::from(!on)) };
+}
+
 /// The launcher's argument as an update opens it again.
 pub const UPDATED: &str = "--updated";
 
@@ -1812,7 +1828,11 @@ impl App {
     /// The window the launcher hid for the game, back and in front. One the player brought back
     /// meanwhile is left where it is.
     fn come_back(&mut self, ctx: &egui::Context) {
-        if std::mem::take(&mut self.hidden) && ctx.input(|i| i.viewport().minimized) == Some(true) {
+        if !std::mem::take(&mut self.hidden) {
+            return;
+        }
+        animated(true);
+        if ctx.input(|i| i.viewport().minimized) == Some(true) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             ctx.request_repaint();
@@ -1852,6 +1872,8 @@ impl App {
                 if self.game_started.is_none_or(|t| t.elapsed() >= STAYS_UP) {
                     self.hide_when_up = false;
                     self.hidden = true;
+                    // The game is on the screen by now: the window's way down is not shown over it.
+                    animated(false);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 }
                 ctx.request_repaint_after(std::time::Duration::from_millis(250));
