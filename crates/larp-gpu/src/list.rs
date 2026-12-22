@@ -1446,6 +1446,13 @@ pub(crate) fn uses(list: &crate::host::HostList, resource: This, state: u32) {
     }
 }
 
+/// `list` reads host texture `copy` in a shader of ours: for a copy kept from an earlier dispatch, whose title texture
+/// may be gone (a frame reset frees it while lists in flight still hold the copy), so only the copy is asked.
+pub(crate) fn reads_kept(list: &crate::host::HostList, copy: &std::sync::Arc<crate::resource::HostTexture>) {
+    const SHADER_READ: u32 = 0x40;
+    list.uses(std::ptr::null_mut(), copy, SHADER_READ);
+}
+
 const COPY_DEST: u32 = 0x400;
 const COPY_SOURCE: u32 = 0x800;
 

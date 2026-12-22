@@ -395,9 +395,9 @@ fn plane_words(words: &[u32], records: &[[f32; 16]], frame: u32) -> String {
 }
 
 /// The scene's depth a trace read, kept weakly for the reflections' fill.
-pub(super) fn note_depth(depth: This, copy: &Arc<crate::resource::HostTexture>) {
+pub(super) fn note_depth(copy: &Arc<crate::resource::HostTexture>) {
     if refl_share() > 0.0 {
-        *DEPTH.lock().unwrap_or_else(|e| e.into_inner()) = Some(Held { resource: depth, copy: Arc::downgrade(copy) });
+        *DEPTH.lock().unwrap_or_else(|e| e.into_inner()) = Some(Held { copy: Arc::downgrade(copy) });
     }
 }
 
@@ -418,7 +418,7 @@ pub(crate) fn reflections_filled(list: &HostList, state: &mut crate::draw::State
     if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.DepthOrArraySize != 1 {
         return;
     }
-    let (Some((cube, cube_copy)), Some((resolved, resolved_copy)), Some((depth, depth_copy))) = (held(&SKY_CUBE), held(&RESOLVED), held(&DEPTH)) else {
+    let (Some(cube_copy), Some(resolved_copy), Some(depth_copy)) = (held(&SKY_CUBE), held(&RESOLVED), held(&DEPTH)) else {
         static SAID: AtomicU64 = AtomicU64::new(0);
         if SAID.fetch_add(1, Relaxed) == 600 {
             tracing::warn!("reflections' fill: no sky cube, resolved light or depth seen (the reflections' fill); left as they are");
@@ -432,8 +432,8 @@ pub(crate) fn reflections_filled(list: &HostList, state: &mut crate::draw::State
     let Some(pass) = pass(&host.device) else { return };
     let Some(p) = pipes(&host.device, pass) else { return };
     let Ok(list7) = list.list().cast::<ID3D12GraphicsCommandList7>() else { return };
-    for r in [cube, resolved, depth] {
-        crate::list::uses(list, r, 0x40);
+    for copy in [&cube_copy, &resolved_copy, &depth_copy] {
+        crate::list::reads_kept(list, copy);
     }
     let (width, height) = (d.Width as u32, d.Height);
     let (cpu, table) = pass.table(&host.device);

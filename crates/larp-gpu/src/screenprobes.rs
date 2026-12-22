@@ -174,13 +174,12 @@ fn resolves(hash: &str) -> bool {
 /// (128 x 128 x 6, R11G11B10F) is what [`sky_cube`] reads.
 const RAY_MISS: &str = "06bb6e728c7c99bf";
 
-/// A title texture a dispatch bound, held weakly (a frame reset makes the pools anew).
+/// The host copy of a title texture a dispatch bound, held weakly (a frame reset makes the pools anew). The title's own
+/// object is not kept: a reset frees it while lists in flight still hold the copy, and a lookup of its address then
+/// waits for ever on a lock that is no lock any more.
 struct Held {
-    resource: This,
     copy: std::sync::Weak<crate::resource::HostTexture>,
 }
-// SAFETY: `This` is a title object's address, only handed to the layer's lookups while its copy lives.
-unsafe impl Send for Held {}
 /// The G-buffer's colour as the final gather binds it, and the resolved diffuse light the probes' resolve wrote
 /// last ([`loop_share`]).
 static ALBEDO: Mutex<Option<Held>> = Mutex::new(None);
@@ -203,7 +202,7 @@ fn noted_sky(views: &Views) {
     let mut kept = SKY_CUBE.lock().unwrap_or_else(|e| e.into_inner());
     let new = found.as_ref().is_some_and(|(_, t)| !kept.as_ref().is_some_and(|h| h.copy.upgrade().is_some_and(|k| Arc::ptr_eq(&k, t))));
     if found.is_some() || kept.as_ref().is_none_or(|h| h.copy.upgrade().is_none()) {
-        *kept = found.map(|(resource, t)| Held { resource, copy: Arc::downgrade(&t) });
+        *kept = found.map(|(_, t)| Held { copy: Arc::downgrade(&t) });
     }
     if new {
         static SAID: AtomicU64 = AtomicU64::new(0);
@@ -213,9 +212,9 @@ fn noted_sky(views: &Views) {
     }
 }
 
-fn held(slot: &Mutex<Option<Held>>) -> Option<(This, Arc<crate::resource::HostTexture>)> {
+fn held(slot: &Mutex<Option<Held>>) -> Option<Arc<crate::resource::HostTexture>> {
     let kept = slot.lock().unwrap_or_else(|e| e.into_inner());
-    kept.as_ref().and_then(|h| Some((h.resource, h.copy.upgrade()?)))
+    kept.as_ref().and_then(|h| h.copy.upgrade())
 }
 
 /// The views of the final gather or the probes' resolve: what the loop's break reads ([`loop_share`]).
@@ -238,7 +237,7 @@ fn noted_loop(hash: &str, views: &Views) {
     let slot = if resolves(hash) { &RESOLVED } else { &ALBEDO };
     let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
     let new = found.as_ref().is_some_and(|(_, t)| !kept.as_ref().is_some_and(|h| h.copy.upgrade().is_some_and(|k| Arc::ptr_eq(&k, t))));
-    *kept = found.map(|(resource, t)| Held { resource, copy: Arc::downgrade(&t) });
+    *kept = found.map(|(_, t)| Held { copy: Arc::downgrade(&t) });
     if new {
         static SAID: AtomicU64 = AtomicU64::new(0);
         if SAID.fetch_add(1, Relaxed) < 6 {
@@ -1587,7 +1586,7 @@ fn traced_pass(
         // The grid's window is the main view's: not read or filled away from it.
         g4.no_grid();
     }
-    sky::note_depth(t.depth, &t.depth_copy);
+    sky::note_depth(&t.depth_copy);
     // What the placement writes in the records reaches the title's readers after the list.
     t.records.shadow.gpu_writes(list, t.records.address, t.records.len);
     let l = &list.list();
@@ -1602,23 +1601,23 @@ fn traced_pass(
             device.CreateUnorderedAccessView(&h.texture, None::<&ID3D12Resource>, Some(&uav(DXGI_FORMAT_R16G16B16A16_FLOAT)), at(4));
             list.keep(&h.texture);
         }
-        if let Some(((albedo, albedo_copy), (resolved, resolved_copy))) = &own {
-            crate::list::uses(list, *albedo, 0x40);
-            crate::list::uses(list, *resolved, 0x40);
+        if let Some((albedo_copy, resolved_copy)) = &own {
+            crate::list::reads_kept(list, albedo_copy);
+            crate::list::reads_kept(list, resolved_copy);
             device.CreateShaderResourceView(&albedo_copy.texture, Some(&srv(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 0)), at(5));
             device.CreateShaderResourceView(&resolved_copy.texture, Some(&srv(DXGI_FORMAT_R32_UINT, 0)), at(6));
             list.keep(&albedo_copy.texture);
             list.keep(&resolved_copy.texture);
-        } else if let Some((albedo, albedo_copy)) = held(&ALBEDO).filter(|_| room_level) {
-            crate::list::uses(list, albedo, 0x40);
+        } else if let Some(albedo_copy) = held(&ALBEDO).filter(|_| room_level) {
+            crate::list::reads_kept(list, &albedo_copy);
             device.CreateShaderResourceView(&albedo_copy.texture, Some(&srv(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 0)), at(5));
             list.keep(&albedo_copy.texture);
         }
         if let Some(i) = &lamp_inputs {
             lampterm::bind(list, device, i, at(10), at(11), at(12));
         }
-        if let Some((cube, cube_copy)) = &cube {
-            crate::list::uses(list, *cube, 0x40);
+        if let Some(cube_copy) = &cube {
+            crate::list::reads_kept(list, cube_copy);
             device.CreateShaderResourceView(&cube_copy.texture, Some(&srv_faces(DXGI_FORMAT_R11G11B10_FLOAT)), at(7));
             list.keep(&cube_copy.texture);
         }
