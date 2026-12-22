@@ -191,6 +191,7 @@ pub fn run(
         crate::hooks::ps5_pro_preset(&hash, image.base());
     }
     crate::hooks::probe_tile_follows_quality(&hash, image.base());
+    crate::hooks::gi_ultra_reflections(&hash, image.base());
     larp_loader::report_crashes();
     // The run before ended in a host GPU failure: device-removed data on for this one, so that a failure
     // again comes with the commands the card stood in (ka1qux/clancy-larp 90dc05b4).

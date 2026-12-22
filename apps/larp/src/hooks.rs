@@ -341,6 +341,109 @@ pub fn probe_tile_follows_quality(blake3_hex: &str, base: usize) {
     }
 }
 
+/// The reflections' tile lists the title shares between its two sets at full size, in the image at [`LISTS_BASE`]: three
+/// buffers and three views a set.
+const SHARED_LISTS: [(usize, usize); 2] = [(0x876_E640, 0x876_E680), (0x876_E660, 0x876_E6A0)];
+static LISTS_BASE: AtomicUsize = AtomicUsize::new(0);
+
+/// Clears the first set's entries that are the second's: how many. The second set keeps them.
+///
+/// # Safety
+/// Both arrays are of three pointers no other thread changes meanwhile.
+unsafe fn detach_shared(first: *mut usize, second: *const usize) -> u32 {
+    let mut cleared = 0;
+    for k in 0..3 {
+        // SAFETY: the caller's arrays.
+        unsafe {
+            let own = first.add(k);
+            if *own != 0 && *own == *second.add(k) {
+                *own = 0;
+                cleared += 1;
+            }
+        }
+    }
+    cleared
+}
+
+/// Before the reflections' buffers are made or freed.
+unsafe extern "C" fn reflection_lists_detached(_regs: *mut larp_loader::callhook::Regs) {
+    let base = LISTS_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return;
+    }
+    let mut cleared = 0;
+    for (first, second) in SHARED_LISTS {
+        // SAFETY: the title's own arrays in its image; the function entered next rewrites both, on this thread.
+        cleared += unsafe { detach_shared((base + first) as *mut usize, (base + second) as *const usize) };
+    }
+    if cleared > 0 {
+        tracing::info!(cleared, "hook: the reflections' shared tile lists kept by one set only");
+    }
+}
+
+/// The title's reflections at the ultra global illumination quality, which its consoles never use, in the image at `base`.
+///
+/// - Its table of qualities has five ranges of ultra start and end at 1: what fades over them is divided by their length,
+///   0. They get high's, and for the third layer's roughness the one of the first two.
+/// - At ultra the two sets of tile lists are one. The title then frees both, so a change to another quality freed the one
+///   list twice, and left both sets with one view until the next start. The first set lets go of it before.
+///
+/// The ranges and the double free at the end: sov87's larp-rt-ultra as in larp-more-better (GPL-3.0), and aqu1nex and Nerr
+/// in VODKA #533. `LARP_GI_ULTRA_TITLE=1` leaves the title as it is.
+pub fn gi_ultra_reflections(blake3_hex: &str, base: usize) {
+    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    const RANGES: usize = 0x6B4_DA60 + 0x60;
+    const MADE: (usize, [u8; 7]) = (0x1EE_A9E0, [0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55]);
+    const FREED: (usize, [u8; 6]) = (0x358_D170, [0x41, 0x57, 0x41, 0x56, 0x41, 0x55]);
+    if blake3_hex != RETAIL_BUILD || std::env::var("LARP_GI_ULTRA_TITLE").is_ok_and(|v| v.trim() == "1") {
+        return;
+    }
+    let bytes = |ranges: [[f32; 4]; 5]| ranges.iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+    // SAFETY: the build is the one the site is of, the bytes are compared before the write, and no title code runs yet.
+    match unsafe { larp_loader::patch(base + RANGES, &bytes([[1.0; 4]; 5]), &bytes(ULTRA_RANGES)) } {
+        Ok(()) => tracing::info!("hook: the ultra global illumination's reflection ranges have a length"),
+        Err(e) => tracing::warn!("hook: the ultra ranges at title+{RANGES:#x} not changed: {e}"),
+    }
+    LISTS_BASE.store(base, Ordering::Release);
+    // SAFETY: as above; the prologues are whole, position independent instructions, compared before the write.
+    let placed = unsafe {
+        [
+            larp_loader::callhook::hook_entry(base + MADE.0, &MADE.1, reflection_lists_detached),
+            larp_loader::callhook::hook_entry(base + FREED.0, &FREED.1, reflection_lists_detached),
+        ]
+    };
+    for e in placed.into_iter().filter_map(Result::err) {
+        tracing::warn!("hook: the reflections' tile lists are not watched: {e}; leaving ultra can free one twice");
+    }
+}
+
+/// Start, end, start, start of each range, as the table has them.
+const ULTRA_RANGES: [[f32; 4]; 5] =
+    [[1.0, 2.0, 1.0, 1.0], [1.0, 2.0, 1.0, 1.0], [0.0, 0.25, 0.0, 0.0], [0.0, 0.25, 0.0, 0.0], [0.0, 0.25, 0.0, 0.0]];
+
+#[cfg(test)]
+mod gi_ultra_tests {
+    use super::{ULTRA_RANGES, detach_shared};
+
+    #[test]
+    fn every_ultra_range_has_a_length() {
+        for [start, end, a, b] in ULTRA_RANGES {
+            assert!((1.0 / (end - start)).is_finite() && end > start && a == start && b == start);
+        }
+    }
+
+    #[test]
+    fn a_shared_list_is_kept_by_the_second_set_alone() {
+        let second = [7usize, 8, 0];
+        let mut first = [7usize, 9, 0];
+        // SAFETY: arrays of three.
+        assert_eq!(unsafe { detach_shared(first.as_mut_ptr(), second.as_ptr()) }, 1);
+        assert_eq!((first, second), ([0, 9, 0], [7, 8, 0]));
+        // SAFETY: as above.
+        assert_eq!(unsafe { detach_shared(first.as_mut_ptr(), second.as_ptr()) }, 0);
+    }
+}
+
 #[cfg(test)]
 mod ui_pool_tests {
     use super::ui_pool_bytes_for;

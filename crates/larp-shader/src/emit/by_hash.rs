@@ -115,6 +115,22 @@ pub fn code_key(bytes: &[u8]) -> u64 {
     })
 }
 
+/// The shared memory of a program whose replaced code ([`CODE`], for every host) keeps more there than its header
+/// allocates: the same key as [`Code`]'s, then the bytes.
+const LDS_BYTES: &[(usize, u64, u32)] = include!("by_hash/lds_bytes.rs");
+
+fn lds_rule((len, fnv): (usize, u64)) -> Option<u32> {
+    LDS_BYTES.iter().find(|e| e.0 == len && e.1 == fnv).map(|e| e.2)
+}
+
+/// The shared memory of the compute program whose code as stored is `code`, in bytes: its header's, or its rule's.
+pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
+    if !LDS_BYTES.iter().any(|e| e.0 == code.len()) {
+        return cs.lds_bytes();
+    }
+    lds_rule((code.len(), code_key(code))).unwrap_or_else(|| cs.lds_bytes())
+}
+
 /// What is overridden for one program. The default overrides nothing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Rules {
@@ -544,6 +560,12 @@ pub fn rules_for_code(container: &[u8], code: Option<(usize, u64)>) -> [u8; 32] 
         f.bool(*every_host);
         any = true;
     }
+    // [`LDS_BYTES`], by the same code
+    if let Some(bytes) = code.and_then(lds_rule) {
+        f.u64(12);
+        f.u32(bytes);
+        any = true;
+    }
     // [`TABLE`], by the code's key
     let r = rules(&c);
     if r != Rules::default() {
@@ -673,6 +695,10 @@ impl Feed {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "by_hash/reflection_tests.rs"]
+mod reflection_tests;
 
 #[cfg(test)]
 mod cascade_tests {
