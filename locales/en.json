@@ -3,6 +3,12 @@
   "name": "English",
   "aliases": ["en-US", "en-GB"],
   "messages": {
+    "achievements.unlocked": "Achievement unlocked",
+    "achievements.gold": "Gold achievement",
+    "achievements.platinum": "Platinum",
+    "achievements.many": "{0} achievements unlocked",
+    "achievements.from_save": "Already in your save",
+    "achievements.number": "Achievement no. {0}",
     "controls.bind.move_up.label": "Move forward / Gas",
     "controls.bind.move_up.about": "Move forward on foot. Gas in a vehicle only with Keyboard driving on (Vehicle section; applies after a restart); otherwise LMB.",
     "controls.bind.move_down.label": "Move backward / Brake",

@@ -3,6 +3,12 @@
   "name": "Polski",
   "aliases": ["pl-PL"],
   "messages": {
+    "achievements.unlocked": "Odblokowano osiągnięcie",
+    "achievements.gold": "Złote osiągnięcie",
+    "achievements.platinum": "Platyna",
+    "achievements.many": "Odblokowane osiągnięcia: {0}",
+    "achievements.from_save": "Były już w Twoim zapisie",
+    "achievements.number": "Osiągnięcie nr {0}",
     "look.start.controls.label": "Tryb sterowania",
     "look.start.controls.about": "Których urządzeń wejścia używa warstwa: Auto (pad oraz klawiatura i mysz działają razem), tylko klawiatura i mysz lub tylko pad. Działa od następnego uruchomienia.",
     "controls.about.keyboard_driving": "Po włączeniu W/S sterują gazem i hamulcem w samochodach, łodziach i motocyklach. Wymaga ponownego uruchomienia gry.",

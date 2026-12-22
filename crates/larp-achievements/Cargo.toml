@@ -1,0 +1,16 @@
+[package]
+name = "larp-achievements"
+description = "The title's achievements: the list, the progress file, and what the title's update requests say. Shared by larp.exe and the launcher."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json = "1"
+# The pictures (`art.rs`).
+png = "0.18"
+
+[lints]
+workspace = true

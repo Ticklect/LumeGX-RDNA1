@@ -3,6 +3,12 @@
   "name": "繁體中文",
   "aliases": ["zh-Hant", "zh-HK", "zh-MO", "zh-CHT"],
   "messages": {
+    "achievements.unlocked": "已解鎖成就",
+    "achievements.gold": "金牌成就",
+    "achievements.platinum": "白金成就",
+    "achievements.many": "已解鎖 {0} 項成就",
+    "achievements.from_save": "已在你的存檔中",
+    "achievements.number": "成就 {0} 號",
     "look.start.controls.label": "輸入模式",
     "look.start.controls.about": "相容層使用的輸入裝置：自動（手把與鍵鼠同時可用）、僅鍵盤與滑鼠，或僅手把。下次啟動生效。",
     "controls.about.keyboard_driving": "啟用後，W/S 控制汽車、船隻和機車的油門與煞車。需要重新啟動遊戲。",

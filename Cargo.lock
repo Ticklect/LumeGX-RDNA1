@@ -1374,6 +1374,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "larp-achievements"
+version = "0.1.0"
+dependencies = [
+ "png",
+ "serde_json",
+]
+
+[[package]]
 name = "larp-core"
 version = "0.1.0"
 dependencies = [
@@ -1427,6 +1435,7 @@ name = "larp-hle"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "larp-achievements",
  "larp-core",
  "larp-formats",
  "larp-game",
@@ -1448,6 +1457,7 @@ dependencies = [
  "anyhow",
  "eframe",
  "image",
+ "larp-achievements",
  "larp-net",
  "lumegx_hero",
  "rodio",

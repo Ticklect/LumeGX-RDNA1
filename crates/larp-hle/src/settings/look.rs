@@ -1076,7 +1076,7 @@ pub(super) fn show(s: &State) -> bool {
 
 // ---------------------------------------------------------------- painting
 
-type Rgb = (u8, u8, u8);
+pub(super) type Rgb = (u8, u8, u8);
 
 const PLUM_TL: Rgb = (0x5A, 0x2E, 0x63);
 const PLUM_BL: Rgb = (0x45, 0x24, 0x56);
@@ -1163,12 +1163,12 @@ const TRANSPARENT: i32 = 1;
 const ANTIALIASED_QUALITY: u32 = 4;
 const DEFAULT_CHARSET: u32 = 1;
 
-type Font = (&'static str, u32, i32);
+pub(super) type Font = (&'static str, u32, i32);
 
 /// A DIB section to paint on: shapes into its pixels, text with GDI as it
 /// comes (GDI leaves the alpha byte of the pixels it touched at 0, which
 /// [`Canvas::finish`] makes solid).
-struct Canvas {
+pub(super) struct Canvas {
     dc: *mut c_void,
     bitmap: *mut c_void,
     old: *mut c_void,
@@ -1180,7 +1180,7 @@ struct Canvas {
 }
 
 impl Canvas {
-    fn new(w: u32, h: u32, chinese: bool) -> Option<Canvas> {
+    pub(super) fn new(w: u32, h: u32, chinese: bool) -> Option<Canvas> {
         let info = BitmapInfo {
             header: BitmapInfoHeader {
                 size: size_of::<BitmapInfoHeader>() as u32,
@@ -1215,7 +1215,7 @@ impl Canvas {
         }
     }
 
-    fn px(&mut self) -> &mut [u8] {
+    pub(super) fn px(&mut self) -> &mut [u8] {
         // SAFETY: the DIB section's pixels, 4 bytes each, ours while the canvas lives; GDI's
         // drawing so far is finished first.
         unsafe {
@@ -1233,7 +1233,7 @@ impl Canvas {
         })
     }
 
-    fn width(&mut self, text: &str, font: Font) -> f32 {
+    pub(super) fn width(&mut self, text: &str, font: Font) -> f32 {
         let f = self.font(font);
         let wide: Vec<u16> = text.encode_utf16().collect();
         let mut size = GdiSize { cx: 0, cy: 0 };
@@ -1246,7 +1246,7 @@ impl Canvas {
     }
 
     /// Text at `x` with its middle at `mid`.
-    fn text(&mut self, x: f32, mid: f32, text: &str, font: Font, (r, g, b): Rgb) {
+    pub(super) fn text(&mut self, x: f32, mid: f32, text: &str, font: Font, (r, g, b): Rgb) {
         let f = self.font(font);
         let wide: Vec<u16> = text.encode_utf16().collect();
         let top = mid - font.1 as f32 * if font.0 == BODY_FACE { 0.70 } else { 0.62 };
@@ -1264,7 +1264,7 @@ impl Canvas {
     }
 
     /// `text` cut with "…" to fit `room`.
-    fn fitted(&mut self, text: &str, font: Font, room: f32) -> String {
+    pub(super) fn fitted(&mut self, text: &str, font: Font, room: f32) -> String {
         if self.width(text, font) <= room {
             return text.to_owned();
         }

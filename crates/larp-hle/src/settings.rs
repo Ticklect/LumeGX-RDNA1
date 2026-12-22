@@ -22,6 +22,7 @@ mod extra;
 mod file;
 mod look;
 mod menu;
+pub(crate) mod popup;
 mod share;
 mod cull_trial;
 

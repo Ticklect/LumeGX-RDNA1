@@ -82,6 +82,10 @@ pub fn run(
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     larp_hle::modules::files::mount_at('T', &temp);
     larp_hle::runtime::set_title(larp_hle::runtime::Title { storage, ..title });
+    // The achievements, kept beside the saves.
+    if let Some(folder) = larp_hle::runtime::title().settings_file().parent() {
+        larp_hle::achievements::start(folder);
+    }
     // The command line's console, else the one chosen in the settings menu
     // (kept beside the settings file), else Series X.
     let chosen = larp_hle::settings::chosen_console(&larp_hle::runtime::title().settings_file());

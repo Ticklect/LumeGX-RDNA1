@@ -3,6 +3,12 @@
   "name": "Türkçe",
   "aliases": ["tr-TR", "tr-CY"],
   "messages": {
+    "achievements.unlocked": "Başarım açıldı",
+    "achievements.gold": "Altın başarım",
+    "achievements.platinum": "Platin",
+    "achievements.many": "{0} başarım açıldı",
+    "achievements.from_save": "Kaydında zaten vardı",
+    "achievements.number": "Başarım no. {0}",
     "look.start.controls.label": "Giriş modu",
     "look.start.controls.about": "Katmanın kullandığı giriş aygıtları: Otomatik (oyun kolu ile klavye/fare birlikte), yalnızca Klavye ve Fare veya yalnızca Oyun Kolu. Sonraki başlatmada geçerli olur.",
     "controls.about.keyboard_driving": "Açıkken W/S otomobil, tekne ve motosikletlerde gazı ve freni kontrol eder. Oyunu yeniden başlatmak gerekir.",

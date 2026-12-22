@@ -3,6 +3,12 @@
   "name": "Português (Brasil)",
   "aliases": ["pt"],
   "messages": {
+    "achievements.unlocked": "Conquista desbloqueada",
+    "achievements.gold": "Conquista de ouro",
+    "achievements.platinum": "Platina",
+    "achievements.many": "{0} conquistas desbloqueadas",
+    "achievements.from_save": "Já estavam no seu save",
+    "achievements.number": "Conquista nº {0}",
     "look.section.keys": "Teclas",
     "controls.profile.label": "Perfil de controles",
     "controls.profile.about": "PC clássico segue o esquema de controle do próprio jogo (Espaço pula, Shift corre, Ctrl agacha); PC moderno é o layout antigo do larp; Personalizado guarda as suas teclas. Escolher Clássico ou Moderno troca todas as teclas; mudar uma tecla vira Personalizado.",

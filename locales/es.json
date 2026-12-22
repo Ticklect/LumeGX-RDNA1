@@ -3,6 +3,12 @@
   "name": "Español",
   "aliases": ["es-ES", "es-MX", "es-419"],
   "messages": {
+    "achievements.unlocked": "Logro desbloqueado",
+    "achievements.gold": "Logro de oro",
+    "achievements.platinum": "Platino",
+    "achievements.many": "{0} logros desbloqueados",
+    "achievements.from_save": "Ya estaban en tu partida",
+    "achievements.number": "Logro n.º {0}",
     "look.start.controls.label": "Modo de entrada",
     "look.start.controls.about": "Qué dispositivos usa la capa: Auto (mando y teclado/ratón a la vez), solo teclado y ratón, o solo mando. Se aplica en el próximo inicio.",
     "controls.about.keyboard_driving": "Al activarla, W/S controlan el acelerador y el freno en coches, barcos y motos. Requiere reiniciar el juego.",
