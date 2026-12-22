@@ -31,7 +31,8 @@ The set is made of these parts:
   exposure scale, reprojection, ray jitter, time-based easing;
 - the loop break inside;
 - the sky cube and the sky term;
-- the lamps' level;
+- the lamps' level, held steady and capped against single probes by a lamp (`LARP_PROBE_STEADY_LEVEL`,
+  `LARP_PROBE_LAMP_OUTLIER`);
 - the openings and their solid-angle fill; openings covered at their own plane left out;
 - the reflections' fill and the reflections through openings;
 - the probe filter;

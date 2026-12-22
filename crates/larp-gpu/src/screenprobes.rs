@@ -681,8 +681,8 @@ fn hygiene() -> bool {
 /// `LARP_LIGHT_SET`: the probes' lighting set (on; `0` or `off` turns it off; it acts only without ray queries):
 /// the hygiene, the loop break, the sky cube, the lamps' level, the sky term, the openings, the reflections' fill,
 /// the probe filter, the fill for rejected hits, the robustness rules, the openings' solid-angle fill, the window
-/// exit rules, the ceiling and firefly clamp, the quick occupancy carve, the local hold and the reflections
-/// through openings.
+/// exit rules, the ceiling and firefly clamp, the quick occupancy carve, the local hold, the lamps' level held steady
+/// and capped against single probes, and the reflections through openings.
 fn light_set() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -912,6 +912,27 @@ fn local_cap() -> bool {
     *ON.get_or_init(|| switch("local cap", "1").is_some_and(|v| v.trim() == "1"))
 }
 const HY_LOCAL_CAP: u32 = 1 << 23;
+
+/// Whether the room's and the street's levels hold steady (part of the lighting set; `LARP_PROBE_STEADY_LEVEL=0` leaves it out): the lamps' level is
+/// worked out over the same probes every frame, not another eighth of them each frame, and the lamps' level, the
+/// room's colour and the openings' light inside follow a change of less than 1 EV by 0.08 a frame (at 30 a second),
+/// a larger one as before. Otherwise at night the whole indirect light stepped up and down by a few hundredths of an
+/// EV every frame, up to 0.2, as the probes near a lamp came into the sample and went out of it.
+fn steady_level() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| light_set() && !std::env::var("LARP_PROBE_STEADY_LEVEL").is_ok_and(|v| v.trim() == "0"))
+}
+const HY_STEADY: u32 = 1 << 24;
+
+/// Whether one probe's lamps' light may count for at most 4 times the frame's mean of its side, inside or outside
+/// (part of the lighting set; `LARP_PROBE_LAMP_OUTLIER=0` leaves it out): otherwise one probe on or beside a lamp (a street light, a car's headlight)
+/// carried the street's level up by as much as 9 EV in a frame as the camera turned, and with it the whole indirect
+/// light, the player's figure left dark behind it for a second.
+fn lamp_outlier() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| light_set() && !std::env::var("LARP_PROBE_LAMP_OUTLIER").is_ok_and(|v| v.trim() == "0"))
+}
+const HY_LAMP_OUTLIER: u32 = 1 << 25;
 /// How far (metres) the camera may move between traces and stay the main view, and how many traces a jump must last
 /// to be taken as the main view.
 const EYE_JUMP: f32 = 8.0;
@@ -1413,6 +1434,12 @@ fn traced_pass(
     }
     if local_cap() {
         hygiene |= HY_LOCAL_CAP;
+    }
+    if steady_level() {
+        hygiene |= HY_STEADY;
+    }
+    if lamp_outlier() {
+        hygiene |= HY_LAMP_OUTLIER;
     }
     if robust() {
         hygiene |= HY_ROBUST | if hold { HY_HOLD } else { 0 };
