@@ -1467,7 +1467,7 @@ mod tests {
 
     /// The history fill's rounds over `w` x `h` images; what the last `fill` works out for each pixel (light,
     /// count) and what the images hold after the last `back`.
-    fn history_filled(card: &Card, w: u32, h: u32, light: &[u8], counts: &[u8], depth: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    fn history_filled(card: &Card, w: u32, h: u32, light: &[u8], counts: &[u8], depth: &[u8], far: bool, rooms: Option<&[u8]>) -> (Vec<u8>, Vec<u8>) {
         let text = format!("{}\n{}", super::super::histfill::SOURCE, r#"
             [numthreads(8, 8, 1)]
             void inspect(uint3 id : SV_DispatchThreadID) {
@@ -1477,6 +1477,9 @@ mod tests {
         let light = card.texture(w, h, DXGI_FORMAT_R32_UINT, 4, light, true);
         let counts = card.texture(w, h, DXGI_FORMAT_R8_UINT, 1, counts, true);
         let depth = card.texture(w, h, DXGI_FORMAT_R16_FLOAT, 2, depth, true);
+        // The title's mark of a room's inside (its stencil), where given.
+        let none = vec![0u8; (w * h * 8) as usize];
+        let rooms_t = card.texture(w, h, DXGI_FORMAT_R32G32_UINT, 8, rooms.unwrap_or(&none), false);
         let bytes = (w * h * 8) as usize;
         let (worked, after) = (card.buffer(&vec![0; bytes]), card.buffer(&vec![0; bytes]));
         let (cpu, table) = card.pass.table(&card.device);
@@ -1488,8 +1491,10 @@ mod tests {
             card.device.CreateUnorderedAccessView(&light, None::<&ID3D12Resource>, Some(&uav(DXGI_FORMAT_R32_UINT)), at(3));
             card.device.CreateUnorderedAccessView(&counts, None::<&ID3D12Resource>, Some(&uav(DXGI_FORMAT_R8_UINT)), at(4));
             card.device.CreateUnorderedAccessView(&depth, None::<&ID3D12Resource>, Some(&uav(DXGI_FORMAT_R16_FLOAT)), at(8));
-            let rounds = (0..super::super::histfill::ROUNDS).flat_map(|_| [(&fill, &worked), (&back, &worked)]);
-            for (pso, words) in rounds.chain([(&inspect, &after)]) {
+            card.device.CreateShaderResourceView(&rooms_t, Some(&srv(DXGI_FORMAT_R32G32_UINT, 0)), at(1));
+            let rounds = (0..super::super::histfill::ROUNDS).flat_map(|i| [(&fill, &worked, far && i == 0), (&back, &worked, false)]);
+            for (pso, words, far) in rounds.chain([(&inspect, &after, false)]) {
+                c[3] = if far { 1 + u32::from(rooms.is_some()) } else { 0 };
                 bind(&card.list, &card.pass, table, &[(P_WORDS, words.GetGPUVirtualAddress())]);
                 card.list.SetComputeRoot32BitConstants(P_CONSTANTS, CONSTANTS, c.as_ptr().cast(), 0);
                 card.list.SetPipelineState(pso);
@@ -1538,7 +1543,7 @@ mod tests {
                 depth.extend_from_slice(&d);
             }
         }
-        let (worked, after) = history_filled(&card, w, h, &light, &counts, &depth);
+        let (worked, after) = history_filled(&card, w, h, &light, &counts, &depth, false, None);
         assert_eq!(worked, after, "what the fill works out is what the images hold");
         let word = |x: u32, y: u32, k: usize| {
             let i = ((y * w + x) * 8) as usize + 4 * k;
@@ -1556,6 +1561,53 @@ mod tests {
         }
     }
 
+    /// The road a vehicle 600 pixels wide uncovers at speed, seen from above on a slanted road beside a wall lit
+    /// otherwise: its middle is past the reach of the rounds of 32 pixels, and with the far round takes the road's light
+    /// and count everywhere, never the wall's; the wall and the vehicle stay as they were.
+    #[test]
+    #[ignore = "needs a D3D12 device with R8_UINT and R16_FLOAT typed UAV loads"]
+    fn a_wide_strip_of_road_takes_the_roads_history() {
+        let card = Card::new();
+        let (w, h) = (1920u32, 640u32);
+        let e5 = |v: u32| v | (v << 9) | (v << 18) | (23 << 27);
+        let (road, fresh, body, wall) = (e5(400), e5(260), e5(270), e5(500));
+        // The vehicle over the top 100 rows, the 240 below it uncovered; the wall stands left of column 500.
+        let kind = |x: u32, y: u32| -> (u32, u8) {
+            let behind = (660..1260).contains(&x);
+            match (x, y) {
+                (..500, _) => (wall, 15),
+                (_, ..100) if behind => (body, 0x40 | 15),
+                (_, 100..340) if behind => (fresh, 1),
+                _ => (road, 15),
+            }
+        };
+        // 1/depth is linear over each plane: the road from 6.7 m at the top to 4 m at the bottom, the wall across it, its face 40 cm nearer (what lies within 3% of the depth of the plane counts as on it).
+        let z = |x: u32, y: u32| {
+            let row = 0.15 + 0.1 * y as f32 / h as f32;
+            1.0 / if x < 500 { row + 0.02 + 0.0006 * (500 - x) as f32 } else { row }
+        };
+        let (mut light, mut counts, mut depth) = (Vec::new(), Vec::new(), Vec::new());
+        for (x, y) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
+            let (l, c) = kind(x, y);
+            light.extend_from_slice(&l.to_le_bytes());
+            counts.push(c);
+            depth.extend_from_slice(&half_bits(z(x, y)).to_le_bytes());
+        }
+        let marked = |bit: u32| -> Vec<u8> { (0..w * h).flat_map(|_| [0u32, bit]).flat_map(u32::to_le_bytes).collect() };
+        let filled = |far: bool, bit: u32| -> Vec<[u32; 2]> {
+            let (_, after) = history_filled(&card, w, h, &light, &counts, &depth, far, Some(&marked(bit)));
+            after.chunks_exact(8).map(|b| [0, 4].map(|k| u32::from_le_bytes(b[k..k + 4].try_into().unwrap()))).collect()
+        };
+        let (near, far) = (filled(false, 0), filled(true, 0));
+        assert!(filled(true, INTERIOR_BITS) == near, "inside a room the far round is a near one");
+        assert_eq!(near[(110 * w + 960) as usize], [fresh, 1], "the middle is out of the near rounds' reach");
+        for (x, y) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
+            let (l, c) = kind(x, y);
+            let expected = if c == 1 { [road, 15] } else { [l, u32::from(c)] };
+            assert_eq!(far[(y * w + x) as usize], expected, "at {x},{y}");
+        }
+    }
+
     /// The fill on recorded images of a resolve, for a comparison outside: `LARP_TEST_HISTORY_FILL` names a folder
     /// with `light.bin` (32 bits a pixel), `counts.bin` (8) and `depth.bin` (16), 1920 x 1072; `filled.bin` is
     /// written there (light and count, 32 bits each).
@@ -1567,7 +1619,7 @@ mod tests {
         let read = |name: &str| std::fs::read(folder.join(name)).expect("an image");
         let (w, h) = (1920u32, 1072u32);
         let card = Card::new();
-        let (worked, after) = history_filled(&card, w, h, &read("light.bin"), &read("counts.bin"), &read("depth.bin"));
+        let (worked, after) = history_filled(&card, w, h, &read("light.bin"), &read("counts.bin"), &read("depth.bin"), std::env::var("LARP_PROBE_FILL_FAR").is_ok(), None);
         assert_eq!(worked, after);
         std::fs::write(folder.join("filled.bin"), &after).expect("written");
     }

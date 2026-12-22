@@ -75,13 +75,26 @@ pub(super) fn occ_wanted() -> bool {
 }
 
 /// Whether a probe's ray outside passes the solid cells that hold only the surface it starts on
-/// (`LARP_PROBE_OCC_OWN=1`; off): the shader's `occ_own`, a `#define` of the pass's text.
+/// (`LARP_PROBE_OCC_OWN=0` leaves it out): the shader's `occ_own`, a `#define` of the pass's text.
 pub(super) fn occ_own() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = sky_term() && std::env::var("LARP_PROBE_OCC_OWN").is_ok_and(|v| v.trim() == "1");
+        let on = sky_term() && !std::env::var("LARP_PROBE_OCC_OWN").is_ok_and(|v| v.trim() == "0");
         if on {
-            tracing::info!("screen probes: a ray outside is not blocked by the grid's cells of its own surface (LARP_PROBE_OCC_OWN=1)");
+            tracing::info!("screen probes: a ray outside is not blocked by the grid's cells of its own surface (LARP_PROBE_OCC_OWN=0 leaves it out)");
+        }
+        on
+    })
+}
+
+/// Whether figures and vehicles mark no cell of the occupancy grid (`LARP_PROBE_OCC_BODIES=1`: they do): the shader's
+/// `body_at`, a `#define` of the pass's text.
+pub(super) fn occ_no_bodies() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = occ_wanted() && !std::env::var("LARP_PROBE_OCC_BODIES").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("screen probes: figures and vehicles mark no cell of the occupancy grid (LARP_PROBE_OCC_BODIES=1: they do)");
         }
         on
     })
@@ -394,11 +407,14 @@ fn plane_words(words: &[u32], records: &[[f32; 16]], frame: u32) -> String {
     if out.is_empty() { "none tested".to_owned() } else { out.join("; ") }
 }
 
-/// The scene's depth a trace read, kept weakly for the reflections' fill.
+/// The scene's depth a trace read, kept weakly for the reflections' fill and the history fill.
 pub(super) fn note_depth(copy: &Arc<crate::resource::HostTexture>) {
-    if refl_share() > 0.0 {
-        *DEPTH.lock().unwrap_or_else(|e| e.into_inner()) = Some(Held { copy: Arc::downgrade(copy) });
-    }
+    *DEPTH.lock().unwrap_or_else(|e| e.into_inner()) = Some(Held { copy: Arc::downgrade(copy) });
+}
+
+/// The depth last noted, if it still lives.
+pub(super) fn depth_noted() -> Option<Arc<crate::resource::HostTexture>> {
+    held(&DEPTH)
 }
 
 /// the reflections' fill: behind the title's ray misses and their scaling (`crate::ambient`), over the reflections'

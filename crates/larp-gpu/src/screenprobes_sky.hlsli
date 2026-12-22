@@ -78,6 +78,19 @@ void occ_carve(uint3 id : SV_DispatchThreadID)
     }
 }
 
+#ifdef OCC_NO_BODIES
+// A figure or a vehicle, by the title's stencil classes (bits 0 to 2: (s & 3) == 1 or (s & 7) == 2;
+// `LARP_PROBE_OCC_BODIES=1` marks them). It moves, and the carve, which stops a cell short of what a pixel shows and takes a
+// quarter of its pixels a frame, empties the cells it left only frames later: the road just behind a vehicle started
+// its rays among them and lost the whole sky, a thin black strip that followed the vehicle. The march on screen still
+// meets the body, so its shade on the ground stays.
+bool body_at(int2 at) {
+    if (has_stencil == 0) return false;
+    uint s = stencil[at].g;
+    return (s & 3u) == 1u || (s & 7u) == 2u;
+}
+#endif
+
 // The cell of the surface every second pixel shows is solid.
 [numthreads(8, 8, 1)]
 void occ_solid(uint3 id : SV_DispatchThreadID)
@@ -87,6 +100,9 @@ void occ_solid(uint3 id : SV_DispatchThreadID)
     if (at.x >= int(size.x) || at.y >= int(size.y)) return;
     float d = depth[at];
     if (d <= 0 || figure_at(at)) return;
+#ifdef OCC_NO_BODIES
+    if (body_at(at)) return;
+#endif
     float3 p = eye() + position(basis(), at, lin_depth(d), size);
     int cell = occ_at(int3(floor(p / occ_cell)), occ_origin());
     if (cell >= 0) occ.Store(cell, OCC_SOLID);
