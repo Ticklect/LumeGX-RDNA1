@@ -5,7 +5,7 @@ use anyhow::{Context, ensure};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-pub const VISTA: &str = "3.1.1";
+pub const VISTA: &str = "3.1.2";
 /// Vista's own update channel, off unless a build names its repository (`VISTA_RELEASE_REPO`).
 /// The launcher comes with every update of the game, which replaces it too, so it does not look
 /// for a release of its own: no release has ever carried one.
