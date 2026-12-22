@@ -3,7 +3,7 @@
 //! key, as `texts.rs`'s own; the second (`_INLINE`) by the English of a text written in the code.
 //! Machine translated, not yet read by a native speaker. A text missing here shows in English.
 #![allow(clippy::all)]
-pub static FR: [(&str, &str); 360] = [
+pub static FR: [(&str, &str); 362] = [
     ("achievement_popup", "Notification en jeu"),
     ("achievement_popup_note", "Affiche une notification sonore par-dessus le jeu quand un succès se déverrouille. Ils sont conservés même si ceci est désactivé."),
     ("agility_missing", "manquant (requis)"),
@@ -144,6 +144,8 @@ pub static FR: [(&str, &str); 360] = [
     ("logs_notice", "LumeGX s'améliore grâce à ce que nous apprenons des joueurs. Plus il y a de joueurs, plus nous entendons parler de problèmes, et pour comprendre ce qui se passe sur différents PC, ce lanceur peut envoyer des journaux du jeu nettoyés (votre nom d'utilisateur Windows et celui de l'ordinateur sont retirés). Cela vous convient-il ?"),
     ("logs_thanks", "Merci !"),
     ("m_agility", "bin\\D3D12 ne contient pas D3D12Core.dll : aucun périphérique ne peut être créé. Démarrer quand même ?"),
+    ("m_card", "Le jeu ne peut pas fonctionner sur la carte graphique de ce PC avec son pilote actuel. LumeGX a besoin d'une fonction de DirectX 12 (enhanced barriers) que la carte ou son pilote n'a pas.\n\nInstallez le pilote le plus récent depuis le site du fabricant de la carte et rouvrez le lanceur. Si ce message revient, la carte n'a très probablement pas cette fonction, et aucun réglage n'y change rien."),
+    ("m_card_anyway", "Démarrer quand même ?"),
     ("m_chk_ok", "Les fichiers de réglages sont en ordre."),
     ("m_clear", "Supprimer le cache de shaders ? Le prochain démarrage recompilera tous les shaders (10 minutes ou plus)."),
     ("m_close_game", "Fermez d'abord le jeu."),
@@ -553,7 +555,7 @@ pub static FR_INLINE: [(&str, &str); 186] = [
     ("Your version is newer and will be kept.", "Votre version est plus récente et sera conservée."),
     ("missing", "manquant"),
 ];
-pub static PL: [(&str, &str); 360] = [
+pub static PL: [(&str, &str); 362] = [
     ("achievement_popup", "Powiadomienie w grze"),
     ("achievement_popup_note", "Pokazuje nad grą powiadomienie z dźwiękiem, gdy odblokujesz osiągnięcie. Są zapisywane także po wyłączeniu."),
     ("agility_missing", "brak (wymagane)"),
@@ -694,6 +696,8 @@ pub static PL: [(&str, &str); 360] = [
     ("logs_notice", "LumeGX staje się lepszy dzięki temu, czego uczymy się od graczy. Im więcej osób gra, tym częściej słyszymy o problemach, a żeby zrozumieć, co dzieje się na różnych komputerach, ten launcher może wysyłać oczyszczone logi gry (nazwa użytkownika Windows i komputera są usuwane). Czy to w porządku?"),
     ("logs_thanks", "Dziękujemy!"),
     ("m_agility", "W bin\\D3D12 brak D3D12Core.dll: nie można utworzyć urządzenia. Uruchomić mimo to?"),
+    ("m_card", "Gra nie może działać na karcie graficznej tego komputera z obecnym sterownikiem. LumeGX wymaga funkcji DirectX 12 (enhanced barriers), której karta lub jej sterownik nie ma.\n\nZainstaluj najnowszy sterownik ze strony producenta karty i otwórz launcher ponownie. Jeśli ten komunikat wróci, karta najprawdopodobniej nie ma tej funkcji i żadne ustawienie tego nie zmieni."),
+    ("m_card_anyway", "Uruchomić mimo to?"),
     ("m_chk_ok", "Pliki ustawień są w porządku."),
     ("m_clear", "Usunąć cache shaderów? Następny start skompiluje wszystkie shadery od nowa (10 minut lub więcej)."),
     ("m_close_game", "Najpierw zamknij grę."),
@@ -1103,7 +1107,7 @@ pub static PL_INLINE: [(&str, &str); 186] = [
     ("Your version is newer and will be kept.", "Zainstalowana wersja jest nowsza i zostanie zachowana."),
     ("missing", "brak"),
 ];
-pub static RU: [(&str, &str); 360] = [
+pub static RU: [(&str, &str); 362] = [
     ("achievement_popup", "Уведомление в игре"),
     ("achievement_popup_note", "Показывает поверх игры уведомление со звуком, когда открывается достижение. Они сохраняются и при выключенном уведомлении."),
     ("agility_missing", "нет (обязателен)"),
@@ -1244,6 +1248,8 @@ pub static RU: [(&str, &str); 360] = [
     ("logs_notice", "LumeGX становится лучше благодаря тому, что мы узнаём от игроков. Чем больше людей играет, тем чаще мы слышим о проблемах, а чтобы понять, что происходит на разных ПК, этот лаунчер может отправлять очищенные логи игры (имя пользователя Windows и имя компьютера удаляются). Вы не против?"),
     ("logs_thanks", "Спасибо!"),
     ("m_agility", "В bin\\D3D12 нет D3D12Core.dll: устройство создать невозможно. Всё равно запустить?"),
+    ("m_card", "Игра не может работать на видеокарте этого ПК с её нынешним драйвером. LumeGX нужна функция DirectX 12 (enhanced barriers), которой нет у видеокарты или её драйвера.\n\nУстановите новейший драйвер с сайта производителя видеокарты и снова откройте лаунчер. Если это сообщение появится опять, видеокарта, скорее всего, не имеет этой функции, и никакая настройка этого не изменит."),
+    ("m_card_anyway", "Всё равно запустить?"),
     ("m_chk_ok", "Файлы настроек в порядке."),
     ("m_clear", "Удалить кэш шейдеров? При следующем запуске все шейдеры скомпилируются заново (10 минут или больше)."),
     ("m_close_game", "Сначала закройте игру."),
@@ -1653,7 +1659,7 @@ pub static RU_INLINE: [(&str, &str); 186] = [
     ("Your version is newer and will be kept.", "Ваша версия новее и будет сохранена."),
     ("missing", "нет"),
 ];
-pub static DE: [(&str, &str); 360] = [
+pub static DE: [(&str, &str); 362] = [
     ("achievement_popup", "Hinweis im Spiel"),
     ("achievement_popup_note", "Zeigt über dem Spiel einen Hinweis mit Ton, wenn ein Erfolg freigeschaltet wird. Gespeichert werden sie auch, wenn dies aus ist."),
     ("agility_missing", "fehlt (erforderlich)"),
@@ -1794,6 +1800,8 @@ pub static DE: [(&str, &str); 360] = [
     ("logs_notice", "LumeGX wird besser durch das, was wir von Spielern lernen. Je mehr Leute spielen, desto öfter hören wir von Problemen, und um zu verstehen, was auf unterschiedlichen PCs passiert, kann dieser Launcher bereinigte Spiel-Logs senden (dein Windows-Benutzername und der Computername werden entfernt). Ist das in Ordnung?"),
     ("logs_thanks", "Danke!"),
     ("m_agility", "bin\\D3D12 enthält keine D3D12Core.dll: Es kann kein Gerät erstellt werden. Trotzdem starten?"),
+    ("m_card", "Das Spiel kann auf der Grafikkarte dieses PCs mit dem jetzigen Treiber nicht laufen. LumeGX braucht eine DirectX-12-Funktion (Enhanced Barriers), die der Karte oder ihrem Treiber fehlt.\n\nInstalliere den neuesten Treiber von der Website des Kartenherstellers und öffne den Launcher erneut. Kommt diese Meldung wieder, hat die Karte die Funktion sehr wahrscheinlich nicht, und keine Einstellung ändert das."),
+    ("m_card_anyway", "Trotzdem starten?"),
     ("m_chk_ok", "Die Einstellungsdateien sind in Ordnung."),
     ("m_clear", "Shader-Cache löschen? Der nächste Start kompiliert alle Shader neu (10 Minuten oder mehr)."),
     ("m_close_game", "Zuerst das Spiel schließen."),
@@ -2203,7 +2211,7 @@ pub static DE_INLINE: [(&str, &str); 186] = [
     ("Your version is newer and will be kept.", "Die eigene Version ist neuer und bleibt erhalten."),
     ("missing", "fehlt"),
 ];
-pub static TR: [(&str, &str); 360] = [
+pub static TR: [(&str, &str); 362] = [
     ("achievement_popup", "Oyun içi bildirim"),
     ("achievement_popup_note", "Bir başarım açıldığında oyunun üzerinde sesli bir bildirim gösterir. Bu kapalıyken de kaydedilirler."),
     ("agility_missing", "eksik (gerekli)"),
@@ -2344,6 +2352,8 @@ pub static TR: [(&str, &str); 360] = [
     ("logs_notice", "LumeGX, oyunculardan öğrendiklerimiz sayesinde gelişiyor. Ne kadar çok kişi oynarsa sorunları o kadar sık duyuyoruz; farklı bilgisayarlarda neler olduğunu anlamak için bu başlatıcı temizlenmiş oyun günlükleri gönderebilir (Windows kullanıcı adın ve bilgisayar adı çıkarılır). Bu senin için uygun mu?"),
     ("logs_thanks", "Teşekkürler!"),
     ("m_agility", "bin\\D3D12 içinde D3D12Core.dll yok: aygıt oluşturulamaz. Yine de başlatılsın mı?"),
+    ("m_card", "Oyun, bu bilgisayarın ekran kartında şu anki sürücüsüyle çalışamaz. LumeGX, kartta veya sürücüsünde bulunmayan bir DirectX 12 özelliğine (enhanced barriers) ihtiyaç duyar.\n\nKart üreticisinin sitesinden en yeni sürücüyü yükleyip başlatıcıyı yeniden açın. Bu ileti yine çıkarsa kartta büyük olasılıkla bu özellik yoktur ve hiçbir ayar bunu değiştirmez."),
+    ("m_card_anyway", "Yine de başlatılsın mı?"),
     ("m_chk_ok", "Ayar dosyaları düzgün."),
     ("m_clear", "Gölgelendirici önbelleği silinsin mi? Sonraki açılışta tüm gölgelendiriciler yeniden derlenir (10 dakika veya daha fazla)."),
     ("m_close_game", "Önce oyunu kapatın."),
@@ -2753,7 +2763,7 @@ pub static TR_INLINE: [(&str, &str); 186] = [
     ("Your version is newer and will be kept.", "Sürümünüz daha yeni ve korunacak."),
     ("missing", "eksik"),
 ];
-pub static ZH_CN: [(&str, &str); 360] = [
+pub static ZH_CN: [(&str, &str); 362] = [
     ("achievement_popup", "游戏内提示"),
     ("achievement_popup_note", "解锁成就时，在游戏画面上显示带音效的提示。关闭此项后成就仍会保存。"),
     ("agility_missing", "缺失（必需）"),
@@ -2894,6 +2904,8 @@ pub static ZH_CN: [(&str, &str); 360] = [
     ("logs_notice", "LumeGX 的进步来自我们从玩家身上学到的东西。玩的人越多，我们越常听到问题；为了了解不同电脑上发生了什么，此启动器可以发送清理过的游戏日志（会去除你的 Windows 用户名和计算机名）。可以吗？"),
     ("logs_thanks", "谢谢！"),
     ("m_agility", "bin\\D3D12 中没有 D3D12Core.dll：无法创建任何设备。仍要启动吗？"),
+    ("m_card", "以目前的驱动程序，游戏无法在这台电脑的显卡上运行。LumeGX 需要一项 DirectX 12 功能（enhanced barriers），而该显卡或其驱动程序不具备。\n\n请从显卡厂商的网站安装最新的驱动程序，然后重新打开启动器。如果此消息再次出现，很可能是显卡本身没有这项功能，任何设置都无法改变。"),
+    ("m_card_anyway", "仍要启动吗？"),
     ("m_chk_ok", "设置文件正常。"),
     ("m_clear", "删除着色器缓存？下次启动会重新编译所有着色器（10 分钟或更久）。"),
     ("m_close_game", "请先关闭游戏。"),
@@ -3303,7 +3315,7 @@ pub static ZH_CN_INLINE: [(&str, &str); 186] = [
     ("Your version is newer and will be kept.", "你的版本更新，将予以保留。"),
     ("missing", "缺失"),
 ];
-pub static ZH_TW: [(&str, &str); 360] = [
+pub static ZH_TW: [(&str, &str); 362] = [
     ("achievement_popup", "遊戲內提示"),
     ("achievement_popup_note", "解鎖成就時，在遊戲畫面上顯示帶音效的提示。關閉此項後成就仍會保存。"),
     ("agility_missing", "缺少（必要）"),
@@ -3444,6 +3456,8 @@ pub static ZH_TW: [(&str, &str); 360] = [
     ("logs_notice", "LumeGX 的進步來自我們從玩家身上學到的東西。玩的人越多，我們越常聽到問題；為了瞭解不同電腦上發生了什麼，此啟動器可以傳送清理過的遊戲日誌（會移除你的 Windows 使用者名稱與電腦名稱）。可以嗎？"),
     ("logs_thanks", "謝謝！"),
     ("m_agility", "bin\\D3D12 中沒有 D3D12Core.dll：無法建立任何裝置。仍要啟動嗎？"),
+    ("m_card", "以目前的驅動程式，遊戲無法在這台電腦的顯示卡上執行。LumeGX 需要一項 DirectX 12 功能（enhanced barriers），而該顯示卡或其驅動程式不具備。\n\n請從顯示卡廠商的網站安裝最新的驅動程式，然後重新開啟啟動器。如果此訊息再次出現，很可能是顯示卡本身沒有這項功能，任何設定都無法改變。"),
+    ("m_card_anyway", "仍要啟動嗎？"),
     ("m_chk_ok", "設定檔正常。"),
     ("m_clear", "刪除著色器快取？下次啟動會重新編譯所有著色器（10 分鐘以上）。"),
     ("m_close_game", "請先關閉遊戲。"),

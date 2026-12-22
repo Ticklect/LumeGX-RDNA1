@@ -20,6 +20,8 @@ pub struct Hardware {
     /// Physical cores and logical processors (0: not known).
     pub cpu_cores: u32,
     pub cpu_threads: u32,
+    /// `larp.exe` can make its device on no card here, for want of a feature ([`card_refused`]).
+    pub card_refused: bool,
 }
 
 /// A registry value's text, or `None`.
@@ -179,10 +181,20 @@ impl Hardware {
     }
 }
 
-/// What `larp.exe adapter` says: the card the layer runs on (`name\tMiB\t0xVVVV`).
-fn layer_adapter(layer: &Layer) -> Option<(String, f64)> {
+/// Whether `larp.exe adapter` ended with this error, `said`: the device a run makes is refused, as
+/// the card or its driver has no D3D12 enhanced barriers (`larp-gpu`, `host::enhanced_barriers`).
+/// It tries the very same device, so this is no guess from the card's name. Any other error, a
+/// missing Agility SDK among them, is not taken for it.
+fn card_refused(said: &str) -> bool {
+    said.lines().any(|l| l.starts_with("Error: ") && l.contains("enhanced barriers"))
+}
+
+/// What `larp.exe adapter` says: the card the layer runs on (`name\tMiB\t0xVVVV`), or none and
+/// whether it is refused (`refused`, see [`card_refused`]).
+fn layer_adapter(layer: &Layer, refused: &mut bool) -> Option<(String, f64)> {
     use std::os::windows::process::CommandExt;
     let out = crate::paths::helper_output(std::process::Command::new(&layer.exe).arg("adapter").creation_flags(0x0800_0000)).ok()?;
+    *refused = !out.status.success() && card_refused(&String::from_utf8_lossy(&out.stderr));
     let text = String::from_utf8_lossy(&out.stdout);
     let line = text.lines().rev().find(|l| l.contains('\t'))?;
     let mut parts = line.split('\t');
@@ -223,12 +235,16 @@ pub fn main_card() -> Option<(String, f64)> {
 }
 
 pub fn hardware(layer: Option<&Layer>) -> Hardware {
-    let (gpu, vram_gb) =
-        layer.and_then(layer_adapter).filter(|a| a.1 > 0.0).or_else(main_card).unwrap_or_else(|| ("?".to_owned(), 0.0));
+    let mut card_refused = false;
+    let (gpu, vram_gb) = layer
+        .and_then(|l| layer_adapter(l, &mut card_refused))
+        .filter(|a| a.1 > 0.0)
+        .or_else(main_card)
+        .unwrap_or_else(|| ("?".to_owned(), 0.0));
     let (w, h, hz) = screen();
     let (ram, _) = memory();
     let (cpu_cores, cpu_threads) = cpu();
-    Hardware { gpu, vram_gb, screen_w: w, screen_h: h, hz, ram_gb: ram as f64 / f64::from(1u32 << 30), cpu_cores, cpu_threads }
+    Hardware { gpu, vram_gb, screen_w: w, screen_h: h, hz, ram_gb: ram as f64 / f64::from(1u32 << 30), cpu_cores, cpu_threads, card_refused }
 }
 
 /// The processor's name, as Windows shows it.
@@ -524,7 +540,18 @@ mod tests {
     }
 
     fn hw(gpu: &str, vram: f64, w: u32, h: u32, hz: u32) -> Hardware {
-        Hardware { gpu: gpu.into(), vram_gb: vram, screen_w: w, screen_h: h, hz, ram_gb: 32.0, cpu_cores: 8, cpu_threads: 16 }
+        Hardware { gpu: gpu.into(), vram_gb: vram, screen_w: w, screen_h: h, hz, ram_gb: 32.0, cpu_cores: 8, cpu_threads: 16, card_refused: false }
+    }
+
+    #[test]
+    fn only_the_missing_feature_is_a_refused_card() {
+        // As larp prints it: the cards it passes over, then why there is no device.
+        let skipped = "\u{1b}[2m2026-12-22T13:46:45.1Z\u{1b}[0m \u{1b}[32m INFO\u{1b}[0m larp_gpu::host: host device: skipping adapter without enhanced barriers adapter=Radeon RX 590 Series\n";
+        let error = "Error: the host device has no D3D12 enhanced barriers (D3D12_OPTIONS12.EnhancedBarriersSupported), which the layer requires (0x887A0004)\n";
+        assert!(card_refused(&format!("{skipped}{error}")));
+        assert!(!card_refused(skipped), "another card may have been taken");
+        assert!(!card_refused(&format!("{skipped}Error: The parameter is incorrect. (0x80070057)\n")));
+        assert!(!card_refused(""));
     }
 
     #[test]

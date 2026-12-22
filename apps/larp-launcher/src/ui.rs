@@ -965,6 +965,14 @@ impl App {
         // Kept at once: a launcher closed by force or by a crash would ask about it again.
         self.s.set("crash_seen", crash.when.to_string());
         let _ = self.keep();
+        // One on a card that cannot run the game is no fault to report: the player is told why.
+        if let Some(layer) = &self.root.layer
+            && support::play_log_start(layer).is_some_and(|start| crash.when >= start)
+            && services::card_refused(layer)
+        {
+            self.say(self.t("m_card"), Kind::Error);
+            return;
+        }
         let mut what = crash.what.clone();
         if what.chars().count() > 300 {
             what = what.chars().take(300).collect::<String>() + "...";
@@ -1384,7 +1392,7 @@ impl App {
 
     // ---- PLAY ----
 
-    /// PLAY from its check `from` on: 0 the game's file, 1 the memory, 2 the Agility SDK, 3
+    /// PLAY from its check `from` on: 0 the game's file, 1 the memory, 2 the Agility SDK and the card, 3
     /// a game already running, 4 NVIDIA's shader heap, 5 the start. A question stops it; its
     /// Yes goes on from the next check.
     fn play(&mut self, ctx: &egui::Context, from: u8) {
@@ -1489,6 +1497,12 @@ impl App {
             } else {
                 self.offer_deps();
             }
+            return;
+        }
+        // Said before the start, and the start still the player's: the driver may have changed since
+        // the launcher looked.
+        if from <= 2 && self.hw.as_ref().is_some_and(|h| h.card_refused) {
+            self.ask(format!("{}\n\n{}", self.t("m_card"), self.t("m_card_anyway")), Kind::Warning, Then::Play(3));
             return;
         }
         if from <= 3 {
@@ -1771,7 +1785,13 @@ impl App {
         self.come_back(ctx);
         let asked = self.dialogs.len();
         self.offer_crash();
-        if short && code != Some(0) && self.dialogs.len() == asked {
+        if code == Some(0) || self.dialogs.len() != asked {
+            return;
+        }
+        // Without a crash written down, it is the log that says so.
+        if self.root.layer.as_ref().is_some_and(services::card_refused) {
+            self.say(self.t("m_card"), Kind::Error);
+        } else if short {
             let said = self.root.layer.as_ref().and_then(services::last_words).unwrap_or_default();
             let code = code.map_or_else(|| "?".to_owned(), |c| format!("{:#x}", c as u32));
             let text = fmt(
@@ -2152,6 +2172,9 @@ impl eframe::App for App {
         self.hold_close(&ctx);
         let first = self.frames > 3 && std::mem::take(&mut self.play_first);
         if first || (enter && self.page!=7 && self.page!=5 && self.root.layer.is_some()) {
+            // That Enter is PLAY's: a question PLAY asks is drawn in this same frame, and took it for
+            // its Yes before it was ever seen.
+            ctx.input_mut(take_enter);
             self.play(&ctx, 0);
         }
         // No question is put to the player over the opening: it waits for the window.

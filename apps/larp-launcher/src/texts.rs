@@ -64,7 +64,7 @@ impl Lang {
     }
 }
 
-static ES: [(&str, &str); 337] = [
+static ES: [(&str, &str); 339] = [
     ("achievement_popup", "Aviso en el juego"),
     ("achievement_popup_note", "Muestra un aviso con sonido sobre el juego al desbloquear un logro. Se guardan igual con esto apagado."),
     ("agility_missing", "Falta este componente obligatorio"),
@@ -196,6 +196,8 @@ static ES: [(&str, &str); 337] = [
     ("logs_notice", "LumeGX mejora gracias a lo que aprendemos de los jugadores. Cuanta más gente juega, más a menudo conocemos los problemas, y para entender qué pasa en distintos PC, este lanzador puede enviar registros del juego depurados (se quitan tu usuario de Windows y el nombre del equipo). ¿Te parece bien?"),
     ("logs_thanks", "¡Gracias!"),
     ("m_agility", "Falta D3D12Core.dll en bin\\D3D12. No se podrá crear el dispositivo. ¿Intentar iniciar igualmente?"),
+    ("m_card", "El juego no puede funcionar con la tarjeta gráfica de este PC y el controlador que tiene ahora. LumeGX necesita una función de DirectX 12 (enhanced barriers) que la tarjeta o su controlador no ofrece.\n\nInstala el controlador más reciente desde la web del fabricante de la tarjeta y abre de nuevo el lanzador. Si este aviso vuelve a salir, lo más probable es que la tarjeta no tenga esa función, y ningún ajuste lo cambia."),
+    ("m_card_anyway", "¿Intentar iniciar igualmente?"),
     ("m_chk_ok", "Los archivos de ajustes están en orden."),
     ("m_clear", "¿Vaciar la caché de shaders? El siguiente inicio recompilará todo y puede tardar 10 minutos o más."),
     ("m_close_game", "Cierra el juego primero."),
@@ -404,7 +406,7 @@ static ES: [(&str, &str); 337] = [
     ("xess_missing", "Sin instalar o incompleto. Descarga 73 MB para usar Intel XeSS (reescalado y generación de fotogramas)."),
 ];
 
-static EN: [(&str, &str); 337] = [
+static EN: [(&str, &str); 339] = [
     ("achievement_popup", "Popup in the game"),
     ("achievement_popup_note", "Shows a popup with a chime over the game when an achievement unlocks. They are kept all the same with this off."),
     ("agility_missing", "missing (required)"),
@@ -536,6 +538,8 @@ static EN: [(&str, &str); 337] = [
     ("logs_notice", "LumeGX gets better because of what we learn from players. The more people play, the more often we hear about problems, and to understand what's happening across different PCs, this launcher can send sanitized game logs (your Windows user and computer names are removed). Is that okay?"),
     ("logs_thanks", "Thank you!"),
     ("m_agility", "bin\\D3D12 has no D3D12Core.dll: no device can be made. Start anyway?"),
+    ("m_card", "The game can't run on this PC's graphics card with the driver it has now. LumeGX needs a DirectX 12 feature (enhanced barriers) that the card or its driver doesn't have.\n\nInstall the newest driver from the card maker's site and open the launcher again. If this message comes back, the card most likely doesn't have the feature, and no setting changes that."),
+    ("m_card_anyway", "Start anyway?"),
     ("m_chk_ok", "The settings files are in order."),
     ("m_clear", "Delete the shader cache? The next start compiles every shader again (10 minutes or more)."),
     ("m_close_game", "Close the game first."),
@@ -744,7 +748,7 @@ static EN: [(&str, &str); 337] = [
     ("xess_missing", "not there or incomplete: Get it (73 MB) for the Intel XeSS upscaler and frame generation choices"),
 ];
 
-static PT: [(&str, &str); 337] = [
+static PT: [(&str, &str); 339] = [
     ("achievement_popup", "Aviso no jogo"),
     ("achievement_popup_note", "Mostra um aviso com som sobre o jogo quando uma conquista desbloqueia. Elas são guardadas mesmo com isto desligado."),
     ("agility_missing", "faltando (obrigatório)"),
@@ -876,6 +880,8 @@ static PT: [(&str, &str); 337] = [
     ("logs_notice", "O LumeGX melhora com o que aprendemos com os jogadores. Quanto mais gente joga, mais vezes ficamos sabendo de problemas, e para entender o que acontece em PCs diferentes, este launcher pode enviar logs do jogo limpos (seu usuário do Windows e o nome do computador são removidos). Tudo bem?"),
     ("logs_thanks", "Obrigado!"),
     ("m_agility", "bin\\D3D12 não tem o D3D12Core.dll: nenhum dispositivo pode ser criado. Abrir mesmo assim?"),
+    ("m_card", "O jogo não roda na placa de vídeo deste PC com o driver que ela tem agora. O LumeGX precisa de um recurso do DirectX 12 (enhanced barriers) que a placa ou o driver dela não tem.\n\nInstale o driver mais recente pelo site do fabricante da placa e abra o launcher de novo. Se este aviso voltar, o mais provável é que a placa não tenha esse recurso, e nenhum ajuste muda isso."),
+    ("m_card_anyway", "Abrir mesmo assim?"),
     ("m_chk_ok", "Os arquivos de ajustes estão em ordem."),
     ("m_clear", "Apagar o cache de shaders? A próxima abertura compila todos os shaders de novo (10 minutos ou mais)."),
     ("m_close_game", "Feche o jogo primeiro."),
