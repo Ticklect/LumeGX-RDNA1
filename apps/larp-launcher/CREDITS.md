@@ -34,3 +34,8 @@ Rockstar nem foi copiada de outro jogo.
 Os sons do aviso no jogo (`crates/larp-hle/assets`) vêm do Pixabay (Pixabay Content License): "Level Up", de
 **Universfield** (nº 191997), nas conquistas comuns, e "Success Vibraphone Triad", de **chisper** (nº 638320), nas de
 ouro e platina. Os dois tiveram o silêncio do começo cortado, o volume ajustado e o fim suavizado.
+
+## Música
+
+"Last Exit Before Dawn", a música de fundo do launcher, foi gerada por IA (Google) para o LumeGX; o volume foi igualado
+ao das faixas anteriores.
