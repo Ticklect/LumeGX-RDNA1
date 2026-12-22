@@ -935,7 +935,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
             "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
+            mb(crate::texheap::block()),
             mb(all.saturating_sub(pooled))
         )
     });
@@ -1002,6 +1002,8 @@ mod tests {
     fn a_reader_never_pairs_one_looks_count_with_anothers_room() {
         static WORD: AtomicU64 = AtomicU64::new(NO_FIGURES as u64);
         static DONE: AtomicBool = AtomicBool::new(false);
+        /// The readers that have read a look.
+        static READING: AtomicU64 = AtomicU64::new(0);
         let readers: Vec<_> = (0..3)
             .map(|_| {
                 std::thread::spawn(|| {
@@ -1012,6 +1014,9 @@ mod tests {
                             assert_eq!(room, None, "before the first look");
                         } else {
                             assert_eq!(room, Some(room_of(count)), "look {count} read with another look's room");
+                            if last == 0 {
+                                READING.fetch_add(1, Relaxed);
+                            }
                         }
                         assert!(count >= last, "a look read before one already read");
                         last = count;
@@ -1021,13 +1026,18 @@ mod tests {
                 })
             })
             .collect();
-        for count in 1..=200_000 {
+        // On past 200,000 looks until every reader has read one of them: on a busy PC the looks may
+        // all be out before a reader first gets a processor. (One whose check failed has ended.)
+        let mut count = 0;
+        while count < 200_000 || READING.load(Relaxed) < 3 && !readers.iter().any(|r| r.is_finished()) {
+            count += 1;
             publish_room(&WORD, Some(room_of(count)));
         }
         DONE.store(true, Relaxed);
-        let reads: u64 = readers.into_iter().map(|r| r.join().expect("a reader held")).sum();
-        assert!(reads > 0);
-        assert_eq!(read_room(&WORD), (200_000, Some(room_of(200_000))));
+        for reader in readers {
+            assert!(reader.join().expect("a reader held") > 0);
+        }
+        assert_eq!(read_room(&WORD), (count, Some(room_of(count))));
     }
 }
 

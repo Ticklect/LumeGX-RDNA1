@@ -23,6 +23,10 @@
 // the texture, whoever held it last.
 #include "D3D12MemAlloc.h"
 
+#include <map>
+#include <mutex>
+#include <tuple>
+
 // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
 static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f, 0x0b, 0x2a, 0x9c, 0x44 } };
 
@@ -92,6 +96,39 @@ static bool on_4k(ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURC
     return false;
 }
 
+// What the device answered for a description: `whole` at the default alignment and, where `takes_4k`,
+// `on` placed on 4 KiB (`on_4k`).
+struct Sizes {
+    D3D12_RESOURCE_ALLOCATION_INFO whole, on;
+    bool takes_4k;
+};
+
+// The sizes of `asked`: the device is asked once for a description and the answer kept, as it is the
+// same for the device's life. The title makes textures of the same few descriptions by the hundred in
+// a frame, and each question takes the driver about 2 us. An answer of no size is not kept.
+static Sizes sizes_of(ID3D12Device* device, const D3D12_RESOURCE_DESC& asked) {
+    // (By member: the description has padding.)
+    using Key = std::tuple<int, UINT64, UINT64, UINT, UINT16, UINT16, int, UINT, UINT, int, int>;
+    static std::mutex lock;
+    static std::map<Key, Sizes> known;
+    const Key key(asked.Dimension, asked.Alignment, asked.Width, asked.Height, asked.DepthOrArraySize, asked.MipLevels,
+                  asked.Format, asked.SampleDesc.Count, asked.SampleDesc.Quality, asked.Layout, asked.Flags);
+    {
+        std::lock_guard<std::mutex> held(lock);
+        const auto at = known.find(key);
+        if (at != known.end()) return at->second;
+    }
+    Sizes sizes = {};
+    sizes.whole = device->GetResourceAllocationInfo(0, 1, &asked);
+    if (sizes.whole.SizeInBytes == UINT64_MAX) return sizes;
+    sizes.on = sizes.whole;
+    D3D12_RESOURCE_DESC desc = asked;
+    sizes.takes_4k = on_4k(device, &desc, &sizes.on);
+    std::lock_guard<std::mutex> held(lock);
+    known.emplace(key, sizes);
+    return sizes;
+}
+
 // A texture of `desc` in `state`, placed in a piece of `info`'s size and alignment (what the device
 // answered for `desc`) of a heap, of the pool of the textures on 4 KiB with `on_small`; `how` as
 // `larp_d3d12ma_texture`'s, without the 4.
@@ -146,10 +183,11 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
     *how = 0;
     *saved = 0;
     D3D12_RESOURCE_DESC desc = *asked;
-    const D3D12_RESOURCE_ALLOCATION_INFO whole = device->GetResourceAllocationInfo(0, 1, &desc);
+    const Sizes sizes = sizes_of(device, desc);
+    const D3D12_RESOURCE_ALLOCATION_INFO &whole = sizes.whole, &info = sizes.on;
     if (whole.SizeInBytes == UINT64_MAX) return E_INVALIDARG;
-    D3D12_RESOURCE_ALLOCATION_INFO info = whole;
-    if (on_4k(device, &desc, &info)) {
+    if (sizes.takes_4k) {
+        desc.Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
         *bytes = info.SizeInBytes;
         if (SUCCEEDED(place(heaps, device, &desc, &info, true, state, grow, texture, how))) {
             *how += 4;

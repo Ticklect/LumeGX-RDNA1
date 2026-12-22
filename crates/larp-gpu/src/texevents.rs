@@ -152,7 +152,13 @@ pub(crate) struct Shape {
     /// The host texture's description (the title's from `base` on).
     desc: [u32; 14],
     footprints: OnceLock<Option<Footprints>>,
+    /// Each subresource of its host textures alone ([`Shape::piece`]).
+    pieces: OnceLock<Vec<Option<Piece>>>,
 }
+
+/// The footprint of one subresource in upload memory of its own (offset 0), its rows, the bytes of
+/// a row with no padding, and its bytes.
+pub(crate) type Piece = (D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64);
 
 /// The uploaded subresources as the host lays them out for a copy (offsets
 /// from the upload memory's start), and their bytes.
@@ -180,6 +186,12 @@ impl Shape {
         self.footprints.get_or_init(|| footprints(host, self.held - self.base, self.base)).as_ref()
     }
 
+    /// Subresource `sub` of a host texture of this shape (`host`: its description), as `ask`, the
+    /// device's answer, gave it: asked once for a shape, whose textures all have one description.
+    pub(crate) fn piece(&self, host: &D3D12_RESOURCE_DESC, sub: u32, ask: impl Fn(&D3D12_RESOURCE_DESC, u32) -> Option<Piece>) -> Option<Piece> {
+        once_each(&self.pieces, subresources_of(host), sub, |sub| ask(host, sub))
+    }
+
     /// Whether the levels it shows, at `start`, meet `[from, to)`.
     fn meets(&self, start: u64, from: u64, to: u64) -> bool {
         if self.runs.len() > 1 {
@@ -187,6 +199,44 @@ impl Shape {
         } else {
             start < to && start + self.len.max(1) > from
         }
+    }
+}
+
+/// The subresources of a texture of description `d`.
+fn subresources_of(d: &D3D12_RESOURCE_DESC) -> u32 {
+    let slices = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize).max(1) };
+    u32::from(d.MipLevels).max(1) * slices
+}
+
+/// `ask(at)`, from `kept`, which holds the answers for `0..count` once any was wanted; `None` past
+/// them.
+fn once_each<T: Clone>(kept: &OnceLock<Vec<Option<T>>>, count: u32, at: u32, ask: impl Fn(u32) -> Option<T>) -> Option<T> {
+    kept.get_or_init(|| (0..count).map(ask).collect()).get(at as usize).cloned().flatten()
+}
+
+#[cfg(test)]
+mod piece_tests {
+    use super::*;
+
+    #[test]
+    fn a_subresource_is_asked_for_once_and_answered_as_asked() {
+        let asked = std::cell::Cell::new(0);
+        let ask = |sub: u32| {
+            asked.set(asked.get() + 1);
+            (sub != 3).then_some(u64::from(sub) * 7)
+        };
+        let kept = OnceLock::new();
+        for _ in 0..3 {
+            for sub in 0..6 {
+                assert_eq!(once_each(&kept, 6, sub, ask), (sub != 3).then_some(u64::from(sub) * 7));
+            }
+        }
+        assert_eq!(asked.get(), 6, "one the device refused is not asked for again either");
+        assert_eq!(once_each(&kept, 6, 6, ask), None);
+        let d = |dimension, layers, levels| D3D12_RESOURCE_DESC { Dimension: dimension, DepthOrArraySize: layers, MipLevels: levels, ..Default::default() };
+        assert_eq!(subresources_of(&d(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 6, 9)), 54);
+        assert_eq!(subresources_of(&d(D3D12_RESOURCE_DIMENSION_TEXTURE3D, 32, 5)), 5);
+        assert_eq!(subresources_of(&d(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 0)), 1);
     }
 }
 
@@ -395,6 +445,7 @@ fn make_shape(key: &[u32; 14], first: u32, handle: bool) -> Option<Shape> {
         len,
         desc: crate::resource::placed_desc_from(key, base, mips),
         footprints: OnceLock::new(),
+        pieces: OnceLock::new(),
         layout,
     })
 }
@@ -571,16 +622,12 @@ impl Hosted {
         self.made
             .get_or_init(|| {
                 let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
-                let host = crate::host::host()?;
-                let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
+                let Some((texture, bytes)) = crate::resource::placed_host_texture(&self.title) else {
                     NOT_MADE.fetch_add(1, Relaxed);
                     return None;
                 };
-                // SAFETY: plain queries on a live resource and device.
-                let (made, bytes) = unsafe {
-                    let made = texture.GetDesc();
-                    (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
-                };
+                // SAFETY: a plain query on a live resource.
+                let made = unsafe { texture.GetDesc() };
                 // What the footprints go by ([`footprints`]).
                 let d = &self.desc;
                 let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
@@ -2722,8 +2769,8 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
 /// slots showing `handle` again): if it waits behind the handle's entry
 /// ([`handle_shows`]), it is the entry from now on, and those that waited
 /// before it, exchanged earlier and never shown, are passed over. One
-/// that waits behind it stays, for the drain that sends it.
-pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
+/// that waits behind it stays, for the drain that sends it. Whether it waited.
+pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) -> bool {
     let made = with_registry(|r| {
         let Some(waiting) = r.waiting.get_mut(&handle) else { return false };
         let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { return false };
@@ -2749,6 +2796,7 @@ pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
     if made {
         told(handle);
     }
+    made
 }
 
 /// The title slots whose host slot shows a texture of the entry at
@@ -3786,12 +3834,10 @@ impl Queue {
         Some((std::mem::take(&mut self.uploads), std::mem::take(&mut self.mirrors), std::mem::take(&mut self.unbind)))
     }
 
-    fn scan_events(&mut self, fast: bool) -> Result<Option<Batch>, Vec<Arc<Late>>> {
+    /// The uploads that wait and whose bytes are not read yet.
+    fn unread(&self) -> Vec<Arc<Late>> {
         let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
-        let work: Vec<Arc<Late>> = self.uploads.iter().filter(unread).map(|p| p.late.clone()).collect();
-        // Read and Dropped cannot return to Waiting. With QUEUE held no new
-        // uploads can appear, so a ready queue needs no second acquisition.
-        if fast && work.is_empty() { Ok(self.drain_events()) } else { Err(work) }
+        self.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
     }
 }
 
@@ -3801,7 +3847,7 @@ mod drain_tests;
 /// What waits for the submission about to start (`Host::texture_send`):
 /// the uploads in event order, those that waited without bytes read and
 /// detiled now. None if nothing waits.
-pub(crate) fn take(fast: bool) -> Option<Drained> {
+pub(crate) fn take() -> Option<Drained> {
     let _zone = larp_tracy::zone!("texture events: take for a submission");
     #[cfg(feature = "diagnostics")]
     {
@@ -3819,10 +3865,7 @@ pub(crate) fn take(fast: bool) -> Option<Drained> {
     // where a release of its memory still finds it: the drain reads those
     // the texture thread has not reached, and waits for the one it is in.
     let (pending, mirrors, unbind) = loop {
-        let unread = match with_queue(|q| q.scan_events(fast)) {
-            Ok(ready) => break ready?,
-            Err(work) => work,
-        };
+        let unread = with_queue(|q| q.unread());
         for late in &unread {
             read_late(late, true);
         }
