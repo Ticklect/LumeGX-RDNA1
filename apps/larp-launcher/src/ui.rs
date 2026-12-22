@@ -272,6 +272,7 @@ pub struct App {
     /// once the window is there, so that it says what.
     pub play_first: bool,
     gallery: Option<egui::TextureHandle>,
+    console_icons: Option<egui::TextureHandle>,
     /// Home's coast art, alive (palms, clouds, water, birds): made at Home's first paint.
     /// None with `hero_tried` set: its art did not load, and the still picture is shown.
     hero: Option<lumegx_hero::HeroScene>,
@@ -403,6 +404,7 @@ impl App {
             trophies: Trophies::default(),
             play_first: false,
             gallery: None,
+            console_icons: None,
             hero: None,
             hero_tried: false,
             intro: None,

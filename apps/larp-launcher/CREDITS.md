@@ -45,3 +45,7 @@ ao das faixas anteriores.
 Console "PS5 Pro" (página Jogo): usa o preset gráfico PS5 Pro que vem nos arquivos do próprio jogo. O lugar onde
 o jogo escolhe o preset e as chaves dos presets vêm do PengVIn (`console_preset.rs`, GPL-3.0), que credita o
 build Linux de Hufflez. Os valores de console usados para comparar vêm das tabelas do PengVIn.
+
+## Ícones de console
+
+Ilustrações do Xbox Series S, Xbox Series X e PS5 Pro na página Jogo: fornecidas por Leon (Ticklect).
