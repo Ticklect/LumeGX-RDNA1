@@ -287,10 +287,19 @@ pub fn game_started(id: u32) {
 /// by what they were asked ([`HELPER_COMMANDS`]).
 pub fn game_running() -> bool {
     use std::sync::atomic::Ordering;
-    let helpers = HELPERS.lock().map(|h| h.clone()).unwrap_or_default();
-    let starting = STARTING.load(Ordering::SeqCst) > 0;
+    // Asked before the processes are listed and after: a helper that starts or ends meanwhile is
+    // known at one of the two. (Started first, then listed: the order [`helper_output`] goes by.)
+    let known = || {
+        let starting = STARTING.load(Ordering::SeqCst) > 0;
+        (starting, HELPERS.lock().map(|h| h.clone()).unwrap_or_default())
+    };
+    let (starting, mut helpers) = known();
+    let running = larp_processes();
+    let (still_starting, more) = known();
+    let starting = starting || still_starting;
+    helpers.extend(more);
     let (me, game) = (std::process::id(), GAME.load(Ordering::SeqCst));
-    larp_processes()
+    running
         .iter()
         .any(|&(id, parent)| !helpers.contains(&id) && !(starting && parent == me && id != game) && !asks_a_question(id))
 }

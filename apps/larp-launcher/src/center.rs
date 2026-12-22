@@ -621,24 +621,17 @@ impl App {
                 }
             });
         }
-        self.pad(ui);
-        self.group(ui, &format!("Vista Community   /   {}", update::VISTA));
-        if update::PUBLISHER.is_none() {
-            ui.label(
-                RichText::new(self.tr(
-                    "Actualización manual de Vista. El canal del lanzador aún no está publicado.",
-                    "Atualização manual do Vista. O canal do launcher ainda não foi publicado.",
-                    "Update Vista manually. The launcher channel has not been published yet.",
-                ))
-                .font(desc())
-                .color(c::SUB),
-            );
-        } else if let Some(err) = &self.hub.vista_error {
-            ui.small(err);
-        } else if let Some(r) = self.hub.vista.candidate(false) {
-            self.release_notes(ui, r);
-            if r.newer(update::VISTA) {
-                self.install_button(ui, r, active, &mut selected)
+        // The launcher's own channel, only in a build that names one: it comes with the game's updates.
+        if update::PUBLISHER.is_some() {
+            self.pad(ui);
+            self.group(ui, &format!("Vista Community   /   {}", update::VISTA));
+            if let Some(err) = &self.hub.vista_error {
+                ui.small(err);
+            } else if let Some(r) = self.hub.vista.candidate(false) {
+                self.release_notes(ui, r);
+                if r.newer(update::VISTA) {
+                    self.install_button(ui, r, active, &mut selected)
+                }
             }
         }
         if let Some(r) = selected {
