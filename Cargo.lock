@@ -1361,6 +1361,7 @@ dependencies = [
  "larp-gpu",
  "larp-hle",
  "larp-loader",
+ "larp-net",
  "larp-pe",
  "larp-shader",
  "larp-tracy",
@@ -1371,6 +1372,14 @@ dependencies = [
  "walkdir",
  "windows-sys 0.61.2",
  "zlib-rs",
+]
+
+[[package]]
+name = "larp-achievements"
+version = "0.1.0"
+dependencies = [
+ "png",
+ "serde_json",
 ]
 
 [[package]]
@@ -1427,6 +1436,7 @@ name = "larp-hle"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "larp-achievements",
  "larp-core",
  "larp-formats",
  "larp-game",
@@ -1448,7 +1458,9 @@ dependencies = [
  "anyhow",
  "eframe",
  "image",
+ "larp-achievements",
  "larp-core",
+ "larp-game",
  "larp-net",
  "lumegx_hero",
  "rodio",

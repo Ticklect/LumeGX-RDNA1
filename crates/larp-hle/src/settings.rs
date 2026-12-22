@@ -23,6 +23,7 @@ mod extra;
 mod file;
 mod look;
 mod menu;
+pub(crate) mod popup;
 mod restore;
 mod share;
 

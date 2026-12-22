@@ -223,14 +223,14 @@ extern "system" fn token_async(
     url: *const c_char,
     _header_count: usize,
     _headers: *const c_void,
-    _body_size: usize,
-    _body: *const c_void,
+    body_size: usize,
+    body: *const c_void,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        url = text(url).unwrap_or_default(),
-        "token and signature: offline"
-    );
+    let url = text(url).unwrap_or_default();
+    tracing::debug!(url, "token and signature: offline");
+    // The one request whose say is kept here: an achievement's.
+    crate::achievements::asked(&url, body, body_size);
     xasync::finished(block, (&raw const TOKEN).cast(), FAILED_TO_GET_TOKEN)
 }
 extern "system" fn token_size(_: This, block: *mut AsyncBlock, out: *mut usize) -> HRESULT {

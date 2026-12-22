@@ -5,6 +5,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [1.0.11] - unreleased
 
+### Achievements
+
+#### Added
+- **The game's 55 achievements unlock and are kept on this PC.** The game asks Xbox Live to unlock them; that request is read before it fails offline (`XUserGetTokenAndSignatureAsync`), and written to `achievements.json` beside the saves. Each time a save is loaded the game sends the ones it already has, and how far the counted ones are (26 of 100 vehicles), so both show too.
+- **A popup in the game, as a console shows one**: the picture leaps up at the foot of the image, a plate opens from behind it with the name, what it was for and the points, with a sound. Gold and platinum ones have a sound, a frame and colours of their own, and stay longer. It stands over the subtitles, in every window mode, with frame generation too. `LARP_ACHIEVEMENT_SOUND=0` keeps it silent. On the launcher's Achievements page it can be turned off (`LARP_ACHIEVEMENT_POPUP=0`), put in any corner or at the top, clear of the game's map, compass and money (`LARP_ACHIEVEMENT_PLACE`), and made smaller or larger (`LARP_ACHIEVEMENT_SIZE`).
+- **An Achievements page in the launcher** (Ctrl+8): how far you are, the points, the date of each, the secret ones hidden until you ask. The names are the official ones in Brazilian Portuguese too. The page is in all the launcher's languages; the achievements' own names and texts are in English, Portuguese and Spanish, and in English in the others.
+- **A picture for every achievement**, drawn for this and the same in all three places (the popup, the launcher and Steam): a stencil in a deco frame, printed in the colours of a Vice City evening once earned, in grey before, and a padlock for the secret ones. None is the game's.
+- **The game in your Steam library**, one button on that page: a shortcut (`LumeGX Launcher.exe --play`) with the game's own cover, background, logo and icon, so Steam counts the hours. The pictures are fetched for the player from the Microsoft Store's public catalogue (none is in this repository or in a release); a picture the player chose is never replaced. Every other shortcut is kept byte for byte and the file is backed up first (`steam-backup`).
+- **The achievements on the game's page in Steam**, in Steam's own card and its "My achievements" window, when Steam is opened from that page. The days played stand beside it (`sessions.json`, kept by the game itself: every run counts, not only the ones started from Steam). It uses Steam's debugging port, on this PC only and only while Steam is open that way; no file of Steam's is changed and no Steam achievement is touched.
+
+The achievements' files and the way into Steam's page follow [Cinder Deck](https://github.com/Doug-metria/cinder-deck) (Apache-2.0).
+
 ### In-game menu and meters
 
 #### Added
@@ -46,6 +58,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Launcher
 
 #### Added
+- **The game on your Discord profile, with nothing to set up** (`LARP_DISCORD=1`): while you play, Discord shows Grand Theft Auto VI with its icon and the time played; with only the launcher open it shows LumeGX. It comes by itself when the game starts, comes back a few seconds after Discord is opened or restarts, and goes away when they close. A switch on the Game page turns it off, and Reset leaves it off. The game's window is then called Grand Theft Auto VI, without the frame rate (F9 shows it). Discord's own panel above your name, which only you see, still needs the game added once under its Registered Games, while the game runs.
 - **Console and Profile are two choices**, in Quick settings on Home. Console is how the game looks: Series S, Series X, or PS5 Pro, the graphics preset of that name in the game's own files (`--console ps5-pro`; found by Hufflez, by way of PengVIn). Profile is how fast it runs: Optimized, Balanced or High Quality, in place of the three upscaler presets. A profile sets the upscaler, the frame-rate cap, textures, draw distance, people and traffic, and simple lighting; Custom shows when the values match none. See `docs/launcher-profiles.md`.
 - **Draw distance, pedestrians and traffic** as launcher settings (default: what F10 has).
 - **Recommend for this PC** picks a profile by the card, processor, RAM and screen, says why, and applies it only when asked.

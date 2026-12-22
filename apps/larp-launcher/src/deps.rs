@@ -172,6 +172,69 @@ fn save_checked(url: &str, to: &Path, sha: &str, say: &dyn Fn(String)) -> Result
     Ok(())
 }
 
+/// `from`, checked (its SHA-256 and who signed it), into `to`: whole or not at all, and only once
+/// it has passed. A different file already there is kept beside it (`<name>.before`, numbered
+/// where there is one): it may be one the player put there.
+fn place(from: &Path, to: &Path, sha: &str, who: &str) -> Result<()> {
+    let name = to.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    if !has_sha(from, sha) || !signed_by(from, who) {
+        bail!("{name} failed its SHA-256 or signature check");
+    }
+    swap_in(from, to)
+}
+
+fn swap_in(from: &Path, to: &Path) -> Result<()> {
+    let name = to.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let new = to.with_file_name(format!("new-{name}"));
+    std::fs::copy(from, &new).with_context(|| format!("copying {name}"))?;
+    let before = to.is_file().then(|| {
+        (1..).map(|n| to.with_file_name(if n == 1 { format!("{name}.before") } else { format!("{name}.before{n}") })).find(|p| !p.exists())
+    });
+    if let Some(Some(before)) = &before {
+        std::fs::rename(to, before).with_context(|| format!("keeping {name} (is a program using it?)"))?;
+    }
+    if let Err(e) = std::fs::rename(&new, to) {
+        if let Some(Some(before)) = &before {
+            let _ = std::fs::rename(before, to);
+        }
+        let _ = std::fs::remove_file(&new);
+        return Err(e).with_context(|| format!("putting {name} in place"));
+    }
+    Ok(())
+}
+
+/// The process building HelixSR, while one does ([`stop`]).
+static BUILDING: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
+
+/// Ends the build under way, with what it started: the window is closing, and it would go on
+/// alone for many minutes over a folder nobody takes away.
+pub fn stop() {
+    let Some(id) = BUILDING.lock().ok().and_then(|b| *b) else { return };
+    let _ = std::process::Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &id.to_string()])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+}
+
+/// Held while a build's folders in `bin` are in use, by this window or another.
+fn build_lock(bin: &Path) -> Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(bin.join("helixsr-build.lock"))?;
+    file.try_lock().context("HelixSR is being installed by another window")?;
+    Ok(file)
+}
+
+/// At the start: what an install cut short left in `bin` (some 700 MB for HelixSR's).
+pub fn tidy(bin: &Path) {
+    let left: Vec<PathBuf> = ["helixsr-build", "helixsr-fsr-build", "helixsr.new", "helixsr-fsr.new"].iter().map(|n| bin.join(n)).filter(|p| p.is_dir()).collect();
+    if left.is_empty() {
+        return;
+    }
+    let Ok(_lock) = build_lock(bin) else { return };
+    for dir in left {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// Installs `set` into `bin`; the lines of what was done.
 pub fn install(bin: &Path, set: Set, progress: &Progress) -> Result<Vec<String>> {
     let say = |s: String| {
@@ -189,7 +252,7 @@ pub fn install(bin: &Path, set: Set, progress: &Progress) -> Result<Vec<String>>
         return install_helix_fsr(bin, &say);
     }
     let mut done = Vec::new();
-    let temp = std::env::temp_dir().join("larp-deps");
+    let temp = std::env::temp_dir().join(format!("larp-deps-{}", std::process::id()));
     std::fs::create_dir_all(&temp)?;
     match set {
         Set::Helixsr | Set::PresetK | Set::HelixFsr => unreachable!("installed above"),
@@ -211,10 +274,8 @@ pub fn install(bin: &Path, set: Set, progress: &Progress) -> Result<Vec<String>>
                         bail!("{n} is not in the package");
                     }
                     let to = dir.join(n);
-                    std::fs::copy(&from, &to)?;
-                    if !has_sha(&to, sha) || !signed_by(&to, "Microsoft Corporation") {
-                        let _ = std::fs::remove_file(&to);
-                        bail!("{n} failed its SHA-256 or signature check");
+                    if !has_sha(&to, sha) {
+                        place(&from, &to, sha, "Microsoft Corporation")?;
                     }
                 }
                 let _ = std::fs::remove_dir_all(&x);
@@ -241,10 +302,8 @@ pub fn install(bin: &Path, set: Set, progress: &Progress) -> Result<Vec<String>>
                         bail!("{n} is not in the package");
                     }
                     let to = dir.join(n);
-                    std::fs::copy(&from, &to)?;
-                    if !has_sha(&to, sha) || !signed_by(&to, "Intel Corporation") {
-                        let _ = std::fs::remove_file(&to);
-                        bail!("{n} failed its SHA-256 or signature check");
+                    if !has_sha(&to, sha) {
+                        place(&from, &to, sha, "Intel Corporation")?;
                     }
                 }
                 // Intel's terms go with its files (its license asks for them with a redistribution).
@@ -267,11 +326,10 @@ pub fn install(bin: &Path, set: Set, progress: &Progress) -> Result<Vec<String>>
                     done.push(format!("{label}: {n} already in place"));
                     continue;
                 }
-                save_checked(&format!("{base}{n}"), &to, sha, &say)?;
-                if !signed_by(&to, who) {
-                    let _ = std::fs::remove_file(&to);
-                    bail!("{n} is not signed by {who}");
-                }
+                let fetched = temp.join(n);
+                save_checked(&format!("{base}{n}"), &fetched, sha, &say)?;
+                place(&fetched, &to, sha, who)?;
+                let _ = std::fs::remove_file(&fetched);
                 done.push(format!("{label}: {n} installed (signed, SHA-256 checked)"));
             }
         }
@@ -292,6 +350,7 @@ fn install_helix_fsr(bin: &Path, say: &dyn Fn(String)) -> Result<Vec<String>> {
     if !upscaler.is_file() || !amd.join("amd_fidelityfx_loader_dx12.dll").is_file() {
         bail!("AMD's FSR is not in {} yet: get it first, then HelixSR's FSR 4", amd.display());
     }
+    let _lock = build_lock(bin)?;
     let work = bin.join("helixsr-fsr-build");
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work)?;
@@ -304,7 +363,7 @@ fn install_helix_fsr(bin: &Path, say: &dyn Fn(String)) -> Result<Vec<String>> {
     std::fs::create_dir_all(&new)?;
     for entry in std::fs::read_dir(&amd)? {
         let from = entry?.path();
-        if from.is_file() {
+        if from.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll")) {
             std::fs::copy(&from, new.join(from.file_name().context("a file with no name")?))?;
         }
     }
@@ -329,6 +388,7 @@ fn install_helixsr(bin: &Path, say: &dyn Fn(String)) -> Result<Vec<String>> {
     if dir.join("helixsr.dll").is_file() {
         return Ok(vec![format!("HelixSR: already in {}", dir.display())]);
     }
+    let _lock = build_lock(bin)?;
     let work = bin.join("helixsr-build");
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work)?;
@@ -347,6 +407,9 @@ struct Prepared {
     out: PathBuf,
 }
 
+/// In a tool's folder once all of it is unpacked.
+const WHOLE: &str = ".lumegx-whole";
+
 fn prepare_helixsr(work: &Path, data: &Path, say: &dyn Fn(String)) -> Result<Prepared> {
     let zip = work.join("HelixSR-3.4.1.zip");
     save_checked(HELIXSR_URL, &zip, HELIXSR_SHA, say)?;
@@ -357,17 +420,22 @@ fn prepare_helixsr(work: &Path, data: &Path, say: &dyn Fn(String)) -> Result<Pre
     let release = helixsr_release(&x).context("the HelixSR zip has no setup\\helixsr_setup.py")?;
     std::fs::create_dir_all(data)?;
     // Python with numpy: the embeddable package and the wheel unpacked over it, as its setup does.
+    // The mark comes last: files an unpacking cut short left are not taken for whole, and are
+    // unpacked over.
     let python_dir = data.join("python");
-    if !python_dir.join("numpy").is_dir() {
+    let whole = python_dir.join(WHOLE);
+    if !whole.is_file() || !python_dir.join("numpy").is_dir() || !python_dir.join("python.exe").is_file() {
         for (name, (url, sha)) in [("python.zip", HELIXSR_PYTHON), ("numpy.zip", HELIXSR_NUMPY)] {
             let f = data.join(name);
             save_checked(url, &f, sha, say)?;
             larp_net::unzip(&f, &python_dir, &[])?;
             let _ = std::fs::remove_file(&f);
         }
+        std::fs::write(&whole, "")?;
     }
     let dxc_dir = data.join("dxc");
-    if !dxc_dir.join("dxc.exe").is_file() {
+    let whole = dxc_dir.join(WHOLE);
+    if !whole.is_file() || !dxc_dir.join("dxc.exe").is_file() {
         let f = data.join("dxc.zip");
         save_checked(HELIXSR_DXC.0, &f, HELIXSR_DXC.1, say)?;
         let tmp = data.join("dxc-unpack");
@@ -380,6 +448,7 @@ fn prepare_helixsr(work: &Path, data: &Path, say: &dyn Fn(String)) -> Result<Pre
                 std::fs::copy(e.path(), dxc_dir.join(e.file_name()))?;
             }
         }
+        std::fs::write(&whole, "")?;
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::remove_file(&f);
     }
@@ -434,6 +503,7 @@ fn install_preset_k(bin: &Path, say: &dyn Fn(String)) -> Result<Vec<String>> {
     if !dir.join("helixsr.dll").is_file() {
         bail!("HelixSR's DLSS is not in {} yet: get it first, then Preset K", dir.display());
     }
+    let _lock = build_lock(bin)?;
     let work = bin.join("helixsr-build");
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work)?;
@@ -534,6 +604,12 @@ fn run_logged(python: &Path, script: &Path, args: &[std::ffi::OsString], cwd: &P
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .with_context(|| format!("starting {}", python.display()))?;
+    let building = |id| {
+        if let Ok(mut b) = BUILDING.lock() {
+            *b = id;
+        }
+    };
+    building(Some(child.id()));
     let file = std::sync::Mutex::new(std::fs::File::create(log).with_context(|| format!("creating {}", log.display()))?);
     let write = |line: &str| {
         if let Ok(mut f) = file.lock() {
@@ -571,8 +647,9 @@ fn run_logged(python: &Path, script: &Path, args: &[std::ffi::OsString], cwd: &P
             }
         }
     });
-    let status = child.wait()?;
-    Ok(status.code().unwrap_or(-1))
+    let status = child.wait();
+    building(None);
+    Ok(status?.code().unwrap_or(-1))
 }
 
 fn copy_tree(from: &Path, to: &Path) -> Result<()> {
@@ -598,6 +675,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn a_bad_file_takes_nothing_away_and_the_players_is_kept() {
+        let d = scratch("place");
+        let (from, to) = (d.join("fetched.dll"), d.join("a.dll"));
+        std::fs::write(&from, b"bad").unwrap();
+        std::fs::write(&to, b"mine").unwrap();
+        assert!(place(&from, &to, "0", "AMD").is_err());
+        assert_eq!(std::fs::read(&to).unwrap(), b"mine");
+        for (new, kept) in [(b"one!", "a.dll.before"), (b"two!", "a.dll.before2")] {
+            let was = std::fs::read(&to).unwrap();
+            std::fs::write(&from, new).unwrap();
+            swap_in(&from, &to).unwrap();
+            assert_eq!(std::fs::read(&to).unwrap(), new);
+            assert_eq!(std::fs::read(d.join(kept)).unwrap(), was);
+        }
+        assert!(!d.join("new-a.dll").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn what_a_cut_short_build_left_goes_unless_one_runs() {
+        let d = scratch("tidy");
+        std::fs::create_dir_all(d.join("helixsr-build").join("x")).unwrap();
+        std::fs::create_dir_all(d.join("helixsr")).unwrap();
+        let lock = build_lock(&d).unwrap();
+        tidy(&d);
+        assert!(d.join("helixsr-build").exists());
+        drop(lock);
+        tidy(&d);
+        assert!(!d.join("helixsr-build").exists() && d.join("helixsr").exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

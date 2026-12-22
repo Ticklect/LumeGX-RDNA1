@@ -5,7 +5,7 @@ use anyhow::{Context, ensure};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-pub const VISTA: &str = "3.1.0";
+pub const VISTA: &str = "3.1.1";
 /// Vista's own update channel, off unless a build names its repository (`VISTA_RELEASE_REPO`).
 /// The launcher comes with every update of the game, which replaces it too, so it does not look
 /// for a release of its own: no release has ever carried one.
@@ -116,6 +116,14 @@ impl Catalog {
         self.history.iter().find(|r| beta || !r.beta())
     }
 }
+/// The engine's repository.
+const ENGINE: &str = "gabztoo/LumeGX-RDNA1";
+
+/// In the shared repository Vista's tags are 3.x and up, the engine's below.
+fn own_channel(r: &Release, vista: bool) -> bool {
+    (r.version.0 >= 3) == vista
+}
+
 fn decode(json: &str, vista: bool) -> anyhow::Result<Catalog> {
     let data: Vec<Value> = serde_json::from_str(json)?;
     let mut history = Vec::new();
@@ -164,6 +172,10 @@ fn decode(json: &str, vista: bool) -> anyhow::Result<Catalog> {
         }
         history.push(item);
     }
+    // In the shared repository, whatever files a release has so far (see `own_channel`).
+    if !vista || PUBLISHER.is_none_or(|p| p == ENGINE) {
+        history.retain(|r| own_channel(r, vista));
+    }
     history.sort_by_key(|r| std::cmp::Reverse(parse(&r.tag).map(rank)));
     ensure!(!history.is_empty(), "GitHub · no compatible releases");
     Ok(Catalog {
@@ -175,7 +187,7 @@ pub fn catalog(vista: bool, beta: bool) -> anyhow::Result<Catalog> {
     let repo = if vista {
         PUBLISHER.context("Vista · offline")?
     } else {
-        "gabztoo/LumeGX-RDNA1"
+        ENGINE
     };
     larp_net::text(&format!(
         "https://api.github.com/repos/{repo}/releases?per_page=30"
@@ -237,10 +249,8 @@ fn public_feed(repo: &str, vista: bool, beta: bool) -> anyhow::Result<Catalog> {
         ensure!(xml.is_ok(), "GitHub · beta feed")
     }
     let mut feed = atom(&xml.unwrap_or_default(), stable, vista);
-    // The feed has no file lists: in the shared repository Vista's tags are 3.x and up, the
-    // engine's below.
-    feed.history
-        .retain(|r| version_of(&r.tag).is_some_and(|(major, _, _)| (major >= 3) == vista));
+    // The feed has no file lists.
+    feed.history.retain(|r| own_channel(r, vista));
     let r = feed
         .history
         .iter_mut()
@@ -266,11 +276,16 @@ pub fn latest() -> anyhow::Result<Option<Release>> {
             .rsplit('/')
             .next()
             .and_then(release_of_tag)
+        && own_channel(&r, false)
     {
         return Ok(Some(r));
     }
+    // GitHub's latest is a launcher's release, or there was no answer: the engine's own list.
+    if let Ok(list) = catalog(false, false) {
+        return Ok(list.candidate(false).cloned());
+    }
     let data: Value = serde_json::from_str(&larp_net::text(RELEASE_API)?)?;
-    Ok(data["tag_name"].as_str().and_then(release_of_tag))
+    Ok(data["tag_name"].as_str().and_then(release_of_tag).filter(|r| own_channel(r, false)))
 }
 pub fn install(root: &Root, release: &Release, progress: &Progress) -> anyhow::Result<()> {
     crate::recovery::install(root, release, progress)
@@ -376,6 +391,11 @@ mod channel_tests {
         let beta = c.candidate(true).unwrap();
         assert!(beta.ready);
         assert_eq!(beta.name(), "LumeGX-1.0.8-beta.1.zip");
+        // A launcher's release, a beta too, is not the game's.
+        let mixed = data.replacen('[', r#"[{"tag_name":"v3.2.0"},{"tag_name":"v3.2.1-beta.1","prerelease":true},"#, 1);
+        let tags = |vista| decode(&mixed, vista).map(|c| c.history.into_iter().map(|r| r.tag).collect::<Vec<_>>()).unwrap_or_default();
+        assert_eq!(tags(false), ["v1.0.8-beta.1", "v1.0.7"]);
+        assert!(tags(true).is_empty(), "no executable yet");
     }
 
     #[test]

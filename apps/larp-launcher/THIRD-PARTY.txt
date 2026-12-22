@@ -35088,3 +35088,16 @@ SHALL THE COPYRIGHT HOLDERS OR ANYONE DISTRIBUTING THE SOFTWARE BE LIABLE
 FOR ANY DAMAGES OR OTHER LIABILITY, WHETHER IN CONTRACT, TORT OR OTHERWISE,
 ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+
+
+Cinder Deck 4.0.1 (https://github.com/Doug-metria/cinder-deck)
+Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+steam.rs, steam_page.rs and steam_page.js are rewritten after its lib/vdf.mjs, lib/steam-write.mjs and
+lib/steam-inject.mjs. Its NOTICE:
+
+    Cinder Deck (Clean-Room Security-Hardened Build)
+    Copyright 2026
+
+    Este projeto inclui módulos e arquitetura derivados de:
+    - Taiga Launcher for Steam (Licenciado sob Apache License 2.0, Copyright GabrielTaiga)
+    - Resolução de módulos Webpack do cliente Steam inspirada em NativeGameLink (MIT) e Millennium (MIT).

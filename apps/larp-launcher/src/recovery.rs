@@ -9,6 +9,8 @@ use std::{
     fs,
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU8, Ordering},
+    time::{Duration, Instant},
 };
 type Result<T> = anyhow::Result<T>;
 const SHADERS: &str = "bin/shader-replace";
@@ -26,6 +28,92 @@ const FILES: &[&str] = &[
     "VERSION",
 ];
 const STORE: &str = "Vista-backups";
+/// In `STORE` while an update moves files: the snapshot's folder, the version before and the new
+/// one, a line each. There at a start, that update was cut short ([`recover`]).
+const JOURNAL: &str = "moving";
+/// In a snapshot: the files the update brought besides [`FILES`], a line each.
+const EXTRAS: &str = "extras";
+/// The backups kept of each kind (the game's package, the launcher alone).
+const BACKUPS: usize = 3;
+
+/// Where this window's update is: until it moves files it can be given up.
+static STAGE: AtomicU8 = AtomicU8::new(FETCHING);
+const FETCHING: u8 = 0;
+const CANCELLED: u8 = 1;
+const MOVING: u8 = 2;
+
+/// An update is about to start.
+pub fn begin() {
+    STAGE.store(FETCHING, Ordering::SeqCst);
+}
+/// Gives the update under way up; false where it moves files already and has to end.
+pub fn cancel() -> bool {
+    !matches!(STAGE.compare_exchange(FETCHING, CANCELLED, Ordering::SeqCst, Ordering::SeqCst), Err(MOVING))
+}
+pub fn cancelled() -> bool {
+    STAGE.load(Ordering::SeqCst) == CANCELLED
+}
+pub fn moving() -> bool {
+    STAGE.load(Ordering::SeqCst) == MOVING
+}
+
+/// Held while an update moves the folder's files, and while the game is being started from them:
+/// neither happens in the middle of the other, whichever window or shortcut asks. None where no
+/// update was ever made here.
+pub fn hold(dir: &Path, wait: Duration) -> Result<Option<fs::File>> {
+    let store = dir.join(STORE);
+    if !store.is_dir() {
+        return Ok(None);
+    }
+    let Ok(file) = fs::OpenOptions::new().create(true).truncate(false).write(true).open(store.join("files.lock")) else { return Ok(None) };
+    let until = Instant::now() + wait;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(fs::TryLockError::WouldBlock) => {}
+            Err(_) => return Ok(None),
+        }
+        ensure!(Instant::now() < until, "LumeGX is being updated");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Whether the release's own files are not all there (an antivirus took some): the same version
+/// can be put there again.
+pub fn damaged(root: &Root) -> bool {
+    root.packaged && validate(&root.dir, &root.version).is_err()
+}
+
+/// The player's own files and folders, beside the release's: an update never brings them.
+fn players(rel: &str) -> bool {
+    let rel = rel.to_ascii_lowercase();
+    ["data", "cache", "logs", "mods", "steam-backup", "launcher.ini", "controls.ini", "bindings.ini"].contains(&rel.as_str())
+        || rel.starts_with("lumevista.")
+        || rel == STORE.to_ascii_lowercase()
+}
+
+/// What the launcher fetches into `bin`: a release may bring it, over nothing that is there.
+fn fetched(rel: &str) -> bool {
+    let rel = rel.to_ascii_lowercase();
+    ["bin/d3d12", "bin/fsr", "bin/dlss", "bin/xess"].contains(&rel.as_str()) || rel.starts_with("bin/helixsr")
+}
+
+/// What a package has at its top and in `bin` besides [`FILES`], which a later release may.
+fn extras(src: &Path, dest: &Path) -> Result<Vec<String>> {
+    let mut all = Vec::new();
+    for (dir, before) in [(src.to_path_buf(), ""), (src.join("bin"), "bin/")] {
+        for entry in fs::read_dir(dir)? {
+            let rel = format!("{before}{}", entry?.file_name().to_str().context("Package path")?);
+            if rel.eq_ignore_ascii_case("bin") || FILES.iter().any(|f| f.eq_ignore_ascii_case(&rel)) || players(&rel) || fetched(&rel) && dest.join(&rel).try_exists()? {
+                continue;
+            }
+            all.push(rel);
+        }
+    }
+    all.sort();
+    Ok(all)
+}
+
 fn plain(p: &Path) -> Result<()> {
     ensure!(
         fs::symlink_metadata(p)?.file_attributes() & 0x400 == 0,
@@ -161,31 +249,51 @@ fn port(
     interrupt: Option<usize>,
 ) -> Result<()> {
     validate(src, version)?;
-    validate(&root.dir, &root.version)?;
+    // A damaged folder is what an update puts right; there is then no version to go back to.
+    let whole = validate(&root.dir, &root.version).is_ok();
+    fs::create_dir_all(root.dir.join("bin"))?;
+    let brought = extras(src, &root.dir)?;
+    let mut files = brought.clone();
+    // Back to a backup: what the update after it brought goes.
+    if let Some(added) = src.parent().and_then(|p| fs::read_to_string(p.join(EXTRAS)).ok()) {
+        files.extend(added.lines().filter(|l| !l.is_empty() && !brought.iter().any(|b| b == l)).map(str::to_owned));
+    }
+    // VERSION stays the last.
+    files.extend(FILES.iter().map(|&f| f.to_owned()));
     let new = work.join("new");
     let old = work.join("old");
     let snapshot = storage(&root.dir)?.join(stamp()?);
     let backup = snapshot.join("files");
-    for &f in FILES {
+    fs::create_dir_all(&backup)?;
+    for f in &files {
         let from = src.join(f);
+        let dest = root.dir.join(f);
+        let folder = if FILES.contains(&f.as_str()) { f == SHADERS } else { from.is_dir() || !from.exists() && dest.is_dir() };
         if from.try_exists()? {
-            ensure!(from.is_dir() == (f == SHADERS), "{}", f);
+            ensure!(from.is_dir() == folder, "{}", f);
             copy(&from, &new.join(f))?
         }
-        let dest = root.dir.join(f);
         if dest.try_exists()? {
-            ensure!(dest.is_dir() == (f == SHADERS), "{}", f);
+            ensure!(dest.is_dir() == folder, "{}", f);
             copy(&dest, &backup.join(f))?
         }
     }
-    validate(&backup, &root.version)?;
+    if whole {
+        validate(&backup, &root.version)?;
+    }
     seal(&backup)?;
     validate(&new, version)?;
     fs::create_dir_all(old.join("bin"))?;
-    fs::write(snapshot.join("port"), version)?;
+    if !brought.is_empty() {
+        fs::write(snapshot.join(EXTRAS), brought.join("\n"))?;
+    }
+    fs::write(snapshot.join(if whole { "port" } else { "partial" }), version)?;
+    let journal = root.dir.join(STORE).join(JOURNAL);
+    let name = snapshot.file_name().context("backup")?.to_string_lossy().into_owned();
+    paths::write_whole(&journal, format!("{name}\n{}\n{version}\n{}\n", root.version, files[..files.len() - FILES.len()].join("\n")))?;
     let mut moves: Vec<(PathBuf, PathBuf)> = Vec::new();
     let apply = (|| -> Result<()> {
-        for (i, &f) in FILES.iter().enumerate() {
+        for (i, f) in files.iter().enumerate() {
             if interrupt == Some(i) {
                 bail!("interrupted")
             }
@@ -193,11 +301,11 @@ fn port(
             let next = new.join(f);
             if dest.try_exists()? {
                 let prev = old.join(f);
-                fs::rename(&dest, &prev).with_context(|| f)?;
+                fs::rename(&dest, &prev).with_context(|| f.clone())?;
                 moves.push((prev, dest.clone()));
             }
             if next.try_exists()? {
-                fs::rename(&next, &dest).with_context(|| f)?;
+                fs::rename(&next, &dest).with_context(|| f.clone())?;
                 moves.push((dest, next));
             }
         }
@@ -213,19 +321,100 @@ fn port(
         if failed {
             bail!("{error:#} · Recovery: {}", backup.display())
         }
+        let _ = fs::remove_file(&journal);
         let _ = fs::remove_file(snapshot.join("port"));
         return Err(error);
     }
+    let _ = fs::remove_file(&journal);
     Ok(())
 }
+
+/// At the start, before anything else: an update that was cut short (a power cut, the process
+/// ended) while it moved files leaves some of each version. The version before is put back from
+/// its backup; it is returned. None where there was nothing to do.
+pub fn recover(dir: &Path) -> Option<Result<String>> {
+    let store = dir.join(STORE);
+    let journal = store.join(JOURNAL);
+    let text = fs::read_to_string(&journal).ok()?;
+    let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(store.join("update.lock")).ok()?;
+    // An update is under way in another window.
+    lock.try_lock().ok()?;
+    let mut lines = text.lines();
+    let (name, before, new) = (lines.next()?, lines.next()?, lines.next()?);
+    let files: Vec<&str> = lines.filter(|l| !l.is_empty()).chain(FILES.iter().copied()).collect();
+    // VERSION is moved last: all of it is there. (The same version put there again says nothing.)
+    if before != new && validate(dir, new).is_ok() {
+        let _ = fs::remove_file(&journal);
+        return None;
+    }
+    if paths::game_running() || !is_snapshot(name) {
+        return None;
+    }
+    let put_back = || -> Result<String> {
+        let snapshot = store.join(name);
+        let backup = snapshot.join("files");
+        verify_snapshot(&backup)?;
+        let whole = !snapshot.join("partial").exists();
+        if whole {
+            validate(&backup, before)?;
+        }
+        let aside = store.join(format!("tmp-{}", stamp()?));
+        fs::create_dir_all(aside.join("bin"))?;
+        for f in files {
+            let (from, dest) = (backup.join(f), dir.join(f));
+            // The launcher that runs, and what was not moved yet.
+            if from.is_file() && dest.is_file() && larp_net::sha256_file(&from)? == larp_net::sha256_file(&dest)? {
+                continue;
+            }
+            if dest.try_exists()? {
+                fs::rename(&dest, aside.join(f)).with_context(|| f.to_owned())?;
+            }
+            if from.try_exists()? {
+                copy(&from, &dest)?;
+            }
+        }
+        if whole {
+            validate(dir, before)?;
+        }
+        fs::remove_file(&journal)?;
+        let _ = fs::remove_file(snapshot.join("port"));
+        Ok(before.to_owned())
+    };
+    Some(put_back().with_context(|| format!("Backup: {}", store.join(name).display())))
+}
+
+/// A backup's folder by its name ([`stamp`]): nothing else in there is ours to take away.
+fn is_snapshot(name: &str) -> bool {
+    name.split_once('-').is_some_and(|(time, id)| time.len() >= 19 && [time, id].iter().all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+}
+
+/// The backups past the newest [`BACKUPS`] of each kind go, and the ones of updates that did not
+/// finish. The caller holds the update's lock.
+fn prune(store: &Path) {
+    // An update cut short: its backup is what puts it right.
+    if store.join(JOURNAL).exists() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(store) else { return };
+    let mut all: Vec<PathBuf> = entries.flatten().filter(|e| is_snapshot(&e.file_name().to_string_lossy())).map(|e| e.path()).collect();
+    all.sort();
+    let mut kept = [0; 2];
+    for dir in all.into_iter().rev() {
+        let kind = ["port", "vista"].iter().position(|k| dir.join(k).is_file());
+        if let Some(k) = kind {
+            kept[k] += 1;
+            if kept[k] <= BACKUPS {
+                continue;
+            }
+        }
+        if plain(&dir).is_ok() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+}
 fn vista(root: &Root, src: &Path, version: &str, work: &Path, me: &Path) -> Result<()> {
-    ensure!(
-        me.parent() == Some(root.dir.as_path())
-            && me.file_name().is_some_and(|s| !s
-                .to_string_lossy()
-                .eq_ignore_ascii_case(paths::LAUNCHER_EXE)),
-        "Vista.exe"
-    );
+    // Under whatever name it has: `LumeGX Launcher.exe` is this launcher's own.
+    ensure!(me.parent() == Some(root.dir.as_path()), "Not in the LumeGX folder: {}", me.display());
     ensure!(src.is_file() && src.metadata()?.len() > 0, "Vista.exe");
     let next = work.join("next.exe");
     copy(src, &next)?;
@@ -292,17 +481,17 @@ pub fn install(root: &Root, r: &Release, progress: &Progress) -> Result<()> {
                     update::VISTA
                 } else {
                     &root.version
-                }),
+                }) || !r.vista && r.version_text() == root.version && damaged(root),
                 "VERSION"
             );
             let file = work.join("package");
-            larp_net::download(&r.zip_url(), &file, |n, total| {
+            larp_net::download_until(&r.zip_url(), &file, |n, total| {
                 say(format!(
                     "{} / {} MB",
                     n >> 20,
                     total.unwrap_or(r.bytes) >> 20
                 ))
-            })?;
+            }, &cancelled)?;
             say("SHA-256".into());
             verify(&file, &larp_net::text(&format!("{}.sha256", r.zip_url()))?)?;
             if r.vista {
@@ -311,21 +500,12 @@ pub fn install(root: &Root, r: &Release, progress: &Progress) -> Result<()> {
                 let x = work.join("package-files");
                 larp_net::unzip(&file, &x, &[])?;
                 validate(&x, &r.version_text())?;
-                for dir in [&x, &x.join("bin")] {
-                    for entry in fs::read_dir(dir)? {
-                        let p = entry?.path();
-                        let rel = p.strip_prefix(&x)?.to_string_lossy().replace('\\', "/");
-                        ensure!(
-                            rel == "bin" || FILES.contains(&rel.as_str()),
-                            "Unsupported package: {}",
-                            rel
-                        );
-                    }
-                }
                 x
             }
         };
+        ensure!(!matches!(STAGE.compare_exchange(FETCHING, MOVING, Ordering::SeqCst, Ordering::SeqCst), Err(CANCELLED)), "stopped");
         say("Backup".into());
+        let _files = hold(&root.dir, Duration::from_secs(20))?;
         ensure!(!paths::game_running(), "Close the game first");
         if r.vista {
             vista(
@@ -342,6 +522,7 @@ pub fn install(root: &Root, r: &Release, progress: &Progress) -> Result<()> {
     if result.is_ok() || !work.join("old").exists() && !work.join("previous.exe").exists() {
         let _ = fs::remove_dir_all(&work);
     }
+    prune(&store);
     result
 }
 
@@ -466,6 +647,162 @@ mod recovery_tests {
         assert!(dir.join(SHADERS).join("1.0.7").is_file());
         Ok(())
     }
+    /// The folder as an update cut short at its file number `at` leaves it.
+    fn cut_short(t: &Sandbox, at: usize) -> Result<PathBuf> {
+        let dir = t.package(&format!("cut-{at}"), "1.0.7")?;
+        let src = t.package(&format!("new-{at}"), "1.0.8")?;
+        for (d, v) in [(&dir, "old"), (&src, "new")] {
+            fs::write(d.join("LumeGX Launcher.exe"), v)?;
+        }
+        // Only in the new version.
+        fs::write(src.join("controls.example.ini"), "new")?;
+        let store = dir.join(STORE);
+        let backup = store.join("1797841656118637600-1").join("files");
+        for &f in FILES {
+            if dir.join(f).exists() {
+                copy(&dir.join(f), &backup.join(f))?;
+            }
+        }
+        seal(&backup)?;
+        fs::write(backup.with_file_name("port"), "1.0.8")?;
+        fs::write(store.join(JOURNAL), "1797841656118637600-1\n1.0.7\n1.0.8\n")?;
+        for (i, &f) in FILES.iter().enumerate().take(at + 1) {
+            let dest = dir.join(f);
+            if dest.is_dir() { fs::remove_dir_all(&dest)? } else if dest.exists() { fs::remove_file(&dest)? }
+            // The last one was taken away and its new one not put there.
+            if i < at && src.join(f).exists() {
+                copy(&src.join(f), &dest)?;
+            }
+        }
+        Ok(dir)
+    }
+
+    #[test]
+    fn an_update_cut_short_anywhere_is_put_back_at_the_next_start() -> Result<()> {
+        let t = Sandbox::new()?;
+        for at in 0..FILES.len() {
+            let dir = cut_short(&t, at)?;
+            let back = recover(&dir).context("nothing done")??;
+            assert_eq!(back, "1.0.7", "at {}", FILES[at]);
+            validate(&dir, "1.0.7")?;
+            assert_eq!(fs::read_to_string(dir.join("bin/larp.exe"))?, "1.0.7");
+            assert_eq!(fs::read_to_string(dir.join("LumeGX Launcher.exe"))?, "old");
+            assert!(dir.join(SHADERS).join("1.0.7").is_file() && !dir.join(SHADERS).join("1.0.8").exists());
+            assert!(!dir.join("controls.example.ini").exists());
+            assert!(recover(&dir).is_none(), "once");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn old_backups_and_unfinished_ones_go_and_nothing_else() -> Result<()> {
+        let t = Sandbox::new()?;
+        let store = t.0.join("store");
+        let make = |name: String, kind: Option<&str>| -> Result<()> {
+            fs::create_dir_all(store.join(&name).join("files"))?;
+            if let Some(kind) = kind {
+                fs::write(store.join(&name).join(kind), "1.0.8")?;
+            }
+            Ok(())
+        };
+        for n in 1..=5 {
+            make(format!("179784165611863760{n}-7"), Some("port"))?;
+        }
+        make("1797841656118637601-9".into(), Some("vista"))?;
+        make("1797841656118637609-7".into(), None)?;
+        make("my copy".into(), None)?;
+        // Kept whole while an update has to be put right.
+        fs::write(store.join(JOURNAL), "")?;
+        prune(&store);
+        assert_eq!(fs::read_dir(&store)?.count(), 9);
+        fs::remove_file(store.join(JOURNAL))?;
+        prune(&store);
+        let mut left: Vec<String> = fs::read_dir(&store)?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["1797841656118637601-9", "1797841656118637603-7", "1797841656118637604-7", "1797841656118637605-7", "my copy"]);
+        Ok(())
+    }
+
+    /// What a later release brings besides today's files gets there, and goes with that release.
+    #[test]
+    fn a_later_package_may_bring_files_and_none_of_the_players() -> Result<()> {
+        let t = Sandbox::new()?;
+        let dir = t.package("installed", "1.0.7")?;
+        let next = t.package("update", "1.0.8")?;
+        for f in ["launcher.ini", "data/save", "bin/fsr/a.dll", "bin/helixsr-fsr/a.dll", "bin/mine.dll"] {
+            for (d, text) in [(&dir, "local"), (&next, "theirs")] {
+                fs::create_dir_all(d.join(f).parent().unwrap())?;
+                fs::write(d.join(f), text)?;
+            }
+        }
+        for f in ["bin/new.dll", "bin/plugins/x.dll", "NOTES.txt", "bin/xess/libxess.dll", "controls.ini"] {
+            fs::create_dir_all(next.join(f).parent().unwrap())?;
+            fs::write(next.join(f), "theirs")?;
+        }
+        port(&Root::at(&dir), &next, "1.0.8", &t.0.join("step1"), None)?;
+        let read = |f: &str| fs::read_to_string(dir.join(f)).ok();
+        for f in ["launcher.ini", "data/save", "bin/fsr/a.dll", "bin/helixsr-fsr/a.dll"] {
+            assert_eq!(read(f).as_deref(), Some("local"), "{f}");
+        }
+        for f in ["bin/new.dll", "bin/plugins/x.dll", "NOTES.txt", "bin/xess/libxess.dll", "bin/mine.dll"] {
+            assert_eq!(read(f).as_deref(), Some("theirs"), "{f}");
+        }
+        assert!(read("controls.ini").is_none(), "the player's, though there is none yet");
+        // And back: as it was.
+        let back = previous(&Root::at(&dir), false).and_then(|r| r.restore).context("backup")?;
+        port(&Root::at(&dir), &back, "1.0.7", &t.0.join("step2"), None)?;
+        for f in ["bin/new.dll", "bin/plugins", "NOTES.txt"] {
+            assert!(!dir.join(f).exists(), "{f}");
+        }
+        assert_eq!(read("bin/mine.dll").as_deref(), Some("local"));
+        validate(&dir, "1.0.7")
+    }
+
+    #[test]
+    fn a_damaged_folder_is_put_right_by_the_same_version() -> Result<()> {
+        let t = Sandbox::new()?;
+        for (n, lost) in ["bin/larp.exe", SHADERS, "bin", "VERSION"].into_iter().enumerate() {
+            let dir = t.package(&format!("hurt-{n}"), "1.0.8")?;
+            fs::write(dir.join(paths::LAUNCHER_EXE), "launcher")?;
+            fs::write(dir.join("launcher.ini"), "local")?;
+            assert!(!damaged(&Root::at(&dir)));
+            let path = dir.join(lost);
+            if path.is_dir() { fs::remove_dir_all(path)? } else { fs::remove_file(path)? }
+            let root = Root::at(&dir);
+            if lost != "VERSION" {
+                assert!(damaged(&root), "{lost}");
+            }
+            port(&root, &t.package("whole", "1.0.8")?, "1.0.8", &t.0.join(format!("fix-{n}")), None)?;
+            validate(&dir, "1.0.8")?;
+            assert!(!damaged(&Root::at(&dir)));
+            assert_eq!(fs::read_to_string(dir.join("launcher.ini"))?, "local");
+            assert!(previous(&Root::at(&dir), false).is_none(), "nothing whole to go back to");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_game_does_not_start_while_files_are_moved() -> Result<()> {
+        let t = Sandbox::new()?;
+        assert!(hold(&t.0, Duration::ZERO)?.is_none(), "no update was ever made here");
+        fs::create_dir(t.0.join(STORE))?;
+        let held = hold(&t.0, Duration::ZERO)?;
+        assert!(held.is_some());
+        assert!(hold(&t.0, Duration::from_millis(150)).is_err());
+        drop(held);
+        assert!(hold(&t.0, Duration::ZERO)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn an_update_is_given_up_only_before_it_moves_files() {
+        begin();
+        assert!(cancel() && cancelled() && cancel());
+        STAGE.store(MOVING, Ordering::SeqCst);
+        assert!(!cancel() && moving() && !cancelled());
+        begin();
+    }
+
     #[test]
     fn inconsistent_package_cannot_replace_files() -> Result<()> {
         let t = Sandbox::new()?;
@@ -534,13 +871,22 @@ mod recovery_tests {
     fn independent_vista_swap_preserves_engine() -> Result<()> {
         let t = Sandbox::new()?;
         let dir = t.package("current", "1.0.7")?;
-        let me = dir.join("Vista.exe");
-        fs::write(&me, "old")?;
         let src = t.0.join("download");
         fs::write(&src, "new")?;
-        vista(&Root::at(&dir), &src, "3.0.1", &t.0.join("swap"), &me)?;
-        assert_eq!(fs::read_to_string(me)?, "new");
-        validate(&dir, "1.0.7")?;
+        // The packages' own name for it, and the one it had beside another launcher.
+        for name in [paths::LAUNCHER_EXE, "Vista.exe"] {
+            let me = dir.join(name);
+            fs::write(&me, "old")?;
+            vista(&Root::at(&dir), &src, update::VISTA, &t.0.join(format!("swap-{name}")), &me)?;
+            assert_eq!(fs::read_to_string(&me)?, "new");
+            validate(&dir, "1.0.7")?;
+            // And back again, from the copy it kept.
+            let back = previous(&Root::at(&dir), true).and_then(|r| r.restore).context("backup")?;
+            verify_snapshot(&back)?;
+            assert_eq!(fs::read_to_string(back.join("Vista.exe"))?, "old");
+        }
+        // Not a file elsewhere.
+        assert!(vista(&Root::at(&dir), &src, "3.0.1", &t.0.join("other"), &t.0.join("Vista.exe")).is_err());
         Ok(())
     }
     #[test]

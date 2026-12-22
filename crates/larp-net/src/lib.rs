@@ -6,8 +6,12 @@
 //! Scripts that downloaded and unpacked by themselves were taken by antivirus heuristics for
 //! downloaders (Kaspersky named the PowerShell launcher `HEUR:Trojan.PowerShell.Agent`), so this
 //! is done in the executables.
+//!
+//! [`discord`], the player's Discord profile, is here because both show something on it.
 
 #![cfg(windows)]
+
+pub mod discord;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -192,7 +196,13 @@ pub fn size(url: &str) -> Result<u64> {
 
 /// `url` into `out` (made as `<out>.part`, renamed when complete); `progress` is told the bytes
 /// so far and the length the answer gave.
-pub fn download(url: &str, out: &Path, mut progress: impl FnMut(u64, Option<u64>)) -> Result<()> {
+pub fn download(url: &str, out: &Path, progress: impl FnMut(u64, Option<u64>)) -> Result<()> {
+    download_until(url, out, progress, &|| false)
+}
+
+/// [`download`], given up as soon as `stop` says so (asked before each piece): an error that says
+/// `stopped`, and nothing left on disk.
+pub fn download_until(url: &str, out: &Path, mut progress: impl FnMut(u64, Option<u64>), stop: &dyn Fn() -> bool) -> Result<()> {
     let answer = ask(url, "GET", true, DOWNLOAD)?;
     if answer.status != 200 {
         bail!("{url} answered {}", answer.status);
@@ -203,6 +213,11 @@ pub fn download(url: &str, out: &Path, mut progress: impl FnMut(u64, Option<u64>
     let mut buf = vec![0u8; 1 << 16];
     let mut done = 0u64;
     loop {
+        if stop() {
+            drop(file);
+            let _ = std::fs::remove_file(&part);
+            bail!("stopped");
+        }
         let mut read = 0u32;
         // SAFETY: a request answered; a buffer of its length.
         if unsafe { WinHttpReadData(answer.request.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut read) } == 0 {

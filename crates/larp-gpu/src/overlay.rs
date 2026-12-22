@@ -104,19 +104,22 @@ pub struct Panel {
 
 /// A place a panel is drawn at, each with a panel of its own: the middle
 /// of the output (the menu's, [`show`]), its top left corner
-/// ([`show_in_corner`]) and the middle of its top ([`show_at_top`]).
+/// ([`show_in_corner`]), the middle of its top ([`show_at_top`]) and where
+/// the player wants an achievement's popup ([`show_popup`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    Popup = 3,
     /// The compact frame meter, in the top left corner too, drawn at a
     /// scale that follows the output's height (it is never shown with the
     /// performance panel, which has the corner's place).
-    Meter = 3,
+    Meter = 4,
 }
 
-const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Meter];
+/// Every place, in the order they are drawn: the menu lies over the popup.
+const PLACES: [Place; 5] = [Place::Popup, Place::Middle, Place::Corner, Place::Top, Place::Meter];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -137,7 +140,7 @@ enum Content {
     Painted(Painter),
 }
 
-static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
+static SLOTS: [Slot; 5] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 5];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -212,6 +215,58 @@ pub(crate) fn show_at_top(panel: Panel) {
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
     take_away(Place::Top);
+}
+
+/// Where on the output the popup stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PopupAt {
+    /// The middle of its foot.
+    #[default]
+    Bottom,
+    Top,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+static POPUP_AT: Mutex<PopupAt> = Mutex::new(PopupAt::Bottom);
+
+/// Shows at `at`, from the next present on, the picture `painter` paints for
+/// the output, in place of the one shown there.
+pub fn show_popup(at: PopupAt, painter: Painter) {
+    *POPUP_AT.lock().unwrap_or_else(|e| e.into_inner()) = at;
+    put_content(Place::Popup, Content::Painted(painter));
+}
+
+/// Shows no popup from the next present on.
+pub fn hide_popup() {
+    take_away(Place::Popup);
+}
+
+/// The top left corner of the popup's picture, `w` x `h`, on the output. The
+/// picture has 48 pixels of a 1080 high output around what is seen of it, so
+/// that at its edges it stands that far in. The title's own things are kept
+/// clear: at the top the compass, the health and the money, at the foot the
+/// map, the subtitles and the buttons.
+pub fn popup_corner(at: PopupAt, (width, height): (u32, u32), (w, h): (u32, u32)) -> (u32, u32) {
+    let px = |at_1080: u32| height * at_1080 / 1080;
+    let from_foot = |inset: u32| height.saturating_sub(h + px(inset));
+    let x = match at {
+        PopupAt::Bottom | PopupAt::Top => width.saturating_sub(w) / 2,
+        PopupAt::TopLeft | PopupAt::BottomLeft => 0,
+        PopupAt::TopRight | PopupAt::BottomRight => width.saturating_sub(w),
+    };
+    let y = match at {
+        PopupAt::Top | PopupAt::TopLeft | PopupAt::TopRight => px(62).min(height.saturating_sub(h)),
+        PopupAt::Bottom | PopupAt::BottomRight => from_foot(86),
+        PopupAt::BottomLeft => from_foot(172),
+    };
+    (x, y)
+}
+
+fn popup_at(output: (u32, u32), size: (u32, u32)) -> (u32, u32) {
+    popup_corner(*POPUP_AT.lock().unwrap_or_else(|e| e.into_inner()), output, size)
 }
 
 /// Whether a panel is to be drawn.
@@ -888,7 +943,7 @@ mod copy {
         None
     }
 
-static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
+    static DRAWN: [Mutex<Option<Drawn>>; 5] = [const { Mutex::new(None) }; 5];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -945,7 +1000,7 @@ static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
                 let s = scale(panel, width, height);
                 (s > 0).then(|| Look::menu(s))
             }
-            Place::Corner | Place::Top | Place::Meter => fit_corner(panel, corner_scale(height), width, height),
+            Place::Corner | Place::Top | Place::Popup | Place::Meter => fit_corner(panel, corner_scale(height), width, height),
         };
         if let Some((number, picture, look)) = picture(place, d.number, (width, height), look_of) {
             if let Some(rgba) = picture.rgba.as_ref().filter(|_| super::blend::ready(host, format)) {
@@ -967,7 +1022,7 @@ static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
                 d.number = number;
                 d.inset = 0;
                 d.blend = true;
-                return blended(host, list, back, format, width, height, d);
+                return blended(host, list, back, format, width, height, place, d);
             }
             d.blend = false;
             let pitch = (picture.width as u64 * texel.bytes() as u64)
@@ -989,12 +1044,12 @@ static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
             d.buffer = Some((resource, footprint));
             d.number = number;
             d.inset = match look {
-                Some(look) if place != Place::Middle => look.px(CORNER_INSET),
+                Some(look) if !matches!(place, Place::Middle | Place::Popup) => look.px(CORNER_INSET),
                 _ => 0,
             };
         }
         if d.blend {
-            return blended(host, list, back, format, width, height, d);
+            return blended(host, list, back, format, width, height, place, d);
         }
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
@@ -1006,6 +1061,7 @@ static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner | Place::Meter => (inset, inset),
             Place::Top => ((width - f.Width) / 2, inset),
+            Place::Popup => super::popup_at((width, height), (f.Width, f.Height)),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1026,7 +1082,9 @@ static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
         Some(buffer.clone())
     }
 
-    /// The painted picture in `d`, blended over the middle of the output.
+    /// The painted picture in `d`, blended over the output: in its middle, or
+    /// the popup in its place.
+    #[allow(clippy::too_many_arguments)]
     fn blended(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
@@ -1034,6 +1092,7 @@ static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
         format: DXGI_FORMAT,
         width: u32,
         height: u32,
+        place: Place,
         d: &Drawn,
     ) -> Option<ID3D12Resource> {
         let (buffer, footprint) = d.buffer.as_ref()?;
@@ -1041,7 +1100,10 @@ static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
         if f.Width > width || f.Height > height {
             return None;
         }
-        let at = ((width - f.Width) / 2, (height - f.Height) / 2);
+        let at = match place {
+            Place::Popup => super::popup_at((width, height), (f.Width, f.Height)),
+            _ => ((width - f.Width) / 2, (height - f.Height) / 2),
+        };
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
             .then(|| buffer.clone())
     }

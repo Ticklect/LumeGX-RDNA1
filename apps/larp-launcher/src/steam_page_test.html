@@ -1,0 +1,83 @@
+<!doctype html><html><head><title>SharedJSContext</title></head><body><div id="root"></div><script>
+// What steam_page.js finds in Steam, as the client of December 2026 has it, small enough to
+// read: React's tree with the query cache and a page of a shortcut, and the globals.
+// Opened as https://steamloopback.host/index.html for the test in steam_page.rs.
+const APP = 0x90000001, USER = '76561190000000001';
+const cache = new Map();
+let puts = 0;
+const client = {
+  getQueryCache() { return cache; },
+  getQueryState(key) { return cache.get(JSON.stringify(key)); },
+  setQueryDefaults() {},
+  setQueryData(key, data, options) { puts++; cache.set(JSON.stringify(key), { data, dataUpdatedAt: options.updatedAt }); return data; },
+};
+window.App = { m_CurrentUser: { strSteamID: USER } };
+window.urlStore = { base: 'https://cdn/', BuildCachedAchievementIconURL(app, name) { return this.base + app + '/' + name; } };
+window.SteamClient = { Apps: { GetMyAchievementsForApp(id) { return Promise.resolve({ result: 1, data: { rgAchievements: [this === SteamClient.Apps, id] } }); } } };
+// An older launcher has been here: its answer stands in the client's place, and its word for it.
+const client0 = SteamClient.Apps.GetMyAchievementsForApp;
+SteamClient.Apps.GetMyAchievementsForApp = function (id) { return Number(id) === APP ? Promise.resolve({ data: { rgAchievements: ['old'] } }) : client0.call(this, id); };
+window.__LUMEGX__ = { page: true, payload: { app: APP, rows: [] } };
+// React calls what a class has when it draws: here `draw` does.
+class Page {
+  constructor(app = 0) { this.memo = null; this.updates = 0; this.props = { overview: { appid: app, shortcut: true } }; }
+  GetSections(overview) {
+    const list = new Set(overview.shortcut ? ['nonsteam', 'notes', 'screenshots'] : ['info', 'achievements']);
+    if (!this.memo || this.memo.size !== list.size) this.memo = list;
+    return this.memo;
+  }
+  forceUpdate() { this.updates++; this.componentDidUpdate?.(); }
+}
+const page = new Page(APP);
+const overview = { minutes_playtime_forever: 3, rt_last_time_played: 5 };
+const details = { nPlaytimeForever: 0, rtLastTimePlayed: 0 };
+window.appStore = { GetAppOverviewByAppID: (id) => (id === APP ? overview : null) };
+window.appDetailsStore = { GetAppDetails: (id) => (id === APP ? details : null) };
+const fiber = (o) => ({ stateNode: null, memoizedProps: null, child: null, sibling: null, return: null, ...o });
+// The page's two columns: the right one with the achievements card, the left one beside it.
+const columns = document.createElement('div'), rightColumn = document.createElement('div'), leftColumn = document.createElement('div');
+columns.append(rightColumn, leftColumn);
+document.body.append(columns);
+const card = fiber({ memoizedProps: { name: 'achievements', parent: page } });
+const right = fiber({ stateNode: rightColumn, child: card });
+card.return = right;
+page._reactInternals = { child: right };
+const leaf = fiber({ stateNode: page });
+const provider = fiber({ memoizedProps: { client }, child: leaf });
+document.getElementById('root')['__reactContainer$abc'] = fiber({ child: fiber({ stateNode: {}, memoizedProps: { client: {} }, sibling: provider }) });
+window.lumegxTest = async () => {
+  const get = (...k) => cache.get(JSON.stringify(['achievements', APP, ...k]));
+  const wrong = [];
+  const is = (name, a, b) => { if (JSON.stringify(a) !== JSON.stringify(b)) wrong.push(`${name}: ${JSON.stringify(a)}`); };
+  const schema = get('schema_v2').data.groups[0], user = get('user_achievements', USER), mine = user.data;
+  const earned = Object.values(mine.achievements).filter((a) => a.unlocked);
+  is('rows', schema.achievements.length, 55);
+  is('user', [earned.length, mine.groups[0].completed_achievements, mine.groups[0].is_achievable], [10, 10, true]);
+  is('secret', schema.achievements.filter((a) => a.hidden).length, 28 - earned.filter((a) => a.internal_key <= 12).length);
+  is('progress', schema.achievements.filter((a) => a.max_progress).map((a) => a.internal_key), [14]);
+  is('older form', [get('schema').data === get('schema_v2').data, get('local_user_achievements', USER).data], [true, null]);
+  // Not old for Steam before days have gone by, and within what a timer can wait.
+  is('fresh', user.dataUpdatedAt - Date.now() > 86400e3 && user.dataUpdatedAt - Date.now() < 2 ** 31, true);
+  const url = urlStore.BuildCachedAchievementIconURL(APP, schema.achievements[1].icon_achieved);
+  const image = new Image(); image.src = url; await image.decode();
+  is('icon', [image.width, image.height], [128, 128]);
+  is('other icon', urlStore.BuildCachedAchievementIconURL(570, 'a.jpg'), 'https://cdn/570/a.jpg');
+  const ours = page.GetSections({ appid: APP, shortcut: true });
+  is('sections', [...ours], ['notes', 'screenshots', 'achievements']);
+  is('the same list again', ours === page.GetSections({ appid: APP, shortcut: true }), true);
+  is('another shortcut', [...new Page().GetSections({ appid: 5, shortcut: true })], ['nonsteam', 'notes', 'screenshots']);
+  // Once as the class was changed, once for the data that changed after.
+  is('drawn anew', page.updates, 2);
+  const box = leftColumn.querySelector('[data-lumegx]'), texts = [...box.querySelectorAll('div')].filter((e) => !e.children.length && e.textContent).map((e) => e.textContent);
+  is('boxes', leftColumn.children.length, 1);
+  // Runs of the last minutes are today's unless midnight has just gone by.
+  is('days', [texts[0], texts.includes('Hoje'), texts.includes('Ontem'), texts.includes('Você jogou por 2 h'), texts.some((t) => /^[^ ]+, \d+ de /.test(t)), texts.includes('Você jogou por 32 min')], ['Atividade', true, true, true, true, true]);
+  is('two runs', texts.some((t) => t === 'Você jogou por 3 min em 2 sessões'), true);
+  is('hours', [overview.minutes_playtime_forever, overview.rt_last_time_played > 1e9, details.nPlaytimeForever, details.rtLastTimePlayed === overview.rt_last_time_played], [155, true, 155, true]);
+  const all = (await SteamClient.Apps.GetMyAchievementsForApp(String(APP))).data.rgAchievements;
+  is('all page', [all.length, all.filter((a) => a.bAchieved).length, all[1]?.strImage === schema.achievements[1].icon_achieved], [55, 10, true]);
+  is('other apps', (await SteamClient.Apps.GetMyAchievementsForApp('570')).data.rgAchievements, [true, '570']);
+  return wrong.length ? wrong.join(' | ') : 'ok';
+};
+window.lumegxPuts = () => puts;
+</script></body></html>

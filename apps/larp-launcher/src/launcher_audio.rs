@@ -1,5 +1,5 @@
 #![allow(dead_code)]
-//! LumeGX launcher audio: the intro sound, then the menu songs.
+//! LumeGX launcher audio: the intro sound, then the menu song.
 //!
 //! Cargo.toml:
 //!   rodio = { version = "0.23", default-features = false, features = ["playback", "vorbis"] }
@@ -7,9 +7,9 @@
 //!
 //! Timing, from the first frame of the splash:
 //!   0.00 s  intro starts (sun opens at 0.85 s, launcher fades in 2.34 to 2.87 s)
-//!   2.34 s  song 1 "Daybreak" hits bar 1 (kick + hook) as the launcher appears
-//!   after that, the playlist moves on to a random song, overlapping the end of one
-//!   with the start of the next by that song's `overlap` so there is never a gap.
+//!   2.34 s  the song "Last Exit Before Dawn" starts as the launcher appears
+//!   at its end it starts again, the end of one round overlapping the start of the next
+//!   by the song's `overlap` so there is never a gap.
 //! Everything is scheduled on the audio clock, so it does not depend on egui repaints.
 //! Songs are streamed from the embedded OGG files, not decoded into memory up front.
 
@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use rodio::{ChannelCount, Sample, SampleRate, Source};
 
-/// Pick the intro: A sunrise (song 1 is written to follow it), B synthwave hit, C minimal chime.
+/// Pick the intro: A sunrise, B synthwave hit, C minimal chime.
 static INTRO_OGG: &[u8] = include_bytes!("../assets/sound/lumegx_intro_A_sunrise.ogg");
 
 /// One menu song. `frames` is its exact length at 48 kHz; the OGG decoder can add a few ms
@@ -31,18 +31,18 @@ pub struct Track {
     pub overlap: Duration,
 }
 
-/// The first entry always plays first, right after the intro. Add more songs here;
-/// after the first, the playlist picks at random and never plays the same song twice in a row.
-pub static TRACKS: &[Track] = &[
-    Track { name: "Daybreak", ogg: include_bytes!("../assets/sound/lumegx_song1_daybreak.ogg"), frames: 9_212_307, overlap: Duration::from_secs(3) },
-    Track { name: "Horizon Line", ogg: include_bytes!("../assets/sound/lumegx_song2_horizon_line.ogg"), frames: 8_722_909, overlap: Duration::from_secs(3) },
-    Track { name: "Afterglow", ogg: include_bytes!("../assets/sound/lumegx_song3_afterglow.ogg"), frames: 8_696_170, overlap: Duration::from_secs(3) },
-    Track { name: "Night Drive", ogg: include_bytes!("../assets/sound/lumegx_song4_night_drive.ogg"), frames: 8_147_796, overlap: Duration::from_secs(3) },
-    // A calmer song, if you want it in the rotation:
-    // Track { name: "Sunrise", ogg: include_bytes!("../assets/sound/lumegx_song1_sunrise.ogg"), frames: 14_368_000, overlap: Duration::from_secs(6) },
-];
+/// The menu's one song: it starts right after the intro and goes round, its end under its own
+/// start. With more entries the first still plays first, and the playlist then picks at random,
+/// never the same song twice in a row (the four before this one are still in `assets/sound`).
+pub static TRACKS: &[Track] = &[Track {
+    name: "Last Exit Before Dawn",
+    ogg: include_bytes!("../assets/sound/lumegx_song5_last_exit_before_dawn.ogg"),
+    frames: 8_542_668,
+    // It dies away by itself over its last four seconds.
+    overlap: Duration::from_secs(5),
+}];
 
-/// Song 1 starts with its hook on bar 1, timed to the launcher appearing.
+/// The song starts as the launcher appears.
 const SONG_DELAY: Duration = Duration::from_millis(2340);
 const SONG_FADE_IN: Duration = Duration::from_millis(10); // just enough to rule out a click
 

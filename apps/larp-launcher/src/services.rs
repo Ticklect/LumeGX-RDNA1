@@ -160,20 +160,13 @@ pub fn report_url(crash: Option<(&Crash, &str)>, version: &str, card: &str, syst
     url
 }
 
-/// The logs' zip that `larp.exe zip-logs` makes now, shown in Explorer; none when it made none.
+/// The logs' zip that `larp.exe zip-logs` makes now; none when it made none.
 ///
 /// It says where it put the zip (`Logs zipped (… KB, …): <path>`), which is `logs` or, with no
 /// `logs` folder, the game folder itself; with no logs at all it makes an empty zip and says
 /// "No log files found yet.". The zip is taken from that line, so that a failed run, or one with
 /// nothing to zip, does not hand an older zip from `logs` to a new report. An older `larp.exe`
 /// that says nothing: the newest zip in `logs`, if made by this run.
-pub fn log_zip(layer: &Layer) -> Option<PathBuf> {
-    let zip = make_log_zip(layer)?;
-    crate::paths::show_in_folder(&zip);
-    Some(zip)
-}
-
-/// The logs' zip that `larp.exe zip-logs` makes now, as [`log_zip`], without showing it.
 pub fn make_log_zip(layer: &Layer) -> Option<PathBuf> {
     use std::os::windows::process::CommandExt;
     let started = std::time::SystemTime::now();
@@ -192,6 +185,24 @@ pub fn make_log_zip(layer: &Layer) -> Option<PathBuf> {
         Made::Unsaid => newest_zip_since(&layer.home.join("logs"), started)?,
     };
     zip.is_file().then_some(zip)
+}
+
+/// The last thing the game said in `play.log`: its error where it gave one, without the
+/// terminal's colours, some 300 letters at most.
+pub fn last_words(layer: &Layer) -> Option<String> {
+    let bytes = std::fs::read(layer.home.join("logs").join("play.log")).ok()?;
+    let text = String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(64 << 10)..]).into_owned();
+    let plain = |line: &str| {
+        let mut out = String::new();
+        let mut parts = line.split('\u{1b}');
+        out.push_str(parts.next().unwrap_or_default());
+        for part in parts {
+            out.push_str(part.split_once('m').map_or("", |(_, rest)| rest));
+        }
+        out.trim().chars().take(300).collect::<String>()
+    };
+    let lines: Vec<String> = text.lines().map(plain).filter(|l| !l.is_empty()).collect();
+    lines.iter().rfind(|l| l.starts_with("Error:")).or(lines.last()).cloned()
 }
 
 /// What `larp.exe zip-logs` said it made.
@@ -335,6 +346,13 @@ pub fn nv_heap_mb(layer: &Layer) -> Option<u32> {
         .and_then(|n| n.parse::<u32>().ok())
         .unwrap_or(512);
     Some(mb)
+}
+
+/// Sets NVIDIA's shader heap for `larp.exe` to 2048 MiB, which Windows asks the player's
+/// permission for; its size after.
+pub fn set_nv_heap(layer: &Layer) -> Option<u32> {
+    crate::paths::helper_elevated(&layer.exe, "nv-profile --mb 2048");
+    nv_heap_mb(layer)
 }
 
 /// Whether `what` says the card stopped (device removed, a list that did not reset).

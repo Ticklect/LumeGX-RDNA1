@@ -185,8 +185,9 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{
-    WindowMessageHandler, alt_enter, ask_borderless, borderless_status, dispatch_presenter_message, dred_after_crash, on_every_report,
-    on_failure, on_frame_thread, on_presenter_message, on_report,
+    HostAdapter, host_adapter,
+    WindowMessageHandler, alt_enter, ask_borderless, borderless_status, dispatch_presenter_message, dred_after_crash, name_window,
+    on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report, window_name,
 };
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;

@@ -3,6 +3,12 @@
   "name": "简体中文",
   "aliases": ["zh", "zh-Hans", "zh-Hans-CN", "zh-SG", "zh-Hans-SG"],
   "messages": {
+    "achievements.unlocked": "已解锁成就",
+    "achievements.gold": "金牌成就",
+    "achievements.platinum": "白金成就",
+    "achievements.many": "已解锁 {0} 项成就",
+    "achievements.from_save": "已在你的存档中",
+    "achievements.number": "成就 {0} 号",
     "look.start.controls.label": "输入模式",
     "look.start.controls.about": "兼容层使用的输入设备：自动（手柄与键鼠同时可用）、仅键盘和鼠标，或仅手柄。下次启动生效。",
     "controls.about.keyboard_driving": "启用后，W/S 控制汽车、船只和摩托车的油门与刹车。需要重启游戏。",

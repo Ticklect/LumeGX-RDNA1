@@ -2562,6 +2562,26 @@ fn say_features(caps: &crate::caps::Caps, native_half: bool, rdna2: bool) {
 /// that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`. Falls back to the
 /// default adapter if `IDXGIFactory6` enumeration yields none.
 unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
+    unsafe { pick_host_device() }.map(|(device, _)| device)
+}
+
+/// The card a run uses (`larp adapter`).
+#[derive(Clone, Debug)]
+pub struct HostAdapter {
+    pub name: String,
+    pub memory_mb: u64,
+    /// Its PCI vendor.
+    pub vendor: u32,
+}
+
+/// The card [`create_host_device`] picks, by making the device as a run does.
+pub fn host_adapter() -> windows::core::Result<HostAdapter> {
+    // SAFETY: makes a device and lets it go.
+    unsafe { pick_host_device() }?.1.ok_or_else(windows::core::Error::empty)
+}
+
+/// The device, and its card where the enumeration named it (not for the default adapter).
+unsafe fn pick_host_device() -> windows::core::Result<(ID3D12Device, Option<HostAdapter>)> {
     // Before any D3D12 device: the request removes devices made before it.
     crate::uploadheaps::opt_in();
     let mut last_err: Option<windows::core::Error> = None;
@@ -2598,7 +2618,7 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
                             vram_mb,
                             "host device: selected high-performance adapter"
                         );
-                        return Ok(dev);
+                        return Ok((dev, Some(HostAdapter { name, memory_mb: vram_mb as u64, vendor })));
                     }
                     Err(e) => {
                         tracing::info!(
@@ -2628,7 +2648,7 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.map_err(|e| last_err.clone().unwrap_or(e))?;
     let device = device.ok_or_else(|| last_err.clone().unwrap_or_else(windows::core::Error::empty))?;
     enhanced_barriers(&device).map_err(|e| last_err.unwrap_or(e))?;
-    Ok(device)
+    Ok((device, None))
 }
 
 /// What the host device must have for the layer's barriers: D3D12 enhanced
@@ -14875,8 +14895,32 @@ impl Plots {
 
 mod window;
 
-/// The frame rate, shown in the window's caption every second and logged
-/// every few seconds.
+/// The name the title's window goes by ([`name_window`]).
+static WINDOW_NAME: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// Names the title's window `name`, in place of the title's own name for it
+/// and the frame rate after that. Called before the title runs. (Discord
+/// names a program the player adds to their games by its window.)
+pub fn name_window(name: &'static str) {
+    let _ = WINDOW_NAME.set(name);
+}
+
+/// The name [`name_window`] gave, if any.
+pub fn window_name() -> Option<&'static str> {
+    WINDOW_NAME.get().copied()
+}
+
+/// The window's own text, read without a message.
+fn window_text(hwnd: HWND) -> Vec<u16> {
+    let mut buffer = vec![0u16; 512];
+    // SAFETY: a window handle and a buffer of that length.
+    let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
+    buffer.truncate(n.max(0) as usize);
+    buffer
+}
+
+/// The frame rate, shown in the window's caption every second (unless
+/// [`name_window`] named it) and logged every few seconds.
 struct Meter {
     since: std::time::Instant,
     frames: u32,
@@ -15362,17 +15406,18 @@ impl Meter {
                 }
             }
         }
-        if self.caption.is_none() {
-            // The window's own text, read without a message.
-            let mut buffer = vec![0u16; 512];
-            // SAFETY: a window handle and a buffer of that length.
-            let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
-            buffer.truncate(n.max(0) as usize);
-            self.caption = Some(buffer);
-        }
-        let Some(caption) = &self.caption else { return };
-        let text = format!(" | LumeGX {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame{}{}{}", crate::ambient::title(), crate::exposure::title(), crate::postsweep::title());
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
+        let mut text: Vec<u16> = if let Some(name) = window_name() {
+            let name: Vec<u16> = name.encode_utf16().collect();
+            // Named as it was made: only a title that named it again has it written.
+            if window_text(hwnd) == name {
+                return;
+            }
+            name
+        } else {
+            let caption = self.caption.get_or_insert_with(|| window_text(hwnd));
+            let text = format!(" | LumeGX {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame{}{}{}", crate::ambient::title(), crate::exposure::title(), crate::postsweep::title());
+            caption.iter().copied().chain(text.encode_utf16()).collect()
+        };
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
         // which may not pump for a while), so a thread of ours does it and

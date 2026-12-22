@@ -84,6 +84,10 @@ pub fn run(
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     larp_hle::modules::files::mount_at('T', &temp);
     larp_hle::runtime::set_title(larp_hle::runtime::Title { storage, ..title });
+    // The achievements, kept beside the saves.
+    if let Some(folder) = larp_hle::runtime::title().settings_file().parent() {
+        larp_hle::achievements::start(folder);
+    }
     // The command line's console, else the one chosen in the settings menu
     // (kept beside the settings file), else Series X.
     let chosen = larp_hle::settings::chosen_console(&larp_hle::runtime::title().settings_file());
@@ -280,6 +284,8 @@ pub fn run(
     // Start only after setup succeeds, immediately before title code can run.
     // The guard joins its worker before the mapped image is released.
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
+    // The game on the player's Discord profile (`LARP_DISCORD=1`), until this process ends.
+    crate::discord::start(larp_hle::runtime::title().id);
     // SAFETY: imports are bound; from here on we run title code.
     let main =
         unsafe { image.clone().spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
@@ -738,7 +744,12 @@ pub fn menu_choices(exe: &Path, stream: Option<StreamBudget>, card: Option<u64>)
             "keys" => Some("keys"),
             _ => None,
         }),
-        ("ds_triggers", "LARP_DS_TRIGGERS", |v| (v == "1").then_some("1")),
+        // Off has to be said: with nothing set they work whenever a DualSense is connected.
+        ("ds_triggers", "LARP_DS_TRIGGERS", |v| match v {
+            "0" => Some("0"),
+            "1" => Some("1"),
+            _ => None,
+        }),
         ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
         ("perf_overlay", "LARP_PERF_OVERLAY", |v| match v {
             "1" => Some("1"),

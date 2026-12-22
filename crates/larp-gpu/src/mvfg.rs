@@ -622,4 +622,159 @@ mod card {
         unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("a device");
         super::Shared::new(&device.expect("a device")).map(|_| ()).expect("the passes");
     }
+
+    /// A picture that moves 16 pixels between two frames, generated at 2x, 3x and 4x: each generated frame holds
+    /// the bar at its own even step of the way, neither of the two real pictures again.
+    #[test]
+    #[ignore = "requires D3D12, no title"]
+    fn each_multiplier_generates_its_steps() {
+        use super::*;
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+        const W: u32 = 256;
+        const H: u32 = 144;
+        const PITCH: usize = 1024; // 256 texels of four bytes: aligned as copies need.
+        let host = crate::host::host().expect("a device");
+        let device = &host.device;
+        let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        let buffer = |kind, state| {
+            let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: (PITCH * H as usize) as u64,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation.
+            unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made) }.unwrap();
+            made.unwrap()
+        };
+        let texture = |format, flags, state| make_resource(&texture_desc([W, H], format, flags), state, "a test texture").unwrap();
+        let copy = |list: &ID3D12GraphicsCommandList, tex: &ID3D12Resource, buf: &ID3D12Resource, format, up: bool| {
+            let mut t = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(tex.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let mut b = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(buf.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: W, Height: H, Depth: 1, RowPitch: PITCH as u32 },
+                    },
+                },
+            };
+            // SAFETY: live resources in copy states; the references cloned above are let go once.
+            unsafe {
+                if up { list.CopyTextureRegion(&t, 0, 0, 0, &b, None) } else { list.CopyTextureRegion(&b, 0, 0, 0, &t, None) }
+                std::mem::ManuallyDrop::drop(&mut t.pResource);
+                std::mem::ManuallyDrop::drop(&mut b.pResource);
+            }
+        };
+        let fill = |buf: &ID3D12Resource, texel: &dyn Fn(u32) -> [u8; 4]| {
+            let mut p = std::ptr::null_mut();
+            // SAFETY: an upload buffer of H rows of PITCH bytes.
+            unsafe {
+                buf.Map(0, None, Some(&mut p)).unwrap();
+                let bytes = std::slice::from_raw_parts_mut(p.cast::<u8>(), PITCH * H as usize);
+                for (i, out) in bytes.chunks_exact_mut(4).enumerate() {
+                    out.copy_from_slice(&texel(i as u32 % W));
+                }
+                buf.Unmap(0, None);
+            }
+        };
+        // SAFETY: plain creation of a queue, its fence and event.
+        let (queue, fence, event) = unsafe {
+            (
+                device.CreateCommandQueue::<ID3D12CommandQueue>(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap(),
+                device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).unwrap(),
+                CreateEventW(None, false, false, None).unwrap(),
+            )
+        };
+        let turn = std::cell::Cell::new(0u64);
+        let run = |record: &mut dyn FnMut(&ID3D12GraphicsCommandList)| {
+            turn.set(turn.get() + 1);
+            // SAFETY: a list recorded, closed, run and waited for before anything of it is let go.
+            unsafe {
+                let kind = D3D12_COMMAND_LIST_TYPE_DIRECT;
+                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind).unwrap();
+                let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None).unwrap();
+                record(&list);
+                list.Close().unwrap();
+                queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&list).unwrap())]);
+                queue.Signal(&fence, turn.get()).unwrap();
+                fence.SetEventOnCompletion(turn.get(), event).unwrap();
+                WaitForSingleObject(event, INFINITE);
+                device.GetDeviceRemovedReason().unwrap();
+            }
+        };
+        let (color, deep, motion) = (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R16G16_FLOAT);
+        let none = D3D12_RESOURCE_FLAG_NONE;
+        for count in 1..=MOST as usize {
+            let context = Context::make([W, H], color, [W, H]).unwrap();
+            let outputs: Vec<_> = (0..count)
+                .map(|_| texture(color, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+                .collect();
+            let back: Vec<_> = (0..count).map(|_| buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST)).collect();
+            for bar in [100u32, 116] {
+                let made = [color, deep, motion].map(|f| (texture(f, none, D3D12_RESOURCE_STATE_COPY_DEST), f));
+                let ups = [0; 3].map(|_| buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ));
+                fill(&ups[0], &|x| if (bar..bar + 32).contains(&x) { [255; 4] } else { [0, 0, 0, 255] });
+                fill(&ups[1], &|_| 0.1f32.to_le_bytes());
+                // 16 pixels back to the frame before, across: -16 as a half, and 0.
+                fill(&ups[2], &|_| [0x00, 0xCC, 0, 0]);
+                let mut retired = Vec::new();
+                run(&mut |list| {
+                    for ((tex, format), up) in made.iter().zip(&ups) {
+                        copy(list, tex, up, *format, true);
+                        // SAFETY: an open list.
+                        unsafe { list.ResourceBarrier(&[transition(tex, D3D12_RESOURCE_STATE_COPY_DEST, read)]) };
+                    }
+                    let frame = Frame {
+                        depth: &made[1].0,
+                        vectors: &made[2].0,
+                        picture: &made[0].0,
+                        outputs: &outputs,
+                        size: [W, H],
+                        format: color,
+                        render: [W, H],
+                        vectors_size: [W, H],
+                        vectors_scale: [1.0, 1.0],
+                        planes: [0.1, 1000.0],
+                        depth_inverted: true,
+                        reset: false,
+                    };
+                    context.generate(list, &frame, &mut retired).unwrap();
+                    for (tex, buf) in outputs.iter().zip(&back) {
+                        let (uav, source) = (D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        // SAFETY: an open list.
+                        unsafe { list.ResourceBarrier(&[transition(tex, uav, source)]) };
+                        copy(list, tex, buf, color, false);
+                        // SAFETY: as above.
+                        unsafe { list.ResourceBarrier(&[transition(tex, source, uav)]) };
+                    }
+                });
+            }
+            for (k, buf) in back.iter().enumerate() {
+                let mut p = std::ptr::null_mut();
+                // SAFETY: a readback buffer of H rows, its copy done.
+                let row: Vec<f32> = unsafe {
+                    buf.Map(0, None, Some(&mut p)).unwrap();
+                    let bytes = std::slice::from_raw_parts(p.cast::<u8>().add(PITCH * (H as usize / 2)), PITCH);
+                    bytes.chunks_exact(4).map(|t| f32::from(t[0]) / 255.0).collect()
+                };
+                let width: f32 = row.iter().sum();
+                let start = row.iter().enumerate().map(|(x, v)| x as f32 * v).sum::<f32>() / width - 15.5;
+                let want = 100.0 + 16.0 * (k + 1) as f32 / (count + 1) as f32;
+                println!("{}x, picture {}: bar at {start:.2} (wanted {want:.2}), {width:.1} wide", count + 1, k + 1);
+                assert!((start - want).abs() < 1.0 && (width - 32.0).abs() < 2.0, "{}x, picture {}", count + 1, k + 1);
+            }
+        }
+    }
 }

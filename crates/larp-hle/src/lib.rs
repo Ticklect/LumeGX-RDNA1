@@ -28,6 +28,8 @@ macro_rules! assert_layout {
     }};
 }
 
+pub mod achievements;
+mod chime;
 pub mod firstperson;
 mod host;
 pub mod modules;

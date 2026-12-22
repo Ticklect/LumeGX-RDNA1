@@ -22,7 +22,7 @@ fn main() {
     let manifest =
         PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
-    let version = "3.1.0";
+    let version = "3.1.1";
     if let Some(repo) = option_env!("VISTA_RELEASE_REPO") {
         assert!(
             repo.split('/').count() == 2

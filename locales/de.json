@@ -3,6 +3,12 @@
   "name": "Deutsch",
   "aliases": ["de-DE", "de-AT", "de-CH", "de-LI", "de-LU"],
   "messages": {
+    "achievements.unlocked": "Erfolg freigeschaltet",
+    "achievements.gold": "Gold-Erfolg",
+    "achievements.platinum": "Platin",
+    "achievements.many": "{0} Erfolge freigeschaltet",
+    "achievements.from_save": "Schon in deinem Spielstand",
+    "achievements.number": "Erfolg Nr. {0}",
     "look.start.controls.label": "Eingabemodus",
     "look.start.controls.about": "Welche Eingabegeräte verwendet werden: Auto (Controller sowie Tastatur/Maus gleichzeitig), nur Tastatur & Maus oder nur Controller. Wirkt beim nächsten Start.",
     "controls.about.keyboard_driving": "Wenn aktiviert, steuern W/S Gas und Bremse in Autos, Booten und Motorrädern. Ein Neustart des Spiels ist erforderlich.",

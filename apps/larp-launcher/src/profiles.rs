@@ -202,9 +202,10 @@ pub fn resolve(p: &Profile, s: &Settings, host: &Host) -> Vec<(&'static str, Str
                     out.push((key, format!("{f} {mode}")));
                 }
             }
-            // FSR's own version choice; DLSS and XeSS have none of it.
+            // FSR's own version choice; DLSS and XeSS have none of it. HelixSR's FSR 4 stays where it
+            // is chosen: "newest" is FSR 3.1 on the cards it is for.
             "fsr_version" => {
-                if family == Some("fsr") {
+                if family == Some("fsr") && s.get("fsr_version") != "helix" {
                     out.push((key, value.to_owned()));
                 }
             }

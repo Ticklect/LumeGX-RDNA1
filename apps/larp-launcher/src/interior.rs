@@ -709,6 +709,8 @@ impl App {
             "\u{e7fc}",
             true,
         );
+        let row = slot(ui, 64.);
+        self.switch(ui, row, "discord", "discord", "discord_note", "\u{e8bd}");
         self.pad(ui);
         // The suggestion for this PC.
         let pair = slot(ui, 65.);
@@ -786,7 +788,8 @@ impl App {
             self.folder_rx = Some(rx);
         }
         if dir != self.s.get("game_dir") {
-            self.s.set("game_dir", dir.trim_end_matches('\\').replace(['\r', '\n', '\0'], ""));
+            // As typed: a `\` taken off its end could never be typed on from.
+            self.s.set("game_dir", dir.replace(['\r', '\n', '\0'], ""));
         }
         self.pad(ui);
         self.group(ui, self.t("grp_status"));
@@ -832,9 +835,15 @@ impl App {
         #[derive(Clone, Copy, PartialEq)]
         enum Dot {
             Good,
+            /// Not here, and nothing chosen needs it: an offer, not a problem.
+            Offer,
             Warn,
             Bad,
         }
+        // A set that is not here: a warning only when a choice asks for it.
+        let absent = |needed: bool| if needed { Dot::Warn } else { Dot::Offer };
+        let upscaler = play::missing_upscaler(&self.s, l);
+        let dlss_chosen = self.s.get("upscaler").starts_with("dlss ");
         let mut rows: Vec<(&str, Dot, String, String, Option<deps::Set>)> = Vec::new();
         let found = self.t("found").to_owned();
         // A set that is there: found, or, when its DLLs are not the ones fetched (see
@@ -897,13 +906,13 @@ impl App {
         } else {
             rows.push((
                 "st_fsr",
-                Dot::Warn,
+                absent(upscaler.is_some() || self.s.get("frame_generation").starts_with("fsr ")),
                 self.t("fsr_missing").to_owned(),
                 String::new(),
                 Some(deps::Set::Fsr),
             ));
         }
-        if self.has_nvidia {
+        if self.has_rtx {
             if play::has_dlss(l) {
                 rows.push(there(
                     "st_dlss",
@@ -914,7 +923,7 @@ impl App {
             } else {
                 rows.push((
                     "st_dlss",
-                    Dot::Warn,
+                    absent(upscaler == Some("DLSS")),
                     self.t("dlss_missing").to_owned(),
                     String::new(),
                     Some(deps::Set::Dlss),
@@ -932,7 +941,7 @@ impl App {
                 )),
                 None => rows.push((
                     "st_helixsr",
-                    Dot::Warn,
+                    absent(upscaler == Some("DLSS")),
                     self.t("helixsr_missing").to_owned(),
                     String::new(),
                     Some(deps::Set::Helixsr),
@@ -944,7 +953,7 @@ impl App {
                     Some(dir) => rows.push(("st_helixfsr", Dot::Good, found.clone(), dir.display().to_string(), None)),
                     None => rows.push((
                         "st_helixfsr",
-                        Dot::Warn,
+                        absent(self.s.get("fsr_version") == "helix"),
                         self.t("helixfsr_missing").to_owned(),
                         String::new(),
                         Some(deps::Set::HelixFsr),
@@ -963,7 +972,7 @@ impl App {
                     )),
                     None => rows.push((
                         "st_presetk",
-                        Dot::Warn,
+                        absent(dlss_chosen && self.s.get("dlss_model") == "k"),
                         self.t("presetk_missing").to_owned(),
                         String::new(),
                         Some(deps::Set::PresetK),
@@ -981,7 +990,7 @@ impl App {
         } else {
             rows.push((
                 "st_xess",
-                Dot::Warn,
+                absent(upscaler == Some("XeSS")),
                 self.t("xess_missing").to_owned(),
                 String::new(),
                 Some(deps::Set::Xess),
@@ -1027,6 +1036,7 @@ impl App {
                 let p = ui.painter();
                 let tone = match dot {
                     Dot::Good => c::GOOD,
+                    Dot::Offer => c::SUB,
                     Dot::Warn => GOLD,
                     Dot::Bad => c::BAD,
                 };
@@ -1042,7 +1052,11 @@ impl App {
                 center(
                     p,
                     pt,
-                    if *dot == Dot::Good { "\u{e73e}" } else { "!" },
+                    match dot {
+                        Dot::Good => "\u{e73e}",
+                        Dot::Offer => "+",
+                        Dot::Warn | Dot::Bad => "!",
+                    },
                     if *dot == Dot::Good {
                         icon(8.)
                     } else {
@@ -1132,6 +1146,14 @@ impl App {
                 // Someone else's program, NVIDIA's DLL under NVIDIA's license, a long build: asked first.
                 let key = if set == deps::Set::PresetK { "m_presetk" } else { "m_helixsr" };
                 self.ask(self.t(key), Kind::Question, Then::Deps(vec![set]));
+            } else if self.swaps.iter().any(|(s, _)| *s == set) {
+                // Files the player may have put there.
+                let text = self.tr(
+                    "Estos archivos no son los que descarga el launcher. ¿Cambiarlos por los originales?\n\nLos actuales se guardan al lado, con .before en el nombre.",
+                    "Estes arquivos não são os que o launcher baixa. Trocar pelos originais?\n\nOs atuais ficam guardados ao lado, com .before no nome.",
+                    "These files are not the ones the launcher fetches. Replace them with the originals?\n\nThe present ones are kept beside them, with .before in the name.",
+                );
+                self.ask(text, Kind::Question, Then::Deps(vec![set]));
             } else {
                 self.start_task(Work::Deps(vec![set]));
             }
@@ -1343,7 +1365,7 @@ impl App {
         self.pad(ui);
         self.group(ui, self.t("grp_aa"));
         let uses_fsr = fsr && self.s.get("upscaler") != "game taa";
-        let note = if !self.has_nvidia && play::helixsr_dll(self.root.layer.as_ref()).is_none() {
+        let note = if !self.has_rtx && play::helixsr_dll(self.root.layer.as_ref()).is_none() {
             "upscaler_note_hx"
         } else {
             "upscaler_note"
@@ -1365,9 +1387,10 @@ impl App {
             ("fsr_version",
             "fsr_version_note"),
             "\u{e8b1}",
-            uses_fsr,
+            // It is the upscaler's: DLSS and XeSS run without it.
+            fsr && self.s.get("upscaler").starts_with("fsr "),
         );
-        if !self.has_nvidia && play::helixsr_k_dll(self.root.layer.as_ref()).is_some() {
+        if !self.has_rtx && play::helixsr_k_dll(self.root.layer.as_ref()).is_some() {
             let r = slot(ui, 65.);
             self.choose(
                 ui,
@@ -1378,7 +1401,7 @@ impl App {
                 "\u{e7f4}",
                 self.s.get("upscaler").starts_with("dlss "),
             );
-        } else if !self.has_nvidia && play::helixsr_dll(self.root.layer.as_ref()).is_some() {
+        } else if !self.has_rtx && play::helixsr_dll(self.root.layer.as_ref()).is_some() {
             // HelixSR is there, its Preset K is not: where it is got.
             banner(ui, self.t("presetk_hint"), false);
         }

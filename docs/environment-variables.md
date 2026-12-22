@@ -21,6 +21,15 @@
 
 Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe run`):
 
+### Achievements
+| Variable | Values | Default | Description |
+|---|---|---|---|
+| `LARP_ACHIEVEMENT_POPUP` | `0`, `1` | `1` | The popup of an achievement unlocked, at the foot of the game's image, over the subtitles, unless another place is chosen. `0` shows none; the achievements are kept all the same, in `achievements.json` beside the saves. |
+| `LARP_ACHIEVEMENT_SOUND` | `0`, `1` | `1` | The popup's chime. `0` shows it without a sound. |
+| `LARP_ACHIEVEMENT_PLACE` | `bottom`, `top`, `top-left`, `top-right`, `bottom-left`, `bottom-right` | `bottom` | Where the popup stands. Each place keeps clear of the game's map, compass, money and button hints. |
+| `LARP_ACHIEVEMENT_SIZE` | `small`, `medium`, `large` | `medium` | How big the popup is: its plate is 61, 74 or 96 pixels high on an image of 1080 rows, and as much larger on a larger one. |
+| `LARP_ACHIEVEMENT_TEST` | numbers, e.g. `1,13` | not set | Shows the popups of these achievements when the game starts, to see how they look. Nothing is unlocked or kept. |
+
 ### Input, Mouse & DualSense
 | Variable | Values | Default | Description |
 |---|---|---|---|
@@ -54,6 +63,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 ### Mods, AMD Workarounds, Performance & Diagnostics
 | Variable | Values | Default | Description |
 |---|---|---|---|
+| `LARP_DISCORD` | `0`, `1` | `0` (the launcher sets `1` unless its **Game** page switch is off) | Discord Rich Presence: while the game runs, the player's Discord profile shows "Grand Theft Auto VI" with its icon and the time played. Said to the Discord app on this PC over its own pipe; goes away when the game ends. The window is then called "Grand Theft Auto VI", without the frame rate (`F9` shows it): added once under Discord's Registered Games, the game also has Discord's panel, with its icon. |
 | `LARP_NO_MODS` | `0`, `1` | `0` | Skips loading `.dll`/`.asi` files from `mods\` when `1`. |
 | `LARP_TRAINER` | `0`, `1` | `0` | Maps Z-ROX shared controller-hold page at `0x5A52_4F58_0000`. |
 | `LARP_AMD_GLASS_PREPASS` | `0`, `1` | `0` | Keeps breakable-glass shader `cad3ecfdcdcf2a7d` on AMD GPUs when `1` (skipped by default on AMD to prevent `amdxc64` crash). |
