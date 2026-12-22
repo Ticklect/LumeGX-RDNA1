@@ -79,17 +79,53 @@ pub fn play_log_time(layer: &Layer) -> Option<i64> {
     Some(modified.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64)
 }
 
-/// A session not yet sent: its `play.log` time, newer than `sent` (the last one sent), and why.
-/// A crash counts if `crashes.log` says it came after `sent`.
-pub fn unsent(layer: &Layer, sent: i64) -> Option<(i64, Reason)> {
-    unsent_by(play_log_time(layer)?, crate::services::last_crash(Some(layer)).map(|c| c.when), sent)
+/// When the session `play.log` holds began, in unix seconds: the time its first dated line
+/// starts with. None for a log with no such line near its start.
+pub fn play_log_start(layer: &Layer) -> Option<i64> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    let log = std::fs::File::open(layer.home.join("logs").join("play.log")).ok()?;
+    log.take(64 << 10).read_to_end(&mut head).ok()?;
+    String::from_utf8_lossy(&head).lines().find_map(line_time)
 }
 
-fn unsent_by(log_time: i64, crash: Option<i64>, sent: i64) -> Option<(i64, Reason)> {
+/// The unix time a log line starts with (`2026-12-22T08:27:21.790676Z`, always UTC), past the
+/// colour codes larp writes before it.
+fn line_time(line: &str) -> Option<i64> {
+    let mut s = line;
+    while let Some(code) = s.strip_prefix('\u{1b}') {
+        s = &code[code.find('m')? + 1..];
+    }
+    let b = s.as_bytes();
+    if b.len() < 19 || [b[4], b[7], b[10], b[13], b[16]] != *b"--T::" {
+        return None;
+    }
+    let n = |at: usize, len: usize| s.get(at..at + len)?.parse::<i64>().ok();
+    let (year, month, day) = (n(0, 4)?, n(5, 2)?, n(8, 2)?);
+    // Days since 1970 of a date, counted in years that start in March.
+    let y = if month <= 2 { year - 1 } else { year };
+    let (era, in_era) = (y.div_euclid(400), y.rem_euclid(400));
+    let in_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let days = era * 146_097 + in_era * 365 + in_era / 4 - in_era / 100 + in_year - 719_468;
+    Some(days * 86_400 + n(11, 2)? * 3600 + n(14, 2)? * 60 + n(17, 2)?)
+}
+
+/// A session not yet sent: its `play.log` time, newer than `sent` (the last one sent), and why.
+/// A crash counts if it came in that session: after `sent`, and not before the log began. An
+/// older crash is in the zip all the same (`crashes.log` goes with every upload), but the
+/// session sent is not the one it ended.
+pub fn unsent(layer: &Layer, sent: i64) -> Option<(i64, Reason)> {
+    let crash = crate::services::last_crash(Some(layer)).map(|c| c.when);
+    unsent_by(play_log_time(layer)?, play_log_start(layer), crash, sent)
+}
+
+/// `start` unknown (a log with no dated line) leaves the crash counted by `sent` alone.
+fn unsent_by(log_time: i64, start: Option<i64>, crash: Option<i64>, sent: i64) -> Option<(i64, Reason)> {
     if log_time <= sent {
         return None;
     }
-    let reason = if crash.is_some_and(|when| when > sent) { Reason::Crash } else { Reason::Session };
+    let in_session = |when: i64| when > sent && start.is_none_or(|start| when >= start);
+    let reason = if crash.is_some_and(in_session) { Reason::Crash } else { Reason::Session };
     Some((log_time, reason))
 }
 
@@ -152,11 +188,31 @@ mod tests {
 
     #[test]
     fn a_session_is_sent_once_and_a_crash_after_the_last_send_counts() {
-        assert_eq!(unsent_by(100, None, 0), Some((100, Reason::Session)), "never sent");
-        assert_eq!(unsent_by(100, None, 100), None, "this log was sent");
-        assert_eq!(unsent_by(90, None, 100), None, "an older log");
-        assert_eq!(unsent_by(200, Some(150), 100), Some((200, Reason::Crash)), "a crash since");
-        assert_eq!(unsent_by(200, Some(50), 100), Some((200, Reason::Session)), "the crash was already sent");
+        assert_eq!(unsent_by(100, None, None, 0), Some((100, Reason::Session)), "never sent");
+        assert_eq!(unsent_by(100, None, None, 100), None, "this log was sent");
+        assert_eq!(unsent_by(90, None, None, 100), None, "an older log");
+        assert_eq!(unsent_by(200, None, Some(150), 100), Some((200, Reason::Crash)), "a crash since");
+        assert_eq!(unsent_by(200, None, Some(50), 100), Some((200, Reason::Session)), "the crash was already sent");
+    }
+
+    #[test]
+    fn a_crash_counts_only_in_the_session_sent() {
+        assert_eq!(unsent_by(200, Some(140), Some(150), 100), Some((200, Reason::Crash)), "in the session");
+        assert_eq!(unsent_by(200, Some(140), Some(140), 100), Some((200, Reason::Crash)), "at its start");
+        assert_eq!(unsent_by(200, Some(160), Some(150), 100), Some((200, Reason::Session)), "in an earlier one, not sent");
+        assert_eq!(unsent_by(200, Some(160), Some(150), 0), Some((200, Reason::Session)), "an old crash at the first send");
+        assert_eq!(unsent_by(200, Some(140), Some(50), 100), Some((200, Reason::Session)), "the crash was already sent");
+    }
+
+    #[test]
+    fn a_log_line_gives_its_time() {
+        assert_eq!(line_time("2026-12-22T08:27:21.790676Z  INFO larp::mods: mod loaded"), Some(1_797_928_041));
+        assert_eq!(line_time("\u{1b}[2m2026-12-22T08:27:21.557257Z\u{1b}[0m \u{1b}[32m INFO\u{1b}[0m"), Some(1_797_928_041));
+        assert_eq!(line_time("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(line_time("2024-02-29T23:59:59Z"), Some(1_709_251_199));
+        assert_eq!(line_time("[advisor] Desktop RAM is running at 2400 MT/s"), None);
+        assert_eq!(line_time("Mod Kerosene loaded (D:\\Games\\mods\\Kerosene.asi)."), None);
+        assert_eq!(line_time(""), None);
     }
 
     #[test]
