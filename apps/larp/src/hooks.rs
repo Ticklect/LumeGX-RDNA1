@@ -291,6 +291,33 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
     }
 }
 
+/// Has the title load its own PS5 Pro graphics preset, on the console it is told it runs on.
+///
+/// `presets.zmt` holds five presets by key: Series S `0xDEADBEEF`, Series X `0xBEEFBABE`, PS5
+/// `0xCAFED00D`, PS5 Pro `0xCAFEBABE` and a safe mode. The title picks one of the first two by the
+/// console; both picks get the PS5 Pro's key. The site and the keys: PengVIn's `console_preset.rs`
+/// (GPL-3.0), after Hufflez's Linux build. That preset outgrows the console's write-combined heap
+/// and alias pool, which are made larger here for every start ([`WC_HEAP`], [`ALIAS_PAGES`]).
+pub fn ps5_pro_preset(blake3_hex: &str, base: usize) {
+    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    const PICK: usize = 0x5B5_6BD4;
+    // mov eax, 0xBEEFBABE; mov edx, 0xDEADBEEF
+    const WAS: [u8; 10] = [0xB8, 0xBE, 0xBA, 0xEF, 0xBE, 0xBA, 0xEF, 0xBE, 0xAD, 0xDE];
+    const PRO: [u8; 10] = [0xB8, 0xBE, 0xBA, 0xFE, 0xCA, 0xBA, 0xBE, 0xBA, 0xFE, 0xCA];
+    if blake3_hex != RETAIL_BUILD {
+        println!("preset         PS5 Pro: not this build of the title; Series X is used");
+        return;
+    }
+    // SAFETY: the build is the one the site is of, and the bytes are compared before the write.
+    match unsafe { larp_loader::patch(base + PICK, &WAS, &PRO) } {
+        Ok(()) => println!("preset         the title's own PS5 Pro graphics"),
+        Err(e) => {
+            tracing::warn!("hook: graphics preset at title+{PICK:#x} not patched: {e}");
+            println!("preset         PS5 Pro: not set ({e}); Series X is used");
+        }
+    }
+}
+
 #[cfg(test)]
 mod ui_pool_tests {
     use super::ui_pool_bytes_for;
@@ -1016,7 +1043,9 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
     let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
     let counted = larp_gpu::phases::on().then(|| larp_gpu::phases::enter(id));
+    let ran = larp_gpu::phases::ran();
     let result = original(phase);
+    drop(ran);
     if let Some(entered) = counted {
         larp_gpu::phases::leave(entered);
     }
@@ -1029,8 +1058,9 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
 /// so the zones of the card's time are grouped by the phase whose work
 /// they are. Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    // (and for the counts by phase, `LARP_PHASE_COUNTS`: larp_gpu `phases`)
-    if !larp_tracy::ON && !larp_gpu::phases::on() {
+    // (and for the counts by phase, `LARP_PHASE_COUNTS`, and the late frames', `LARP_STUTTER`:
+    // larp_gpu `phases`)
+    if !larp_tracy::ON && !larp_gpu::phases::on() && !larp_gpu::phases::timed() {
         return;
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";

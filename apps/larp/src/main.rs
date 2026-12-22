@@ -212,6 +212,29 @@ enum SettingsAction {
         #[arg(long, value_name = "FILE")]
         file: PathBuf,
     },
+    /// Say what in the settings files this build does not know or take (files of another or an
+    /// older build): a line per fault, then `verdict`: `ok`, `clean` or `reset`.
+    Check {
+        /// The title's layer settings (`<LARP_DATA_DIR>\<title id>\settings.ini`).
+        #[arg(long, value_name = "INI")]
+        settings: PathBuf,
+        /// `LARP_*` variables to check too, as `NAME=value;NAME=value`.
+        #[arg(long, value_name = "LIST", default_value = "", allow_hyphen_values = true)]
+        variables: String,
+    },
+    /// Take the faulty lines out of the settings files; the old files are kept beside them.
+    Clean {
+        /// The title's layer settings (`<LARP_DATA_DIR>\<title id>\settings.ini`).
+        #[arg(long, value_name = "INI")]
+        settings: PathBuf,
+    },
+    /// Set the settings files aside: every option at its default at the next start. Keys and
+    /// saves are not touched.
+    Reset {
+        /// The title's layer settings (`<LARP_DATA_DIR>\<title id>\settings.ini`).
+        #[arg(long, value_name = "INI")]
+        settings: PathBuf,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -224,6 +247,8 @@ enum Unimplemented {
 enum Console {
     SeriesX,
     SeriesS,
+    /// A Series X that loads the title's own PS5 Pro graphics preset.
+    Ps5Pro,
 }
 
 fn main() -> Result<()> {
@@ -299,6 +324,9 @@ fn main() -> Result<()> {
             let note = match action {
                 SettingsAction::Export { settings, out } => larp_hle::settings::export_to(settings, &out),
                 SettingsAction::Import { settings, file } => larp_hle::settings::import_from(settings, &file),
+                SettingsAction::Check { settings, variables } => larp_hle::settings::check(&settings, &variables),
+                SettingsAction::Clean { settings } => larp_hle::settings::clean(&settings),
+                SettingsAction::Reset { settings } => larp_hle::settings::reset(&settings),
             }
             .map_err(|e| anyhow::anyhow!(e))?;
             println!("{note}");

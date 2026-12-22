@@ -33,6 +33,8 @@ pub fn run(
 
     let images = cfg.cache_subdir("images")?;
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    // The pipelines play asks for on any PC.
+    larp_hle::modules::d3d12x::use_shipped_pipelines(larp_game::hot_pipelines(&hash));
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     // DirectStorage's decoded results, beside the translations.
@@ -88,7 +90,7 @@ pub fn run(
     larp_hle::settings::console_from_command_line(console.is_some());
     let console = console.unwrap_or(if chosen == Some(true) { Console::SeriesS } else { Console::SeriesX });
     larp_hle::console::set(match console {
-        Console::SeriesX => larp_hle::console::Console::SeriesX,
+        Console::SeriesX | Console::Ps5Pro => larp_hle::console::Console::SeriesX,
         Console::SeriesS => larp_hle::console::Console::SeriesS,
     });
     println!("console        {}", larp_hle::console::current().name());
@@ -185,6 +187,9 @@ pub fn run(
             res,
         );
     }
+    if console == Console::Ps5Pro {
+        crate::hooks::ps5_pro_preset(&hash, image.base());
+    }
     larp_loader::report_crashes();
     // The run before ended in a host GPU failure: device-removed data on for this one, so that a failure
     // again comes with the commands the card stood in (ka1qux/clancy-larp 90dc05b4).
@@ -256,6 +261,9 @@ pub fn run(
     // (`controls.ini`), after the camera hook it checks for.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // The vignette, film grain and lens flares switches (F10), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::screenfx::install(&hash, image.base()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -730,7 +738,11 @@ pub fn menu_choices(exe: &Path, stream: Option<StreamBudget>, card: Option<u64>)
         }),
         ("ds_triggers", "LARP_DS_TRIGGERS", |v| (v == "1").then_some("1")),
         ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
-        ("perf_overlay", "LARP_PERF_OVERLAY", |v| (v == "1").then_some("1")),
+        ("perf_overlay", "LARP_PERF_OVERLAY", |v| match v {
+            "1" => Some("1"),
+            "compact" | "mini" => Some("compact"),
+            _ => None,
+        }),
         ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),
         ("stretch", "LARP_STRETCH", |v| (v == "1").then_some("1")),
     ];

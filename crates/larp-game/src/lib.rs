@@ -30,6 +30,17 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
     },
 }];
 
+/// The pipelines play asks for on any PC, for the build whose executable has this BLAKE3 hash
+/// (`hot_pipelines/`): a kind and a key a line. Empty for a build with no list, whose first run
+/// then learns its own.
+pub fn hot_pipelines(blake3_hex: &str) -> &'static str {
+    if blake3_hex.eq_ignore_ascii_case(KNOWN_BUILDS[0].blake3) {
+        include_str!("hot_pipelines/b99f876b74d4a77f.txt")
+    } else {
+        ""
+    }
+}
+
 /// Looks up a build by the BLAKE3 hash of its executable.
 pub fn identify(blake3_hex: &str) -> Option<&'static KnownBuild> {
     KNOWN_BUILDS

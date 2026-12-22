@@ -28,7 +28,11 @@
 //! layer's (`hooks.rs` `readback_dest`), which these replace around:
 //! - `gctx_copy_from_texture_memory_q`: the copy into the item's block is
 //!   recorded in the title's list where the title records its copy;
-//! - `tex_readback_item_free_copy_dest_q`: the block is given back.
+//! - `tex_readback_item_free_copy_dest_q`: the block is given back;
+//! - the call of `tex_linear_layout_init_q` in each reader of the phone
+//!   camera's picture (PNG, JPEG, square JPEG): their layout has rows of
+//!   `width * bytes` with nothing between, a block's lie on 256 bytes, so
+//!   the layout gets the block's.
 //!
 //! A buffer the layer cannot make is said and stops the process: there is
 //! no memory of the title's behind these addresses to fall back on.
@@ -374,6 +378,41 @@ extern "system" fn free_copy_dest(item: u64) -> u64 {
     0
 }
 
+/// In place of the photo readers' calls of `tex_linear_layout_init_q(layout,
+/// desc)` 0x141F7A220 (`desc`: the readback item + 8): the title's, then the
+/// layout's rows as far apart as those of the block the item reads.
+extern "system" fn photo_layout(layout: u64, desc: u64) -> u64 {
+    let t = at();
+    // SAFETY: the title's function of two arguments; the reader's layout
+    // and its item, whose source is at item+0x18.
+    unsafe {
+        let init: extern "system" fn(u64, u64) -> u64 = std::mem::transmute(t.f(t.c.calls.linear_layout_init));
+        let result = init(layout, desc);
+        if let Some((pitch, rows)) = buffers::item_pitch_and_rows(get::<usize>(desc as usize + 0x10)) {
+            rows_apart(layout as usize, pitch, rows);
+        }
+        result
+    }
+}
+
+/// Gives the plain layout at `layout` rows `pitch` bytes apart, if it has
+/// `rows` rows and they are closer than that.
+///
+/// # Safety
+/// `layout` is a layout `tex_linear_layout_init_q` made (0x28 bytes).
+unsafe fn rows_apart(layout: usize, pitch: u32, rows: u32) {
+    // SAFETY: by the caller: the layout's fields.
+    unsafe {
+        if get::<u32>(layout + 0x20) != rows || get::<u32>(layout + 0x18) >= pitch {
+            return;
+        }
+        for at in [layout + 0x8, layout + 0x18] {
+            put::<u32>(at, pitch);
+            put::<u32>(at + 4, pitch.wrapping_mul(rows));
+        }
+    }
+}
+
 /// Whether an item of a card-written texture was said.
 static ITEM_SAID: AtomicBool = AtomicBool::new(false);
 
@@ -566,6 +605,14 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
         ),
         Err(e) => panic!("the water query step's call at title+{:#x} not changed after it was compared: {e}", site.rva),
     }
+    // Each reader stands alone: one not placed reads as it did.
+    for site in c.photo_layouts {
+        // SAFETY: as above; the call's bytes are compared before the write.
+        match unsafe { larp_loader::call_site(base + site.rva, &site.bytes, photo_layout as *const () as usize) } {
+            Ok(()) => tracing::debug!("hook: a photo reader's layout at title+{:#x} calls the layer (copies back)", site.rva),
+            Err(e) => tracing::warn!("copies back: a photo reader's layout at title+{:#x} not changed: {e}", site.rva),
+        }
+    }
     for (name, f, hook) in replacements {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, its entries compared above, and no title code runs yet.
@@ -595,4 +642,44 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The title's texel offset (vt+0x10 of the plain layout, 0x1455AD230).
+    fn offset(l: &[u32; 10], x: u32, y: u32) -> usize {
+        (l[5] + l[4] * x + l[6] * y) as usize
+    }
+
+    #[test]
+    fn a_photo_is_read_whole_from_padded_rows() {
+        for (width, height) in [(960u32, 536u32), (952, 536), (864, 536), (4, 4)] {
+            let pitch = (width * 4).next_multiple_of(256);
+            let mut block = vec![0u8; (pitch * height) as usize];
+            for (y, row) in block.chunks_exact_mut(pitch as usize).enumerate() {
+                for (x, texel) in row.chunks_exact_mut(4).take(width as usize).enumerate() {
+                    texel.copy_from_slice(&((y << 16 | x) as u32 + 1).to_le_bytes());
+                }
+            }
+            // As the title's initializer makes it for this item.
+            let (row, slice) = (width * 4, width * 4 * height);
+            let title = [0, 0, row, slice, 4, 0, row, slice, height, 1];
+            let mut layout = title;
+            // SAFETY: a layout of 0x28 bytes.
+            unsafe { rows_apart(layout.as_mut_ptr() as usize, pitch, height) };
+            for (x, y) in (0..height).flat_map(|y| (0..width).map(move |x| (x, y))) {
+                let at = offset(&layout, x, y);
+                assert_eq!(block[at..at + 4], ((y << 16 | x) + 1).to_le_bytes(), "{width}: {x}, {y}");
+            }
+            // Rows that already lie on 256 bytes: nothing is written.
+            assert_eq!(layout == title, row == pitch);
+            // Another item's rows: nothing is written.
+            let mut other = title;
+            // SAFETY: as above.
+            unsafe { rows_apart(other.as_mut_ptr() as usize, pitch + 256, height + 1) };
+            assert_eq!(other, title);
+        }
+    }
 }
