@@ -242,6 +242,10 @@ fn record_room(logical: usize) -> usize {
 }
 
 fn processors() -> usize {
+    usable_processors()
+}
+
+fn machine_processors() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get())
 }
 
@@ -255,7 +259,7 @@ fn processors() -> usize {
 pub fn usable_processors() -> usize {
     static USABLE: OnceLock<usize> = OnceLock::new();
     *USABLE.get_or_init(|| {
-        let machine = processors();
+        let machine = machine_processors();
         let usable = usable_of(machine, affinity_mask());
         if usable != machine {
             tracing::info!(usable, machine, "processors: the process may run on fewer than the machine has; worker counts go by those");
@@ -379,6 +383,23 @@ fn tagged(role: Role) {
         set_priority(handle, wanted(role, base, room, active));
     }
     threads.push(Entry { id, handle, base, role, room });
+}
+
+/// A handle to the calling thread by which another may set its priority ([`raise`]); 0 if there
+/// is none. Never closed: for threads that live as long as the process.
+pub(crate) fn own_handle() -> usize {
+    use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenThread, THREAD_SET_LIMITED_INFORMATION};
+    // SAFETY: the calling thread's own id.
+    unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, GetCurrentThreadId()) as usize }
+}
+
+/// Puts the thread of `handle` ([`own_handle`]) above normal priority, or back at normal.
+pub(crate) fn raise(handle: usize, up: bool) {
+    use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL};
+    if handle != 0 {
+        // SAFETY: a handle of this process's own, never closed.
+        unsafe { SetThreadPriority(handle as _, if up { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL }) };
+    }
 }
 
 /// Names the calling thread: its description (which samplers and the

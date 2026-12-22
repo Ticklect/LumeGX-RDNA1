@@ -52,6 +52,8 @@ use crate::host::{Host, HostList};
 
 pub mod buffers;
 pub(crate) mod readbacks;
+#[cfg(test)]
+mod item_tests;
 
 macro_rules! once {
     ($($arg:tt)*) => {{

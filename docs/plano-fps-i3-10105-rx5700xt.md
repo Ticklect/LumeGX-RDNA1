@@ -1,5 +1,7 @@
 # Plano de desempenho para o i3-10105 e a RX 5700 XT
 
+> Desde a 1.0.11, os modos `CompararEnvio`, `CompararAntiLag` e `CompararObjetos` do script não existem mais, porque as variáveis que eles usavam saíram do programa. Os resultados abaixo ficam como registro.
+
 11/12/2026 · Base de análise `lumegx-rdna1` em `e03a059e` · Series S · 1080p
 
 **Primeira meta proposta — 20 FPS base sustentados no percurso de rua.** Na medição de referência com 4.721 desenhos por quadro, o tempo mediano foi de 63,9 ms. Para chegar a 50 ms, precisamos recuperar 13,9 ms. A primeira entrega será uma comparação reproduzível que indique quanto desse tempo pode ser reduzido na CPU sem perder detalhes visuais.

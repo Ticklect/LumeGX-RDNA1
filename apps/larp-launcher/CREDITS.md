@@ -18,3 +18,7 @@ foi reaplicado o suporte ao Preset K do HelixSR (deps.rs, interior.rs e os texto
 as autoatualizações do Vista vêm de gabztoo/LumeGX-RDNA1 (releases v3.x com LumeGX-Vista-<versão>.exe
 e .sha256); o pacote do Lab continua vindo da release v3.1.0 de dgm21/LumeGX-Vista.
 Dependências de terceiros: ver THIRD-PARTY.txt do Vista.
+
+Console "PS5 Pro" (página Jogo): usa o preset gráfico PS5 Pro que vem nos arquivos do próprio jogo. O lugar onde
+o jogo escolhe o preset e as chaves dos presets vêm do PengVIn (`console_preset.rs`, GPL-3.0), que credita o
+build Linux de Hufflez. Os valores de console usados para comparar vêm das tabelas do PengVIn.

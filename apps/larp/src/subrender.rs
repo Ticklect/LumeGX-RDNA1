@@ -1,6 +1,7 @@
-//! More recording threads than the title's build has, where
-//! `LARP_SUBRENDER_WORKERS` asks (6 to 8, or `auto` by the host's
-//! processors); unset or 5 leaves the title its own five.
+//! More recording threads than the title's build has: six or eight by the
+//! host's processors (`larp_core::recording`), or what
+//! `LARP_SUBRENDER_WORKERS` asks (5, the title's own, to 8). And the title's async compute, off unless
+//! `LARP_ASYNC_COMPUTE=1` asks for it with the title's own five threads.
 //!
 //! The title records its parallel render phases on five threads, a count
 //! compiled into it: its per-thread data are static arrays of five (by the
@@ -36,13 +37,15 @@
 //!    done right after its last (`larp_loader::call_after`): the same
 //!    call, or a copy of the last element where the title makes them alike.
 //!
-//! Async compute is turned off by the title's own switch: each recording
-//! thread would have a second context for it, and the title has twelve
-//! track slots for all its contexts (the render thread's and five threads'
-//! two each are eleven).
+//! Async compute is turned off by the title's own switch, before all this
+//! and whatever the count. With more than five threads it has to be: each
+//! recording thread would have a second context for it, and the title has
+//! twelve track slots for all its contexts (the render thread's and five
+//! threads' two each are eleven).
 //!
 //! After the arrays are moved, a step that fails leaves the title's count
-//! at five: the moved arrays alone change nothing it does.
+//! at five: the moved arrays alone change nothing it does. Async compute
+//! stays off then too, since nobody asked for it with five.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -620,70 +623,137 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
-/// The recording threads that fit a host of `logical` processors, `most`
-/// at most: the title's eight task workers and its main and render threads
-/// run beside them, and a recording thread that waits for a processor in
-/// the middle of a list holds the frame up by its whole wait. (Where the
-/// steps lie is a guess between what others chose: not measured here yet.)
-fn fitting(logical: usize, most: usize) -> usize {
-    let threads = match logical {
-        0..=11 => BUILT,
-        12..=15 => 6,
-        _ => 8,
+/// What a run is asked to have.
+#[derive(Debug, PartialEq, Eq)]
+struct Asked {
+    threads: usize,
+    /// Whether the host's processors chose them, no number having been given.
+    auto: bool,
+    /// Whether the title may use its async compute; never with more threads
+    /// than the build's.
+    async_compute: bool,
+}
+
+/// What `LARP_SUBRENDER_WORKERS` (`workers`: a number; unset or `auto`, by
+/// the host's `logical` processors, as many as the build allows if that is
+/// fewer) and
+/// `LARP_ASYNC_COMPUTE` (`async_compute`: `1` leaves it on, unset or `0`
+/// off) ask for, and what is to be said about it.
+fn asked(workers: Option<&str>, async_compute: Option<&str>, logical: usize, most: usize) -> (Asked, Vec<String>) {
+    let mut said = Vec::new();
+    let workers = workers.map(str::trim).filter(|text| !text.is_empty() && !text.eq_ignore_ascii_case("auto"));
+    let threads = match workers {
+        None => larp_core::recording::auto_threads(logical).min(most),
+        Some(text) => text.parse().ok().filter(|n| (BUILT..=most).contains(n)).unwrap_or_else(|| {
+            said.push(format!("LARP_SUBRENDER_WORKERS={text} is not {BUILT} to {most} or auto; the title keeps its {BUILT}"));
+            BUILT
+        }),
     };
-    threads.clamp(BUILT, most.max(BUILT))
+    let wanted = match async_compute.map(str::trim) {
+        None | Some("" | "0" | "off") => false,
+        Some("1" | "on") => true,
+        Some(text) => {
+            said.push(format!("LARP_ASYNC_COMPUTE={text} is neither 0 nor 1; async compute stays off"));
+            false
+        }
+    };
+    if wanted && threads > BUILT {
+        said.push(format!("LARP_ASYNC_COMPUTE=1 is ignored with {threads} threads: the title's async compute runs only with its own {BUILT} (LARP_SUBRENDER_WORKERS={BUILT})"));
+    }
+    (Asked { threads, auto: workers.is_none(), async_compute: wanted && threads <= BUILT }, said)
 }
 
 #[cfg(test)]
 #[test]
-fn recording_threads_fit_the_hosts_processors_and_what_the_build_allows() {
-    assert_eq!([4, 8, 11, 12, 15, 16, 32].map(|logical| fitting(logical, 8)), [5, 5, 5, 6, 6, 8, 8]);
-    // A build with room for fewer threads, or none.
-    assert_eq!(fitting(32, 6), 6);
-    assert_eq!(fitting(32, 5), 5);
-    assert_eq!(fitting(32, 0), 5);
-}
-
-/// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for (a number, or `auto`: by the host's
-/// processors, [`fitting`]); unset, the title's own.
-fn asked(most: usize) -> Option<usize> {
-    let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
-        return None;
+fn threads_by_the_processors_and_no_async_compute_where_nothing_says() {
+    let of = |workers, async_compute| {
+        let (asked, said) = asked(workers, async_compute, 32, 8);
+        (asked.threads, asked.async_compute, said.len())
     };
-    if text.trim().eq_ignore_ascii_case("auto") {
-        let logical = std::thread::available_parallelism().map_or(0, |n| n.get());
-        let threads = fitting(logical, most);
-        tracing::info!(logical, threads, "recording threads: by the host's processors (LARP_SUBRENDER_WORKERS=auto)");
-        return (threads > BUILT).then_some(threads);
+    assert_eq!(of(None, None), (8, false, 0));
+    // Five: async compute stays off until it is asked for by its own switch.
+    assert_eq!(of(Some("5"), None), (5, false, 0));
+    assert_eq!(of(Some("5"), Some("0")), (5, false, 0));
+    assert_eq!(of(Some("5"), Some("1")), (5, true, 0));
+    // More: never on, and said where it was asked for.
+    for workers in [None, Some("6"), Some("7"), Some("8"), Some("auto")] {
+        let (threads, on, said) = of(workers, Some("1"));
+        assert!(threads > BUILT && !on && said == 1, "{workers:?}");
     }
-    match text.trim().parse::<usize>() {
-        Ok(n) if n == BUILT => None,
-        Ok(n) if (BUILT + 1..=most).contains(&n) => Some(n),
-        _ => {
-            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is not {BUILT} to {most} or auto; the title keeps its {BUILT}");
-            None
+    // What is no count leaves the title its five, and is said.
+    assert_eq!(of(Some("12"), None), (5, false, 1));
+    assert_eq!(of(Some("5"), Some("yes")), (5, false, 1));
+    // Unset and `auto` go by the processors, a number does not.
+    for workers in [None, Some(""), Some("auto"), Some(" AUTO ")] {
+        for (logical, threads) in [(8, 6), (12, 6), (16, 8)] {
+            assert_eq!(asked(workers, None, logical, 8), (Asked { threads, auto: true, async_compute: false }, vec![]), "{workers:?}");
         }
     }
+    assert_eq!(asked(Some("8"), None, 8, 8).0, Asked { threads: 8, auto: false, async_compute: false });
+    // A build with room for fewer threads, or none.
+    assert_eq!(asked(None, None, 32, 6).0.threads, 6);
+    assert_eq!(asked(None, None, 32, BUILT).0.threads, BUILT);
 }
 
-/// Gives the title in the image at `base` the recording threads
-/// [`asked`] says, if it is a build we have the table
+/// Gives the title in the image at `base` the recording threads and the
+/// async compute [`asked`] says, if it is a build we have the table
 /// for. Call before any other hook is placed (a detour's moved
 /// instructions would keep an address this aims elsewhere) and before the
 /// title runs.
 pub fn recording_threads(blake3_hex: &str, base: usize) {
     let Some(s) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.subrender) else {
-        tracing::warn!("hook: none for this build (recording threads); the title keeps its {BUILT}");
+        tracing::warn!("hook: none for this build (recording threads); the title keeps its {BUILT} and its async compute");
         return;
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
-    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else { return };
+    let most = (BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8);
+    let logical = larp_gpu::threadpol::usable_processors();
+    let var = |name| std::env::var(name).ok();
+    let (asked, said) = asked(var("LARP_SUBRENDER_WORKERS").as_deref(), var("LARP_ASYNC_COMPUTE").as_deref(), logical, most);
+    for text in said {
+        tracing::warn!("recording threads: {text}");
+    }
+
+    // Async compute first: with more threads than the build's it must be off.
+    // (`asked` never has it on with them.)
+    let mut async_on = true;
+    if !asked.async_compute {
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`; no title code has run.
+        match unsafe { larp_loader::patch(base + s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0])) } {
+            Ok(()) => async_on = false,
+            Err(e) => tracing::warn!("recording threads: async compute's switch at title+{:#x} not patched: {e}; it stays on", s.async_compute.rva),
+        }
+    }
+    let mut threads = BUILT;
+    let mut added = String::new();
+    if asked.threads > BUILT {
+        let done = if async_on { Err("async compute is not off".to_owned()) } else { add(s, base, asked.threads) };
+        match done {
+            Ok(replayed) => {
+                threads = asked.threads;
+                added = format!(" (index bytes {:?} for the added ones), {replayed} setters reach each", &s.added[..threads - BUILT]);
+            }
+            Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
+        }
+    }
+    let chosen = if asked.auto { format!(", chosen automatically for {logical} processors") } else { ", as asked".to_owned() };
+    tracing::info!("recording threads: {threads}{chosen}{added}; async compute {}", if async_on { "on" } else { "off" });
+}
+
+/// The site's instruction with its last bytes changed to `last`.
+fn with_last(site: &larp_game::subrender::Site, last: &[u8]) -> Vec<u8> {
+    let mut new = site.old.to_vec();
+    let at = new.len() - last.len();
+    new[at..].copy_from_slice(last);
+    new
+}
+
+/// Gives the title `threads` recording threads, more than the build's; the
+/// setters that reach each.
+fn add(s: &'static Subrender, base: usize, threads: usize) -> Result<usize, String> {
     let added = &s.added[..threads - BUILT];
-    let Some(tls) = larp_loader::title_tls_index() else {
-        tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");
-        return;
-    };
+    let tls = larp_loader::title_tls_index().ok_or("the title's TLS index is not known")?;
     let highest = *s.added.iter().max().unwrap_or(&0);
 
     // 1. The arrays.
@@ -694,13 +764,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         .collect();
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`; no title code has run and no hook is placed.
-    let homes = match unsafe { larp_loader::move_data(base, &moved) } {
-        Ok(homes) => homes,
-        Err(e) => {
-            tracing::warn!("recording threads: the title's arrays not moved: {e}; the title keeps its {BUILT}");
-            return;
-        }
-    };
+    let homes = unsafe { larp_loader::move_data(base, &moved) }.map_err(|e| format!("the title's arrays not moved: {e}"))?;
     let sites: u32 = s.tables.iter().map(|t| t.sites).sum();
     tracing::debug!("hook: recording threads: {} arrays moved, {sites} instructions aimed at them", s.tables.len());
     let live = LIVE.get_or_init(|| Live { table: s, base, homes, added });
@@ -710,13 +774,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
             live.added_elements(i, |element, _| unsafe { std::ptr::write_bytes(element as *mut u8, 0xFF, t.stride) });
         }
     }
-
-    match place(s, base, tls, threads) {
-        Ok(replayed) => tracing::info!(
-            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
-        ),
-        Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
-    }
+    place(s, base, tls, threads)
 }
 
 /// Steps 3 to 5, the count last: with any of them missing the title keeps
@@ -740,12 +798,6 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     let detour = |what: &str, rva: usize, hook: usize, original: &AtomicUsize| -> Result<(), String> {
         let (start, end) = ends(&[rva])?[0];
         unsafe { larp_loader::detour_found(start, end, hook, original) }.map_err(|e| format!("{what} at title+{rva:#x} not placed: {e}"))
-    };
-    let with_last = |site: &larp_game::subrender::Site, last: &[u8]| -> Vec<u8> {
-        let mut new = site.old.to_vec();
-        let at = new.len() - last.len();
-        new[at..].copy_from_slice(last);
-        new
     };
 
     // 3. The setters.
@@ -823,7 +875,6 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
 }

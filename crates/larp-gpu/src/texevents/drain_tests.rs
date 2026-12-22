@@ -2,23 +2,13 @@ use super::*;
 
 #[test]
 fn empty_and_mirror_only_queue_keep_event_order() {
-    for fast in [false, true] {
-        let mut q = Queue::default();
-        assert!(matches!(q.scan_events(true), Ok(None)));
-        q.mirrors = vec![5, 4, 5, 8];
-        let (_, mirrors, _) = match q.scan_events(fast) {
-            Ok(batch) => {
-                assert!(fast);
-                batch.unwrap()
-            }
-            Err(work) => {
-                assert!(!fast && work.is_empty());
-                q.drain_events().unwrap()
-            }
-        };
-        assert_eq!(mirrors, [5, 4, 5, 8]);
-        assert!(matches!(q.scan_events(true), Ok(None)));
-    }
+    let mut q = Queue::default();
+    assert!(q.unread().is_empty() && q.drain_events().is_none());
+    q.mirrors = vec![5, 4, 5, 8];
+    assert!(q.unread().is_empty());
+    let (_, mirrors, _) = q.drain_events().unwrap();
+    assert_eq!(mirrors, [5, 4, 5, 8]);
+    assert!(q.unread().is_empty() && q.drain_events().is_none());
 }
 
 #[test]
@@ -37,9 +27,7 @@ fn reading_upload_delays_the_whole_batch_until_ready_or_dropped() {
     q.bytes = 128;
     for state in [Bytes::Waiting, Bytes::Reading] {
         *late.state() = state;
-        let Err(work) = q.scan_events(true) else {
-            panic!("premature drain")
-        };
+        let work = q.unread();
         assert_eq!(work.len(), 1);
         assert!(Arc::ptr_eq(&work[0], &late));
         assert_eq!(q.bytes, 128);
@@ -47,12 +35,11 @@ fn reading_upload_delays_the_whole_batch_until_ready_or_dropped() {
     }
     q.mirrors.push(19);
     *late.state() = Bytes::Dropped;
-    let Ok(Some((uploads, mirrors, unbind))) = q.scan_events(true) else {
-        panic!("not drained")
-    };
+    assert!(q.unread().is_empty());
+    let (uploads, mirrors, unbind) = q.drain_events().expect("drained");
     assert_eq!(q.bytes, 0);
     assert_eq!(unbind[0].0, 17);
     assert_eq!(mirrors, [19]);
     assert!(Arc::ptr_eq(&uploads[0].late, &late));
-    assert!(matches!(q.scan_events(true), Ok(None)));
+    assert!(q.unread().is_empty() && q.drain_events().is_none());
 }

@@ -15,7 +15,7 @@ use crate::settings::Settings;
 use crate::system::{self, Hardware, RES_SIZES};
 use crate::texts::{Lang, fmt, text};
 use crate::update::{self, Progress, Release};
-use crate::{deps, lab, play, services, support};
+use crate::{deps, lab, play, profiles, services, settings_check, support};
 
 mod ui_colors {
     use eframe::egui::Color32;
@@ -235,6 +235,10 @@ enum Then {
     Update(Release),
     ClearCache,
     Reset,
+    /// The settings files cleaned (or reset), and the unknown variables out of the launcher's list.
+    CheckFix(bool, Vec<String>),
+    /// The findings left as they are: their hash is remembered.
+    CheckLeave(String),
     /// The new launcher opened, this one closed (after an update).
     Relaunch,
 }
@@ -248,6 +252,8 @@ struct Dialog {
     ask: Ask,
     yes: Then,
     no: Then,
+    /// A third answer, between the two: the labels (yes, middle, no) and what the middle leads to.
+    three: Option<([String; 3], Then)>,
 }
 
 type SharedSettingsResult = Option<(PathBuf, Result<String, Option<String>>)>;
@@ -289,7 +295,12 @@ pub struct App {
     frames: u32,
     check: Check,
     task: Option<Task>,
-    cache_mb: Option<u64>,
+    /// Whether the shader cache holds anything (Status). Not its size: a cache of millions of
+    /// files takes a minute to add up, and the window stood still for it.
+    cache_filled: Option<bool>,
+    /// Whether Status tells of Windows' Developer Mode, and the variables that was judged by;
+    /// looked at again when the window comes back to the front.
+    dev_hint: Option<(bool, String)>,
     /// DLLs in place that are not the build the launcher fetches (Status), and their check while
     /// it runs on a thread of its own.
     swaps: Vec<(deps::Set, deps::Swap)>,
@@ -302,6 +313,14 @@ pub struct App {
     /// F10's settings exported (`true`) or imported from here, while its file dialog and
     /// `larp.exe` run (on a thread of their own): the file and how it went, none if cancelled.
     share_rx: Option<(bool, Receiver<SharedSettingsResult>)>,
+    /// The check of the title's settings files, on a thread of its own: whether the player asked
+    /// for it (it then says when all is in order), and what it found (none: stay silent).
+    check_rx: Option<(bool, Receiver<Option<settings_check::Report>>)>,
+    /// The clean-up or reset of those files, on a thread of its own, with the variables to take
+    /// out of the launcher's list once it worked.
+    check_fix_rx: Option<(Vec<String>, Receiver<Result<(), String>>)>,
+    /// The check ran once at this launcher start.
+    check_started: bool,
     /// Whether the game ran at the last look ([`App::poll`]), and when that was: when it ends
     /// while the launcher is open, what its F10 menu changed is taken back.
     game_was_running: bool,
@@ -375,13 +394,17 @@ impl App {
             frames: 0,
             check,
             task: None,
-            cache_mb: None,
+            cache_filled: None,
+            dev_hint: None,
             swaps: Vec::new(),
             swaps_rx: Self::check_swaps(&root),
             reco_pending_first: first_open,
             dialogs: VecDeque::new(),
             folder_rx: None,
             share_rx: None,
+            check_rx: None,
+            check_fix_rx: None,
+            check_started: false,
             root,
         }
     }
@@ -426,7 +449,7 @@ impl App {
     }
 
     fn say_then(&mut self, text: impl Into<String>, kind: Kind, then: Then) {
-        self.dialogs.push_back(Dialog { text: text.into(), kind, ask: Ask::Ok, yes: then, no: Then::Nothing });
+        self.dialogs.push_back(Dialog { text: text.into(), kind, ask: Ask::Ok, yes: then, no: Then::Nothing, three: None });
     }
 
     /// A question: `yes` follows a Yes, nothing a No.
@@ -435,7 +458,13 @@ impl App {
     }
 
     fn ask_or(&mut self, text: impl Into<String>, kind: Kind, yes: Then, no: Then) {
-        self.dialogs.push_back(Dialog { text: text.into(), kind, ask: Ask::YesNo, yes, no });
+        self.dialogs.push_back(Dialog { text: text.into(), kind, ask: Ask::YesNo, yes, no, three: None });
+    }
+
+    /// Three answers: the first (Enter) and the second are actions, the last leaves things as
+    /// they are (Escape).
+    fn ask_three(&mut self, text: impl Into<String>, kind: Kind, labels: [String; 3], yes: Then, mid: Then, no: Then) {
+        self.dialogs.push_back(Dialog { text: text.into(), kind, ask: Ask::YesNo, yes, no, three: Some((labels, mid)) });
     }
 
     /// The first dialog waiting, over the window (which takes nothing else meanwhile); what
@@ -459,7 +488,8 @@ impl App {
             Kind::Warning => ("!", Color32::from_rgb(232, 170, 60)),
             Kind::Error => ("!", c::ACCENT),
         };
-        let mut answer = None;
+        let mut answer: Option<u8> = None;
+        let three = d.three.as_ref().map(|(l, _)| l.clone());
         let frame = egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::CARD_LINE)).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::same(20));
         let shown = egui::Modal::new(egui::Id::unique("dialog")).frame(frame).backdrop_color(Color32::from_black_alpha(150)).show(ctx, |ui| {
             let w = (ctx.content_rect().width() - 120.0).clamp(280.0, 560.0);
@@ -484,14 +514,30 @@ impl App {
             }
             // As tall as the buttons (a layout of its own would take the height left).
             ui.allocate_ui_with_layout(vec2(ui.available_width(), 34.0), Layout::right_to_left(Align::Center), |ui| {
+                if let Some([yes3, mid3, no3]) = &three {
+                    // Equal buttons sharing the box's width, their texts shrunk to them.
+                    let each = ((ui.available_width() - 16.0) / 3.0).floor().max(80.0);
+                    if button(ui, yes3, true, each, 32.0).clicked() {
+                        answer = Some(1);
+                    }
+                    ui.add_space(8.0);
+                    if button(ui, mid3, false, each, 32.0).clicked() {
+                        answer = Some(2);
+                    }
+                    ui.add_space(8.0);
+                    if button(ui, no3, false, each, 32.0).clicked() {
+                        answer = Some(0);
+                    }
+                    return;
+                }
                 if let Some(no) = no_label
                     && button(ui, no, false, 96.0, 32.0).clicked()
                 {
-                    answer = Some(false);
+                    answer = Some(0);
                 }
                 ui.add_space(8.0);
                 if button(ui, yes_label, !notice, 96.0, 32.0).clicked() {
-                    answer = Some(true);
+                    answer = Some(1);
                 }
             });
         });
@@ -502,15 +548,19 @@ impl App {
         if answer.is_none() {
             let enter = !matches!(d.yes,Then::Update(_) | Then::LabProgress(_)) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
             if enter {
-                answer = Some(true);
+                answer = Some(1);
             } else if shown.should_close() && !shown.backdrop_response.clicked() {
                 // Escape (a click beside the box does not answer it).
-                answer = Some(d.ask == Ask::Ok);
+                answer = Some(u8::from(d.ask == Ask::Ok));
             }
         }
-        let yes = answer?;
+        let answer = answer?;
         let d = self.dialogs.pop_front()?;
-        Some(if yes { d.yes } else { d.no })
+        Some(match (answer, d.three) {
+            (2, Some((_, mid))) => mid,
+            (1, _) => d.yes,
+            _ => d.no,
+        })
     }
 
     /// What an answer leads to.
@@ -525,9 +575,13 @@ impl App {
             Then::Saves(Some(folder)) => self.import_saves(&folder),
             Then::Report(crash, when) => self.report(Some((&crash, &when))),
             Then::Reco(changes) => {
+                let before = self.s.get("title_options").to_owned();
                 for (k, v) in changes {
                     self.s.set(k, v);
                 }
+                let now = profiles::decode(self.s.get("title_options"));
+                let gone: Vec<String> = profiles::decode(&before).into_iter().map(|(k, _)| k).filter(|k| !now.iter().any(|(n, _)| n == k)).collect();
+                self.write_title_options(&gone);
             }
             Then::Play(n) => self.play(ctx, n),
             Then::EndGame(pids) => {
@@ -562,9 +616,14 @@ impl App {
             }
             Then::ClearCache => self.start_task(Work::ClearCache),
             Then::Profile16 => self.s.apply_16gb(play::dlss_runs(self.root.layer.as_ref())),
+            Then::CheckLeave(hash) => self.s.set("check_seen", &hash),
+            Then::CheckFix(reset, vars) => self.start_check_fix(reset, vars),
             Then::Reset => {
                 let dir = self.s.get("game_dir").to_owned();
+                // What the PS5 Pro console set in the title goes back too.
+                let gone: Vec<String> = profiles::decode(self.s.get("title_options")).into_iter().map(|(k, _)| k).collect();
                 self.s.reset(&dir);
+                self.write_title_options(&gone);
             }
             Then::Relaunch => {
                 let _ = std::process::Command::new(std::env::current_exe().unwrap_or_else(|_| self.root.dir.join(paths::LAUNCHER_EXE))).current_dir(&self.root.dir).spawn();
@@ -744,33 +803,85 @@ impl App {
         paths::open(&services::report_url(crash, &self.root.version, &card, &pc, &deps::report_line(&swaps)));
     }
 
-    /// The suggestion against the choices now; applied if the player says so. `first`: the
-    /// folder's first open (asked once, and only when something would change).
+    /// The profile's title options into the title's `settings.ini` now, where it exists.
+    pub(crate) fn write_title_options(&mut self, gone: &[String]) {
+        if let Some(layer) = self.root.layer.clone()
+            && let Err(e) = play::write_title_options(&self.s, &layer, gone)
+        {
+            self.say(format!("settings.ini: {e}"), Kind::Warning);
+        }
+    }
+
+    /// What the profiles need to know of this PC.
+    pub(crate) fn profile_host(&self) -> profiles::Host {
+        let layer = self.root.layer.as_ref();
+        profiles::Host {
+            nvidia: self.has_nvidia,
+            dlss: play::dlss_runs(layer),
+            fsr: play::has_fsr(layer),
+            xess: play::has_xess_sr(layer),
+            vram_gb: self.hw.as_ref().map_or(0.0, |h| h.vram_gb),
+            rt: self.hw.as_ref().is_some_and(|h| system::ray_queries(&h.gpu)),
+        }
+    }
+
+    /// The suggestion for this PC's specs (a profile and a few adjustments, not a benchmark)
+    /// against the choices now; applied if the player says so. `first`: the folder's first open
+    /// (a strip offers it, nothing is asked, and only when something would change).
     fn recommend(&mut self, first: bool) {
         let Some(hw) = self.hw.clone() else { return };
-        let mut lines = Vec::new();
-        let mut changes = Vec::new();
+        let host = self.profile_host();
+        let (advice, values) = profiles::advised_values(&profiles::Pc::of(&hw), &self.s, &host);
         let helixsr = play::helixsr_dll(self.root.layer.as_ref()).is_some();
-        for (key, want) in system::recommendation(&hw, helixsr) {
-            // No render resolution is suggested: the rule's is only the screen's size, with
-            // nothing measured behind it, and on 8 GB cards 1440p has run out of video memory
-            // (LumeGX-RDNA1 issue 6). The game's own choice stays.
-            if key == "resolution" {
-                continue;
-            }
+        let console = values.iter().find(|(k, _)| *k == "console").map_or(self.s.get("console"), |(_, v)| v);
+        let title = profiles::encode(&profiles::console_title(console, &host));
+        let count = |n: u32| if n == 0 { "?".to_owned() } else { n.to_string() };
+        let mut lines = vec![fmt(
+            self.t("reco_detected"),
+            &[
+                &hw.gpu,
+                &format!("{:.0}", hw.vram_gb),
+                &count(hw.cpu_cores),
+                &count(hw.cpu_threads),
+                &format!("{:.0}", hw.ram_gb),
+                &hw.screen_w.to_string(),
+                &hw.screen_h.to_string(),
+            ],
+        )];
+        let name = self.t(profiles::profile(advice.profile).name);
+        lines.push(fmt(self.t("reco_profile"), &[name]));
+        lines.extend(advice.why.iter().map(|k| format!("  - {}", self.t(k))));
+        lines.push(String::new());
+        let mut changes = Vec::new();
+        let mut shown = Vec::new();
+        // No render resolution is suggested: nothing measured is behind it, and on 8 GB cards
+        // 1440p has run out of video memory (LumeGX-RDNA1 issue 6). The game's own choice stays.
+        for (key, want) in values {
             let now = self.s.get(key).to_owned();
             if now != want {
-                let name = match key {
-                    "resolution" => self.t("resolution"),
-                    "upscaler" => self.t("upscaler"),
-                    "frame_rate" => self.t("rate"),
-                    _ => self.t("texture"),
+                let label = match key {
+                    "console" => "console",
+                    "upscaler" => "upscaler",
+                    "fsr_version" => "fsr_version",
+                    "sharpening" => "sharpening",
+                    "frame_rate" => "rate",
+                    "texture_detail" => "texture",
+                    "stream_budget" => "budget",
+                    "world_lod" => "beta_lod",
+                    "draw_scale" => "world_draw",
+                    "crowd_density" => "world_crowd",
+                    "traffic_density" => "world_traffic",
+                    _ => "simple_light",
                 };
-                lines.push(format!("{name}: {}  ->  {}", self.label_of(key, &now), self.label_of(key, &want)));
+                lines.push(format!("{}: {}  ->  {}", self.t(label), self.label_of(key, &now), self.label_of(key, &want)));
+                shown.push(format!("{}: {}  ->  {}", self.t(label), self.label_of(key, &now), self.label_of(key, &want)));
                 changes.push((key, want));
             }
         }
-        let brief = lines.join("    \u{00b7}    ").replace("  ->  ", " \u{2192} ");
+        if self.s.get("title_options") != title {
+            changes.push(("title_options", title));
+        }
+        let brief = format!("{}    \u{00b7}    {}", name, shown.join("    \u{00b7}    ").replace("  ->  ", " \u{2192} "));
         if hw.ram_gb > 0.0 && hw.ram_gb < 15.5 {
             lines.push(self.t("reco_ram").to_owned());
         }
@@ -790,7 +901,7 @@ impl App {
             self.reco_offer = Some((pc, brief, changes));
             return;
         }
-        self.ask(fmt(self.t("m_reco"),&[&pc, &lines.join("\n")]), Kind::Question, Then::Reco(changes));
+        self.ask(fmt(self.t("m_reco"), &[&pc, &lines.join("\n")]), Kind::Question, Then::Reco(changes));
     }
 
     /// The label a picker shows for `value` of `key`.
@@ -803,7 +914,7 @@ impl App {
     fn choices(&self, key: &str) -> (Vec<String>, Vec<String>) {
         let t = |k| self.t(k).to_owned();
         let pairs: Vec<(String, String)> = match key {
-            "console" => vec![("series-x".into(), t("v_series_x")), ("series-s".into(), t("v_series_s"))],
+            "console" => vec![("series-s".into(), t("v_series_s")), ("series-x".into(), t("v_series_x")), (profiles::PS5_PRO.into(), t("prof_ps5pro"))],
             "language" => [
                 ("auto", t("v_lang_auto")),
                 ("en", "English".into()),
@@ -864,6 +975,11 @@ impl App {
                 }
                 v
             }
+            "perf_panel" => vec![
+                ("off".into(), t("v_off")),
+                ("compact".into(), t("v_compact")),
+                ("on".into(), t("v_full")),
+            ],
             "dlss_model" => vec![("e".into(), t("v_model_e")), ("k".into(), "Preset K".into())],
             "sharpening" => {
                 let mut v = vec![("default".to_owned(), t("v_sharp_default")), ("off".to_owned(), t("v_off_f"))];
@@ -909,8 +1025,19 @@ impl App {
                 .collect(),
             "audio_lock" => vec![("auto".into(), t("v_auto")), ("on".into(), t("v_on")), ("off".into(), t("v_off"))],
             "world_lod" => vec![("keep".into(), t("beta_keep")), ("default".into(), t("v_default")), ("0.5".into(), "0.5".into())],
-            "mesh_batch" => vec![("032".into(), "32".into()), ("64".into(), "64".into()), ("128".into(), format!("128 ({})", t("v_default")))],
-            "pipeline_wait" => vec![("off".into(), t("v_off_f")), ("4".into(), "4 ms".into()), ("8".into(), "8 ms".into()), ("16".into(), "16 ms".into())],
+            "draw_scale" | "crowd_density" | "traffic_density" => {
+                let steps = if key == "draw_scale" { crate::settings::DRAW_STEPS } else { crate::settings::DENSITY_STEPS };
+                std::iter::once(("keep".to_owned(), t("beta_keep"))).chain(steps.iter().map(|s| ((*s).to_owned(), (*s).to_owned()))).collect()
+            }
+            "recording_threads" => {
+                // What the layer comes to by itself here.
+                let here = larp_core::recording::auto_threads(std::thread::available_parallelism().map_or(1, |n| n.get()));
+                std::iter::once(("auto".to_owned(), fmt(self.t("v_auto_threads"), &[&here.to_string()])))
+                    .chain(["5", "6", "7", "8"].map(|n| (n.to_owned(), n.to_owned())))
+                    .collect()
+            }
+            // (Automatic is the layer's own choice, for now to wait for every pipeline)
+            "pipeline_wait" => vec![("auto".into(), format!("{} ({})", t("v_auto"), t("v_off_f"))), ("never".into(), t("v_off_f")), ("4".into(), "4 ms".into()), ("8".into(), "8 ms".into()), ("16".into(), "16 ms".into())],
             _ => Vec::new(),
         };
         pairs.into_iter().unzip()
@@ -1047,6 +1174,93 @@ impl App {
         self.share_rx = Some((export, rx));
     }
 
+    /// The check of the settings files (`larp.exe settings check`) off the UI thread. At the
+    /// launcher's start (`manual` false) it asks only about findings not left before and says
+    /// nothing otherwise; asked for (`manual`) it says when all is in order.
+    fn start_files_check(&mut self, manual: bool) {
+        if self.check_rx.is_some() || self.check_fix_rx.is_some() || self.share_rx.is_some() {
+            return;
+        }
+        let Some(layer) = self.root.layer.clone() else { return };
+        let game_dir = self.s.get("game_dir").trim().to_owned();
+        if paths::title_id(&game_dir).is_none() {
+            if manual {
+                self.say(self.t("m_share_no_game"), Kind::Warning);
+            }
+            return;
+        }
+        if manual && paths::game_running() {
+            self.say(self.t("m_close_game"), Kind::Warning);
+            return;
+        }
+        let extra = self.s.get("extra").to_owned();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(settings_check::check(&layer, &game_dir, &extra));
+        });
+        self.check_rx = Some((manual, rx));
+    }
+
+    /// What the check found, as one question: a sentence, up to six findings in words and the
+    /// rest counted, three answers (the recommended one first).
+    fn ask_check(&mut self, r: &settings_check::Report) {
+        use settings_check::{Kind as K, Verdict};
+        let mut lines = vec![self.t("chk_intro").to_owned(), String::new()];
+        for f in r.faults.iter().take(6) {
+            let line = f.line.to_string();
+            let (key, args): (&str, [&str; 4]) = (
+                match f.kind {
+                    K::Unknown => "chk_unknown",
+                    K::Value => "chk_value",
+                    K::Line => "chk_line",
+                    K::Text => "chk_text",
+                    K::Again => "chk_again",
+                    K::Variable => "chk_variable",
+                },
+                [&f.file, &line, &f.key, &f.value],
+            );
+            lines.push(format!("\u{2022} {}", fmt(self.t(key), &args)));
+        }
+        if r.faults.len() > 6 {
+            lines.push(fmt(self.t("chk_more"), &[&(r.faults.len() - 6).to_string()]));
+        }
+        let vars = settings_check::unknown_variables(r);
+        lines.push(String::new());
+        if !vars.is_empty() {
+            lines.push(self.t("chk_vars").to_owned());
+        }
+        lines.push(self.t("chk_keep").to_owned());
+        let (clean, reset) = (self.t("chk_clean").to_owned(), self.t("chk_reset").to_owned());
+        let leave = self.t("chk_leave").to_owned();
+        let hash = settings_check::fingerprint(r);
+        let (first, second, first_reset) = if r.verdict == Verdict::Reset { (reset, clean, true) } else { (clean, reset, false) };
+        self.ask_three(
+            lines.join("\n"),
+            Kind::Question,
+            [first, second, leave],
+            Then::CheckFix(first_reset, vars.clone()),
+            Then::CheckFix(!first_reset, vars),
+            Then::CheckLeave(hash),
+        );
+    }
+
+    fn start_check_fix(&mut self, reset: bool, vars: Vec<String>) {
+        if self.check_fix_rx.is_some() {
+            return;
+        }
+        let Some(layer) = self.root.layer.clone() else { return };
+        if paths::game_running() {
+            self.say(self.t("m_close_game"), Kind::Warning);
+            return;
+        }
+        let game_dir = self.s.get("game_dir").trim().to_owned();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(settings_check::fix(&layer, &game_dir, reset));
+        });
+        self.check_fix_rx = Some((vars, rx));
+    }
+
     fn start_task(&mut self, work: Work) {
         if self.task.is_some() {
             return;
@@ -1164,6 +1378,11 @@ impl App {
         {
             self.hw = Some(hw);
             self.hw_rx = None;
+            // Chosen before the card was known, or on another card.
+            let host = self.profile_host();
+            if let Some(gone) = profiles::settle(&mut self.s, &host) {
+                self.write_title_options(&gone);
+            }
             if self.reco_pending_first {
                 self.reco_pending_first = false;
                 self.recommend(true);
@@ -1200,7 +1419,7 @@ impl App {
                     self.say(fmt(self.t("m_update_bad"), &[&e]), Kind::Warning);
                 }
                 // Its size on the Status row read again.
-                (Some(Work::ClearCache), _) => self.cache_mb = None,
+                (Some(Work::ClearCache), _) => self.cache_filled = None,
                 (Some(Work::Deps(_)), Err(e)) => {
                     self.swaps_rx = Self::check_swaps(&self.root);
                     self.say(e, Kind::Warning);
@@ -1234,6 +1453,47 @@ impl App {
                 Some((_, Err(Some(e)))) => self.say(fmt(self.t("m_share_failed"), &[&e]), Kind::Warning),
             }
         }
+        // Once per launcher start (which covers the start after an update), the game not running.
+        if !self.check_started && self.root.layer.is_some() && self.intro_done {
+            self.check_started = true;
+            if !paths::game_running() {
+                self.start_files_check(false);
+            }
+        }
+        if let Some((manual, rx)) = &self.check_rx
+            && let Ok(found) = rx.try_recv()
+        {
+            let manual = *manual;
+            self.check_rx = None;
+            match found {
+                Some(r) if r.verdict == settings_check::Verdict::Ok => {
+                    if manual {
+                        self.say(self.t("m_chk_ok"), Kind::Info);
+                    }
+                }
+                Some(r) if (manual || settings_check::should_ask(&r, self.s.get("check_seen"))) && !paths::game_running() => {
+                    self.ask_check(&r);
+                }
+                _ => {}
+            }
+        }
+        if let Some((vars, rx)) = &self.check_fix_rx
+            && let Ok(done) = rx.try_recv()
+        {
+            let vars = vars.clone();
+            self.check_fix_rx = None;
+            match done {
+                Ok(()) => {
+                    let extra = settings_check::without_variables(self.s.get("extra"), &vars);
+                    self.s.set("extra", extra);
+                    self.s.set("check_seen", "");
+                    // What the files hold now is the launcher's, so that PLAY keeps it.
+                    play::sync_from_game(&mut self.s, self.root.layer.as_ref());
+                    self.say(self.t("chk_done"), Kind::Info);
+                }
+                Err(e) => self.say(fmt(self.t("m_share_failed"), &[&e]), Kind::Warning),
+            }
+        }
         if let Some(rx) = &self.folder_rx
             && let Ok(picked) = rx.try_recv()
         {
@@ -1242,7 +1502,7 @@ impl App {
                 self.s.set("game_dir", p.display().to_string().trim_end_matches('\\'));
             }
         }
-        if self.task.is_some() || matches!(self.check, Check::Checking(_)) || self.hw_rx.is_some() || self.swaps_rx.is_some() || self.folder_rx.is_some() || self.share_rx.is_some() {
+        if self.task.is_some() || matches!(self.check, Check::Checking(_)) || self.hw_rx.is_some() || self.swaps_rx.is_some() || self.folder_rx.is_some() || self.share_rx.is_some() || self.check_rx.is_some() || self.check_fix_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }

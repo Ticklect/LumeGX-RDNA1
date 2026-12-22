@@ -26,7 +26,7 @@
 use std::sync::OnceLock;
 
 /// Raised for a change to what the translation makes on every host.
-pub const EPOCH: u32 = 1;
+pub const EPOCH: u32 = 2;
 
 /// The code paths only some hosts take, each with its revision ([`active`]
 /// says which a host takes). Raised for a change to what that path makes.

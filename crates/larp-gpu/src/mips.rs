@@ -972,6 +972,26 @@ fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize,
     (end - start - before, twice)
 }
 
+/// Makes the host texture of levels just detiled (`uploaded`: they have an upload) on this
+/// thread, no lock held, ahead of the drain that copies them (`Host::mips_send`): made there, a
+/// burst of streaming held the title's submission for every one. A drain that comes first makes
+/// it as before, and whoever comes second waits for the one texture, so what is shown, and when,
+/// is the same. `LARP_MIPS_PRECREATE=0` turns it off.
+///
+/// (As larp-more-better has it, 309fb14; GPL-3.0-or-later.)
+fn make_here(hosted: &Hosted, uploaded: bool) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let off = std::env::var("LARP_MIPS_PRECREATE").is_ok_and(|v| v.trim() == "0");
+        tracing::info!(on = !off, "mips: streamed textures are made on the thread that detiled them (LARP_MIPS_PRECREATE)");
+        !off
+    });
+    if on && uploaded {
+        // (None: the host had no memory for it. The drain finds the same.)
+        let _ = hosted.texture(crate::texevents::Maker::Thread);
+    }
+}
+
 /// A storage request into `into` ended, `ok` or failed (`larp_hle`
 /// dstorage, on the worker, before the status entry after it is written).
 /// If that lies in a transient buffer, the bytes it names are landed; the
@@ -1084,6 +1104,7 @@ pub fn landed(into: Destination, ok: bool) {
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+            make_here(&hosted, d.upload.is_some());
             (id, d, shape, new, origin)
         }
     };
@@ -1207,7 +1228,7 @@ fn subresource(shape: &Shape, hosted: &Hosted, level: u32, slice: u32) -> Option
 
 /// The footprint of subresource `sub` of a texture of description `d`, its
 /// rows, the bytes of a row with no padding, and its bytes.
-fn footprint(d: &D3D12_RESOURCE_DESC, sub: u32) -> Option<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> {
+fn footprint(d: &D3D12_RESOURCE_DESC, sub: u32) -> Option<crate::texevents::Piece> {
     let host = crate::host::host()?;
     let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
     let (mut rows, mut row_bytes, mut bytes) = (0u32, 0u64, 0u64);
@@ -1275,6 +1296,7 @@ fn detile(
     hashes: bool,
 ) -> Detiled {
     let _zone = larp_tracy::zone!("mips: detile a read");
+    let _timed = crate::stutter::time(crate::stutter::Work::Detiling);
     let mut d = Detiled {
         upload: None,
         base: std::ptr::null(),
@@ -1323,7 +1345,7 @@ fn detile(
             d.misplaced = true;
             continue;
         };
-        let Some((mut f, rows, row_bytes, n)) = footprint(hosted.desc(), sub) else {
+        let Some((mut f, rows, row_bytes, n)) = shape.piece(hosted.desc(), sub, footprint) else {
             d.misplaced = true;
             continue;
         };
@@ -1974,6 +1996,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             let bytes = unsafe { std::slice::from_raw_parts(l.memory as *const u8, l.size as usize) };
             let mips = shape.layout().desc.mips;
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
+            make_here(hosted, d.upload.is_some());
             let layout = shape.layout();
             let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
             let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);

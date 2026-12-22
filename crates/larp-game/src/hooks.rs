@@ -454,6 +454,12 @@ pub struct CopyBack {
     /// `tex_water_query_readback_step_q` (state 3): a query target's address,
     /// read right after.
     pub query_read: CallSite,
+    /// The calls of `tex_linear_layout_init_q(layout, item + 8)`
+    /// ([`CopyBackCalls::linear_layout_init`]) in the three readers of the
+    /// phone camera's picture: the PNG export 0x14249AB60, the JPEG
+    /// 0x14249C220 and the square JPEG 0x14249C710. Each reads the item's
+    /// source (+0x18) at the offsets this layout gives.
+    pub photo_layouts: [CallSite; 3],
     pub calls: CopyBackCalls,
     pub globals: CopyBackGlobals,
     /// The read points the check judges: `tex_water_region_map_sample_q(query,
@@ -526,6 +532,11 @@ pub struct CopyBackCalls {
     pub cmdlist_begin: usize,
     /// `j_j_xmem_free_any_allocator_0(memory)`.
     pub free: usize,
+    /// `tex_linear_layout_init_q(layout, description)`: rows one after
+    /// another with nothing between them. +8 and +0x18 the bytes from row to
+    /// row, +0xC and +0x1C from slice to slice, +0x20 the rows; its texel
+    /// offset (vt+0x10) uses +0x18 and +0x1C.
+    pub linear_layout_init: usize,
 }
 
 /// Title globals and offsets the copy-back replacements read.
@@ -1847,6 +1858,11 @@ const HOOKS: &[Hooks] = &[Hooks {
         // push rsi, rdi, rbx; sub rsp, 30h.
         query_item_create: Function { rva: 0x292_60E0, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30], rip_relative: &[] },
         query_read: CallSite { rva: 0x149_1356, bytes: [0xE8, 0xE5, 0x15, 0xB4, 0x03] },
+        photo_layouts: [
+            CallSite { rva: 0x249_ABBA, bytes: [0xE8, 0x61, 0xF6, 0xAD, 0xFF] },
+            CallSite { rva: 0x249_C28C, bytes: [0xE8, 0x8F, 0xDF, 0xAD, 0xFF] },
+            CallSite { rva: 0x249_C75B, bytes: [0xE8, 0xC0, 0xDA, 0xAD, 0xFF] },
+        ],
         calls: CopyBackCalls {
             bits_per_element: 0x4D9_F3C0,
             thread_id: 0x63F0,
@@ -1859,6 +1875,7 @@ const HOOKS: &[Hooks] = &[Hooks {
             gpu_address: 0x4EC_C8F0,
             cmdlist_begin: 0x18_8430,
             free: 0x4D9_C130,
+            linear_layout_init: 0x1F7_A220,
         },
         globals: CopyBackGlobals {
             region_map_layout: 0x7EC_8940,
@@ -2280,6 +2297,22 @@ mod tests {
         // A call elsewhere, or other bytes, is refused.
         let moved = RtScenePass { calls: [p.calls[0] + 1, p.calls[1]], ..p };
         assert!(!moved.calls_hold(|at, len| image_bytes(&image, at, len)));
+    }
+
+    /// The three calls name the one layout initializer, and hold in the
+    /// executable `LARP_TITLE_EXE` names (not compared when it names none).
+    #[test]
+    fn the_photo_readers_calls_go_to_the_layout_initializer() {
+        let c = HOOKS[0].copy_back.expect("the build's copies back");
+        for site in c.photo_layouts {
+            let far = i32::from_le_bytes(site.bytes[1..].try_into().unwrap()) as i64;
+            assert_eq!((site.bytes[0], site.rva as i64 + 5 + far), (0xE8, c.calls.linear_layout_init as i64));
+        }
+        if let Ok(image) = std::env::var("LARP_TITLE_EXE").map_err(drop).and_then(|p| std::fs::read(p).map_err(drop)) {
+            for site in c.photo_layouts {
+                assert_eq!(image_bytes(&image, site.rva, 5).as_deref(), Some(&site.bytes[..]));
+            }
+        }
     }
 
     /// The early return's `je` is retargeted from the plain epilogue to the

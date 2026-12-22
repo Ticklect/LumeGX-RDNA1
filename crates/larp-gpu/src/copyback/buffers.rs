@@ -640,6 +640,12 @@ pub fn item_free(block: usize) -> bool {
     true
 }
 
+/// The bytes between the rows of a live item's block ([`item_block`]) and
+/// how many rows it has. `None` for an address that is no such block.
+pub fn item_pitch_and_rows(block: usize) -> Option<(u32, u32)> {
+    kept().items.get(&block).map(|b| (b.footprint.Footprint.RowPitch, b.rows))
+}
+
 // ----- The check (diagnostics) -----
 
 /// The title reads the buffer at `address` (a reader's pointer: a

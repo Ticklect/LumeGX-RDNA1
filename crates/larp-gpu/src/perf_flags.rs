@@ -101,12 +101,3 @@ pub(crate) fn readback_snapshot() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_opt_in(&ON, "LARP_READBACK_SNAPSHOT", "readback object upload snapshots")
 }
-
-/// The depth planes' pass gives each view's slot to the list that names it
-/// until that list has run or is reset, in more heaps when every slot of
-/// one is taken (`LARP_PLANE_VIEWS_HELD=1`, off: the ring of 256).
-#[inline]
-pub(crate) fn plane_views_held() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_opt_in(&ON, "LARP_PLANE_VIEWS_HELD", "depth planes' pass view slots held by their lists")
-}

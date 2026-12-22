@@ -20,7 +20,11 @@
 //! the output folder does: a compiled file taken out of it (to see a fault
 //! go with a replacement) is put back by the next build. A build that
 //! wrote into that folder is therefore followed by one more run of the
-//! script, which writes nothing.
+//! script, which writes nothing. Both folders are named from the package
+//! this run is for, not the one the script was compiled in: with a `target`
+//! folder copied from another checkout cargo takes the script and its last
+//! output as they are, and that one's shaders were compiled into that one's
+//! folder, or nothing was, and this checkout's build came without them.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -104,16 +108,16 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), Stri
 }
 
 fn replacements() {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let package = std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo names the package's folder");
+    let repo = Path::new(&package).join("..").join("..");
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
     let out = repo.join("target").join("shader-replace");
-    println!("cargo:rerun-if-changed={}", shaders.display());
-    println!("cargo:rerun-if-changed={}", out.display());
+    // (relative: cargo looks from the package it builds, and a folder that is not there runs this)
+    println!("cargo:rerun-if-changed=../../shaders");
+    println!("cargo:rerun-if-changed=../../target/shader-replace");
     println!("cargo:rerun-if-env-changed=DXC");
-    let Ok(entries) = std::fs::read_dir(&sources) else {
-        return;
-    };
+    let entries = std::fs::read_dir(&sources).unwrap_or_else(|e| panic!("{}: {e}", sources.display()));
     let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     files.sort();
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));

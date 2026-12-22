@@ -889,6 +889,7 @@ mod tests {
             manager: None,
             live: false,
             applied: false,
+            launch: Default::default(),
         };
         let gamma = SETTINGS.iter().position(|d| d.key == "gamma").unwrap();
         let choice = SETTINGS[gamma].choices[0].text;

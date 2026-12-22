@@ -291,6 +291,159 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
     }
 }
 
+/// Has the title load its own PS5 Pro graphics preset, on the console it is told it runs on.
+///
+/// `presets.zmt` holds five presets by key: Series S `0xDEADBEEF`, Series X `0xBEEFBABE`, PS5
+/// `0xCAFED00D`, PS5 Pro `0xCAFEBABE` and a safe mode. The title picks one of the first two by the
+/// console; both picks get the PS5 Pro's key. The site and the keys: PengVIn's `console_preset.rs`
+/// (GPL-3.0), after Hufflez's Linux build. That preset outgrows the console's write-combined heap
+/// and alias pool, which are made larger here for every start ([`WC_HEAP`], [`ALIAS_PAGES`]).
+pub fn ps5_pro_preset(blake3_hex: &str, base: usize) {
+    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    const PICK: usize = 0x5B5_6BD4;
+    // mov eax, 0xBEEFBABE; mov edx, 0xDEADBEEF
+    const WAS: [u8; 10] = [0xB8, 0xBE, 0xBA, 0xEF, 0xBE, 0xBA, 0xEF, 0xBE, 0xAD, 0xDE];
+    const PRO: [u8; 10] = [0xB8, 0xBE, 0xBA, 0xFE, 0xCA, 0xBA, 0xBE, 0xBA, 0xFE, 0xCA];
+    if blake3_hex != RETAIL_BUILD {
+        println!("preset         PS5 Pro: not this build of the title; Series X is used");
+        return;
+    }
+    // SAFETY: the build is the one the site is of, and the bytes are compared before the write.
+    match unsafe { larp_loader::patch(base + PICK, &WAS, &PRO) } {
+        Ok(()) => println!("preset         the title's own PS5 Pro graphics"),
+        Err(e) => {
+            tracing::warn!("hook: graphics preset at title+{PICK:#x} not patched: {e}");
+            println!("preset         PS5 Pro: not set ({e}); Series X is used");
+        }
+    }
+}
+
+/// The screen probes' working tile follows the global illumination quality both ways, in the image at `base`.
+///
+/// The title works its probes out on the smaller of the quality's tile and the one it used last, so after ultra
+/// (8 pixels) every other quality kept ultra's small tiles until the next start: up to sixteen times the probes, with
+/// buffers of two sizes. Changed to take the quality's own tile, as after a fresh start.
+/// `LARP_PROBE_TILE_KEPT=1` leaves the title as it is.
+pub fn probe_tile_follows_quality(blake3_hex: &str, base: usize) {
+    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    const PICK: usize = 0x1EE_8061;
+    // cmovae r15d, esi: the quality's tile only where the kept one is not smaller.
+    const WAS: [u8; 4] = [0x44, 0x0F, 0x43, 0xFE];
+    // mov r15d, esi; nop
+    const OWN: [u8; 4] = [0x41, 0x89, 0xF7, 0x90];
+    if blake3_hex != RETAIL_BUILD || std::env::var("LARP_PROBE_TILE_KEPT").is_ok_and(|v| v.trim() == "1") {
+        return;
+    }
+    // SAFETY: the build is the one the site is of, and the bytes are compared before the write.
+    match unsafe { larp_loader::patch(base + PICK, &WAS, &OWN) } {
+        Ok(()) => tracing::info!("hook: the screen probes' tile follows the global illumination quality"),
+        Err(e) => tracing::warn!("hook: the screen probes' tile at title+{PICK:#x} not patched: {e}; after ultra it stays small until the next start"),
+    }
+}
+
+/// The reflections' tile lists the title shares between its two sets at full size, in the image at [`LISTS_BASE`]: three
+/// buffers and three views a set.
+const SHARED_LISTS: [(usize, usize); 2] = [(0x876_E640, 0x876_E680), (0x876_E660, 0x876_E6A0)];
+static LISTS_BASE: AtomicUsize = AtomicUsize::new(0);
+
+/// Clears the first set's entries that are the second's: how many. The second set keeps them.
+///
+/// # Safety
+/// Both arrays are of three pointers no other thread changes meanwhile.
+unsafe fn detach_shared(first: *mut usize, second: *const usize) -> u32 {
+    let mut cleared = 0;
+    for k in 0..3 {
+        // SAFETY: the caller's arrays.
+        unsafe {
+            let own = first.add(k);
+            if *own != 0 && *own == *second.add(k) {
+                *own = 0;
+                cleared += 1;
+            }
+        }
+    }
+    cleared
+}
+
+/// Before the reflections' buffers are made or freed.
+unsafe extern "C" fn reflection_lists_detached(_regs: *mut larp_loader::callhook::Regs) {
+    let base = LISTS_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return;
+    }
+    let mut cleared = 0;
+    for (first, second) in SHARED_LISTS {
+        // SAFETY: the title's own arrays in its image; the function entered next rewrites both, on this thread.
+        cleared += unsafe { detach_shared((base + first) as *mut usize, (base + second) as *const usize) };
+    }
+    if cleared > 0 {
+        tracing::info!(cleared, "hook: the reflections' shared tile lists kept by one set only");
+    }
+}
+
+/// The title's reflections at the ultra global illumination quality, which its consoles never use, in the image at `base`.
+///
+/// - Its table of qualities has five ranges of ultra start and end at 1: what fades over them is divided by their length,
+///   0. They get high's, and for the third layer's roughness the one of the first two.
+/// - At ultra the two sets of tile lists are one. The title then frees both, so a change to another quality freed the one
+///   list twice, and left both sets with one view until the next start. The first set lets go of it before.
+///
+/// The ranges and the double free at the end: sov87's larp-rt-ultra as in larp-more-better (GPL-3.0), and aqu1nex and Nerr
+/// in VODKA #533. `LARP_GI_ULTRA_TITLE=1` leaves the title as it is.
+pub fn gi_ultra_reflections(blake3_hex: &str, base: usize) {
+    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    const RANGES: usize = 0x6B4_DA60 + 0x60;
+    const MADE: (usize, [u8; 7]) = (0x1EE_A9E0, [0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55]);
+    const FREED: (usize, [u8; 6]) = (0x358_D170, [0x41, 0x57, 0x41, 0x56, 0x41, 0x55]);
+    if blake3_hex != RETAIL_BUILD || std::env::var("LARP_GI_ULTRA_TITLE").is_ok_and(|v| v.trim() == "1") {
+        return;
+    }
+    let bytes = |ranges: [[f32; 4]; 5]| ranges.iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+    // SAFETY: the build is the one the site is of, the bytes are compared before the write, and no title code runs yet.
+    match unsafe { larp_loader::patch(base + RANGES, &bytes([[1.0; 4]; 5]), &bytes(ULTRA_RANGES)) } {
+        Ok(()) => tracing::info!("hook: the ultra global illumination's reflection ranges have a length"),
+        Err(e) => tracing::warn!("hook: the ultra ranges at title+{RANGES:#x} not changed: {e}"),
+    }
+    LISTS_BASE.store(base, Ordering::Release);
+    // SAFETY: as above; the prologues are whole, position independent instructions, compared before the write.
+    let placed = unsafe {
+        [
+            larp_loader::callhook::hook_entry(base + MADE.0, &MADE.1, reflection_lists_detached),
+            larp_loader::callhook::hook_entry(base + FREED.0, &FREED.1, reflection_lists_detached),
+        ]
+    };
+    for e in placed.into_iter().filter_map(Result::err) {
+        tracing::warn!("hook: the reflections' tile lists are not watched: {e}; leaving ultra can free one twice");
+    }
+}
+
+/// Start, end, start, start of each range, as the table has them.
+const ULTRA_RANGES: [[f32; 4]; 5] =
+    [[1.0, 2.0, 1.0, 1.0], [1.0, 2.0, 1.0, 1.0], [0.0, 0.25, 0.0, 0.0], [0.0, 0.25, 0.0, 0.0], [0.0, 0.25, 0.0, 0.0]];
+
+#[cfg(test)]
+mod gi_ultra_tests {
+    use super::{ULTRA_RANGES, detach_shared};
+
+    #[test]
+    fn every_ultra_range_has_a_length() {
+        for [start, end, a, b] in ULTRA_RANGES {
+            assert!((1.0 / (end - start)).is_finite() && end > start && a == start && b == start);
+        }
+    }
+
+    #[test]
+    fn a_shared_list_is_kept_by_the_second_set_alone() {
+        let second = [7usize, 8, 0];
+        let mut first = [7usize, 9, 0];
+        // SAFETY: arrays of three.
+        assert_eq!(unsafe { detach_shared(first.as_mut_ptr(), second.as_ptr()) }, 1);
+        assert_eq!((first, second), ([0, 9, 0], [7, 8, 0]));
+        // SAFETY: as above.
+        assert_eq!(unsafe { detach_shared(first.as_mut_ptr(), second.as_ptr()) }, 0);
+    }
+}
+
 #[cfg(test)]
 mod ui_pool_tests {
     use super::ui_pool_bytes_for;
@@ -1016,7 +1169,9 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
     let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
     let counted = larp_gpu::phases::on().then(|| larp_gpu::phases::enter(id));
+    let ran = larp_gpu::phases::ran();
     let result = original(phase);
+    drop(ran);
     if let Some(entered) = counted {
         larp_gpu::phases::leave(entered);
     }
@@ -1029,8 +1184,9 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
 /// so the zones of the card's time are grouped by the phase whose work
 /// they are. Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    // (and for the counts by phase, `LARP_PHASE_COUNTS`: larp_gpu `phases`)
-    if !larp_tracy::ON && !larp_gpu::phases::on() {
+    // (and for the counts by phase, `LARP_PHASE_COUNTS`, and the late frames', `LARP_STUTTER`:
+    // larp_gpu `phases`)
+    if !larp_tracy::ON && !larp_gpu::phases::on() && !larp_gpu::phases::timed() {
         return;
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";

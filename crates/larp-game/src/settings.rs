@@ -73,6 +73,12 @@ pub enum Target {
     CrowdDensity,
     /// Live road & parked vehicle traffic density multiplier (`larp_hle::population`).
     TrafficDensity,
+    /// The title's vignette (`larp_hle::screenfx`): 0 left out, 1 as the title draws it.
+    Vignette,
+    /// The title's film grain (`larp_hle::screenfx`): 0 left out, 1 as the title draws it.
+    FilmGrain,
+    /// The title's lens flares (`larp_hle::screenfx`): 0 left out, 1 as the title draws them.
+    LensFlares,
 }
 
 impl Target {
@@ -96,6 +102,7 @@ impl Target {
             Target::FirstPerson => Some("off"),
             Target::DarnerMouse => Some("off"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
+            Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
         }
     }
 
@@ -118,7 +125,10 @@ impl Target {
             | Target::DarnerMouse
             | Target::Language
             | Target::CrowdDensity
-            | Target::TrafficDensity => false,
+            | Target::TrafficDensity
+            | Target::Vignette
+            | Target::FilmGrain
+            | Target::LensFlares => false,
         }
     }
 }
@@ -555,6 +565,36 @@ pub const SETTINGS: &[Setting] = &[
         about: "Strength of the motion blur, a factor on its length (the title's default is 1).",
         target: field(0x574, Kind::F32),
         choices: &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "vignette",
+        page: Page::Picture,
+        label: "Vignette",
+        about: "The darkened corners and edges of the picture, also when aiming or moving fast. Off removes them. Game build 1.0.2.1 only.",
+        target: Target::Vignette,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "film_grain",
+        page: Page::Picture,
+        label: "Film grain",
+        about: "The fine noise the title lays over the picture. Off removes it. Not yet confirmed in game. Game build 1.0.2.1 only.",
+        target: Target::FilmGrain,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "lens_flares",
+        page: Page::Picture,
+        label: "Lens flares",
+        about: "The flares bright lights and the sun leave on the lens. Off removes them. Not yet confirmed in game. Game build 1.0.2.1 only.",
+        target: Target::LensFlares,
+        choices: SWITCH,
         when: When::Now,
         env: None,
     },

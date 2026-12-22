@@ -243,6 +243,16 @@ extern "system" fn window_proc(
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
     }
+    // The settings menu's own, while it is open. The built-in mouse and keyboard first lets the
+    // mouse go for it, which it does at any message.
+    if crate::settings::is_open() {
+        if !super::gameinput::mnk::enabled() {
+            super::gameinput::mouse::handle_window_message(hwnd, wm::WM_NULL, 0, 0);
+        }
+        if let Some(answer) = crate::settings::menu_mouse(hwnd, message, wparam, lparam) {
+            return answer;
+        }
+    }
     // Darner's mouse and keyboard (`LARP_MNK=1`) take the window's mouse and key messages
     // in place of the built-in mouse and keyboard, which then sees none of them.
     if let Some(answer) = mouse_and_keyboard(hwnd, message, wparam, lparam) {

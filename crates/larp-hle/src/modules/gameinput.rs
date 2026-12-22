@@ -28,6 +28,7 @@ pub mod mnk;
 pub mod mouse;
 mod haptics;
 mod taps;
+mod events;
 mod playstation;
 mod ps5_trigger;
 mod script;
@@ -906,6 +907,7 @@ impl Hub {
         std::thread::spawn(move || {
             larp_gpu::threadpol::name("gameinput: poll");
             super::placement::title_thread();
+            host::above_the_title();
             loop {
                 std::thread::sleep(POLL);
                 hub.poll();
@@ -1034,7 +1036,9 @@ impl State {
         } else {
             PadState::default()
         };
-        let capture = mapped && !mnk::enabled() && mouse::mouse_captured();
+        // Every press typed is kept for the title's reads, the mouse taken or not (menus), with
+        // either mouse and keyboard.
+        let typing = mapped || mnk::enabled() && !blocked;
         let fallback = (!any_pad).then(PadState::default);
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
             // The keyboard also presses every connected pad: hosts list
@@ -1042,7 +1046,7 @@ impl State {
             // interface, a virtual copy of a pad), and with one listed the
             // stand-in is gone, so a title waiting on "its" pad (at its
             // start screen) never heard the keyboard.
-            let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
+            let keys = self.taps[slot].poll(typed, typing && pad.is_some(), now);
             let pad = pad.map(|p| with_keys(p, &keys));
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
@@ -1695,6 +1699,7 @@ pub(crate) fn module() -> HleModule {
 
 /// Host input: XInput pads, the keyboard while our process has focus.
 mod host {
+    use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
@@ -1887,20 +1892,53 @@ mod host {
 
     /// Keys held down while our process has focus, none without it.
     pub(super) fn keys() -> Vec<KeyState> {
+        // Whether the poll before had the focus: a press Windows remembers from before that was
+        // another window's.
+        static FOLLOWED: AtomicBool = AtomicBool::new(false);
         if !focused() {
+            FOLLOWED.store(false, Ordering::Relaxed);
             return Vec::new();
         }
+        let followed = FOLLOWED.swap(true, Ordering::Relaxed);
         // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).
         let held = (0x08..=0xFE_u8)
             .filter(|vk| !(0x10..=0x12).contains(vk))
             // SAFETY: plain queries.
-            .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0);
+            .filter(|&vk| pressed(unsafe { GetAsyncKeyState(i32::from(vk)) }, followed));
         key_states(held)
+    }
+
+    /// Whether a poll takes a key as down, from `GetAsyncKeyState`'s answer: down now, or
+    /// (`followed`) pressed since the poll before and up again already.
+    fn pressed(state: i16, followed: bool) -> bool {
+        state < 0 || followed && state & 1 != 0
+    }
+
+    /// Puts the calling thread, the poll's, above the title's threads (`LARP_INPUT_PRIORITY`,
+    /// on; `0` leaves it): it works a fraction of a millisecond every 8, and at normal priority
+    /// waited for a processor while the title kept all of them busy.
+    pub(super) fn above_the_title() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+        if std::env::var("LARP_INPUT_PRIORITY").is_ok_and(|v| v.trim() == "0") {
+            return;
+        }
+        // SAFETY: the calling thread's own pseudo-handle.
+        let raised = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) } != 0;
+        tracing::info!(raised, "input: the poll runs above the title's threads (LARP_INPUT_PRIORITY)");
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn a_key_tapped_between_two_polls_is_down_for_one() {
+            const DOWN: i16 = i16::MIN;
+            assert!(pressed(DOWN, false) && pressed(DOWN | 1, true));
+            assert!(pressed(1, true), "pressed and up again since the poll before");
+            assert!(!pressed(1, false), "pressed before the window had the focus");
+            assert!(!pressed(0, true));
+        }
 
         #[test]
         fn key_states_preserve_order_and_virtual_keys() {

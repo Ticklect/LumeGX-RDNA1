@@ -18,12 +18,13 @@
 //! boundary before it makes the renderer's resources again
 //! (`larp_game::settings::When::Reset`).
 
+mod check;
 mod extra;
 mod file;
 mod look;
 mod menu;
+mod restore;
 mod share;
-mod cull_trial;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -151,6 +152,36 @@ struct State {
     live: bool,
     /// The title's first apply was seen.
     applied: bool,
+    /// What this session started with, taken once when the settings were
+    /// loaded (`restore`).
+    launch: restore::Snapshot,
+}
+
+/// A state of the options as the file at its defaults gives them, with no
+/// title and no file: for the menu's tests.
+#[cfg(test)]
+pub(crate) fn test_state() -> State {
+    let opts: Vec<Opt> = SETTINGS
+        .iter()
+        .map(|def| Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
+        .collect();
+    let launch = restore::Snapshot {
+        picks: vec![None; opts.len()],
+        starts: vec![0; extra::STARTS.len()],
+        unlisted: vec![None; extra::STARTS.len()],
+        console: None,
+        keyboard_driving: false,
+    };
+    State {
+        path: PathBuf::new(),
+        file: file::File::parse(""),
+        opts,
+        menu: menu::Menu::default(),
+        manager: None,
+        live: false,
+        applied: false,
+        launch,
+    }
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -350,7 +381,12 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         }
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
-        Target::TextureDetail | Target::FirstPerson | Target::DarnerMouse => match text.trim() {
+        Target::TextureDetail
+        | Target::FirstPerson
+        | Target::DarnerMouse
+        | Target::Vignette
+        | Target::FilmGrain
+        | Target::LensFlares => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
             "2" if s.target == Target::TextureDetail => Some(2.0),
@@ -403,6 +439,9 @@ fn ours(target: Target, value: Option<f64>) {
         Target::DarnerMouse => crate::modules::gameinput::mnk::set_enabled(value == Some(1.0)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
+        Target::Vignette => crate::screenfx::set(crate::screenfx::Effect::Vignette, value == Some(0.0)),
+        Target::FilmGrain => crate::screenfx::set(crate::screenfx::Effect::FilmGrain, value == Some(0.0)),
+        Target::LensFlares => crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == Some(0.0)),
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
@@ -457,7 +496,15 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::CrowdDensity | Target::TrafficDensity => crate::population::status(),
-        Target::Language | Target::FirstPerson | Target::DarnerMouse | Target::DrawScale | Target::Field { .. } | Target::OutputSize { .. } => {
+        Target::Language
+        | Target::FirstPerson
+        | Target::DarnerMouse
+        | Target::DrawScale
+        | Target::Vignette
+        | Target::FilmGrain
+        | Target::LensFlares
+        | Target::Field { .. }
+        | Target::OutputSize { .. } => {
             String::new()
         }
     }
@@ -671,7 +718,7 @@ pub fn load(path: PathBuf) {
         };
         println!("resolution     the title's output size this run: {given}");
     }
-    *state() = Some(State {
+    let mut loaded = State {
         path,
         file,
         opts,
@@ -679,7 +726,11 @@ pub fn load(path: PathBuf) {
         manager: None,
         live: false,
         applied: false,
-    });
+        launch: restore::Snapshot::default(),
+    };
+    // What this session started with, before any change in the menu.
+    loaded.launch = restore::read(&loaded);
+    *state() = Some(loaded);
     larp_gpu::on_presenter_message(Some(presenter_message));
 }
 
@@ -702,6 +753,22 @@ pub fn export_to(settings: PathBuf, out: &Path) -> Result<String, String> {
     share::export_to(s, out)
 }
 
+/// `larp settings check`: what in the title's settings files this build does not know or take
+/// (`check`), and what to do about it. `variables`: the `LARP_*` ones the player sets, checked too.
+pub fn check(settings: &Path, variables: &str) -> Result<String, String> {
+    check::report(settings, variables)
+}
+
+/// `larp settings clean`: the faulty lines out, the files as they were kept beside them.
+pub fn clean(settings: &Path) -> Result<String, String> {
+    check::clean(settings)
+}
+
+/// `larp settings reset`: the files set aside, everything at its default at the next start.
+pub fn reset(settings: &Path) -> Result<String, String> {
+    check::reset(settings)
+}
+
 /// `larp settings import`: `file`, an export, applied as F10 > Import
 /// settings applies it (each value saved where the menu saves it), with the
 /// game not running. The note the menu shows.
@@ -720,15 +787,76 @@ pub fn import_from(settings: PathBuf, file: &Path) -> Result<String, String> {
 /// (`gameinput::mouse`), as the title's window gives them (`lifecycle`):
 /// none while Darner's mouse and keyboard is on.
 fn presenter_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
-    !crate::modules::gameinput::mnk::enabled()
-        && crate::modules::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam)
+    use crate::modules::gameinput::{mnk, mouse};
+    if is_open() {
+        // As `lifecycle` does for the title's window: the mouse let go first, then the menu's.
+        if !mnk::enabled() {
+            mouse::handle_window_message(hwnd, 0, 0, 0);
+        }
+        if menu_mouse(hwnd, message, wparam, lparam).is_some() {
+            return true;
+        }
+    }
+    !mnk::enabled() && mouse::handle_window_message(hwnd, message, wparam, lparam)
+}
+
+/// A window's mouse message while the menu is open: the answer to give the system, or `None`
+/// for a message that goes its usual way (all of them with the menu closed). The mouse is let go
+/// for the menu before (`gameinput`), so the system's cursor is over the picture.
+pub(crate) fn menu_mouse(hwnd: windows_sys::Win32::Foundation::HWND, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    use look::Pointer;
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    static LAST: AtomicU32 = AtomicU32::new(u32::MAX);
+    static WHEEL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+    if !is_open() {
+        return None;
+    }
+    if message == wm::WM_SETCURSOR && (lparam & 0xFFFF) as u32 == wm::HTCLIENT {
+        // SAFETY: the system's arrow, set on the window's thread.
+        unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
+        return Some(1);
+    }
+    if !matches!(message, wm::WM_MOUSEMOVE | wm::WM_LBUTTONDOWN | wm::WM_LBUTTONUP | wm::WM_LBUTTONDBLCLK | wm::WM_RBUTTONDOWN | wm::WM_MOUSEWHEEL) {
+        return None;
+    }
+    let mut at = POINT { x: i32::from(lparam as u16 as i16), y: i32::from((lparam >> 16) as u16 as i16) };
+    let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    // SAFETY: plain queries of the window whose message this is.
+    unsafe {
+        if message == wm::WM_MOUSEWHEEL {
+            ScreenToClient(hwnd, &mut at);
+        }
+        if wm::GetClientRect(hwnd, &mut client) == 0 || client.right <= 0 || client.bottom <= 0 {
+            return None;
+        }
+    }
+    // The picture covers the window, whatever its own size.
+    let (x, y) = ((at.x as f32 + 0.5) / client.right as f32, (at.y as f32 + 0.5) / client.bottom as f32);
+    let taken = match message {
+        wm::WM_MOUSEMOVE => {
+            // The system sends moves of a mouse that did not move (a window shown, a cursor set).
+            LAST.swap(lparam as u32, Ordering::Relaxed) == lparam as u32 || menu::pointer(x, y, Pointer::Moved)
+        }
+        wm::WM_LBUTTONDOWN | wm::WM_LBUTTONDBLCLK => menu::pointer(x, y, Pointer::Pressed),
+        // Of a press the menu took: the title sees neither.
+        wm::WM_LBUTTONUP => menu::pointer_taken(),
+        wm::WM_RBUTTONDOWN => menu::pointer_back(),
+        _ => {
+            let turned = WHEEL.fetch_add(i32::from((wparam >> 16) as u16 as i16), Ordering::Relaxed) + i32::from((wparam >> 16) as u16 as i16);
+            let notches = turned / 120;
+            WHEEL.fetch_sub(notches * 120, Ordering::Relaxed);
+            notches == 0 || menu::pointer(x, y, Pointer::Wheel(notches))
+        }
+    };
+    taken.then_some(0)
 }
 
 /// The title's settings manager is hooked: its apply always, its update's
 /// condition if `live` (else every change waits for the next start).
 pub fn hooked(manager: &'static SettingsManager, live: bool) {
     LIVE.store(live, Ordering::Relaxed);
-    cull_trial::install(live);
     if let Some(s) = state().as_mut() {
         s.manager = Some(manager);
         s.live = live;
@@ -957,7 +1085,10 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Language
             | Target::DrawScale
             | Target::CrowdDensity
-            | Target::TrafficDensity => None,
+            | Target::TrafficDensity
+            | Target::Vignette
+            | Target::FilmGrain
+            | Target::LensFlares => None,
         }
     }
 }
@@ -1000,7 +1131,10 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Language
             | Target::DrawScale
             | Target::CrowdDensity
-            | Target::TrafficDensity => {}
+            | Target::TrafficDensity
+            | Target::Vignette
+            | Target::FilmGrain
+            | Target::LensFlares => {}
         }
     }
 }
@@ -1136,6 +1270,13 @@ pub unsafe fn applying(block: *mut u8) {
                 format!("ours put in: {}", ours.join(", "))
             }
         );
+        // What tells the graphics presets apart: bvh_quality 0 Series S, 2 Series X, 3 PS5 Pro.
+        let own: Vec<String> = ["bvh_quality", "rt_local_shadows", "rt_directional_shadows", "global_illumination_quality"]
+            .iter()
+            .filter_map(|k| s.opts.iter().find(|o| o.def.key == *k))
+            .filter_map(|o| Some(format!("{} {}", o.def.key, o.number(o.title?))))
+            .collect();
+        println!("settings       the graphics preset the title loaded: {}", own.join(", "));
     }
 }
 
@@ -1180,8 +1321,7 @@ pub unsafe fn asking(manager: usize) {
     lod_scale_once();
     #[cfg(feature = "diagnostics")]
     count::asked();
-    let trial = cull_trial::active();
-    if !trial && !QUEUED.load(Ordering::Acquire) {
+    if !QUEUED.load(Ordering::Acquire) {
         return;
     }
     #[cfg(feature = "diagnostics")]
@@ -1202,12 +1342,6 @@ pub unsafe fn asking(manager: usize) {
             count::held();
         }
         return;
-    }
-    if trial && s.applied {
-        // SAFETY: same current block as the copy below. Only observe on the
-        // manager thread, after checking both pending flags. Changes still
-        // go through the regular live-settings queue.
-        unsafe { cull_trial::observe(&mut s.opts, (manager + m.current_at) as *const u8) };
     }
     if !QUEUED.load(Ordering::Acquire) {
         return;
