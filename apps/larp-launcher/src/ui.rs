@@ -2176,6 +2176,31 @@ mod enter_key {
 }
 
 #[cfg(test)]
+mod picker_texts {
+    use super::*;
+
+    /// Some keys are put together as the list is made (`v_fsr_` and the mode), so a search for them
+    /// finds nothing: their texts were once taken out as unused, and the names of the keys showed.
+    #[test]
+    fn every_choice_of_a_picker_has_its_text() {
+        let dir = std::env::temp_dir().join(format!("larp-picker-texts-{}", std::process::id()));
+        let mut app = App::new(Root::at(&dir), Some("en".into()), None);
+        app.has_rtx = true;
+        for lang in [Lang::Es, Lang::En, Lang::Pt, Lang::Fr, Lang::Pl, Lang::Ru, Lang::De, Lang::Tr, Lang::ZhCn, Lang::ZhTw] {
+            app.lang = lang;
+            for (key, _) in crate::settings::DEFAULTS {
+                for label in app.choices(key).1 {
+                    assert!(!label.starts_with("v_") && !label.starts_with("prof_"), "{lang:?} {key}: {label}");
+                }
+            }
+            for value in ["dlss quality", "fsr balanced"] {
+                assert_ne!(app.label_of("upscaler", value), value, "{lang:?}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod game_watch {
     use super::*;
 

@@ -64,7 +64,7 @@ impl Lang {
     }
 }
 
-static ES: [(&str, &str); 314] = [
+static ES: [(&str, &str); 322] = [
     ("achievement_popup", "Aviso en el juego"),
     ("achievement_popup_note", "Muestra un aviso con sonido sobre el juego al desbloquear un logro. Se guardan igual con esto apagado."),
     ("agility_missing", "Falta este componente obligatorio"),
@@ -342,6 +342,14 @@ static ES: [(&str, &str); 314] = [
     ("v_borderless", "Sin bordes"),
     ("v_compact", "Compacto"),
     ("v_default", "Predeterminado"),
+    ("v_dlss_balanced", "DLSS equilibrado (58 %)"),
+    ("v_dlss_native", "DLSS nativo (DLAA)"),
+    ("v_dlss_performance", "DLSS rendimiento (50 %)"),
+    ("v_dlss_quality", "DLSS calidad (67 %)"),
+    ("v_fsr_balanced", "FSR equilibrado (58 %)"),
+    ("v_fsr_native", "FSR nativo"),
+    ("v_fsr_performance", "FSR rendimiento (50 %)"),
+    ("v_fsr_quality", "FSR calidad (67 %)"),
     ("v_full", "Completo"),
     ("v_fullscreen", "Pantalla completa"),
     ("v_game_taa", "Desactivado (TAA del juego)"),
@@ -381,7 +389,7 @@ static ES: [(&str, &str); 314] = [
     ("xess_missing", "Sin instalar o incompleto. Descarga 73 MB para usar Intel XeSS (reescalado y generación de fotogramas)."),
 ];
 
-static EN: [(&str, &str); 314] = [
+static EN: [(&str, &str); 322] = [
     ("achievement_popup", "Popup in the game"),
     ("achievement_popup_note", "Shows a popup with a chime over the game when an achievement unlocks. They are kept all the same with this off."),
     ("agility_missing", "missing (required)"),
@@ -659,6 +667,14 @@ static EN: [(&str, &str); 314] = [
     ("v_borderless", "Borderless"),
     ("v_compact", "Compact"),
     ("v_default", "Default"),
+    ("v_dlss_balanced", "DLSS Balanced (58%)"),
+    ("v_dlss_native", "DLSS native (DLAA)"),
+    ("v_dlss_performance", "DLSS Performance (50%)"),
+    ("v_dlss_quality", "DLSS Quality (67%)"),
+    ("v_fsr_balanced", "FSR Balanced (58%)"),
+    ("v_fsr_native", "FSR native (anti-aliasing only)"),
+    ("v_fsr_performance", "FSR Performance (50%)"),
+    ("v_fsr_quality", "FSR Quality (67%)"),
     ("v_full", "Full"),
     ("v_fullscreen", "Fullscreen"),
     ("v_game_taa", "Off (the game's own TAA)"),
@@ -698,7 +714,7 @@ static EN: [(&str, &str); 314] = [
     ("xess_missing", "not there or incomplete: Get it (73 MB) for the Intel XeSS upscaler and frame generation choices"),
 ];
 
-static PT: [(&str, &str); 314] = [
+static PT: [(&str, &str); 322] = [
     ("achievement_popup", "Aviso no jogo"),
     ("achievement_popup_note", "Mostra um aviso com som sobre o jogo quando uma conquista desbloqueia. Elas são guardadas mesmo com isto desligado."),
     ("agility_missing", "faltando (obrigatório)"),
@@ -976,6 +992,14 @@ static PT: [(&str, &str); 314] = [
     ("v_borderless", "Sem bordas"),
     ("v_compact", "Compacto"),
     ("v_default", "Padrão"),
+    ("v_dlss_balanced", "DLSS Equilibrado (58%)"),
+    ("v_dlss_native", "DLSS nativo (DLAA)"),
+    ("v_dlss_performance", "DLSS Desempenho (50%)"),
+    ("v_dlss_quality", "DLSS Qualidade (67%)"),
+    ("v_fsr_balanced", "FSR Equilibrado (58%)"),
+    ("v_fsr_native", "FSR nativo (só antialiasing)"),
+    ("v_fsr_performance", "FSR Desempenho (50%)"),
+    ("v_fsr_quality", "FSR Qualidade (67%)"),
     ("v_full", "Completo"),
     ("v_fullscreen", "Tela cheia"),
     ("v_game_taa", "Desligado (TAA do próprio jogo)"),
