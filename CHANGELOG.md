@@ -3,7 +3,7 @@
 Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [1.0.11] - unreleased
+## [1.0.11] - 2026-12-22
 
 ### Achievements
 
@@ -64,14 +64,23 @@ The achievements' files and the way into Steam's page follow [Cinder Deck](https
 - **Recommend for this PC** picks a profile by the card, processor, RAM and screen, says why, and applies it only when asked.
 - **A check of the settings files**, for players who bring files from another build: once per start, and with the "Check settings files" button. It lists what this build does not take and offers to clean it up, to reset to defaults or to leave it. The old files are kept. Also as `larp settings check`, `clean` and `reset`.
 - **A line on the Game page where Windows' Developer Mode is needed** for the faster memory access of Resizable BAR (Windows before 24H2), with a button to Windows' page for it. See `docs/faq.md`.
+- **Updates that are safer to take** (launcher 3.1.1): a download can be cancelled until files start to move, the game does not start while they are moved, installing the same version again repairs a damaged folder, and a version can be skipped. A later package may bring new files; the player's own are left alone.
+- **Install updates by itself on opening**, a switch, off by default.
+- **Automated logs in every build** (by icy): the launcher asks whether the logs may be sent after a session. Nothing is sent without a yes, the Windows user and computer names are taken out, and the project's intake keeps them up to 90 days. The switch is on the Tools page.
 
 #### Changed
+- **The menu's music is one song**, "Last Exit Before Dawn" (made with Google's AI), in place of the four before it.
+- **The launcher no longer looks for a release of its own** (by icy): it comes with every update of the game. The empty "Vista Community" block is gone.
+- **Release notes** are shown as text, without their Markdown marks.
 - **Starts wait at the menu only for the pipelines play needs**; the rest are made beside the game. "Make every pipeline at the menu" still waits for all; it is off now, also where an earlier launcher had saved it as on.
 - **Recording threads** have an Auto choice, the default. A 5 saved by an earlier version becomes Auto, since it was saved whether chosen or not; choose five again if you want it. 6, 7 and 8 are kept.
 - **Pipeline wait per frame** has an Automatic choice, the default: for now every draw waits, as with Off.
 
 #### Fixed
 - **The Game page no longer freezes the window** with a large shader cache: Status says whether there is one, without its size.
+- **A held Enter** answered every question in a row and could end the running game; Enter during the intro started it.
+- **A helper of the launcher** could count as the running game, most with two launchers open.
+- **The DualSense adaptive triggers** can be turned off: the switch did nothing with a DualSense connected.
 
 #### Removed
 - **The mesh draw batch** on the Advanced page: 128, the default, stays. `LARP_MESH_RECORDS_BATCH` still sets it.
