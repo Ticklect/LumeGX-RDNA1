@@ -14,8 +14,11 @@
 //! shown, the present reads one flag and nothing else is done; nothing runs
 //! on the recording threads.
 
+mod cpu;
 mod font;
+pub(crate) mod gpu;
 pub mod perf;
+mod reader;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -63,6 +66,18 @@ pub enum Band {
     /// scale). The row is three pixels higher than the bar. Its spans are
     /// not drawn.
     Meter { parts: Vec<(u16, [u8; 3])>, mark: Option<u16>, thick: u8 },
+    /// A row of text whose right end has a small upright bar for each of
+    /// the processor's cores, against the right margin: each core's use in
+    /// percent, the first `fast` of them of the faster kind and a little
+    /// apart from the others ([`cpu::bars`]). Its spans keep to the first
+    /// [`cpu::LABEL_COLUMNS`] columns.
+    Cores { loads: Vec<u8>, fast: usize },
+    /// A row of text with one thin bar from the cores' first place to the
+    /// right margin, its length the percent, on a dim track. Its spans keep
+    /// to the first [`cpu::LABEL_COLUMNS`] columns.
+    Gauge(u8),
+    /// A little empty height.
+    Space,
 }
 
 /// Text at a column of the panel's grid.
@@ -97,10 +112,14 @@ enum Place {
     Corner = 1,
     Top = 2,
     Popup = 3,
+    /// The compact frame meter, in the top left corner too, drawn at a
+    /// scale that follows the output's height (it is never shown with the
+    /// performance panel, which has the corner's place).
+    Meter = 4,
 }
 
 /// Every place, in the order they are drawn: the menu lies over the popup.
-const PLACES: [Place; 4] = [Place::Popup, Place::Middle, Place::Corner, Place::Top];
+const PLACES: [Place; 5] = [Place::Popup, Place::Middle, Place::Corner, Place::Top, Place::Meter];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -121,7 +140,7 @@ enum Content {
     Painted(Painter),
 }
 
-static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
+static SLOTS: [Slot; 5] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 5];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -174,6 +193,17 @@ pub(crate) fn show_in_corner(panel: Panel) {
 /// Shows no panel in the corner from the next present on.
 pub(crate) fn hide_corner() {
     take_away(Place::Corner);
+}
+
+/// Shows the compact frame meter `panel` in the top left corner from the
+/// next present on, in place of the one shown there.
+pub(crate) fn show_meter(panel: Panel) {
+    put(Place::Meter, panel);
+}
+
+/// Shows no compact meter from the next present on.
+pub(crate) fn hide_meter() {
+    take_away(Place::Meter);
 }
 
 /// Shows `panel` in the middle of the top from the next present on, in
@@ -311,7 +341,8 @@ fn row_height(band: &Band, look: &Look) -> u32 {
         Band::Rule => RULE_H,
         Band::Bars(_) | Band::Head => 2 * look.row,
         Band::Meter { thick, .. } => u32::from(*thick) + 3,
-        Band::Plain | Band::Selected => look.row,
+        Band::Space => 5,
+        Band::Plain | Band::Selected | Band::Cores { .. } | Band::Gauge(_) => look.row,
     }
 }
 
@@ -424,7 +455,38 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 y += rh;
                 continue;
             }
-            Band::Plain | Band::Head => {}
+            Band::Cores { loads, fast } => {
+                // As high as the text's capitals, on its baseline (a
+                // glyph's rows 1 to 14), each on a dim track.
+                let glyphs = y + rh.saturating_sub(GLYPH_H) / 2;
+                let (top, base) = (px(glyphs), px(glyphs + 14));
+                let right = px(w - look.margin);
+                let room = right.saturating_sub(px(look.margin + u32::from(cpu::LABEL_COLUMNS) * CELL_W));
+                let (quick, slow) = loads.split_at((*fast).min(loads.len()));
+                if let Some(b) = cpu::bars(quick.len(), slow.len(), room, look.scale) {
+                    let mut x = right - b.width;
+                    for kind in [quick, slow] {
+                        for cores in kind.chunks(b.each) {
+                            let load = cores.iter().copied().max().unwrap_or(0).min(100);
+                            let tall = (u32::from(load) * (base - top)).div_ceil(100);
+                            fill(x, top, x + b.bar, base, RULE);
+                            fill(x, base - tall, x + b.bar, base, tone(cpu::tone(load)));
+                            x += b.step;
+                        }
+                        x += b.split;
+                    }
+                }
+            }
+            Band::Gauge(percent) => {
+                // In the middle of the text's capitals (a glyph's rows 1 to 14).
+                let top = y + rh.saturating_sub(GLYPH_H) / 2 + 5;
+                let (top, bottom) = (px(top), px(top + 5));
+                let (left, right) = (px(look.margin + u32::from(cpu::LABEL_COLUMNS) * CELL_W), px(w - look.margin));
+                fill(left, top, right, bottom, RULE);
+                let long = (u32::from(*percent).min(100) * right.saturating_sub(left)).div_ceil(100);
+                fill(left, top, left + long, bottom, tone(Tone::Value));
+            }
+            Band::Plain | Band::Head | Band::Space => {}
         }
         // Glyphs sit in the middle of their row. In a head row the first
         // span's are twice the size and the others stand on its baseline (a
@@ -859,10 +921,29 @@ mod copy {
         const AT_96_DPI: f32 = 0.75;
         let (dpi, client_height) = crate::host::shown_dpi().unwrap_or((96, back_height));
         let stretch = if client_height > 0 { back_height as f32 / client_height as f32 } else { 1.0 };
-        ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
+        let by_dpi = (dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0;
+        // Never smaller than the output's height asks (3/4 at 1080 rows, so 1.5 at 2160), so that
+        // the panels read at 4K on a screen whose text setting is the smallest.
+        let by_height = (back_height as f32 / 1080.0 * AT_96_DPI * 8.0).round() / 8.0;
+        by_dpi.max(by_height).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
+    /// The look of a corner panel, or `None` if it cannot be shown whole: at the
+    /// scale asked for, then smaller by an eighth at a time (to a half) until it
+    /// fits in `width` x `height` with its distance from the edges.
+    pub(super) fn fit_corner(panel: &Panel, mut scale: f32, width: u32, height: u32) -> Option<Look> {
+        while scale >= 0.5 {
+            let look = Look::corner(scale);
+            let (w, h) = size(panel, &look);
+            if look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height {
+                return Some(look);
+            }
+            scale -= 0.125;
+        }
+        None
+    }
+
+    static DRAWN: [Mutex<Option<Drawn>>; 5] = [const { Mutex::new(None) }; 5];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -919,11 +1000,7 @@ mod copy {
                 let s = scale(panel, width, height);
                 (s > 0).then(|| Look::menu(s))
             }
-            Place::Corner | Place::Top | Place::Popup => {
-                let look = Look::corner(corner_scale(height));
-                let (w, h) = size(panel, &look);
-                (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(look)
-            }
+            Place::Corner | Place::Top | Place::Popup | Place::Meter => fit_corner(panel, corner_scale(height), width, height),
         };
         if let Some((number, picture, look)) = picture(place, d.number, (width, height), look_of) {
             if let Some(rgba) = picture.rgba.as_ref().filter(|_| super::blend::ready(host, format)) {
@@ -982,7 +1059,7 @@ mod copy {
         }
         let (x, y) = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => (inset, inset),
+            Place::Corner | Place::Meter => (inset, inset),
             Place::Top => ((width - f.Width) / 2, inset),
             Place::Popup => super::popup_at((width, height), (f.Width, f.Height)),
         };
@@ -1029,5 +1106,158 @@ mod copy {
         };
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
             .then(|| buffer.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    fn meter() -> Panel {
+        let times: VecDeque<f32> = (0..200).map(|i| if i % 40 == 0 { 38.0 } else { 6.9 + (i % 7) as f32 * 0.3 }).collect();
+        perf::compact(&times, Some(cpu::row(Some(37), &[20, 45, 71, 12, 96, 30], 6)), Some(97))
+    }
+
+    /// The meter is small at every output: at the scale each height asks of
+    /// it, it takes under a fifth of the width and a seventh of the height.
+    #[test]
+    fn the_compact_meter_is_small_at_1080_and_at_4k() {
+        let panel = meter();
+        for (w, h) in [(1920u32, 1080u32), (2560, 1440), (3840, 2160)] {
+            let s = ((h as f32 / 1080.0 * 0.75 * 8.0).round() / 8.0).clamp(0.5, 4.0);
+            let look = Look::corner(s);
+            let (pw, ph) = size(&panel, &look);
+            let (pw, ph) = (look.px(pw + 2 * 16), look.px(ph + 2 * 16));
+            assert!(pw * 5 < w && ph * 7 < h, "{w}x{h}: {pw}x{ph}");
+            let picture = raster(&panel, look);
+            assert_eq!((picture.width, picture.height), (look.px(size(&panel, &look).0), look.px(size(&panel, &look).1)));
+        }
+    }
+
+    /// A panel as tall as the full performance panel gets (all its pools and rows) fits at 720p,
+    /// by a smaller scale if need be; the compact meter and the panel keep their scale at 4K.
+    #[test]
+    fn a_tall_corner_panel_is_scaled_down_to_fit_and_not_dropped() {
+        let row = || Row { band: Band::Plain, spans: Vec::new() };
+        let mut rows = vec![Row { band: Band::Head, spans: Vec::new() }, Row { band: Band::Bars(Vec::new()), spans: Vec::new() }];
+        rows.extend((0..44).map(|_| row()));
+        let panel = Panel { columns: 36, rows };
+        for (w, h) in [(1280u32, 720u32), (1024, 768), (1366, 768)] {
+            let look = copy::fit_corner(&panel, 0.75, w, h).expect("fits");
+            let (pw, ph) = size(&panel, &look);
+            assert!(look.px(pw + 32) <= w && look.px(ph + 32) <= h, "{w}x{h}");
+            assert!(look.scale >= 0.5);
+        }
+        assert_eq!(copy::fit_corner(&panel, 1.5, 3840, 2160).map(|l| l.scale), Some(1.5));
+        // One that cannot fit at a half is not drawn.
+        let huge = Panel { columns: 36, rows: (0..200).map(|_| row()).collect() };
+        assert!(copy::fit_corner(&huge, 0.75, 1280, 720).is_none());
+    }
+
+    /// The classic menu's panel (76 columns, a title, 14 rows of options and the lines under them)
+    /// is drawn whole at every output down to 720 rows and 1024 columns.
+    #[test]
+    fn the_classic_menu_panel_fits_small_outputs() {
+        let row = |band| Row { band, spans: Vec::new() };
+        let mut rows = vec![row(Band::Title), row(Band::Plain), row(Band::Rule)];
+        rows.extend((0..14).map(|_| row(Band::Plain)));
+        rows.push(row(Band::Rule));
+        rows.extend((0..5).map(|_| row(Band::Plain)));
+        rows.extend([row(Band::Rule), row(Band::Plain)]);
+        let panel = Panel { columns: 76, rows };
+        for (w, h) in [(1280u32, 720u32), (1024, 768), (1366, 768), (1920, 1080), (3840, 2160)] {
+            let s = scale(&panel, w, h);
+            assert!(s >= 1, "{w}x{h}");
+            let (pw, ph) = size(&panel, &Look::menu(s));
+            assert!(pw * s <= w && ph * s <= h);
+        }
+    }
+
+    /// Draws the meter at 1080 and 2160 rows to `LARP_METER_SHOT` (a folder) as .ppm files.
+    #[test]
+    #[ignore = "writes pictures; run with LARP_METER_SHOT"]
+    fn meter_pictures() {
+        let Some(dir) = std::env::var_os("LARP_METER_SHOT") else { return };
+        for (name, s) in [("1080", 0.75f32), ("2160", 1.5)] {
+            let p = raster(&meter(), Look::corner(s));
+            let mut ppm = format!("P6\n{} {}\n255\n", p.width, p.height).into_bytes();
+            for px in &p.pixels {
+                ppm.extend_from_slice(px);
+            }
+            std::fs::write(std::path::Path::new(&dir).join(format!("meter-{name}.ppm")), ppm).unwrap();
+        }
+    }
+
+    /// The cores' bars end at the right margin, stay clear of the text and are in the row's colours.
+    #[test]
+    fn the_cores_bars_are_drawn_between_the_text_and_the_margin() {
+        let mut loads = vec![0u8; 24];
+        loads[0] = 100;
+        loads[23] = 50;
+        for s in [0.5f32, 0.75, 1.0, 1.5] {
+            let look = Look::corner(s);
+            let p = raster(&Panel { columns: 18, rows: vec![cpu::row(None, &loads, 8)] }, look);
+            let near = |c: [u8; 3]| {
+                let at = p.pixels.iter().enumerate().filter(|(_, q)| **q == c).map(|(n, _)| n as u32 % p.width);
+                (at.clone().min().expect("drawn"), at.max().expect("drawn"))
+            };
+            let (left, right) = (look.px(12 + 9 * CELL_W), look.px(12 + 18 * CELL_W));
+            let (full, calm) = (near(tone(cpu::tone(100))), near(tone(cpu::tone(50))));
+            assert!(full.0 >= left && full.1 < calm.0, "{s}: {full:?} {calm:?}");
+            assert_eq!(calm.1, right - 1, "{s}");
+        }
+    }
+
+    /// The card's bar begins where the cores' do, ends at the margin at 100%, and is of one colour
+    /// at any use; without a figure there is the track alone.
+    #[test]
+    fn the_cards_bar_is_as_long_as_its_use_and_never_a_warning() {
+        for s in (4..=32).map(|n| n as f32 / 8.0) {
+            let look = Look::corner(s);
+            let (left, right) = (look.px(12 + 9 * CELL_W), look.px(12 + 18 * CELL_W));
+            let columns = |busy: Option<u8>, colour: [u8; 3]| {
+                let p = raster(&Panel { columns: 18, rows: vec![gpu::row(busy)] }, look);
+                let row = p.pixels.chunks(p.width as usize).max_by_key(|r| r.iter().filter(|q| **q == colour).count()).unwrap();
+                let at = |q: &[u8; 3]| *q == colour;
+                (row[..left as usize].iter().filter(|q| at(q)).count(), row[left as usize..].iter().filter(|q| at(q)).count() as u32, p.width)
+            };
+            let calm = tone(Tone::Value);
+            assert_eq!(columns(Some(100), calm).1, right - left, "{s}");
+            assert_eq!(columns(Some(100), calm).2, look.px(24 + 18 * CELL_W), "{s}");
+            assert_eq!(columns(Some(50), calm).1, (right - left).div_ceil(2), "{s}");
+            assert_eq!(columns(None, RULE).1, right - left, "{s}");
+            for warning in [tone(cpu::tone(75)), tone(cpu::tone(100))] {
+                assert_eq!(columns(Some(99), warning), (0, 0, look.px(24 + 18 * CELL_W)), "{s}");
+            }
+        }
+    }
+
+    /// Draws both views with made-up loads of a processor of 6 cores and of one of 8 and 16, at
+    /// 1080 and 2160 rows, to `LARP_METER_SHOT` (a folder) as .ppm files.
+    #[test]
+    #[ignore = "writes pictures; run with LARP_METER_SHOT"]
+    fn cpu_pictures() {
+        let Some(dir) = std::env::var_os("LARP_METER_SHOT") else { return };
+        perf::second(88.0, 12.0);
+        let hybrid: Vec<u8> =
+            [88, 97, 64, 52, 41, 73, 35, 58].into_iter().chain((0..16).map(|n| [22, 9, 31, 4, 15, 62, 0, 12][n % 8])).collect();
+        for (name, whole, loads, fast) in
+            [("6", Some(58), vec![62, 97, 48, 71, 35, 54], 6), ("24", Some(34), hybrid, 8), ("32", Some(12), vec![25; 32], 32), ("first", None, vec![0; 6], 6)]
+        {
+            let row = cpu::row(whole, &loads, fast);
+            let card = whole.map(|w| if w == 12 { 41 } else { 99 });
+            let times: VecDeque<f32> = (0..200).map(|i| if i % 40 == 0 { 38.0 } else { 6.9 + (i % 7) as f32 * 0.3 }).collect();
+            for (view, panel) in [("compact", perf::compact(&times, Some(row.clone()), card)), ("full", perf::full(times, row, card))] {
+                for (rows, s) in [("1080", 0.75f32), ("2160", 1.5)] {
+                    let p = raster(&panel, Look::corner(s));
+                    let mut ppm = format!("P6\n{} {}\n255\n", p.width, p.height).into_bytes();
+                    for px in &p.pixels {
+                        ppm.extend_from_slice(px);
+                    }
+                    std::fs::write(std::path::Path::new(&dir).join(format!("cpu-{name}-{view}-{rows}.ppm")), ppm).unwrap();
+                }
+            }
+        }
     }
 }

@@ -554,22 +554,21 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let default_workers = storage_workers_for(larp_gpu::threadpol::usable_processors());
-        let workers = std::env::var("LARP_DSTORAGE_WORKERS")
+        let asked = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
-            .map(|n| n.clamp(1, 64))
-            .unwrap_or(default_workers);
+            .map(|n| n.clamp(1, 64));
+        let (workers, below_normal) = storage_workers_for(larp_gpu::threadpol::usable_processors(), asked);
         let started = (0..workers)
             .filter(|&i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(move || work(scheduler, i))
+                    .spawn(move || work(scheduler, i, below_normal))
                     .is_ok()
             })
             .count();
-        tracing::info!(workers = started, "dstorage: workers");
+        tracing::info!(workers = started, below_normal, "dstorage: workers");
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -601,30 +600,58 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
-/// Unset `LARP_DSTORAGE_WORKERS`'s workers on a PC with `logical` processors: one each, but at
-/// most 4 on 12 or fewer. On an i3-10105 (8 threads) 4 workers served the same bytes as 8 in half
-/// the workers' time, with fewer slow frames (run ds1, 11/12/2026); on 6- and 8-core processors
-/// a worker per thread took turns with the title's own threads for little more read speed
+/// How many storage workers a PC with `logical` processors gets, and whether they run below
+/// normal priority. `asked` is `LARP_DSTORAGE_WORKERS`: that many, at normal priority.
+///
+/// On 12 processors or fewer: one each, at most 4, at normal priority. On an i3-10105 (8 threads)
+/// 4 workers served the same bytes as 8 in half the workers' time, with fewer slow frames; on 6-
+/// and 8-core processors a worker per thread took turns with the title's own threads for little more read speed
 /// (ka1qux/clancy-larp 8d36fe3; victory-bogdy's 2 + 2 workers, 43.7 to 15.9 hitches a minute on a
-/// Ryzen 5 3600X). Larger processors keep one per thread.
-fn storage_workers_for(logical: usize) -> usize {
-    let logical = logical.max(1);
-    if logical <= 12 { logical.min(4) } else { logical }
+/// Ryzen 5 3600X). Not below normal there: with every processor busy, reads then wait for one.
+///
+/// On more than 12: 12 workers, below normal, so that a burst of reads leaves processors to the
+/// threads the frame waits for. One worker per processor took them all.
+fn storage_workers_for(logical: usize, asked: Option<usize>) -> (usize, bool) {
+    match (asked, logical.max(1)) {
+        (Some(asked), _) => (asked, false),
+        (None, logical @ ..=12) => (logical.min(4), false),
+        (None, _) => (12, true),
+    }
 }
 
 #[cfg(test)]
 #[test]
 fn small_processors_get_four_storage_workers() {
-    assert_eq!(storage_workers_for(0), 1);
-    assert_eq!(storage_workers_for(3), 3);
-    assert_eq!(storage_workers_for(8), 4);
-    assert_eq!(storage_workers_for(12), 4);
-    assert_eq!(storage_workers_for(16), 16);
-    assert_eq!(storage_workers_for(32), 32);
+    assert_eq!(storage_workers_for(0, None), (1, false));
+    assert_eq!(storage_workers_for(3, None), (3, false));
+    assert_eq!(storage_workers_for(8, None), (4, false));
+    assert_eq!(storage_workers_for(12, None), (4, false));
+}
+
+#[cfg(test)]
+#[test]
+fn large_processors_get_twelve_storage_workers_below_normal() {
+    assert_eq!(storage_workers_for(13, None), (12, true));
+    assert_eq!(storage_workers_for(16, None), (12, true));
+    assert_eq!(storage_workers_for(32, None), (12, true));
+}
+
+#[cfg(test)]
+#[test]
+fn asked_storage_workers_keep_their_count_and_normal_priority() {
+    assert_eq!(storage_workers_for(32, Some(32)), (32, false));
+    assert_eq!(storage_workers_for(32, Some(12)), (12, false));
+    assert_eq!(storage_workers_for(8, Some(8)), (8, false));
 }
 
 /// A worker, numbered `index` from 0: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler, index: usize) {
+fn work(scheduler: &'static Scheduler, index: usize, below_normal: bool) {
+    if below_normal {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        // SAFETY: this thread's own priority.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+    }
+    // (After its own priority: that is the base `LARP_FRAME_THREADS` goes back to.)
     larp_gpu::threadpol::tag(larp_gpu::threadpol::Role::Background);
     let counting = larp_gpu::storageworkers::counting();
     let mut lanes = scheduler.lock();

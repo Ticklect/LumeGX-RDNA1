@@ -126,6 +126,12 @@ pub(crate) fn settle(budget: u64) {
     );
 }
 
+/// Whether the card's heaps are the small ones ([`settle`]): the streamed textures' follow
+/// (`crate::texheap::block`).
+pub(crate) fn small() -> bool {
+    CARD_HEAP.load(Ordering::Relaxed) == SMALL_HEAP
+}
+
 /// Where a buffer's memory is and how it is reached.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]

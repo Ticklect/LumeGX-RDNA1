@@ -416,13 +416,13 @@ pub(crate) fn twin_keep() -> bool {
 /// `LARP_TWIN_LATE=1`: a copy of a colour twin back into its depth texture
 /// (one plane, whole) is left for the first later command that names the
 /// texture, and left out where that naming ends what the texture holds
-/// (`crate::host` `LateBack`). On by default (`LARP_TWIN_LATE=0`: off). Off in diagnostics builds that
-/// capture (`LARP_CAPTURE`): the dumps read textures with no list naming
-/// them.
+/// (`crate::host` `LateBack`). Off by default: an RX 5700 XT can lose its
+/// device behind the late copy. Off in diagnostics builds that capture
+/// (`LARP_CAPTURE`): the dumps read textures with no list naming them.
 pub(crate) fn twin_late() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let asked = !std::env::var("LARP_TWIN_LATE").is_ok_and(|v| v.trim() == "0");
+        let asked = std::env::var("LARP_TWIN_LATE").is_ok_and(|v| v.trim() == "1");
         #[cfg(feature = "diagnostics")]
         let asked = asked && crate::capture::folder().is_none();
         if asked {
@@ -1632,7 +1632,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
             _ => 0,
         };
-        let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
+        let Some((texture, casts, _)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
             r.host.refused.store(true, Relaxed);
             return None;
         };
@@ -2264,13 +2264,14 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
 /// `at`: the address of a title's object at an address (0: none): one in
 /// the alias pool is placed in the pool's heap where its host copies share
 /// memory (`crate::poolheap`), else and otherwise committed.
+/// Third: the bytes one placed in a heap takes there (0 for a title texture's, not asked).
 fn host_texture(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
     title: Option<&[u32]>,
     at: usize,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>)> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>, u64)> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
     if desc.dimension == BUFFER {
@@ -2320,10 +2321,10 @@ fn host_texture(
     let Some(title) = title else {
         let _zone = larp_tracy::zone!("host texture: placed in a heap");
         let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
-        let texture = crate::texheap::texture(host, (&raw const d).cast(), state)?;
+        let (texture, bytes) = crate::texheap::texture(host, (&raw const d).cast(), state)?;
         name(&texture, false);
         crate::host::note_texture(what, &texture);
-        return Some((texture, Box::default()));
+        return Some((texture, Box::default(), bytes));
     };
     let device = host.device10()?;
     let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
@@ -2430,7 +2431,7 @@ fn host_texture(
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);
-            Some((t, casts.into_boxed_slice()))
+            Some((t, casts.into_boxed_slice(), 0))
         }
         made => {
             tracing::warn!(error = ?made.as_ref().err(), desc = ?d, layout = state, "no host texture");
@@ -2531,6 +2532,32 @@ fn hand_out_resource(
         crate::shadow::register(at, resource.data() as u64, desc.width);
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
+}
+
+/// A title texture as the phone camera's picture is made, for tests: a
+/// committed R8G8B8A8 render target of one level in the console's linear
+/// layout (field 0x100), created in GENERIC_READ.
+#[cfg(test)]
+pub(crate) fn test_linear_target(width: u32, height: u32) -> This {
+    const LAYOUT_GENERIC_READ: u32 = 1;
+    let heap = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 1, visible_nodes: 1 };
+    let desc = ResourceDesc {
+        dimension: 3,
+        alignment: 0,
+        width: u64::from(width),
+        height,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 28,
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 0x100,
+        flags: 1,
+    };
+    let mut out: This = std::ptr::null();
+    let made = committed(&heap, 0, &desc, LAYOUT_GENERIC_READ, std::ptr::null(), &[], &RESOURCE_IIDS[0], &mut out);
+    assert_eq!(made, S_OK);
+    out
 }
 
 /// A resource of the layer's, not yet in any table and not handed out.
@@ -3098,12 +3125,13 @@ pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<windows::Win32::Graph
 }
 
 /// A host texture for a texture the title placed in memory, with the
-/// resource description `desc` (words), made in the copy destination state.
-pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+/// resource description `desc` (words), made in the copy destination state,
+/// and the bytes it takes.
+pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64)> {
     const COPY_DEST: u32 = 0x400;
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _)| t)
+    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _, bytes)| (t, bytes))
 }
 
 /// Textures the title placed in its own memory and views without a

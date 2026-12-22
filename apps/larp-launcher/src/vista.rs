@@ -681,19 +681,12 @@ impl App {
             }
         }
     }
-    fn quick(
-        &mut self,
-        ui: &egui::Ui,
-        r: Rect,
-        key: &str,
-        label: &str,
-        glyph: &str,
-        tone: Color32,
-    ) {
+    /// One card of Home's quick settings: its frame, name and value; what a press opens is the
+    /// caller's.
+    fn quick_card(ui: &egui::Ui, r: Rect, key: &str, (label, glyph, tone): (&str, &str, Color32), shown: &str) -> egui::Response {
         let p = ui.painter();
         let h = hit(ui, r, ("quick", key));
-        let pop = egui::Popup::menu(&h).width(r.width().max(230.));
-        let on = h.hovered() || pop.is_open();
+        let on = h.hovered() || egui::Popup::menu(&h).is_open();
         p.rect_filled(r, 10., if on { c::FIELD } else { c::CARD });
         p.rect_stroke(
             r,
@@ -704,28 +697,10 @@ impl App {
         let pad = if r.width() > 227. { 19. } else { 12. };
         let left = r.left() + pad;
         txt(p, pos2(left, r.center().y - 14.), glyph, icon(11.), tone);
-        txt(
-            p,
-            pos2(left + 23., r.center().y - 14.),
-            &label.to_uppercase(),
-            face("head", 11.5),
-            c::SUB,
-        );
-        let raw = self.s.get(key);
-        let value = self.label_of(key, raw);
-        let shown = value.split(" (").next().unwrap_or(&value);
-        let size = if shown.len() > 19 || r.width() < 218. {
-            14.5
-        } else {
-            18.
-        };
-        txt(
-            p,
-            pos2(left, r.center().y + 12.),
-            shown,
-            face("head", size),
-            c::WHITE,
-        );
+        // Shrunk to the card, which is narrow in a small window.
+        let room = |from: f32, y: f32, h: f32, end: f32| area(from, y - h / 2., r.right() - end - from, h);
+        fit(p, room(left + 23., r.center().y - 14., 20., 6.), Align2::LEFT_CENTER, &label.to_uppercase(), face("head", 11.5), c::SUB);
+        fit(p, room(left, r.center().y + 12., 28., pad + 10.), Align2::LEFT_CENTER, shown, face("head", 18.), c::WHITE);
         center(
             p,
             pos2(r.right() - pad - 1., r.center().y + 11.),
@@ -733,6 +708,12 @@ impl App {
             icon(8.5),
             c::SUB,
         );
+        h
+    }
+    fn quick(&mut self, ui: &egui::Ui, r: Rect, key: &str, look: (&str, &str, Color32)) {
+        let value = self.label_of(key, self.s.get(key));
+        let h = Self::quick_card(ui, r, key, look, value.split(" (").next().unwrap_or(&value));
+        let pop = egui::Popup::menu(&h).width(r.width().max(230.));
         let (choices, labels) = self.choices(key);
         pop.show(|ui| {
             ui.set_min_width((r.width() - 16.).max(216.));
@@ -741,10 +722,33 @@ impl App {
                     .selectable_label(self.s.get(key) == v, RichText::new(name).font(body()))
                     .clicked()
                 {
-                    self.s.set(key, v.clone());
+                    self.set_choice(key, v);
                     ui.close();
                     ui.ctx().request_repaint();
                 }
+            }
+        });
+    }
+    /// The profile's card: the one in use, all of them to pick, and the suggestion for this PC.
+    fn quick_profile(&mut self, ui: &egui::Ui, r: Rect, tone: Color32) {
+        let now = profiles::detect(&self.s, &self.profile_host());
+        let shown = now.map_or("prof_custom", |id| profiles::profile(id).name);
+        let h = Self::quick_card(ui, r, "profile", (self.t("profiles"), "\u{e945}", tone), self.t(shown));
+        egui::Popup::menu(&h).width(r.width().max(230.)).show(|ui| {
+            ui.set_min_width((r.width() - 16.).max(216.));
+            for p in profiles::PROFILES {
+                let row = ui.selectable_label(now == Some(p.id), RichText::new(self.t(p.name)).font(body()));
+                if row.on_hover_text(self.t(p.tip)).clicked() {
+                    self.set_profile(p.id);
+                    ui.close();
+                    ui.ctx().request_repaint();
+                }
+            }
+            ui.separator();
+            let reco = egui::Button::selectable(false, RichText::new(self.t("reco")).font(body()));
+            if ui.add_enabled(self.hw.is_some(), reco).clicked() {
+                self.recommend(false);
+                ui.close();
             }
         });
     }
@@ -884,7 +888,8 @@ impl App {
         if hit(ui, lab.expand2(vec2(22., 7.)), "all").clicked() {
             self.page = 0;
         }
-        let cw = (w - 2. * inset - 42.) / 4.;
+        // How the game looks, how fast it runs, then the three changed most.
+        let cw = (w - 2. * inset - 56.) / 5.;
         let items = [
             (
                 "console",
@@ -911,15 +916,10 @@ impl App {
                 Color32::from_rgb(94, 206, 246),
             ),
         ];
+        let card = |i: usize| area(l + i as f32 * (cw + 14.), top + 26., cw, quick_h - 62.);
+        self.quick_profile(ui, card(1), Color32::from_rgb(255, 122, 110));
         for (i, (k, name, gl, col)) in items.into_iter().enumerate() {
-            self.quick(
-                ui,
-                area(l + i as f32 * (cw + 14.), top + 26., cw, quick_h - 62.),
-                k,
-                name,
-                gl,
-                col,
-            );
+            self.quick(ui, card(if i == 0 { 0 } else { i + 1 }), k, (name, gl, col));
         }
     }
     /// The opening, over the whole window: dark, the LGX eclipse rises in, opens to LumeGX as

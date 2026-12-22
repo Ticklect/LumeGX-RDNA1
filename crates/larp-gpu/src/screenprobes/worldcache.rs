@@ -536,7 +536,7 @@ fn curve(l: f32, e: f32, s: [f32; 5]) -> f32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use windows::core::s;
 
@@ -636,7 +636,7 @@ mod tests {
     const NXY: u32 = 32;
     const NZ: u32 = 32;
     const LEVELS: u32 = 2;
-    const CELLS: u32 = NXY * NXY * NZ * LEVELS;
+    pub(in crate::screenprobes) const CELLS: u32 = NXY * NXY * NZ * LEVELS;
 
     /// The camera: forward +y, right +x, up +z; 0.7 across and 0.4 up per unit of depth.
     fn rows() -> [[f32; 3]; 3] {
@@ -648,7 +648,7 @@ mod tests {
         std::array::from_fn(|i| z * (r[i][0] * nx + r[i][1] * ny + r[i][2]))
     }
     /// The cache's constants: two levels centred on the camera, of half sizes 16 and 32 m.
-    fn consts() -> Vec<u8> {
+    pub(in crate::screenprobes) fn consts() -> Vec<u8> {
         let mut b = vec![0u8; 2048];
         let put = |b: &mut Vec<u8>, at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
         put(&mut b, 0x58c, NXY);
@@ -663,18 +663,18 @@ mod tests {
         b
     }
     /// A device, our pass and a list for the store's card tests, with the buffers and textures they make.
-    struct Card {
-        device: ID3D12Device,
-        pass: Pass,
-        queue: ID3D12CommandQueue,
+    pub(in crate::screenprobes) struct Card {
+        pub(in crate::screenprobes) device: ID3D12Device,
+        pub(in crate::screenprobes) pass: Pass,
+        pub(in crate::screenprobes) queue: ID3D12CommandQueue,
         alloc: ID3D12CommandAllocator,
-        list: ID3D12GraphicsCommandList,
+        pub(in crate::screenprobes) list: ID3D12GraphicsCommandList,
         fence: ID3D12Fence,
         value: std::cell::Cell<u64>,
     }
 
     impl Card {
-        fn new() -> Card {
+        pub(in crate::screenprobes) fn new() -> Card {
             use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
             // SAFETY: plain creations.
             unsafe {
@@ -691,7 +691,7 @@ mod tests {
             }
         }
 
-        fn pso(&self, text: &str, entry: windows::core::PCSTR) -> ID3D12PipelineState {
+        pub(in crate::screenprobes) fn pso(&self, text: &str, entry: windows::core::PCSTR) -> ID3D12PipelineState {
             let code = crate::host::compile(text, entry, s!("cs_5_1")).expect("compiles");
             // SAFETY: our root signature and code.
             unsafe {
@@ -705,7 +705,7 @@ mod tests {
             }
         }
 
-        fn made(&self, kind: D3D12_HEAP_TYPE, len: u64, uav: bool, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
+        pub(in crate::screenprobes) fn made(&self, kind: D3D12_HEAP_TYPE, len: u64, uav: bool, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
             let mut r: Option<ID3D12Resource> = None;
             // SAFETY: a plain creation.
             unsafe {
@@ -734,7 +734,7 @@ mod tests {
         }
 
         /// A buffer of the card's own holding `bytes` (copied in on the next run).
-        fn buffer(&self, bytes: &[u8]) -> ID3D12Resource {
+        pub(in crate::screenprobes) fn buffer(&self, bytes: &[u8]) -> ID3D12Resource {
             let up = self.made(D3D12_HEAP_TYPE_UPLOAD, bytes.len() as u64, false, D3D12_RESOURCE_STATE_GENERIC_READ);
             let target = self.made(D3D12_HEAP_TYPE_DEFAULT, bytes.len() as u64, true, D3D12_RESOURCE_STATE_COMMON);
             // SAFETY: an upload buffer of at least `bytes`; an open list.
@@ -750,7 +750,7 @@ mod tests {
         }
 
         /// An upload buffer read in place (root views of inputs).
-        fn input(&self, bytes: &[u8]) -> ID3D12Resource {
+        pub(in crate::screenprobes) fn input(&self, bytes: &[u8]) -> ID3D12Resource {
             let r = self.made(D3D12_HEAP_TYPE_UPLOAD, bytes.len() as u64, false, D3D12_RESOURCE_STATE_GENERIC_READ);
             // SAFETY: an upload buffer of at least `bytes`.
             unsafe {
@@ -763,7 +763,7 @@ mod tests {
         }
 
         /// A 2D texture of `format` holding `texels` (`pixel` bytes each), readable by shaders, or written by them.
-        fn texture(&self, w: u32, h: u32, format: DXGI_FORMAT, pixel: u32, texels: &[u8], uav: bool) -> ID3D12Resource {
+        pub(in crate::screenprobes) fn texture(&self, w: u32, h: u32, format: DXGI_FORMAT, pixel: u32, texels: &[u8], uav: bool) -> ID3D12Resource {
             let mut r: Option<ID3D12Resource> = None;
             // SAFETY: plain creations and a copy on an open list.
             unsafe {
@@ -819,7 +819,7 @@ mod tests {
             }
         }
 
-        fn run(&self) {
+        pub(in crate::screenprobes) fn run(&self) {
             // SAFETY: our list, queue and fence; waited for.
             unsafe {
                 self.list.Close().expect("closed");
@@ -829,7 +829,7 @@ mod tests {
                 self.queue.Signal(&self.fence, value).expect("signalled");
                 while self.fence.GetCompletedValue() < value {
                     assert!(self.device.GetDeviceRemovedReason().is_ok(), "the device stays");
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    std::thread::yield_now();
                 }
                 self.alloc.Reset().expect("reset");
                 self.list.Reset(&self.alloc, None).expect("reset");
@@ -837,7 +837,7 @@ mod tests {
         }
 
         /// `n` bytes of `b` from byte `at`, read back.
-        fn read(&self, b: &ID3D12Resource, at: u64, n: u64) -> Vec<u8> {
+        pub(in crate::screenprobes) fn read(&self, b: &ID3D12Resource, at: u64, n: u64) -> Vec<u8> {
             let back = self.made(D3D12_HEAP_TYPE_READBACK, n, false, D3D12_RESOURCE_STATE_COPY_DEST);
             // SAFETY: an open list; buffers of at least the bytes copied; mapped after the run.
             unsafe {
@@ -851,7 +851,7 @@ mod tests {
             }
         }
 
-        fn uav_barrier(&self) {
+        pub(in crate::screenprobes) fn uav_barrier(&self) {
             // SAFETY: an open list.
             unsafe {
                 self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
@@ -875,7 +875,7 @@ mod tests {
         }
     }
 
-    fn bytes32(w: &[u32]) -> Vec<u8> {
+    pub(in crate::screenprobes) fn bytes32(w: &[u32]) -> Vec<u8> {
         w.iter().flat_map(|v| v.to_le_bytes()).collect()
     }
     fn halves(b: &[u8]) -> Vec<f32> {
@@ -901,16 +901,16 @@ mod tests {
         camera[18] = (H as f32).to_bits();
         bytes32(&camera)
     }
-    /// The base probes at the tiles' centres at depth `z`, normal `normal` (bytes), the other sets none.
-    fn base_records(z: f32, normal: u32) -> (Vec<u32>, u32, u32) {
-        let across = W.div_ceil(32);
-        let tiles = across * H.div_ceil(32);
-        let probes = tiles * SETS as u32;
+    /// The base probes at the tiles' centres of `grid` at depth `z`, normal `normal` (bytes), the other sets none.
+    fn base_records(z: f32, normal: u32, (tile, sets): (u32, u32)) -> (Vec<u32>, u32, u32) {
+        let across = W.div_ceil(tile);
+        let tiles = across * H.div_ceil(tile);
+        let probes = tiles * sets;
         let mut records = vec![0u32; (probes * 3) as usize];
         for p in 0..probes {
             let at = (p * 3) as usize;
             if p < tiles {
-                records[at] = ((p % across) * 32 + 16) | (((p / across) * 32 + 16) << 13);
+                records[at] = ((p % across) * tile + tile / 2) | (((p / across) * tile + tile / 2) << 13);
                 records[at + 1] = z.to_bits();
                 records[at + 2] = normal;
             } else {
@@ -959,10 +959,17 @@ mod tests {
     #[test]
     #[ignore = "needs a D3D12 device: cargo test --release -p larp-gpu --lib -- --ignored worldcache"]
     fn the_store_keeps_a_cell_off_screen() {
+        for grid in super::super::GRIDS {
+            println!("grid {grid:?}");
+            keeps_a_cell(grid);
+        }
+    }
+
+    fn keeps_a_cell(grid: (u32, u32)) {
         let text = super::super::source_with(false, false, &["WORLD_CACHE"]);
         let card = Card::new();
         let [room, fill, clear] = [s!("cache_room"), s!("cache_fill"), s!("clear")].map(|e| card.pso(&text, e));
-        let (records, tiles, probes) = base_records(3.0, 127 | (127 << 16));
+        let (records, tiles, probes) = base_records(3.0, 127 | (127 << 16), grid);
         let (k, eighth) = (2.0f32, 0.125f32);
         let colour = [1.0f32, 0.5, 0.25];
         let colour_word = 256u32 | 128 << 9 | 64 << 18 | 16 << 27; // (1, 0.5, 0.25)
@@ -1002,6 +1009,8 @@ mod tests {
         c[3] = H;
         c[4] = probes;
         c[5] = tiles;
+        c[16] = grid.0;
+        c[23] = grid.1;
         c[7] = 1;
         c[12] = INTERIOR_BITS;
         c[21] = WC_READ;
@@ -1055,6 +1064,62 @@ mod tests {
         let gone = frame(&turned, colour2_word, 30 + 901);
         println!("past its lifetime: {gone:?}");
         assert!(gone.1 != tag, "held past its lifetime: {gone:?}");
+    }
+
+    /// On the card: the placement keeps to the title's grid. Each quarter of a tile of 32 lies at its own depth, none of
+    /// them the base probe's: a grid of four probes a tile gets three more at the first quarters' centres, one of two
+    /// gets one, one of a probe a tile (of 8 pixels) none, and nothing is written past the grid's probes.
+    #[test]
+    #[ignore = "needs a D3D12 device: cargo test --release -p larp-gpu --lib -- --ignored placement"]
+    fn the_placement_keeps_to_the_grid() {
+        let text = super::super::source_with(false, false, &[]);
+        let card = Card::new();
+        let place = card.pso(&text, s!("place"));
+        let depth: Vec<u8> = (0..W * H)
+            .flat_map(|i| {
+                let quarter = (i % W % 32) / 16 + 2 * ((i / W % 32) / 16);
+                (1.0 - 1.5f32 / (6.0 + 3.0 * quarter as f32)).to_le_bytes()
+            })
+            .collect();
+        let depth_t = card.texture(W, H, DXGI_FORMAT_R32_FLOAT, 4, &depth, false);
+        let camera = card.input(&camera_of(rows(), [1.5, 0.0]));
+        const GUARD: u32 = 0x5a5a_5a5a;
+        for (tile, sets) in super::super::GRIDS {
+            let (mut records, tiles, probes) = base_records(3.0, 127 | (127 << 16), (tile, sets));
+            let before = records.clone();
+            records.extend([GUARD; 3 * 1024]);
+            let records_d = card.buffer(&bytes32(&records));
+            let (cpu, table) = card.pass.table(&card.device);
+            // SAFETY: a slot of our heap; a live texture.
+            unsafe { card.device.CreateShaderResourceView(&depth_t, Some(&srv(DXGI_FORMAT_R32_FLOAT, 0)), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu }) };
+            let mut c = [0u32; CONSTANTS as usize];
+            c[2] = W;
+            c[3] = H;
+            c[4] = probes;
+            c[5] = tiles;
+            c[16] = tile;
+            c[23] = sets;
+            // SAFETY: live buffers.
+            let gpu = |r: &ID3D12Resource| unsafe { r.GetGPUVirtualAddress() };
+            card.go(table, &[(P_CAMERA, gpu(&camera)), (P_RECORDS, gpu(&records_d))], &c, &place, tiles.div_ceil(64));
+            card.run();
+            let after: Vec<u32> = card.read(&records_d, 0, 4 * records.len() as u64).chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+            let across = W.div_ceil(tile);
+            for p in 0..probes {
+                let at = 3 * p as usize;
+                let (t, set) = (p % tiles, p / tiles);
+                if set == 0 {
+                    assert_eq!(after[at], before[at] | 0x8000_0000, "grid {tile}/{sets}: base probe {p}");
+                    assert_eq!(after[at + 1..at + 3], before[at + 1..at + 3], "grid {tile}/{sets}: base probe {p}");
+                    continue;
+                }
+                let k = set - 1;
+                let want = [(t % across) * 32 + 8 + (k & 1) * 16, (t / across) * 32 + 8 + (k >> 1) * 16];
+                assert_eq!([after[at] & 0x1fff, (after[at] >> 13) & 0x1fff], want, "grid {tile}/{sets}: probe {p}");
+                assert!((f32::from_bits(after[at + 1]) - (6.0 + 3.0 * k as f32)).abs() < 0.01, "grid {tile}/{sets}: probe {p}'s depth {}", f32::from_bits(after[at + 1]));
+            }
+            assert!(after[3 * probes as usize..].iter().all(|w| *w == GUARD), "grid {tile}/{sets}: written past its probes");
+        }
     }
 
     /// The luminance that makes the title's curve give `w` at base `base` (exposure `e`), by bisection.
@@ -1244,7 +1309,7 @@ mod tests {
         let card = Card::new();
         let [trace_p, room, fill] = [s!("trace"), s!("cache_room"), s!("cache_fill")].map(|e| card.pso(&text, e));
         // Probes 1.5 m ahead, normal +y (away from the camera, toward the wall).
-        let (records, tiles, probes) = base_records(1.5, 127 | (255 << 8) | (127 << 16));
+        let (records, tiles, probes) = base_records(1.5, 127 | (255 << 8) | (127 << 16), (32, 4));
         let (k, eighth) = (2.0f32, 0.125f32);
         let cells0 = NXY * NXY * NZ;
         let sh_probes = cells0;
@@ -1294,6 +1359,8 @@ mod tests {
         c[3] = H;
         c[4] = probes;
         c[5] = tiles;
+        c[16] = 32;
+        c[23] = 4;
         c[6] = 1;
         c[7] = 1;
         c[8] = 16;
@@ -1387,7 +1454,7 @@ mod tests {
     }
 
     /// A float as a half's bits (for the test's textures; values well inside the half's range).
-    fn half_bits(v: f32) -> u16 {
+    pub(in crate::screenprobes) fn half_bits(v: f32) -> u16 {
         let b = v.to_bits();
         let sign = ((b >> 16) & 0x8000) as u16;
         let e = ((b >> 23) & 0xff) as i32 - 127 + 15;
@@ -1400,7 +1467,7 @@ mod tests {
 
     /// The history fill's rounds over `w` x `h` images; what the last `fill` works out for each pixel (light,
     /// count) and what the images hold after the last `back`.
-    fn history_filled(card: &Card, w: u32, h: u32, light: &[u8], counts: &[u8], depth: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    fn history_filled(card: &Card, w: u32, h: u32, light: &[u8], counts: &[u8], depth: &[u8], far: bool, rooms: Option<&[u8]>) -> (Vec<u8>, Vec<u8>) {
         let text = format!("{}\n{}", super::super::histfill::SOURCE, r#"
             [numthreads(8, 8, 1)]
             void inspect(uint3 id : SV_DispatchThreadID) {
@@ -1410,6 +1477,9 @@ mod tests {
         let light = card.texture(w, h, DXGI_FORMAT_R32_UINT, 4, light, true);
         let counts = card.texture(w, h, DXGI_FORMAT_R8_UINT, 1, counts, true);
         let depth = card.texture(w, h, DXGI_FORMAT_R16_FLOAT, 2, depth, true);
+        // The title's mark of a room's inside (its stencil), where given.
+        let none = vec![0u8; (w * h * 8) as usize];
+        let rooms_t = card.texture(w, h, DXGI_FORMAT_R32G32_UINT, 8, rooms.unwrap_or(&none), false);
         let bytes = (w * h * 8) as usize;
         let (worked, after) = (card.buffer(&vec![0; bytes]), card.buffer(&vec![0; bytes]));
         let (cpu, table) = card.pass.table(&card.device);
@@ -1421,8 +1491,10 @@ mod tests {
             card.device.CreateUnorderedAccessView(&light, None::<&ID3D12Resource>, Some(&uav(DXGI_FORMAT_R32_UINT)), at(3));
             card.device.CreateUnorderedAccessView(&counts, None::<&ID3D12Resource>, Some(&uav(DXGI_FORMAT_R8_UINT)), at(4));
             card.device.CreateUnorderedAccessView(&depth, None::<&ID3D12Resource>, Some(&uav(DXGI_FORMAT_R16_FLOAT)), at(8));
-            let rounds = (0..super::super::histfill::ROUNDS).flat_map(|_| [(&fill, &worked), (&back, &worked)]);
-            for (pso, words) in rounds.chain([(&inspect, &after)]) {
+            card.device.CreateShaderResourceView(&rooms_t, Some(&srv(DXGI_FORMAT_R32G32_UINT, 0)), at(1));
+            let rounds = (0..super::super::histfill::ROUNDS).flat_map(|i| [(&fill, &worked, far && i == 0), (&back, &worked, false)]);
+            for (pso, words, far) in rounds.chain([(&inspect, &after, false)]) {
+                c[3] = if far { 1 + u32::from(rooms.is_some()) } else { 0 };
                 bind(&card.list, &card.pass, table, &[(P_WORDS, words.GetGPUVirtualAddress())]);
                 card.list.SetComputeRoot32BitConstants(P_CONSTANTS, CONSTANTS, c.as_ptr().cast(), 0);
                 card.list.SetPipelineState(pso);
@@ -1471,7 +1543,7 @@ mod tests {
                 depth.extend_from_slice(&d);
             }
         }
-        let (worked, after) = history_filled(&card, w, h, &light, &counts, &depth);
+        let (worked, after) = history_filled(&card, w, h, &light, &counts, &depth, false, None);
         assert_eq!(worked, after, "what the fill works out is what the images hold");
         let word = |x: u32, y: u32, k: usize| {
             let i = ((y * w + x) * 8) as usize + 4 * k;
@@ -1489,6 +1561,53 @@ mod tests {
         }
     }
 
+    /// The road a vehicle 600 pixels wide uncovers at speed, seen from above on a slanted road beside a wall lit
+    /// otherwise: its middle is past the reach of the rounds of 32 pixels, and with the far round takes the road's light
+    /// and count everywhere, never the wall's; the wall and the vehicle stay as they were.
+    #[test]
+    #[ignore = "needs a D3D12 device with R8_UINT and R16_FLOAT typed UAV loads"]
+    fn a_wide_strip_of_road_takes_the_roads_history() {
+        let card = Card::new();
+        let (w, h) = (1920u32, 640u32);
+        let e5 = |v: u32| v | (v << 9) | (v << 18) | (23 << 27);
+        let (road, fresh, body, wall) = (e5(400), e5(260), e5(270), e5(500));
+        // The vehicle over the top 100 rows, the 240 below it uncovered; the wall stands left of column 500.
+        let kind = |x: u32, y: u32| -> (u32, u8) {
+            let behind = (660..1260).contains(&x);
+            match (x, y) {
+                (..500, _) => (wall, 15),
+                (_, ..100) if behind => (body, 0x40 | 15),
+                (_, 100..340) if behind => (fresh, 1),
+                _ => (road, 15),
+            }
+        };
+        // 1/depth is linear over each plane: the road from 6.7 m at the top to 4 m at the bottom, the wall across it, its face 40 cm nearer (what lies within 3% of the depth of the plane counts as on it).
+        let z = |x: u32, y: u32| {
+            let row = 0.15 + 0.1 * y as f32 / h as f32;
+            1.0 / if x < 500 { row + 0.02 + 0.0006 * (500 - x) as f32 } else { row }
+        };
+        let (mut light, mut counts, mut depth) = (Vec::new(), Vec::new(), Vec::new());
+        for (x, y) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
+            let (l, c) = kind(x, y);
+            light.extend_from_slice(&l.to_le_bytes());
+            counts.push(c);
+            depth.extend_from_slice(&half_bits(z(x, y)).to_le_bytes());
+        }
+        let marked = |bit: u32| -> Vec<u8> { (0..w * h).flat_map(|_| [0u32, bit]).flat_map(u32::to_le_bytes).collect() };
+        let filled = |far: bool, bit: u32| -> Vec<[u32; 2]> {
+            let (_, after) = history_filled(&card, w, h, &light, &counts, &depth, far, Some(&marked(bit)));
+            after.chunks_exact(8).map(|b| [0, 4].map(|k| u32::from_le_bytes(b[k..k + 4].try_into().unwrap()))).collect()
+        };
+        let (near, far) = (filled(false, 0), filled(true, 0));
+        assert!(filled(true, INTERIOR_BITS) == near, "inside a room the far round is a near one");
+        assert_eq!(near[(110 * w + 960) as usize], [fresh, 1], "the middle is out of the near rounds' reach");
+        for (x, y) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
+            let (l, c) = kind(x, y);
+            let expected = if c == 1 { [road, 15] } else { [l, u32::from(c)] };
+            assert_eq!(far[(y * w + x) as usize], expected, "at {x},{y}");
+        }
+    }
+
     /// The fill on recorded images of a resolve, for a comparison outside: `LARP_TEST_HISTORY_FILL` names a folder
     /// with `light.bin` (32 bits a pixel), `counts.bin` (8) and `depth.bin` (16), 1920 x 1072; `filled.bin` is
     /// written there (light and count, 32 bits each).
@@ -1500,7 +1619,7 @@ mod tests {
         let read = |name: &str| std::fs::read(folder.join(name)).expect("an image");
         let (w, h) = (1920u32, 1072u32);
         let card = Card::new();
-        let (worked, after) = history_filled(&card, w, h, &read("light.bin"), &read("counts.bin"), &read("depth.bin"));
+        let (worked, after) = history_filled(&card, w, h, &read("light.bin"), &read("counts.bin"), &read("depth.bin"), std::env::var("LARP_PROBE_FILL_FAR").is_ok(), None);
         assert_eq!(worked, after);
         std::fs::write(folder.join("filled.bin"), &after).expect("written");
     }

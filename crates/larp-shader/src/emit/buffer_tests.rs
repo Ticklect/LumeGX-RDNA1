@@ -517,6 +517,18 @@ mod gpu {
                 p.cast::<u32>().add(t.slot as usize).write(t.stride);
                 let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + t.slot as usize * step };
                 match t.read {
+                    Some(words) if t.stride == super::super::VIEW_CONSTANT => {
+                        let b = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                        let mut q = std::ptr::null_mut();
+                        b.Map(0, None, Some(&mut q)).map_err(|e| e.to_string())?;
+                        std::ptr::write_bytes(q.cast::<u8>(), 0, 256);
+                        std::ptr::copy_nonoverlapping(words.as_ptr(), q.cast::<u32>(), 2);
+                        b.Unmap(0, None);
+                        let view =
+                            D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: b.GetGPUVirtualAddress(), SizeInBytes: 256 };
+                        device.CreateConstantBufferView(Some(&view), at);
+                        _source = Some(b);
+                    }
                     None => {
                         let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                             Format: t.format,
@@ -798,6 +810,34 @@ mod gpu {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Constants loaded (`s_buffer_load_dwordx4`) through a view the program
+    /// picks from the view heap: a constant buffer view's are read, and a slot
+    /// the table of strides says is no buffer (0) reads zeros, whatever the
+    /// slot holds (here a view of the same words).
+    #[test]
+    fn constants_picked_from_the_heap_are_read_only_from_buffers() {
+        use super::super::VIEW_CONSTANT;
+        // s_buffer_load_dwordx4 s[16:19], s[12:15], 0 (no soffset).
+        let load = [0x3D << 26 | 0x0A << 18 | 16 << 6 | 12 >> 1, 125 << 25];
+        let program = |k: u8| {
+            let mut body = vec![s_mov_b32(7, 0x80)];
+            body.extend(s_load_dwordx4_at(12, 6, 3));
+            body.extend(load);
+            body.push(vop1(0x001, 0, sgpr(16 + k)));
+            build_cs(&body, true)
+        };
+        let data = [0xCAFE_BABEu32, 0xDEAD_BEEF];
+        for k in 0..2u8 {
+            let shader = program(k);
+            for (stride, want) in [(VIEW_CONSTANT, data[k as usize]), (0, 0)] {
+                let typed = Typed { slot: 2, format: DXGI_FORMAT_R32G32_UINT, stride, read: Some(data) };
+                run_cases_with(&shader, &[[0, 0, 0, 64]], Some(typed), |backend, _, got| {
+                    assert_eq!(got, want, "{backend}: dword {k} with the table's {stride:#x}");
+                });
+            }
+        }
     }
 
     const VCC_LO: u32 = 106;

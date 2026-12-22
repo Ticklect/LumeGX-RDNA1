@@ -48,6 +48,15 @@ pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
+/// A whole [`SLOT_STRIDES`] dword: the slot shows a constant buffer view. It is
+/// [`VIEW_SIGNED`] without [`VIEW_INTEGER`], which no buffer view has, so
+/// [`VIEW_STRIDE_BITS`] (and the replacements' copy of it) still takes a stride
+/// of 0 from it. A program that picks buffers from the view heap reads
+/// a constant buffer only where this is; a dword of 0 (a texture, a
+/// structure, nothing) is read as zeros. A texture's descriptor read as
+/// a buffer's faults on AMD: its first dword is the address >> 8. (The idea
+/// from Revive 502778c.)
+pub const VIEW_CONSTANT: u32 = VIEW_SIGNED;
 
 /// The root SRV `t<SLOT_SHIFTS>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads a buffer through a descriptor from a table or the view heap: a raw
@@ -1226,6 +1235,11 @@ impl Shader {
 
         if kind == 0 && super::lower::defer_pixel_discards() {
             self.m.unify_pixel_discards();
+        }
+        if super::by_hash::current_lowering().kept_loops
+            && let Some(of) = self.m.first_input()
+        {
+            self.m.hide_counts(of);
         }
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.

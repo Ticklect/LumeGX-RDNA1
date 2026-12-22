@@ -314,11 +314,11 @@ fn vs_by_use() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_RECORDS_VS_BY_USE").map_or(true, |v| v.trim() != "0"))
 }
 
-/// Opt-in for non-indexed triangle-list records only. A plain record vertex
+/// For non-indexed triangle-list records only (`LARP_RECORDS_CORNER_WEIGHTS=0`: none). A plain record vertex
 /// knows its corner. The rasterizer applies the pixel input's interpolation.
 pub fn records_corner_weights(ps: &[u8]) -> bool {
     static ENABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ENABLE.get_or_init(|| std::env::var("LARP_RECORDS_CORNER_WEIGHTS").as_deref() == Ok("1")) {
+    if !*ENABLE.get_or_init(|| std::env::var("LARP_RECORDS_CORNER_WEIGHTS").map_or(true, |v| v.trim() != "0")) {
         return false;
     }
     let Ok(c) = Container::parse(ps) else { return false };

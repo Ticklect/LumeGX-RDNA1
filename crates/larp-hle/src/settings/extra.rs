@@ -73,7 +73,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "perf_overlay",
         store: Store::Menu,
-        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium")],
+        values: &[("0", "menu.choice.off"), ("compact", "look.perf.compact"), ("1", "look.perf.medium")],
         first: Some("LARP_PERF_OVERLAY"),
     },
     Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("LARP_NO_ADVISOR") },
@@ -178,14 +178,37 @@ fn set_controls_value_at(path: &std::path::Path, key: &str, to: &str) -> std::io
     std::fs::write(path, out.join("\r\n") + "\r\n")
 }
 
-/// The index of a start option's value as kept (0, the default, when not kept).
-pub(super) fn current(s: &State, i: usize) -> usize {
+/// A start option's text as kept.
+fn kept(s: &State, i: usize) -> Option<String> {
     let o = &STARTS[i];
-    let kept = match o.store {
+    match o.store {
         Store::Menu => menu::value(s, o.key),
         Store::Controls => controls_value(o.key),
-    };
-    kept.and_then(|k| o.values.iter().position(|(v, _)| *v == k)).unwrap_or(0)
+    }
+}
+
+/// The index of a start option's value as kept (0, the default, when not kept).
+pub(super) fn current(s: &State, i: usize) -> usize {
+    kept(s, i).and_then(|k| STARTS[i].values.iter().position(|(v, _)| *v == k)).unwrap_or(0)
+}
+
+/// A start option's text as kept where its list has no such value (written by hand).
+pub(super) fn unlisted(s: &State, i: usize) -> Option<String> {
+    kept(s, i).filter(|k| STARTS[i].values.iter().all(|(v, _)| v != k))
+}
+
+/// A start option set back to a text its list does not have ([`unlisted`]).
+pub(super) fn set_unlisted(s: &mut State, i: usize, to: &str) {
+    let o = &STARTS[i];
+    match o.store {
+        Store::Menu => menu::set_value(s, o.key, Some(to)),
+        Store::Controls => {
+            if let Err(e) = set_controls_value(o.key, to) {
+                println!("settings       menu: controls.ini not written ({e})");
+            }
+        }
+    }
+    println!("settings       menu: {} at the next start -> {to}", o.key);
 }
 
 /// Whether what goes first (the environment, the command line) fixes the option.

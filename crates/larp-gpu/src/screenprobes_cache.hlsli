@@ -209,10 +209,12 @@ void cache_fill(uint3 id : SV_DispatchThreadID)
     if (!(v.z > 0.05 && all(v.xy >= 0) && v.x < size.x && v.y < size.y)) return;
     uint near_p = 0xffffffffu;
     float near_d = 1e30, near_z = 0;
-    uint across = (uint(size.x) + 31) / 32;
-    int2 tile = int2(uint2(v.xy) / 32);
-    for (uint j = 0; j < 36; j++) {
-        int2 tc = tile + int2(int(j % 3), int((j / 3) % 3)) - 1;
+    uint across = (uint(size.x) + probe_tile - 1) / probe_tile;
+    int2 tile = int2(uint2(v.xy) / probe_tile);
+    // The nine tiles 32 pixels apart, whatever the grid's tile.
+    int apart = max(1, int(32 / probe_tile));
+    for (uint j = 0; j < 9 * probe_sets; j++) {
+        int2 tc = tile + (int2(int(j % 3), int((j / 3) % 3)) - 1) * apart;
         if (any(tc < 0) || tc.x >= int(across)) continue;
         uint t = uint(tc.y) * across + uint(tc.x);
         if (t >= tiles) continue;

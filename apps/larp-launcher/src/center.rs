@@ -880,7 +880,7 @@ mod notification_tests {
             if let Some(action) = app.show_dialog(ctx) {
                 // Kept to be looked at: run, it would fetch the package.
                 if matches!(action, Then::Update(_)) {
-                    app.dialogs.push_front(Dialog { text: String::new(), kind: Kind::Info, ask: Ask::Ok, yes: action, no: Then::Nothing });
+                    app.dialogs.push_front(Dialog { text: String::new(), kind: Kind::Info, ask: Ask::Ok, yes: action, no: Then::Nothing, three: None });
                 } else {
                     app.run(action, ctx);
                 }

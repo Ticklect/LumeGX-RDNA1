@@ -22,6 +22,18 @@ static const uint HY_LAMP_TERM = 1u << 16;    // the term is on, the light list 
 static const uint HY_LAMP_ALBEDO = 1u << 17;  // the G-buffer's colour (t9) is bound
 static const uint HY_LAMP_MASKS = 1u << 18;   // the title's shadow masks (t14) are bound
 static const uint HY_LAMP_VOLUME = 1u << 19;  // the light list is a 3D texture (t15), not an array (t13)
+// The levels held steady (LARP_PROBE_STEADY_LEVEL): the same probes sampled every frame, and a kept level eased by
+// STEADY_SHARE a frame towards a value within STEADY_JUMP EV of it, by the usual share beyond that (a lamp switched,
+// a door, a cut). Otherwise the level stepped by a few hundredths of an EV every frame, up to 0.2, at night.
+static const uint HY_STEADY = 1u << 24;
+static const float STEADY_SHARE = 0.08;
+static const float STEADY_JUMP = 1.0;
+// A probe's lamps' light counts at most LAMP_OUTLIER_K times the frame's mean of its side (inside or outside), the mean
+// taken again over the capped values (LARP_PROBE_LAMP_OUTLIER). Otherwise one probe of the thousand on or beside a
+// lamp (a street light, a car's headlight: the lamp's r^2/d^2 with no floor inside its radius) carried the outside
+// level up to 9 EV in a frame as the camera turned, and the indirect light with it, the player's figure left behind.
+static const uint HY_LAMP_OUTLIER = 1u << 25;
+static const float LAMP_OUTLIER_K = 4;
 // The light list and the shadow masks, as the title's programs wrote them.
 Texture2DArray<uint> lamp_list : register(t13);
 Texture2D<uint> lamp_masks : register(t14);
@@ -61,6 +73,19 @@ float k_bounce() { return BOUNCE; }
 float k_open_fill() { return (hygiene & HY_OPEN_SOLID) != 0 ? OPEN_FILL_SOLID : OPEN_FILL; }
 float k_open_gamma() { return (hygiene & HY_OPEN_SOLID) != 0 ? OPEN_GAMMA_SOLID : OPEN_GAMMA; }
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+// A kept level `old` eased towards `now` by `share` a frame, or with HY_STEADY by STEADY_SHARE while the two are within
+// STEADY_JUMP EV of each other.
+float3 level_eased(float3 old, float3 now, float share) {
+    if ((hygiene & HY_STEADY) != 0) {
+        float lo = dot(old, LUMA), ln = dot(now, LUMA);
+        if (lo > 0 && ln > 0 && abs(log2(ln / lo)) < STEADY_JUMP) share = STEADY_SHARE;
+    }
+    return lerp(old, now, eased(share));
+}
+float level_eased(float old, float now, float share) {
+    if ((hygiene & HY_STEADY) != 0 && old > 0 && now > 0 && abs(log2(now / old)) < STEADY_JUMP) share = STEADY_SHARE;
+    return lerp(old, now, eased(share));
+}
 
 bool lamp_term_on() { return (hygiene & HY_LAMP_TERM) != 0; }
 // The openings with the sky cube (the trace's G4_OPENINGS | G4_CUBE): the room's level holds their light too.
@@ -219,6 +244,14 @@ float3 lamps_at(float3 p, float3 n, bool inside, int2 pixel) {
     return sum;
 }
 
+#ifdef ROOM_PLACES
+// The level inside is made from places in the world (`screenprobes_room.hlsli`): this pass leaves the probes' sums inside
+// in that store's head (their lamps' light and count, their colour, the openings' sums) and only the level outside in `sky`.
+static const uint HY_PLACES = 1u << 27;
+static const uint RP_HEAD = 32768 * 64 + 512 * 80;
+static const uint RP_VIEW = RP_HEAD;
+bool places_on() { return (hygiene & HY_PLACES) != 0; }
+#endif
 groupshared float4 lamp_in[256];
 groupshared float4 lamp_out[256];
 groupshared float2 lamp_rho[256];
@@ -235,8 +268,11 @@ void lamp_level(uint3 tid : SV_GroupThreadID)
     float4 si = 0, so = 0;
     float2 rho = 0;
     uint stride = max(probes / LAMP_SAMPLES, 1u);
+    // Each probe's light and side, kept for the cap (HY_LAMP_OUTLIER); w: 1 inside, 0 outside, -1 none.
+    float4 seen[LAMP_SAMPLES / 256];
     for (uint k = 0; k < LAMP_SAMPLES / 256; k++) {
-        uint p = (tid.x + 256 * k) * stride + (value * 7919u + tid.x * 13u) % stride;
+        seen[k] = float4(0, 0, 0, -1);
+        uint p = (tid.x + 256 * k) * stride + ((hygiene & HY_STEADY) != 0 ? 0 : (value * 7919u + tid.x * 13u) % stride);
         if (p >= probes) continue;
         uint3 w = records.Load3(p * 12);
         float z = asfloat(w.y);
@@ -252,6 +288,31 @@ void lamp_level(uint3 tid : SV_GroupThreadID)
         float a = (hygiene & HY_LAMP_ALBEDO) != 0 ? dot(saturate(albedo[pixel].rgb), LUMA) : 0;
         if (inside) { si += float4(e, 1); rho.x += a; }
         else { so += float4(e, 1); rho.y += a; }
+        seen[k] = float4(e, inside ? 1 : 0);
+    }
+    if ((hygiene & HY_LAMP_OUTLIER) != 0) {
+        // Twice: the mean of each side, then each probe's light capped at K times it, from the capped values again.
+        [unroll] for (uint again = 0; again < 2; again++) {
+            lamp_in[tid.x] = si;
+            lamp_out[tid.x] = so;
+            GroupMemoryBarrierWithGroupSync();
+            for (uint h = 128; h > 0; h >>= 1) {
+                if (tid.x < h) { lamp_in[tid.x] += lamp_in[tid.x + h]; lamp_out[tid.x] += lamp_out[tid.x + h]; }
+                GroupMemoryBarrierWithGroupSync();
+            }
+            float2 most = LAMP_OUTLIER_K * float2(dot(lamp_in[0].rgb, LUMA) / max(lamp_in[0].w, 1), dot(lamp_out[0].rgb, LUMA) / max(lamp_out[0].w, 1));
+            GroupMemoryBarrierWithGroupSync();
+            si.rgb = 0;
+            so.rgb = 0;
+            for (uint q = 0; q < LAMP_SAMPLES / 256; q++) {
+                if (seen[q].w < 0) continue;
+                float cap = seen[q].w > 0 ? most.x : most.y;
+                float l = dot(seen[q].rgb, LUMA);
+                if (l > cap) seen[q].rgb *= cap / l;
+                if (seen[q].w > 0) si.rgb += seen[q].rgb;
+                else so.rgb += seen[q].rgb;
+            }
+        }
     }
     lamp_in[tid.x] = si;
     lamp_out[tid.x] = so;
@@ -262,6 +323,13 @@ void lamp_level(uint3 tid : SV_GroupThreadID)
         GroupMemoryBarrierWithGroupSync();
     }
     if (tid.x != 0) return;
+#ifdef ROOM_PLACES
+    if (places_on()) {
+        words.Store4(RP_VIEW, asuint(lamp_in[0]));
+        words.Store(RP_VIEW + 16, asuint(lamp_rho[0].x));
+        words.Store4(RP_VIEW + 32, sky.Load4(OPEN_SUMS));
+    }
+#endif
     float4 age = asfloat(sky.Load4(LAMP_AT + 32));
     // HY_ROBUST: a cut takes this frame's level whole, not eased from the view before, and drops only what it has none of.
     bool fresh = (hygiene & (HY_RESET | HY_ROBUST)) == (HY_RESET | HY_ROBUST);
@@ -272,12 +340,15 @@ void lamp_level(uint3 tid : SV_GroupThreadID)
         uint b = LAMP_AT + 16 * o;
         float4 old = asfloat(sky.Load4(b));
         bool held = !fresh && old.w > 0 && all(abs(old) < 1e30);
+#ifdef ROOM_PLACES
+        if (o == 0 && places_on()) { sum.w = 0; held = false; }
+#endif
         if (sum.w >= 16) {
             refreshed[o] = true;
             float3 e = sum.rgb / sum.w;
             float a = (hygiene & HY_LAMP_ALBEDO) != 0 ? rho_sum / sum.w : 0.35;
             a = clamp(a, 0.02, 0.8);
-            sky.Store4(b, asuint(held ? float4(lerp(old.rgb, e, eased(0.25)), lerp(old.w, a, eased(0.1))) : float4(e, a)));
+            sky.Store4(b, asuint(held ? float4(level_eased(old.rgb, e, 0.25), level_eased(old.w, a, 0.1)) : float4(e, a)));
             age[o] = 1;
         } else if (held) {
             age[o] += steps_now();
@@ -288,6 +359,17 @@ void lamp_level(uint3 tid : SV_GroupThreadID)
             }
         }
     }
+#ifdef ROOM_PLACES
+    if (places_on()) {
+        sky.Store4(OPEN_SUMS, uint4(0, 0, 0, 0));
+        if ((hygiene & HY_RESET) != 0) {
+            if (!refreshed.y) sky.Store4(LAMP_AT + 16, uint4(0, 0, 0, 0));
+            age[1] = refreshed.y ? 1 : 0;
+        }
+        sky.Store(LAMP_AT + 36, asuint(age[1]));
+        return;
+    }
+#endif
     // The openings' light the last trace gave the probes inside (the player's figure left out), eased as the
     // lamps' light; dropped with the room's mean.
     uint4 sums = sky.Load4(OPEN_SUMS);
@@ -296,7 +378,7 @@ void lamp_level(uint3 tid : SV_GroupThreadID)
     bool open_now = open_level_on() && sums.w >= 16;
     if (open_now) {
         float3 now = float3(sums.xyz) / (OPEN_UNIT * sums.w);
-        sky.Store4(OPEN_AT, asuint(float4(open_held ? lerp(open.rgb, now, eased(0.25)) : now, 1)));
+        sky.Store4(OPEN_AT, asuint(float4(open_held ? level_eased(open.rgb, now, 0.25) : now, 1)));
     } else if (!open_level_on() || age[0] == 0) {
         sky.Store4(OPEN_AT, uint4(0, 0, 0, 0));
     }

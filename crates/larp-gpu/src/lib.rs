@@ -16,12 +16,12 @@
 //! `present` (swap chain).
 
 mod access;
+mod uploadheaps;
 mod submitzones;
 mod half_check;
 mod submitgap;
 mod submitwork;
 mod feedscatter;
-mod texturesubmit;
 mod thin;
 mod bindhead;
 mod heappass;
@@ -45,6 +45,7 @@ mod texheap;
 mod barriers;
 mod byteviews;
 mod caps;
+pub use caps::card_vendor;
 mod pix;
 mod made;
 mod heaps;
@@ -92,6 +93,7 @@ mod constcheck;
 #[cfg(feature = "diagnostics")]
 pub mod passrec;
 pub mod portals;
+mod copyorder;
 #[cfg(feature = "diagnostics")]
 mod copystat;
 /// The diagnostics build's counting allocator, for the binary to wrap its
@@ -118,6 +120,7 @@ mod host;
 mod indirect;
 mod meshrecords;
 pub mod list;
+mod listguard;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;
@@ -168,6 +171,7 @@ mod texture;
 mod titleviews;
 pub mod planes;
 mod stall;
+mod stutter;
 pub mod streamed;
 pub mod tablefill;
 #[allow(dead_code)] // (Storage first: its users follow in the same change.)

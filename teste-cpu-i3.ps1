@@ -1,7 +1,7 @@
 # Run each comparison with the same isolated release. Leave the normal launcher untouched.
 [CmdletBinding()]
 param(
-    [ValidateSet('Base', 'Tabelas', 'Lotes', 'Ambos', 'Agrupar', 'Comparar', 'Reusar', 'CompararCPU', 'CompararEnvio', 'CompararEstado', 'Estado', 'CompararPrioridade', 'CompararAntiLag', 'CompararClamp', 'CompararObjetos', 'CompararPipeline')]
+    [ValidateSet('Base', 'Tabelas', 'Lotes', 'Ambos', 'Agrupar', 'Comparar', 'Reusar', 'CompararCPU', 'CompararEstado', 'Estado', 'CompararPrioridade', 'CompararClamp', 'CompararPipeline')]
     [string]$Modo = 'Base',
     [ValidateSet('Normal', 'GPU', 'Entrega', 'Filas', 'Tabelas', 'Lotes')]
     [string]$Diagnostico = 'Normal',
@@ -19,7 +19,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $comparar = $Modo -like 'Comparar*'
-$estadoFixo = $Modo -in @('Estado', 'CompararPrioridade','CompararAntiLag','CompararClamp','CompararObjetos','CompararPipeline')
+$estadoFixo = $Modo -in @('Estado', 'CompararPrioridade','CompararClamp','CompararPipeline')
 if (($comparar -or $Modo -in @('Agrupar','Reusar','Estado')) -and $Diagnostico -eq 'Lotes') {
     throw 'O diagnostico Lotes desativa o agrupamento e o reuso. Use Base com Lotes ou escolha GPU ou Normal.'
 }
@@ -126,26 +126,18 @@ $vars['LARP_PIPELINE_BACKGROUND_THREADS'] = '2'
 $vars['LARP_PIPELINE_HOLD'] = 'all'
 $vars['LARP_DSTORAGE_WORKERS'] = '4'
 $vars['LARP_SUBRENDER_WORKERS'] = '5'
+# On, as in the runs measured so far with this script (off is the layer's default).
+$vars['LARP_ASYNC_COMPUTE'] = '1'
 $vars['LARP_MESH_RECORDS_BATCH'] = '32'
 $vars['LARP_TABLE_SHELF'] = [string]$Historico
-$vars['LARP_TEXTURE_SUBMIT'] = if ($Modo -eq 'CompararEnvio') { 'alternate' } else { '0' }
 $vars['LARP_MESH_SKIP_BINDS'] = if ($Modo -eq 'CompararEstado') { 'alternate' } elseif ($estadoFixo) { '1' } else { '0' }
 $vars['LARP_MESH_DEFER_PIPELINE'] = if ($Modo -eq 'CompararPipeline') { 'alternate' } else { '0' }
 # Keep scheduling local to the child. Both sides of the experiment use the
 # same five recorders, four storage workers, mesh pool and fixed state reuse.
 $vars.Remove('LARP_FRAME_THREADS_ALTERNATE')
 $vars['LARP_FRAME_THREADS'] = 'off'
-$vars.Remove('LARP_ANTILAG2_ALTERNATE')
-$vars.Remove('LARP_SMALL_CULL_ALTERNATE')
-if ($Modo -eq 'CompararObjetos') {
-    $vars.Remove('LARP_DRAW_SCALE')
-    $vars['LARP_SMALL_CULL_ALTERNATE'] = '1'
-}
-if ($Modo -in @('CompararAntiLag', 'CompararClamp', 'CompararObjetos', 'CompararPipeline')) {
+if ($Modo -in @('CompararClamp', 'CompararPipeline')) {
     $vars['LARP_ANTILAG2'] = '1'
-}
-if ($Modo -eq 'CompararAntiLag') {
-    $vars['LARP_ANTILAG2_ALTERNATE'] = '1'
 }
 if ($Modo -eq 'CompararPrioridade') {
     $vars['LARP_FRAME_THREADS'] = 'frame'
@@ -214,10 +206,9 @@ if ($Verificar) {
         'Lotes' { ' --min-desenhos 3500' }
         default { if ($comparar -or $Modo -in @('Agrupar', 'Reusar', 'Estado')) { ' --min-desenhos 1500' } else { '' } }
     }
-    if ($Modo -in @('CompararAntiLag', 'CompararClamp', 'CompararPipeline')) {
+    if ($Modo -in @('CompararClamp', 'CompararPipeline')) {
         $filters = $filters.Replace('--min-desenhos 1500', '--min-desenhos 3500')
     }
-    if ($Modo -eq 'CompararObjetos') { $filters += ' --objetos' }
     Write-Host ('python tools\comparar_fps.py "{0}"{1}' -f $dir, $filters)
     if (($comparar -or $Diagnostico -eq 'Entrega') -and (Get-Command python -CommandType Application -ErrorAction SilentlyContinue)) {
         $compare = Join-Path $PSScriptRoot 'tools\comparar_fps.py'

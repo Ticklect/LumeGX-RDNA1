@@ -1459,6 +1459,7 @@ dependencies = [
  "eframe",
  "image",
  "larp-achievements",
+ "larp-core",
  "larp-game",
  "larp-net",
  "lumegx_hero",

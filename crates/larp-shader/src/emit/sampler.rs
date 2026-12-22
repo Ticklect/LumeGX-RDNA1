@@ -4,8 +4,8 @@
 //! Word 0: address modes x, y, z (bits 0-8, 3 each), log2 of the maximum
 //! anisotropy (9-11), comparison function (12-14), reduction (29-30: 0
 //! filtering, 1 minimum, 2 maximum). Word 1: minimum and maximum LOD
-//! (0-11, 12-23, unsigned 4.8). Word 2: LOD bias (0-13, signed 5.8),
-//! magnification and minification filters (20-21, 22-23: point, linear,
+//! (0-11, 12-23, unsigned 4.8). Word 2: LOD bias (0-13, signed 5.8) and a
+//! second one (14-19, signed 1.4; [`lod_bias`]), magnification and minification filters (20-21, 22-23: point, linear,
 //! anisotropic point, anisotropic linear), mip filter (26-27: none, point,
 //! linear). Word 3: border colour (30-31: transparent black, opaque black,
 //! opaque white, custom).
@@ -32,6 +32,16 @@ pub struct StaticSampler {
 
 // The floats come from fixed-point fields: never NaN.
 impl Eq for StaticSampler {}
+
+/// The host's one level-of-detail bias for the console's two, which the hardware adds. The
+/// second is a field of 6 bits, -2 to 1 15/16: a title that gives more has it cut there. Within
+/// D3D12's limits; what is no number counts as none.
+pub fn lod_bias(primary: f32, second: f32) -> f32 {
+    /// `D3D12_MIP_LOD_BIAS_MIN` and `_MAX`.
+    const HOST: std::ops::RangeInclusive<f32> = -16.0..=15.99;
+    let number = |v: f32| if v.is_nan() { 0.0 } else { v };
+    (number(primary) + number(second).clamp(-2.0, 1.9375)).clamp(*HOST.start(), *HOST.end())
+}
 
 impl StaticSampler {
     /// Decodes the four sampler words.
@@ -61,7 +71,10 @@ impl StaticSampler {
         StaticSampler {
             filter,
             address: [0, 3, 6].map(|at| address(bits(w[0], at, 3))),
-            mip_lod_bias: ((bits(w[2], 0, 14) << 18) as i32 >> 18) as f32 / 256.0,
+            mip_lod_bias: lod_bias(
+                ((bits(w[2], 0, 14) << 18) as i32 >> 18) as f32 / 256.0,
+                ((bits(w[2], 14, 6) << 26) as i32 >> 26) as f32 / 16.0,
+            ),
             max_anisotropy: 1 << bits(w[0], 9, 3).min(4),
             comparison: bits(w[0], 12, 3) + 1,
             // shortcut: a custom border colour (type 3, a table entry) becomes
@@ -93,6 +106,17 @@ mod tests {
     /// Word 2's magnification, minification and mip filters.
     fn filters(mag: u32, min: u32, mip: u32) -> u32 {
         mag << 20 | min << 22 | mip << 26
+    }
+
+    #[test]
+    fn both_biases_add() {
+        for (primary, second, want) in [(0.0, 0.0, 0.0), (0.0, -1.5, -1.5), (-0.25, -2.0, -2.25), (1.0, 0.5, 1.5), (0.5, -9.0, -1.5), (15.5, 1.9375, 15.99), (-31.0, 0.0, -16.0), (f32::NAN, 0.5, 0.5)] {
+            assert_eq!(super::lod_bias(primary, second), want, "{primary} and {second}");
+        }
+        // As the words hold them.
+        for (raw, raw2, want) in [(0u32, 0x20u32, -2.0), (0xc0, 0x30, -0.25), (0x3e80, 0x08, -1.0), (0x100, 0, 1.0), (0, 0x1f, 1.9375)] {
+            assert_eq!(StaticSampler::from_words([0, 0, raw | raw2 << 14, 0]).mip_lod_bias, want);
+        }
     }
 
     #[test]

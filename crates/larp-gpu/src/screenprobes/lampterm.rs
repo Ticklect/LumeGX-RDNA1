@@ -10,7 +10,6 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::{Held, Views, held, lamp_term, texture};
 use crate::host::HostList;
-use crate::object::This;
 
 /// `CS_PrescalarizeLightLoop`: its t1+4 is the light list, 240 x 136 tiles of 8 x 8 pixels by 13 words (a range,
 /// then a bit a lamp record).
@@ -54,15 +53,15 @@ pub(super) fn noted(hash: &str, views: &Views) -> bool {
     if kept.is_none() && found.is_some() {
         tracing::info!(hash, "screen probes: the lamps' light list or shadow masks found (the set's lamps' level)");
     }
-    *kept = found.map(|(resource, t)| Held { resource, copy: Arc::downgrade(&t) });
+    *kept = found.map(|(_, t)| Held { copy: Arc::downgrade(&t) });
     true
 }
 
 /// What the level binds this frame.
 pub(super) struct Inputs {
     pub(super) bits: u32,
-    list: (This, Arc<crate::resource::HostTexture>),
-    masks: Option<(This, Arc<crate::resource::HostTexture>)>,
+    list: Arc<crate::resource::HostTexture>,
+    masks: Option<Arc<crate::resource::HostTexture>>,
 }
 
 /// The level's inputs, if the light list was seen (the masks are optional: the lamps are then unshadowed).
@@ -70,7 +69,7 @@ pub(super) fn inputs() -> Option<Inputs> {
     let list = held(&LIST_SEEN)?;
     let masks = held(&MASKS_SEEN);
     // SAFETY: a live resource.
-    let volume = unsafe { list.1.texture.GetDesc() }.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let volume = unsafe { list.texture.GetDesc() }.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
     let bits = HY_TERM | if masks.is_some() { HY_MASKS } else { 0 } | if volume { HY_VOLUME } else { 0 };
     Some(Inputs { bits, list, masks })
 }
@@ -115,8 +114,8 @@ pub(super) fn bind(
     b: D3D12_CPU_DESCRIPTOR_HANDLE,
     c: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) {
-    let (resource, copy) = &i.list;
-    crate::list::uses(list, *resource, 0x40);
+    let copy = &i.list;
+    crate::list::reads_kept(list, copy);
     // SAFETY: live resources the list keeps; slots of our heap.
     unsafe {
         let d = copy.texture.GetDesc();
@@ -126,8 +125,8 @@ pub(super) fn bind(
             device.CreateShaderResourceView(&copy.texture, Some(&view(D3D12_SRV_DIMENSION_TEXTURE2DARRAY, u32::from(d.DepthOrArraySize))), a);
         }
         list.keep(&copy.texture);
-        if let Some((resource, copy)) = &i.masks {
-            crate::list::uses(list, *resource, 0x40);
+        if let Some(copy) = &i.masks {
+            crate::list::reads_kept(list, copy);
             device.CreateShaderResourceView(&copy.texture, Some(&view(D3D12_SRV_DIMENSION_TEXTURE2D, 1)), b);
             list.keep(&copy.texture);
         }

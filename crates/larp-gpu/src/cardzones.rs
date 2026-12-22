@@ -401,6 +401,7 @@ static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 /// goes to the graphics queue at once, ahead of the submission's lists;
 /// else it runs among them. [`layer_close`] takes its last.
 pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
+    crate::host::label(list, || name.to_owned());
     if !on() || !(times() || larp_tracy::connected()) {
         return;
     }

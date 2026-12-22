@@ -205,12 +205,26 @@ fn view_stride(view: &View) -> Option<u32> {
     })
 }
 
+/// Writes to write-combined memory before this are seen before those after it.
+fn store_fence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE, which every x86-64 processor has.
+    unsafe {
+        std::arch::x86_64::_mm_sfence()
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 /// What else the table of strides says of a typed buffer view of an integer
 /// format (`larp_shader::emit::VIEW_INTEGER`, `VIEW_SIGNED`), OR'ed into
-/// the stride; 0 for any other view. (VIctory 4243a96a, by cool_fox
+/// the stride, and of a constant buffer view (`VIEW_CONSTANT`); 0 for any other view. (VIctory 4243a96a, by cool_fox
 /// 9a6c829d6.)
 fn view_kind(view: &View) -> u32 {
-    use larp_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+    use larp_shader::emit::{VIEW_CONSTANT, VIEW_INTEGER, VIEW_SIGNED};
+    if matches!(view, View::Constant(..)) {
+        return VIEW_CONSTANT;
+    }
     match view_elements(view) {
         // R32G32B32A32, R32G32B32, R16G16B16A16, R32G32, R10G10B10A2,
         // R8G8B8A8, R16G16, R32, R8G8, R16, R8: UINT, then SINT.
@@ -1379,8 +1393,45 @@ impl HostHeap {
     /// buffers from the heap: its element stride in the table, and whether
     /// it is a buffer view at all.
     fn note_buffer(&self, index: u32, view: Option<&View>) {
+        let word = self.note_kind(index, view);
+        self.write_stride(index, word);
+    }
+
+    /// Writes slot `index`'s dword of the table of strides. It says what the
+    /// descriptor in the slot is, and the card may read both at any time: 0
+    /// goes in before a descriptor that is no buffer's, a buffer's dword
+    /// after its descriptor.
+    fn write_stride(&self, index: u32, word: u32) {
         if self.sampler {
             return;
+        }
+        if let Some((_, _, data)) = &self.strides
+            && index < larp_shader::emit::SLOT_STRIDES_COUNT
+        {
+            // Written only where the word changed (`LARP_OPT_VIEW_MIRROR`).
+            let write_wc = if crate::perf_flags::opt_view_mirror()
+                && let Some(held) = self.strides_held.get(index as usize)
+            {
+                held.swap(word, std::sync::atomic::Ordering::Relaxed) != word
+            } else {
+                true
+            };
+            if write_wc {
+                // Not ahead of the descriptor written before it, nor behind
+                // the one written after it (write-combined memory).
+                store_fence();
+                // SAFETY: inside the mapping; shaders read it while we write (a
+                // dword, either value is one the slot had).
+                unsafe { (*data as *mut u32).add(index as usize).write_volatile(word) };
+                store_fence();
+            }
+        }
+    }
+
+    /// [`Self::note_buffer`] but for the table: gives the dword for it.
+    fn note_kind(&self, index: u32, view: Option<&View>) -> u32 {
+        if self.sampler {
+            return 0;
         }
         // Counted: slots written with a placed texture view, and with a
         // view of a texture object.
@@ -1397,26 +1448,9 @@ impl HostHeap {
         let stride = view.and_then(view_stride);
         // The stride, and in the bits above `VIEW_STRIDE_BITS` whether the
         // view is a typed one of an integer format (its d16 accesses move
-        // bits); readers of the stride mask them off. Written only where
-        // the word changed (`LARP_OPT_VIEW_MIRROR`), marks included.
+        // bits); readers of the stride mask them off.
         let kind = view.map_or(0, view_kind);
         let stride_val = stride.unwrap_or(0) | kind;
-        if let Some((_, _, data)) = &self.strides
-            && index < larp_shader::emit::SLOT_STRIDES_COUNT
-        {
-            let write_wc = if opt
-                && let Some(held) = self.strides_held.get(index as usize)
-            {
-                held.swap(stride_val, std::sync::atomic::Ordering::Relaxed) != stride_val
-            } else {
-                true
-            };
-            if write_wc {
-                // SAFETY: inside the mapping; shaders read it while we write (a
-                // dword, either value is one the slot had).
-                unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride_val) };
-            }
-        }
         let word = (index as usize) >> 6;
         let bit = 1u64 << (index & 63);
         if opt
@@ -1426,7 +1460,7 @@ impl HostHeap {
                 .get(word)
                 .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & bit == 0)
         {
-            return;
+            return stride_val;
         }
         let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         let was = if stride.is_some() {
@@ -1447,6 +1481,7 @@ impl HostHeap {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(index);
         }
+        stride_val
     }
 
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
@@ -1936,7 +1971,10 @@ impl HostHeap {
                     crate::texevents::not_shown(handle);
                 }
             }
-            self.note_buffer(index, Some(&view));
+            let word = self.note_kind(index, Some(&view));
+            if word == 0 {
+                self.write_stride(index, 0);
+            }
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture gets its copy (`super::make_waiting`), or
@@ -2047,6 +2085,10 @@ impl HostHeap {
                 }
             }
             self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
+            // A slot left for later keeps the dword of the view it still shows.
+            if word != 0 && !later {
+                self.write_stride(index, word);
+            }
             let kept = kept.map(|k| k.0);
             // A title slot keeps why it reads nothing for the draws that
             // read it later; a texture not copied yet is copied by then.
@@ -4019,7 +4061,7 @@ mod tests {
     /// mark leaves the stride as it was. (After cool_fox 9a6c829d6.)
     #[test]
     fn integer_typed_buffer_views_are_marked_in_the_table_of_strides() {
-        use larp_shader::emit::{VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS};
+        use larp_shader::emit::{VIEW_CONSTANT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS};
         // Format, dimension (buffer), first element, count, stride, counter, flags.
         let uav = |format, stride, flags| View::Unordered(0, 0, Some([format, 1, 0, 0, 64, stride, 0, 0, flags, 0]));
         let srv = |format| View::Shader(0, Some([format, 1, 0x1688, 0, 0, 0, 64, 0, 0, 0]));
@@ -4030,7 +4072,8 @@ mod tests {
         assert_eq!(view_kind(&uav(58, 0, 0)), 0, "R16_SNORM");
         assert_eq!(view_kind(&uav(39, 0, 1)), 0, "raw");
         assert_eq!(view_kind(&uav(0, 16, 0)), 0, "structured");
-        assert_eq!(view_kind(&View::Constant(0, 256)), 0, "constant");
+        assert_eq!(view_kind(&View::Constant(0, 256)), VIEW_CONSTANT, "constant");
+        assert_eq!(VIEW_CONSTANT & (VIEW_STRIDE_BITS | VIEW_INTEGER), 0, "no stride, and no typed view's mark");
         assert_eq!(view_stride(&uav(12, 0, 0)), Some(8));
         assert_eq!(view_kind(&srv(12)), VIEW_INTEGER, "an SRV of R16G16B16A16_UINT");
         assert_eq!(view_stride(&srv(12)), Some(8));

@@ -40,6 +40,7 @@ pub mod mapmouse;
 mod registry;
 pub mod rainrange;
 pub mod runtime;
+pub mod screenfx;
 pub mod settings;
 pub mod vehicle;
 

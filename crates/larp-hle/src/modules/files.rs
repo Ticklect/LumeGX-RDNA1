@@ -186,14 +186,21 @@ impl Wide {
     }
 }
 
-fn wide(path: *const u16) -> Wide {
+/// A title's wide path without its NUL; `None` for a null pointer.
+fn units<'a>(path: *const u16) -> Option<&'a [u16]> {
     if path.is_null() {
-        return Wide(path, None);
+        return None;
     }
-    // SAFETY: the title passes a NUL-terminated path.
-    let path_slice = unsafe {
+    // SAFETY: the title passes a NUL-terminated path, which outlives the call it is passed to.
+    unsafe {
         let len = (0..).take_while(|&i| *path.add(i) != 0).count();
-        std::slice::from_raw_parts(path, len)
+        Some(std::slice::from_raw_parts(path, len))
+    }
+}
+
+fn wide(path: *const u16) -> Wide {
+    let Some(path_slice) = units(path) else {
+        return Wide(path, None);
     };
     let host = translate(path_slice);
     trace(path_slice, host.as_deref());
@@ -253,6 +260,45 @@ type File = *mut c_void;
 
 // kernel32 and its file API sets.
 
+const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
+
+/// Whether an open is one of the title's archives in its package (`G:`): read only, a file
+/// that exists, unbuffered and not overlapped. The title opens every `.rpf` and `.ttpf` so
+/// (title+0xf435f0) for its own reads, one after the other and in whole 4 KiB pages
+/// (title+0x313fc0); what it streams goes through DirectStorage, which has handles of its own.
+fn is_archive(path: &[u16], access: u32, disposition: u32, flags: u32) -> bool {
+    use windows_sys::Win32::Foundation::GENERIC_READ;
+    use windows_sys::Win32::Storage::FileSystem::OPEN_EXISTING;
+    let path = path.strip_prefix(&VERBATIM[..]).unwrap_or(path);
+    let in_package = matches!(path, [letter, colon, ..]
+        if [u16::from(b'G'), u16::from(b'g')].contains(letter) && *colon == u16::from(b':'));
+    in_package
+        && access == GENERIC_READ
+        && disposition == OPEN_EXISTING
+        && flags & (FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED) == FILE_FLAG_NO_BUFFERING
+}
+
+/// The flags an archive ([`is_archive`]) is opened with: through Windows' file cache, so that
+/// small reads near each other do not each wait for the drive (`LARP_ARCHIVE_CACHE=0`: past it,
+/// as the title asks). No hint that the reads are sequential: they go from entry to entry.
+fn archive_flags(path: &[u16], flags: u32) -> u32 {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let cached = *CACHED.get_or_init(|| {
+        let cached = !std::env::var("LARP_ARCHIVE_CACHE").is_ok_and(|v| v.trim() == "0");
+        tracing::info!(cached, "title archives: opened through Windows' file cache or, as the title asks, past it (LARP_ARCHIVE_CACHE)");
+        cached
+    });
+    tracing::debug!(
+        path = %String::from_utf16_lossy(path),
+        flags = format_args!("{flags:#x}"),
+        cached,
+        "title archive: opened"
+    );
+    if cached { flags & !(FILE_FLAG_NO_BUFFERING | FILE_FLAG_RANDOM_ACCESS) } else { flags }
+}
+
 pub extern "system" fn CreateFileW(
     path: *const u16,
     access: u32,
@@ -263,6 +309,10 @@ pub extern "system" fn CreateFileW(
     template: Handle,
 ) -> Handle {
     let p = wide(path);
+    let flags = match units(path) {
+        Some(title) if is_archive(title, access, disposition, flags) => archive_flags(title, flags),
+        _ => flags,
+    };
     host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
         access,
@@ -793,5 +843,78 @@ pub(crate) fn module() -> HleModule {
                 address: fiopen_wide as *const () as usize,
             },
         ],
+    }
+}
+
+#[cfg(test)]
+mod archive_tests {
+    use super::*;
+    use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_INVALID_PARAMETER, GENERIC_READ, GENERIC_WRITE, GetLastError};
+    use windows_sys::Win32::Storage::FileSystem::{CREATE_ALWAYS, OPEN_EXISTING};
+
+    fn archive(path: &str, access: u32, disposition: u32, flags: u32) -> bool {
+        is_archive(&path.encode_utf16().collect::<Vec<_>>(), access, disposition, flags)
+    }
+
+    #[test]
+    fn only_unbuffered_synchronous_reads_of_the_package_are_archives() {
+        const RAW: u32 = FILE_FLAG_NO_BUFFERING;
+        assert!(archive(r"G:\levels.rpf", GENERIC_READ, OPEN_EXISTING, RAW));
+        assert!(archive("g:/pack/story000/story000.rpf", GENERIC_READ, OPEN_EXISTING, RAW | FILE_FLAG_RANDOM_ACCESS));
+        assert!(archive(r"\\?\G:\levels.rpf", GENERIC_READ, OPEN_EXISTING, RAW));
+        // Overlapped, buffered already, writable, created, and outside the package.
+        assert!(!archive(r"G:\levels.rpf", GENERIC_READ, OPEN_EXISTING, RAW | FILE_FLAG_OVERLAPPED));
+        assert!(!archive(r"G:\levels.rpf", GENERIC_READ, OPEN_EXISTING, 0x80));
+        assert!(!archive(r"G:\levels.rpf", GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING, RAW));
+        assert!(!archive(r"G:\levels.rpf", GENERIC_READ, CREATE_ALWAYS, RAW));
+        assert!(!archive(r"T:\levels.rpf", GENERIC_READ, OPEN_EXISTING, RAW));
+        assert!(!archive("", GENERIC_READ, OPEN_EXISTING, RAW));
+    }
+
+    /// The title's read loop (title+0x314200): positional reads until `len` bytes are in, ended
+    /// by the end of the file, which Windows says one way past its cache and another through it.
+    fn title_read(file: &std::fs::File, offset: u64, len: usize) -> Vec<u8> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+        #[repr(C, align(4096))]
+        struct Pages([u8; 0x4000]);
+        let mut pages = Box::new(Pages([0; 0x4000]));
+        let mut done = 0;
+        while done < len {
+            let mut at = OVERLAPPED::default();
+            at.Anonymous.Anonymous.Offset = (offset as usize + done) as u32;
+            let mut n = 0u32;
+            let buffer = pages.0[done..].as_mut_ptr();
+            let ok = ReadFile(file.as_raw_handle(), buffer, (len - done) as u32, &mut n, (&raw mut at).cast());
+            if ok == 0 {
+                // SAFETY: plain call.
+                let error = unsafe { GetLastError() };
+                assert!([ERROR_HANDLE_EOF, ERROR_INVALID_PARAMETER].contains(&error), "error {error}");
+                break;
+            }
+            if n == 0 {
+                break;
+            }
+            done += n as usize;
+        }
+        pages.0[..done].to_vec()
+    }
+
+    #[test]
+    fn the_titles_reads_give_the_same_bytes_through_the_cache() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = std::env::temp_dir().join(format!("larp-archive-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..0x5123u32).map(|i| (i * 7 + i / 256) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let open = |flags| std::fs::OpenOptions::new().read(true).custom_flags(flags).open(&path).unwrap();
+        let (raw, cached) = (open(FILE_FLAG_NO_BUFFERING), open(0));
+        for (offset, len) in [(0, 0x1000), (0x1000, 0x4000), (0x4000, 0x4000), (0x5000, 0x1000), (0x6000, 0x1000)] {
+            let end = bytes.len().min(offset + len);
+            let wanted = bytes.get(offset..end).unwrap_or_default();
+            assert_eq!(title_read(&raw, offset as u64, len), wanted, "past the cache at {offset:#x}");
+            assert_eq!(title_read(&cached, offset as u64, len), wanted, "through the cache at {offset:#x}");
+        }
+        drop((raw, cached));
+        std::fs::remove_file(&path).unwrap();
     }
 }

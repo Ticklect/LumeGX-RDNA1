@@ -205,7 +205,7 @@ pub(super) struct Menu {
     pub(super) note: Option<String>,
     /// The menu's own file (style, console, see-through and the start
     /// options), as key and value; `None` until read.
-    values: Option<std::collections::BTreeMap<String, String>>,
+    pub(super) values: Option<std::collections::BTreeMap<String, String>>,
     /// Where the cursor is in the new look.
     pub(super) look: super::look::Place,
 }
@@ -237,9 +237,9 @@ pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
     }
 }
 
-/// Whether the classic panel is shown: it is unless the menu file asks for the new look.
+/// Whether the classic panel is shown: only where the menu file asks for it.
 pub(super) fn classic(s: &State) -> bool {
-    value(s, "style").as_deref() != Some("new")
+    value(s, "style").as_deref() == Some("classic")
 }
 
 /// The console chosen for the next start (true: Series S).
@@ -297,7 +297,7 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
     // The first page ends with the menu's style (the way to the new look) and
     // the export and import of the settings.
     if page == TAB_PICTURE {
-        list.extend([STYLE_ROW, EXPORT_ROW, IMPORT_ROW]);
+        list.extend([STYLE_ROW, EXPORT_ROW, IMPORT_ROW, LAUNCH_ROW, BUILTIN_ROW]);
     }
     list
 }
@@ -307,10 +307,13 @@ const STYLE_ROW: usize = usize::MAX;
 /// The settings export and import, rows of the classic panel after the style.
 const EXPORT_ROW: usize = usize::MAX - 1;
 const IMPORT_ROW: usize = usize::MAX - 2;
+/// The two ways back (`super::restore`), the last rows of the first page.
+const LAUNCH_ROW: usize = usize::MAX - 3;
+const BUILTIN_ROW: usize = usize::MAX - 4;
 
 /// Whether a row of a page is one of these and no option.
 fn special(o: usize) -> bool {
-    o >= IMPORT_ROW
+    o >= BUILTIN_ROW
 }
 
 /// Where `pick` stands in an option's picks: the default first.
@@ -558,6 +561,50 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     true
 }
 
+/// The mouse over the open menu, at shares of the picture's width and height: a move, a press
+/// of the left button, the wheel. False where the menu has no use for it (the classic panel, a
+/// key being listened for): the message goes its old way.
+pub(super) fn pointer(x: f32, y: f32, what: super::look::Pointer) -> bool {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return false };
+    if !takes_mouse(s) {
+        return false;
+    }
+    if super::look::pointer(s, x, y, what) && s.menu.open {
+        show(s);
+    }
+    true
+}
+
+/// The right button: back, as Esc.
+pub(super) fn pointer_back() -> bool {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return false };
+    if !takes_mouse(s) {
+        return false;
+    }
+    super::look::act_on(s, BACK);
+    if s.menu.open {
+        show(s);
+    }
+    true
+}
+
+/// Whether the mouse is the menu's now.
+pub(super) fn pointer_taken() -> bool {
+    state().as_ref().is_some_and(takes_mouse)
+}
+
+/// Whether the menu shown takes the mouse now.
+fn takes_mouse(s: &State) -> bool {
+    s.menu.open
+        && !classic(s)
+        && s.menu.rebind.is_none()
+        && s.menu.rebind_swallow.is_none()
+        && s.menu.dialog_release.is_none()
+        && !share::picking()
+}
+
 pub(super) fn close(s: &mut State) {
     s.menu.open = false;
     s.menu.look.choosing = None;
@@ -591,6 +638,7 @@ fn keep_cursor_in_view(s: &mut State) {
 
 fn act_on(s: &mut State, act: u32) {
     if !classic(s) {
+        s.menu.look.by_mouse = false;
         super::look::act_on(s, act);
         return;
     }
@@ -602,7 +650,14 @@ fn act_on(s: &mut State, act: u32) {
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let Some(&o) = list.get(at) else { return };
-    s.menu.note = None;
+    let prev_note = s.menu.note.take();
+    if (o == LAUNCH_ROW || o == BUILTIN_ROW) && act & CONFIRM != 0 {
+        // Two presses: the first says what it discards, the second does it.
+        let kind = if o == LAUNCH_ROW { super::restore::Kind::Launch } else { super::restore::Kind::Builtin };
+        let again = larp_core::i18n::text(kind.again()).to_owned();
+        s.menu.note = Some(if prev_note.as_deref() == Some(again.as_str()) { super::restore::run(s, kind) } else { again });
+        return;
+    }
     if o == STYLE_ROW && act & CONFIRM != 0 {
         switch_style(s);
         return;
@@ -1296,6 +1351,8 @@ fn show_classic(s: &State) {
             let (label, value, when) = match o {
                 STYLE_ROW => ("look.menu_style.label", "look.menu_style.classic", "menu.when.now"),
                 EXPORT_ROW => ("look.share.export.label", "look.share.export.value", "menu.when.now"),
+                LAUNCH_ROW => ("look.defaults.launch.label", "look.defaults.value", "menu.when.now"),
+                BUILTIN_ROW => ("look.defaults.builtin.label", "look.defaults.value", "menu.when.now"),
                 _ => ("look.share.import.label", "look.share.import.value", "menu.when.now"),
             };
             rows.push(row(
@@ -1355,6 +1412,8 @@ fn show_classic(s: &State) {
         (Some(o), _) => wrap(setting_about(o.def), (COLUMNS - 2) as usize),
         (None, Some(STYLE_ROW)) => wrap(larp_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
         (None, Some(EXPORT_ROW)) => wrap(&larp_core::i18n::format("look.share.export.about", &[&share::FILE_NAME]), (COLUMNS - 2) as usize),
+        (None, Some(LAUNCH_ROW)) => wrap(larp_core::i18n::text("look.defaults.launch.about"), (COLUMNS - 2) as usize),
+        (None, Some(BUILTIN_ROW)) => wrap(larp_core::i18n::text("look.defaults.builtin.about"), (COLUMNS - 2) as usize),
         (None, Some(_)) => wrap(larp_core::i18n::text("look.share.import.about"), (COLUMNS - 2) as usize),
         (None, None) => Vec::new(),
     };
@@ -1534,6 +1593,7 @@ mod dialog_cap_tests {
             manager: None,
             live: false,
             applied: false,
+            launch: Default::default(),
         });
     }
 

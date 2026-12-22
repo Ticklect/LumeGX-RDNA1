@@ -30,14 +30,25 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("first_person", "off"),
     ("perf_panel", "off"),
     ("audio_lock", "auto"),
-    ("pipelines_all", "on"),
-    ("pipeline_wait", "off"),
-    ("mesh_batch", "128"),
+    // Off: a start waits only for the pipelines play is known to ask for, some seconds; `on`
+    // waits for all of some 89,000, minutes with a new build. (Was `pipelines_all`, saved as `on`
+    // in every file whether chosen or not: retired below.)
+    ("pipelines_at_menu", "off"),
+    ("pipeline_wait", "auto"),
     ("cpu_reuse", "on"),
     ("mesh_defer", "on"),
     ("simple_light", "off"),
-    ("cpu_workers", "5"),
+    // `auto`: the layer goes by the PC's processors; or 5 to 8. (Was `cpu_workers`: see `old_threads`.)
+    ("recording_threads", "auto"),
+    ("async_compute", "off"),
     ("world_lod", "keep"),
+    ("draw_scale", "keep"),
+    ("crowd_density", "keep"),
+    ("traffic_density", "keep"),
+    // What the PS5 Pro console set in the title's own settings.ini (`key=value;...`, see `profiles`).
+    ("title_options", ""),
+    // A hash of the settings-file findings the player chose to leave (see `settings_check`).
+    ("check_seen", ""),
     ("extra", ""),
     ("close_on_play", "on"),
     // An achievement unlocked is shown over the game (`LARP_ACHIEVEMENT_POPUP`).
@@ -74,6 +85,11 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("logs_notice", ""),
 ];
 
+/// The world-load steps the title offers (`larp-game`'s `draw_scale`, `crowd_density` and
+/// `traffic_density` options); `keep` besides them leaves the title's own choice (F10) alone.
+pub const DRAW_STEPS: &[&str] = &["20%", "30%", "40%", "50%", "60%", "70%", "80%", "90%", "100%", "125%", "150%"];
+pub const DENSITY_STEPS: &[&str] = &["0%", "10%", "25%", "40%", "50%", "65%", "75%", "85%", "100%", "125%", "150%"];
+
 /// The keys a Reset puts back to their defaults: every choice of the pages (the game folder is
 /// kept by the caller) but the language, as its question says; the hidden keys are not touched. Nor is the player's answer about
 /// automated logs, nor a Discord profile turned off: a Reset must not turn them back on.
@@ -81,7 +97,22 @@ pub const RESET_KEEPS: &[&str] = &["music", "music_volume", "music_cap", "game_d
 
 /// Keys of earlier launchers that nothing reads any more: a file that has them loads as without
 /// them, and the next save leaves them out (they are not kept as another launcher's options).
-pub const RETIRED: &[&str] = &["ui_language", "skip_intro", "screen_size", "hdr", "metrics", "last_tab"];
+pub const RETIRED: &[&str] = &["ui_language", "skip_intro", "screen_size", "hdr", "metrics", "last_tab", "pipelines_all", "mesh_batch", "cpu_workers"];
+
+/// `recording_threads` for the `cpu_workers` of an older file, which every launcher wrote whether
+/// the player chose it or not. A value that was once a default, or that the 16 GB profile set,
+/// is taken as not chosen: 5 (1.0.10, and the profile before it), and 8 in a file that has
+/// `async_compute` too (test builds of 1.0.11 only, which kept a chosen five as "05"). The others
+/// can only have been chosen: 6, 7, "05", and 8 without that key (1.0.10's slider).
+fn old_threads(value: &str, async_compute: bool) -> &'static str {
+    match value {
+        "05" => "5",
+        "6" => "6",
+        "7" => "7",
+        "8" if !async_compute => "8",
+        _ => "auto",
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -110,9 +141,9 @@ impl Settings {
         let mode = if dlss { "dlss balanced" } else { "fsr balanced" };
         for (key, value) in [
             ("console", "series-s"), ("stream_budget", "auto"), ("upscaler", mode),
-            ("world_lod", "0.5"), ("frame_generation", "off"), ("mesh_batch", "128"),
-            ("cpu_workers", "5"), ("cpu_reuse", "on"),
-            ("mesh_defer", "on"), ("pipelines_all", "on"), ("pipeline_wait", "off"),
+            ("world_lod", "0.5"), ("frame_generation", "off"),
+            ("recording_threads", "auto"), ("async_compute", "off"), ("cpu_reuse", "on"),
+            ("mesh_defer", "on"), ("pipelines_at_menu", "off"), ("pipeline_wait", "auto"),
             ("texture_detail", "1 level down"), ("sharpening", "0.2"), ("frame_rate", "30"),
             ("window_mode", "borderless"), ("dlss_model", "e"), ("fsr_version", "3.1"),
         ] {
@@ -127,8 +158,9 @@ impl Settings {
     /// The defaults with every line of `text` that names a known key (`key = value`).
     pub fn parse(text: &str) -> Settings {
         let mut s = Settings::default();
-        let mut keyboard = false;
         let mut seen = false;
+        let (mut keyboard, mut threads, mut async_compute) = (false, false, false);
+        let mut old = None;
         for line in text.lines() {
             let line = line.trim_start_matches('\u{feff}');
             let Some((key, value)) = line.split_once('=') else { continue };
@@ -138,6 +170,11 @@ impl Settings {
             }
             keyboard |= key == "keyboard";
             seen |= key == "game_seen";
+            threads |= key == "recording_threads";
+            async_compute |= key == "async_compute";
+            if key == "cpu_workers" {
+                old = Some(value.trim());
+            }
             s.set(key, value.trim());
         }
         // A file from before the keyboard's scheme was chosen: Darner's where its switch was on.
@@ -149,9 +186,12 @@ impl Settings {
         if !seen && !text.trim().is_empty() {
             s.set("ds_triggers", "on");
         }
-        // Older files keep "32" for the batch's first choice, the layer's own 128; 32 itself is kept as "032".
-        if s.get("mesh_batch") == "32" {
-            s.set("mesh_batch", "128");
+        if !threads && let Some(old) = old {
+            s.set("recording_threads", old_threads(old, async_compute));
+        }
+        // Older files hold "off", their default, whether it was chosen or not; "never" is chosen.
+        if s.get("pipeline_wait") == "off" {
+            s.set("pipeline_wait", "auto");
         }
         s
     }
@@ -237,12 +277,51 @@ mod tests {
     }
 
     #[test]
+    fn older_recording_threads_become_auto_unless_they_were_chosen() {
+        let of = |text: &str| Settings::parse(text).get("recording_threads").to_owned();
+        for (old, now) in [
+            ("", "auto"),
+            // Before 1.0.10: the default, and what the 16 GB profile set.
+            ("cpu_workers = auto\r\n", "auto"),
+            ("cpu_workers = 5\r\n", "auto"),
+            // 1.0.10's slider, whose default was 5.
+            ("cpu_workers = 6\r\n", "6"),
+            ("cpu_workers = 7\r\n", "7"),
+            ("cpu_workers = 8\r\n", "8"),
+            // Test builds of 1.0.11, whose default was 8.
+            ("cpu_workers = 8\r\nasync_compute = off\r\n", "auto"),
+            ("async_compute = on\r\ncpu_workers = 05\r\n", "5"),
+            ("cpu_workers = 6\r\nasync_compute = off\r\n", "6"),
+            ("cpu_workers = 12\r\n", "auto"),
+            // The new key wins, whatever an older launcher left beside it.
+            ("cpu_workers = 7\r\nrecording_threads = auto\r\n", "auto"),
+            ("recording_threads = 5\r\ncpu_workers = 8\r\n", "5"),
+        ] {
+            assert_eq!(of(old), now, "{old}");
+        }
+        // Any choice made now stays through saves and starts.
+        for value in ["auto", "5", "6", "7", "8"] {
+            let mut s = Settings::parse("cpu_workers = 5\n");
+            s.set("recording_threads", value);
+            assert_eq!(of(&Settings::parse(&s.text()).text()), value);
+        }
+    }
+
+    #[test]
+    fn the_old_default_of_the_pipeline_wait_is_the_new_one() {
+        for (saved, is) in [("off", "auto"), ("never", "never"), ("8", "8"), ("auto", "auto")] {
+            assert_eq!(Settings::parse(&format!("pipeline_wait = {saved}\n")).get("pipeline_wait"), is);
+        }
+        assert_eq!(Settings::default().get("pipeline_wait"), "auto");
+    }
+
+    #[test]
     fn reset_keeps_the_folder_and_the_hidden_keys() {
         let mut s = Settings::default();
         s.set("upscaler", "game taa");
         s.set("crash_seen", "42");
         s.set("nv_heap", "2048");
-        s.set("pipelines_all", "off");
+        s.set("pipelines_at_menu", "on");
         assert_eq!(s.get("share_logs"), "off", "automated logs are off until the player says yes");
         s.set("logs_notice", "answered");
         assert!(s.on("discord"), "on without a word from the player");
@@ -257,11 +336,11 @@ mod tests {
         assert_eq!(s.get("crash_seen"), "42");
         assert_eq!(s.get("nv_heap"), "2048");
         assert_eq!(s.get("game_dir"), "C:\\g");
-        // A Reset gives what a new install's profile gives: every pipeline made at the menu.
-        assert!(s.on("pipelines_all"));
+        // A Reset gives what a new install's profile gives: only the pipelines play needs made at the menu.
+        assert!(!s.on("pipelines_at_menu"));
         let mut fresh = Settings::default();
         fresh.apply_16gb(false);
-        assert_eq!(fresh.get("pipelines_all"), Settings::default().get("pipelines_all"));
+        assert_eq!(fresh.get("pipelines_at_menu"), Settings::default().get("pipelines_at_menu"));
     }
 
     #[test]
@@ -322,7 +401,7 @@ mod tests {
     #[test]
     fn retired_keys_load_as_if_absent_and_are_not_written_back() {
         let path = std::env::temp_dir().join(format!("vista-retired-{}.ini", std::process::id()));
-        let old = "ui_language = pt\r\nskip_intro = on\r\nscreen_size = off\r\nhdr = on\r\nmetrics = on\r\nlast_tab = advanced\r\n\
+        let old = "ui_language = pt\r\nskip_intro = on\r\nscreen_size = off\r\nhdr = on\r\nmetrics = on\r\nlast_tab = advanced\r\nmesh_batch = 032\r\n\
                    upscaler = fsr quality\r\nfuture_3 = kept\r\n";
         std::fs::write(&path, old).unwrap();
         let s = Settings::load(&path);
@@ -330,6 +409,10 @@ mod tests {
         for key in RETIRED {
             assert_eq!(s.get(key), "", "{key}");
             assert!(!DEFAULTS.iter().any(|(k, _)| k == key), "{key}");
+        }
+        // The mesh batch's old values too: none is read or complained of.
+        for value in ["32", "032", "64", "128"] {
+            assert_eq!(Settings::parse(&format!("{old}mesh_batch = {value}\r\n")), s, "{value}");
         }
         s.save(&path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();

@@ -181,7 +181,9 @@ pub struct Subrender {
     pub tag_index: Site,
     /// `cmp reg, 4`: the highest rank that has a page reservation.
     pub rank_bounds: [Site; 3],
-    /// `mov byte [g_rdev_async_compute_enabled_q], 1`.
+    /// `mov byte [g_rdev_async_compute_enabled_q], 1`: its only writer; the
+    /// recording threads make and use a second context for async compute
+    /// only while it is 1, and passes that ask take the graphics queue.
     pub async_compute: Site,
     pub async_queue: AsyncQueue,
     /// `mov byte [mask], 0x1F`: a bit for each recording thread's context,

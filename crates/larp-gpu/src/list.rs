@@ -1297,6 +1297,13 @@ pub(crate) struct Barrier {
     last: u64,
 }
 
+/// The host resources an aliasing barrier may name: none for one resource
+/// against itself, which the host refuses with the whole list at its close, as
+/// it does an aliasing barrier with flags. (After Larp-Navi c26933f.)
+fn aliasing(first: This, second: u64) -> Option<(This, u64)> {
+    (first.is_null() || first as u64 != second).then_some((first, second))
+}
+
 /// The barrier on host resources, or `None` if it names a resource the host
 /// GPU does not have (buffers so far), or is a transition of a texture:
 /// recorded here as the texture barrier it stands for
@@ -1306,10 +1313,17 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     // A title texture's host texture is named by enhanced barriers alone
     // (`crate::barriers`): a legacy barrier that names one names no
     // resource on the host, which is every resource. A texture of the
-    // layer's own (an object at a loaded handle) is named as it is.
+    // layer's own (an object at a loaded handle) is named as it is, and
+    // the list keeps it until its reset: the barrier names it by its
+    // address alone, and the title may release the object before the list
+    // has run.
     let host = |r: This| -> Option<This> {
         let (copy, _) = crate::resource::host_side(r)?;
-        Some(if copy.rest().is_some() { copy.texture.as_raw().cast_const().cast() } else { std::ptr::null() })
+        if copy.rest().is_none() {
+            return Some(std::ptr::null());
+        }
+        list.keep(&copy.texture);
+        Some(copy.texture.as_raw().cast_const().cast())
     };
     match b.kind {
         0 => {
@@ -1324,22 +1338,18 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             }
             None
         }
-        1 => Some(Barrier {
-            first: {
+        1 => {
+            let first = {
                 // An aliasing barrier: no depth texture's twins are known to
                 // hold what it does any more, and the copies into depth
                 // textures the list left for later are made ahead of it.
                 list.late_all();
                 list.twin_forget(None);
                 if b.first.is_null() { b.first } else { host(b.first)? }
-            },
-            second: if b.second == 0 {
-                0
-            } else {
-                host(b.second as This)? as u64
-            },
-            ..*b
-        }),
+            };
+            let second = if b.second == 0 { 0 } else { host(b.second as This)? as u64 };
+            aliasing(first, second).map(|(first, second)| Barrier { first, second, flags: 0, ..*b })
+        }
         2 => Some(Barrier {
             first: if b.first.is_null() {
                 b.first
@@ -1348,7 +1358,11 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 // (the host gives the depth texture none): the barrier is
                 // on the texture shaders write, one of the layer's own.
                 match crate::resource::twin_resource(b.first) {
-                    Some(twin) => twin.as_raw().cast_const().cast(),
+                    Some(twin) => {
+                        // Kept as the texture is, above.
+                        list.keep(twin);
+                        twin.as_raw().cast_const().cast()
+                    }
                     None => host(b.first)?,
                 }
             },
@@ -1430,6 +1444,13 @@ pub(crate) fn uses(list: &crate::host::HostList, resource: This, state: u32) {
     if let Some((copy, _)) = crate::resource::host_side(resource) {
         list.uses(resource, &copy, state);
     }
+}
+
+/// `list` reads host texture `copy` in a shader of ours: for a copy kept from an earlier dispatch, whose title texture
+/// may be gone (a frame reset frees it while lists in flight still hold the copy), so only the copy is asked.
+pub(crate) fn reads_kept(list: &crate::host::HostList, copy: &std::sync::Arc<crate::resource::HostTexture>) {
+    const SHADER_READ: u32 = 0x40;
+    list.uses(std::ptr::null_mut(), copy, SHADER_READ);
 }
 
 const COPY_DEST: u32 = 0x400;
@@ -1925,6 +1946,15 @@ fn read_back(
 /// the item's block `buffer` at `footprint`, recorded in title list `this`
 /// where it stands, as a read back of [`copy_texture_region`]'s.
 /// False if there is no list or host copy.
+///
+/// The title states no barrier for this copy: on the console it reads the
+/// texture's memory as it lies. The host reads a texture in a layout that
+/// allows it, behind the draws into it. The phone camera's picture is drawn
+/// and copied in one list, and the barrier that makes it a target is in
+/// another, recorded later and run before. So where this list shows the
+/// texture in a layout that holds no copy's read
+/// (`HostList::layout_here`), the copy goes between two barriers, to
+/// COPY_SOURCE and back; the title's later barriers find it where they say.
 pub(crate) fn copy_into_block(
     this: This,
     resource: This,
@@ -1933,16 +1963,29 @@ pub(crate) fn copy_into_block(
     footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) -> bool {
     use windows::Win32::Graphics::Direct3D12::*;
-    let (Some(list), Some(texture)) = (host_list(this), crate::resource::host_resource(resource)) else {
+    // (Mesh draws gathered and not recorded yet come before the copy.)
+    let (Some(list), Some(copy)) = (ordered_host_list(this), crate::resource::host_copy(resource)) else {
         return false;
     };
+    let texture = &copy.texture;
     #[cfg(feature = "diagnostics")]
     if crate::texture::title_written(texture) {
         crate::texture::used(resource);
     }
+    use crate::barriers::{ACCESS_COPY_SOURCE, LAYOUT_UNDEFINED};
+    // (One of the layer's own is moved by `uses`. Asked before it, which
+    // notes the copy as the list's last use.)
+    let around = (copy.rest().is_none())
+        .then(|| list.layout_here(&copy, subresource))
+        .flatten()
+        .filter(|&layout| layout != LAYOUT_UNDEFINED && !crate::barriers::holds(layout, ACCESS_COPY_SOURCE))
+        .map(|layout| crate::barriers::around(texture, [subresource, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE));
     uses(list, resource, COPY_SOURCE);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
+    if let Some([to_copy, _]) = around {
+        crate::barriers::record_textures(list.list(), &[to_copy]);
+    }
     // SAFETY: an open list; a live texture and our buffer, which the list
     // keeps until it is reset; the footprint lies in the buffer.
     unsafe {
@@ -1957,6 +2000,9 @@ pub(crate) fn copy_into_block(
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
         };
         list.list().CopyTextureRegion(&to, 0, 0, 0, &from, None);
+    }
+    if let Some([_, back]) = around {
+        crate::barriers::record_textures(list.list(), &[back]);
     }
     list.keep(buffer);
     true
@@ -3245,4 +3291,20 @@ pub(crate) fn typed_methods() -> [(usize, *const ()); 22] {
         (129, dispatch_mesh as *const ()),
         (142, quad_mask as *const ()),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Any two resources may be named, or none; one against itself may not.
+    #[test]
+    fn an_aliasing_barrier_never_names_one_resource_twice() {
+        let (a, b) = (0x1000usize as This, 0x2000u64);
+        let null = 0usize as This;
+        for (first, second) in [(a, b), (a, 0), (null, b), (null, 0)] {
+            assert_eq!(aliasing(first, second), Some((first, second)));
+        }
+        assert_eq!(aliasing(a, a as u64), None);
+    }
 }

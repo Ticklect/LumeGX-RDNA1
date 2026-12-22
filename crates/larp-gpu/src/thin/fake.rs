@@ -353,6 +353,29 @@ fn one_list(n: usize) -> impl Fn(&Fake) {
 }
 
 #[test]
+fn a_list_closed_with_the_pool_busy_is_recorded_by_its_own_thread() {
+    let want = whole(false, one_list(600));
+    let f = fake(true);
+    // Every thread of the pool has a list, and more stand behind.
+    for _ in 0..1000 {
+        ROOM.add();
+    }
+    for generation in 0..3 {
+        begin(f, 0x77);
+        calls(f, 0..600);
+        super::close(f.this(), true);
+        assert!(!f.on.pending(), "recorded at its close, generation {generation}");
+        submit(f);
+    }
+    for _ in 0..1000 {
+        ROOM.leave();
+    }
+    let got = f.recs();
+    assert_eq!(got.len(), 3 * want.len());
+    same(&got[..want.len()], &want, "closed with the pool busy");
+}
+
+#[test]
 fn paged_lists_record_what_unpaged_lists_record() {
     let want = whole(false, one_list(600));
     assert!(want.len() > 600);

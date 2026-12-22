@@ -36,6 +36,8 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering}
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::Instant;
 
+use super::events::Clicks;
+
 use larp_core::pad::{PadControl, letter_in_layout};
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
@@ -589,7 +591,7 @@ static CAPTURED: AtomicBool = AtomicBool::new(false);
 /// The player has not let the mouse go with F6.
 static USER_WANTS: AtomicBool = AtomicBool::new(true);
 /// The mouse buttons the window's messages have seen down (bit = virtual key 1, 2, 4).
-static LATCHED: AtomicU32 = AtomicU32::new(0);
+static LATCHED: Clicks = Clicks::new();
 /// Buttons held when the mouse was taken: not given to the title until let go.
 static SWALLOWED: AtomicU32 = AtomicU32::new(0);
 /// The block and time of the last delta handed out, and the delta: both of
@@ -746,7 +748,8 @@ fn apply_capture(capture: bool) {
     let hwnd = GAME_HWND.load(Ordering::Relaxed) as HWND;
     if capture {
         // Buttons already down (the click that took it) stay the player's own.
-        SWALLOWED.store(LATCHED.load(Ordering::Relaxed), Ordering::Relaxed);
+        LATCHED.forget_presses();
+        SWALLOWED.store(LATCHED.held(), Ordering::Relaxed);
         refresh_cursor_clip(hwnd);
         tracing::info!("mouse and keyboard: mouse captured");
     } else {
@@ -780,9 +783,9 @@ pub(crate) fn on_button(message: u32) -> bool {
         _ => return false,
     };
     if down {
-        LATCHED.fetch_or(bit, Ordering::Relaxed);
+        LATCHED.down(bit);
     } else {
-        LATCHED.fetch_and(!bit, Ordering::Relaxed);
+        LATCHED.up(bit);
         SWALLOWED.fetch_and(!bit, Ordering::Relaxed);
     }
     // A left click in the window while the player let the mouse go takes it back.
@@ -795,7 +798,7 @@ pub(crate) fn on_button(message: u32) -> bool {
 
 /// The window lost the focus: no button-up messages are coming.
 pub(crate) fn on_focus_lost() {
-    LATCHED.store(0, Ordering::Relaxed);
+    LATCHED.clear();
     apply_capture(false);
 }
 
@@ -837,7 +840,7 @@ fn mouse_pad(seat: VehicleSeat) -> PadState {
     if !mouse_captured() {
         return pad;
     }
-    let held = LATCHED.load(Ordering::Relaxed) & !SWALLOWED.load(Ordering::Relaxed);
+    let held = LATCHED.poll() & !SWALLOWED.load(Ordering::Relaxed);
     let (lmb, rmb, mmb) = (held & 1 << 1 != 0, held & 1 << 2 != 0, held & 1 << 4 != 0);
     if mmb {
         pad.buttons |= RIGHT_STICK;

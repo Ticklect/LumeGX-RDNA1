@@ -103,7 +103,7 @@ O P95 caiu em 5 de 5 pares na primeira rodada e em 3 de 8 na segunda. A fila gr�
 
 ## 14/12/2026 · RAM e espera pelo envio de comandos
 
-**Pré-carga seletiva ativada no launcher para reduzir a RAM e a espera inicial. Não houve evidência de 25 FPS estáveis.** O executável testado e instalado tem SHA-256 iniciado por `291A01792CC0`. O launcher recebeu apenas `LARP_PIPELINE_SELECTIVE=1` na opção `extra`. A pasta `target/launcher-backups/before-wait14-f579698c` guarda o executável anterior, seus símbolos e o INI original. Remover essa variável da opção `extra` restaura a pré-carga completa na próxima abertura.
+**Pré-carga seletiva ativada no launcher para reduzir a RAM e a espera inicial. Não houve evidência de 25 FPS estáveis.** O executável testado e instalado tem SHA-256 iniciado por `291A01792CC0`. O launcher recebeu apenas `LARP_PIPELINE_SELECTIVE=1` na opção `extra`. A pasta `target/launcher-backups/before-wait14-f579698c` guarda o executável anterior, seus símbolos e o INI original. Remover essa variável da opção `extra` restaura a pré-carga completa na próxima abertura. (Desde a 1.0.11 a variável não existe mais: a pré-carga é sempre completa.)
 
 A [mudança](../crates/larp-gpu/src/pipeline/make.rs#L1153) consulta o histórico de desenhos antes de carregar os shaders de cada descrição armazenada. Mantém os pipelines de computação e de preparação persistente de materiais, além dos gráficos e variantes de máscara já usados. Os demais são criados na primeira solicitação, que espera pela compilação. O modo exige ao menos 200 entradas de histórico, espera integral disponível e ausência de limite positivo em `LARP_PIPELINE_WAIT_MS`. Um local novo pode exigir compilação no primeiro uso.
 

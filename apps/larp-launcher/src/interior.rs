@@ -60,7 +60,29 @@ fn panel(p: &egui::Painter, r: Rect, tone: Color32, sel: bool, hover: bool) {
         ));
     }
 }
-fn console_art(p: &egui::Painter, pt: Pos2, s: bool, tone: Color32) {
+/// The console of the picker's row `which`: Series S, Series X, a white tower with a dark band.
+fn console_art(p: &egui::Painter, pt: Pos2, which: usize, tone: Color32) {
+    if which == 2 {
+        let white = Color32::from_rgb(240, 239, 250);
+        p.circle_filled(pt, 35., tone.gamma_multiply(0.08));
+        p.rect_filled(area(pt.x - 7., pt.y - 22., 14., 44.), 2., Color32::from_rgb(35, 33, 48));
+        for side in [-1f32, 1.] {
+            let x = |d: f32| pt.x + side * d;
+            p.add(egui::Shape::convex_polygon(
+                vec![pos2(x(5.), pt.y - 24.), pos2(x(14.), pt.y - 28.), pos2(x(11.), pt.y + 26.), pos2(x(5.), pt.y + 24.)],
+                white,
+                Stroke::NONE,
+            ));
+            // The Pro's three dark lines across each plate.
+            for i in 0..3 {
+                let y = pt.y - 5. + 4. * i as f32;
+                p.line_segment([pos2(x(5.5), y), pos2(x(12.), y - 0.7)], Stroke::new(1.2, c::BASE));
+            }
+        }
+        p.rect_filled(area(pt.x - 0.6, pt.y - 17., 1.2, 12.), 0.6, tone);
+        return;
+    }
+    let s = which == 0;
     let shell = if s {
         Color32::from_rgb(240, 239, 250)
     } else {
@@ -248,10 +270,7 @@ impl App {
             [("resolution", "resolution"), ("frame_rate", "rate")],
             [("upscaler", "upscaler"), ("texture_detail", "texture")],
             [("input", "input"), ("keyboard", "keyboard")],
-            [
-                ("mesh_batch", "mesh_batch"),
-                ("cpu_workers", "beta_workers"),
-            ],
+            [("recording_threads", "beta_workers"), ("pipeline_wait", "wait")],
             [("console", "console"), ("resolution", "resolution")],
         ];
         let bottom = r.bottom() - 88.;
@@ -262,8 +281,6 @@ impl App {
             let name = self.t(label);
             let name = if *key == "upscaler" {
                 self.tr("Reescalado", "Upscaling", "Upscaling")
-            } else if *key == "mesh_batch" {
-                self.tr("Lote de mallas", "Lote de malhas", "Mesh batch")
             } else {
                 name
             };
@@ -273,9 +290,13 @@ impl App {
                 cy - step * 0.5,
                 Stroke::new(1., white(24)),
             );
+            // The name has what the value leaves it.
+            let value = value.split(" (").next().unwrap_or(&value);
+            let font = face("semibold", if w < 352. { 12.5 } else { 14. });
+            let taken = p.layout_no_wrap(value.to_owned(), font.clone(), c::WHITE).size().x;
             fit(
                 p,
-                area(left, cy - 13., width * 0.51, 26.),
+                area(left, cy - 13., (width - taken - 12.).max(width * 0.51), 26.),
                 Align2::LEFT_CENTER,
                 name,
                 body(),
@@ -285,8 +306,8 @@ impl App {
                 p,
                 area(left + width * 0.52, cy - 12., width * 0.48, 24.),
                 Align2::RIGHT_CENTER,
-                value.split(" (").next().unwrap_or(&value),
-                face("semibold", if w < 352. { 12.5 } else { 14. }),
+                value,
+                font,
                 c::WHITE,
             );
         }
@@ -391,36 +412,6 @@ impl App {
             });
         }
     }
-    /// A whole number between `min` and `max`, dragged or stepped with the arrow keys.
-    fn count(&mut self, ui: &egui::Ui, r: Rect, key: &str, (label, note): (&str, &str), (min, max): (u8, u8)) {
-        let tone = self.color();
-        let span = f32::from(max - min);
-        let bar = area(r.left() + 16., r.bottom() - 19., r.width() - 32., 5.);
-        let res = ui
-            .interact(bar.expand2(vec2(9., 14.)), ui.scope_id().with(("count", key)), Sense::click_and_drag())
-            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
-            .on_hover_text(self.t(note));
-        let old = self.s.get(key).parse::<u8>().unwrap_or(min).clamp(min, max);
-        let mut value = old;
-        if (res.clicked() || res.dragged()) && let Some(pt) = res.interact_pointer_pos() {
-            value = min + (((pt.x - bar.left()) / bar.width()).clamp(0., 1.) * span).round() as u8;
-        }
-        if res.has_focus() {
-            let step = ui.input(|i| i.key_pressed(egui::Key::ArrowRight) as i8 - i.key_pressed(egui::Key::ArrowLeft) as i8);
-            value = value.saturating_add_signed(step).clamp(min, max);
-        }
-        if value != old {
-            self.s.set(key, value.to_string());
-        }
-        let p = ui.painter();
-        panel(p, r, tone, false, res.hovered());
-        fit(p, area(r.left() + 16., r.top() + 8., r.width() - 70., 18.), Align2::LEFT_CENTER, self.t(label), face("semibold", 12.5), c::SUB);
-        fit(p, area(r.right() - 46., r.top() + 8., 30., 18.), Align2::RIGHT_CENTER, &value.to_string(), face("head", 16.), c::WHITE);
-        let f = f32::from(value - min) / span;
-        p.rect_filled(bar, 3., c::FIELD_LINE);
-        p.rect_filled(area(bar.left(), bar.top(), bar.width() * f, bar.height()), 3., tone);
-        p.circle_filled(pos2(bar.left() + bar.width() * f, bar.center().y), 7., c::WHITE);
-    }
     fn switch(&mut self, ui: &egui::Ui, r: Rect, key: &str, title: &str, note: &str, gl: &str) {
         let p = ui.painter();
         let a = self.color();
@@ -438,7 +429,7 @@ impl App {
             toggle_clicked = toggle.clicked();
             toggle_hovered = toggle.hovered();
         }
-        let res = hit(ui, main, ("switch", key)).on_hover_text(self.t(note));
+        let res = hit(ui, main, ("switch", key)).on_hover_text(self.t(note)).on_disabled_hover_text(self.t(note));
         let mut on = self.s.on(key);
         if res.clicked() || toggle_clicked {
             on = !on;
@@ -566,6 +557,11 @@ impl App {
         );
         hit.on_hover_text(desc).clicked() && ready
     }
+    /// What PS5 Pro is, and that its ray-traced shadows are left out where they are.
+    fn ps5_tip(&self) -> String {
+        let tip = self.t("prof_ps5pro_tip");
+        if self.profile_host().rt { tip.to_owned() } else { format!("{tip}\n\n{}", self.t("prof_no_rt")) }
+    }
     fn options(&mut self, ui: &mut egui::Ui, key: &str, items: &[(&str, &str, &str)], tip: &str) {
         let wide = key == "console";
         let r = slot(
@@ -582,28 +578,31 @@ impl App {
         for (i, (value, label, sub)) in items.iter().enumerate() {
             let tile = cell(r, i, items.len());
             let p = ui.painter();
-            let res = hit(ui, tile, (key, i)).on_hover_text(tip);
+            let ps5 = *value == profiles::PS5_PRO;
+            let res = hit(ui, tile, (key, i)).on_hover_text(if ps5 { self.ps5_tip() } else { tip.to_owned() });
             if res.clicked() {
-                self.s.set(key, *value);
+                self.set_choice(key, value);
             }
             let on = self.s.get(key) == *value;
             let col = if on { a } else { c::SUB };
             let pt = tile.center();
             panel(p, tile, a, on, res.hovered());
             if wide {
+                // Three across: in a small window the picture keeps its room and the texts shrink.
+                let art = (tile.width() * 0.16).max(35.);
                 console_art(
-                    p,
-                    pos2(tile.left() + tile.width() * 0.16, pt.y + 2.),
-                    i == 0,
+                    &p.with_clip_rect(tile.intersect(p.clip_rect())),
+                    pos2(tile.left() + art, pt.y + 2.),
+                    i,
                     col,
                 );
-                let x = tile.left() + tile.width() * 0.31;
+                let x = tile.left() + (tile.width() * 0.31).max(art + 27.);
                 fit(
                     p,
                     area(x, pt.y - 27., tile.right() - x - 19., 33.),
                     Align2::LEFT_CENTER,
                     label,
-                    face("head", 20.),
+                    face("head", if tile.width() < 200. { 14. } else { 20. }),
                     c::WHITE,
                 );
                 fit(
@@ -629,21 +628,6 @@ impl App {
                 let at = pt - vec2(0., 14.);
                 if key == "window_mode" {
                     monitor(p, at, i, col);
-                } else if key == "mesh_batch" {
-                    let n = (i + 2) as i32;
-                    let step = 30. / n as f32;
-                    for x in 0..n {
-                        for y in 0..n {
-                            let box_rect = area(
-                                at.x - 14. + step * x as f32,
-                                at.y - 14. + step * y as f32,
-                                step - 2.,
-                                step - 2.,
-                            );
-                            p.rect_filled(box_rect, 1.3, col.gamma_multiply(0.23));
-                            p.rect_stroke(box_rect, 1.3, Stroke::new(1.1, col), StrokeKind::Inside);
-                        }
-                    }
                 } else {
                     center(p, at, sub, icon(21.), col);
                 }
@@ -697,6 +681,11 @@ impl App {
                         "Mais detalhes gráficos",
                         "Higher visual detail",
                     ),
+                ),
+                (
+                    profiles::PS5_PRO,
+                    "PS5 Pro",
+                    self.tr("Sombras trazadas", "Sombras com ray tracing", "Ray-traced shadows"),
                 ),
             ],
             self.t("console_note"),
@@ -804,15 +793,44 @@ impl App {
         }
         self.pad(ui);
         self.group(ui, self.t("grp_status"));
+        self.developer_hint(ui);
         self.status(ui);
+    }
+    /// A quiet line on Windows before 24H2 with Developer Mode off, and a button to Windows' own
+    /// page for it (see `system::developer_mode_hint`). Takes no room elsewhere.
+    fn developer_hint(&mut self, ui: &mut egui::Ui) {
+        let back = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true))));
+        let extra = self.s.get("extra");
+        if back || self.dev_hint.as_ref().is_none_or(|(_, by)| by != extra) {
+            self.dev_hint = Some((system::developer_mode_hint(extra), extra.to_owned()));
+        }
+        if !matches!(self.dev_hint, Some((true, _))) {
+            return;
+        }
+        let button = 84.;
+        let galley = ui.painter().layout(self.t("dev_mode").to_owned(), desc(), c::BANNER_TEXT, ui.available_width() - 44. - button - 24.);
+        let r = slot(ui, (galley.size().y + 22.).max(48.));
+        let p = ui.painter();
+        panel(p, r, self.color(), false, false);
+        center(p, pos2(r.left() + 20., r.center().y), "\u{e946}", icon(12.), c::SUB);
+        p.galley(pos2(r.left() + 39., r.center().y - galley.size().y / 2.), galley, c::BANNER_TEXT);
+        let open = area(r.right() - button - 7., r.center().y - 17., button, 34.);
+        let res = hit(ui, open, "developer_mode").on_hover_text("ms-settings:developers");
+        p.rect_filled(open, 7., if res.hovered() { c::FIELD_HOVER } else { c::FIELD });
+        center(p, open.center(), self.t("b_open"), face("semibold", 13.), c::TEXT);
+        if res.clicked() {
+            paths::open("ms-settings:developers");
+        }
     }
     fn status(&mut self, ui: &mut egui::Ui) {
         let layer = self.root.layer.clone();
         let l = layer.as_ref();
-        if self.cache_mb.is_none()
+        if self.cache_filled.is_none()
             && let Some(layer) = l
         {
-            self.cache_mb = Some(paths::folder_mb(&layer.home.join("cache")));
+            // The two folders a start fills; the others hold a file or two whatever was compiled.
+            let cache = layer.home.join("cache");
+            self.cache_filled = Some(["shaders", "pipelines"].iter().any(|d| paths::holds_files(&cache.join(d))));
         }
         #[derive(Clone, Copy, PartialEq)]
         enum Dot {
@@ -997,15 +1015,11 @@ impl App {
             ),
         };
         rows.push(("st_game", game.0, game.1, dir, None));
-        match (l, self.cache_mb) {
-            (Some(layer), Some(mb)) => rows.push((
+        match (l, self.cache_filled) {
+            (Some(layer), Some(filled)) => rows.push((
                 "st_cache",
                 Dot::Good,
-                if mb == 0 {
-                    self.t("cache_empty").to_owned()
-                } else {
-                    fmt(self.t("cache_mb"), &[&mb.to_string()])
-                },
+                self.t(if filled { "cache_ready" } else { "cache_empty" }).to_owned(),
                 layer.home.join("cache").display().to_string(),
                 None,
             )),
@@ -1297,58 +1311,56 @@ impl App {
         self.pad(ui);
         banner(ui, self.t("live_note"), false);
     }
+    pub(crate) fn set_profile(&mut self, id: profiles::Id) {
+        let host = self.profile_host();
+        profiles::apply(&mut self.s, id, &host);
+    }
+    /// Sets one picker's value; the console brings its own title options (PS5 Pro).
+    pub(crate) fn set_choice(&mut self, key: &str, value: &str) {
+        if key == "console" {
+            let host = self.profile_host();
+            let gone = profiles::set_console(&mut self.s, value, &host);
+            self.write_title_options(&gone);
+        } else {
+            self.s.set(key, value);
+        }
+    }
     fn page_quality(&mut self, ui: &mut egui::Ui) {
         let fsr = play::has_fsr(self.root.layer.as_ref());
-        // Without FSR a preset offers to fetch it.
-        let usable = fsr || (self.root.layer.is_some() && self.task.is_none());
-        self.group(ui, self.t("presets"));
+        let host = self.profile_host();
+        let now = profiles::detect(&self.s, &host);
+        let title = if now.is_none() {
+            format!("{}  \u{b7}  {}", self.t("profiles"), self.t("prof_custom"))
+        } else {
+            self.t("profiles").to_owned()
+        };
+        self.group(ui, &title);
         let row = slot(ui, 80.);
-        for (i, (k, v, label, symbol)) in [
-            ("pre_best", "fsr native", "v_fsr_native", "\u{e735}"),
-            ("pre_balanced", "fsr balanced", "v_fsr_balanced", "\u{e7fc}"),
-            (
-                "pre_fps",
-                "fsr performance",
-                "v_fsr_performance",
-                "\u{e945}",
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let r = cell(row, i, 3);
+        let count = profiles::PROFILES.len();
+        for (i, prof) in profiles::PROFILES.iter().enumerate() {
+            let r = cell(row, i, count);
             let tone = self.color();
-            let res = hit(ui, r, k).on_hover_text(fmt(self.t("pre_tip"), &[self.t(label)]));
-            if res.clicked() && fsr {
-                self.apply_preset(v);
-            } else if res.clicked() && usable {
-                self.ask(fmt(self.t("m_preset_fsr"), &[self.t(k), self.t(label)]), Kind::Question, Then::Preset(v));
+            let tip = format!("{}\n\n{}", self.t(prof.tip), self.t("prof_note"));
+            let res = hit(ui, r, prof.name).on_hover_text(tip);
+            if res.clicked() {
+                self.set_profile(prof.id);
             }
-            let sel = fsr
-                && self.s.get("upscaler") == v
-                && (self.s.get("fsr_version") == "newest" || play::helix_fsr_chosen(&self.s, self.root.layer.as_ref()))
-                && self.s.get("sharpening") == "0.2";
             let p = ui.painter();
-            panel(p, r, tone, sel, usable && res.hovered());
-            let col = if fsr { tone } else { c::DIM };
-            center(p, r.center() - vec2(0., 20.), symbol, icon(18.), col);
+            panel(p, r, tone, now == Some(prof.id), res.hovered());
+            center(p, r.center() - vec2(0., 14.), prof.glyph, icon(18.), tone);
             fit(
                 p,
-                area(r.left() + 6., r.center().y - 8., r.width() - 12., 25.),
+                area(r.left() + 6., r.center().y + 4., r.width() - 12., 25.),
                 Align2::CENTER_CENTER,
-                self.t(k),
+                self.t(prof.name),
                 face("head", 15.),
                 c::WHITE,
             );
-            // The mode it sets, by the name the picker below shows.
-            fit(
-                p,
-                area(r.left() + 6., r.center().y + 14., r.width() - 12., 18.),
-                Align2::CENTER_CENTER,
-                self.t(label),
-                face("semibold", 12.),
-                if sel { tone } else { c::SUB },
-            );
+        }
+        ui.add_space(6.);
+        let rr = slot(ui, 65.);
+        if self.action(ui, rr, "suggest", (self.t("reco"), self.t("prof_reco_note")), "\u{e945}", self.hw.is_some()) {
+            self.recommend(false);
         }
         self.pad(ui);
         self.group(ui, self.t("grp_aa"));
@@ -1431,6 +1443,17 @@ impl App {
             "\u{e774}",
             true,
         );
+        let row = slot(ui, 64.);
+        for (i, (key, label, note)) in [
+            ("draw_scale", "world_draw", "world_draw_note"),
+            ("crowd_density", "world_crowd", "world_crowd_note"),
+            ("traffic_density", "world_traffic", "world_traffic_note"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            self.choose(ui, cell(row, i, 3), key, (label, note), "\u{e774}", true);
+        }
         if !fsr {
             banner(ui, self.t("no_fsr"), true);
         } else if uses_fsr && !self.s.get("upscaler").ends_with(" native") {
@@ -1548,36 +1571,30 @@ impl App {
         banner(ui, self.t("pad_note"), false);
     }
     fn page_advanced(&mut self, ui: &mut egui::Ui) {
-        self.group(ui, self.t("mesh_batch"));
-        self.options(
-            ui,
-            "mesh_batch",
-            &[
-                ("032", "32", "\u{e8a9}"),
-                ("64", "64", "\u{e80a}"),
-                ("128", "128", "\u{e91b}"),
-            ],
-            self.t("mesh_batch_note"),
-        );
+        self.group(ui, self.t("grp_draws"));
         let row = slot(ui, 70.);
-        self.switch(
-            ui,
-            cell(row, 0, 2),
-            "cpu_reuse",
-            "beta_reuse",
-            "beta_reuse_note",
-            "\u{e895}",
-        );
-        self.count(ui, cell(row, 1, 2), "cpu_workers", ("beta_workers", "beta_workers_note"), (5, 8));
+        self.choose(ui, cell(row, 0, 2), "recording_threads", ("beta_workers", "beta_workers_note"), "\u{e950}", true);
+        // The game's async compute runs only with its own five threads: off and dimmed with more, and
+        // with automatic, which is never five.
+        let mut side = ui.new_child(egui::UiBuilder::new().max_rect(cell(row, 1, 2)));
+        let note = if self.s.get("recording_threads") == "5" {
+            "async_compute_note"
+        } else {
+            self.s.set("async_compute", "off");
+            side.disable();
+            "async_compute_five"
+        };
+        self.switch(&side, cell(row, 1, 2), "async_compute", "async_compute", note, "\u{e945}");
+        let row = slot(ui, 70.);
+        self.switch(ui, cell(row, 0, 2), "cpu_reuse", "beta_reuse", "beta_reuse_note", "\u{e895}");
+        self.switch(ui, cell(row, 1, 2), "mesh_defer", "beta_defer", "beta_defer_note", "\u{e8b1}");
         self.pad(ui);
         self.group(ui, self.t("grp_pipelines"));
-        let defer = slot(ui, 64.);
-        self.switch(ui, defer, "mesh_defer", "beta_defer", "beta_defer_note", "\u{e8b1}");
         let row = slot(ui, 70.);
         self.switch(
             ui,
             cell(row, 0, 2),
-            "pipelines_all",
+            "pipelines_at_menu",
             "all_pipes",
             "all_pipes_note",
             "\u{e713}",
@@ -1597,13 +1614,13 @@ impl App {
             &format!("{}  /  {}", self.t("grp_debug"), self.t("grp_audio")),
         );
         let row = slot(ui, 70.);
-        self.switch(
+        self.choose(
             ui,
             cell(row, 0, 2),
             "perf_panel",
-            "perf",
-            "perf_note",
+            ("perf", "perf_note"),
             "\u{e9d9}",
+            true,
         );
         self.choose(
             ui,
@@ -1660,6 +1677,7 @@ impl App {
         let layer = self.root.layer.clone();
         let mut act = "";
         let sharing = self.share_rx.is_some();
+        let checking = self.check_rx.is_some() || self.check_fix_rx.is_some();
         let busy = self.task.is_some();
         // While the cache is being cleared: the files removed so far.
         let clearing = self.task.as_ref().filter(|t| matches!(t.work, Work::ClearCache)).map(|t| {
@@ -1673,10 +1691,12 @@ impl App {
             ("cache", "t_cache", "b_clear", "\u{e74d}"),
             ("export", "t_export", "b_export", "\u{e898}"),
             ("import", "t_import", "b_import", "\u{e896}"),
+            ("check", "t_chk", "b_chk", "\u{e73e}"),
             ("page", "t_page", "b_open", "\u{e774}"),
             ("reset", "t_reset", "b_reset", "\u{e777}"),
         ];
-        for (i, pair) in items.chunks(2).enumerate() {
+        // Saves and logs, the zip and the cache, the settings' three (export, import, check), the page and the reset.
+        for (i, pair) in [&items[0..2], &items[2..4], &items[4..7], &items[7..9]].into_iter().enumerate() {
             if i != 1 {
                 self.group(
                     ui,
@@ -1685,9 +1705,9 @@ impl App {
             }
             let row = slot(ui, 74.);
             for (j, &(op, key, button, gl)) in pair.iter().enumerate() {
-                let r = cell(row, j, 2);
+                let r = cell(row, j, pair.len());
                 let note = self.t(&format!("{key}_note"));
-                let ready = (i != 2 || !sharing) && (op != "cache" || !busy);
+                let ready = (i != 2 || !(sharing || checking)) && (op != "cache" || !busy);
                 let resp = if ready {
                     hit(ui, r, op)
                 } else {
@@ -1751,7 +1771,7 @@ impl App {
         }
         if matches!(
             act,
-            "logs" | "saves" | "zip" | "cache" | "export" | "import"
+            "logs" | "saves" | "zip" | "cache" | "export" | "import" | "check"
         ) && layer.is_none()
         {
             self.say(self.t("m_no_layer"), Kind::Warning);
@@ -1767,20 +1787,17 @@ impl App {
             }
             "zip" => self.report(None),
             "cache" => {
-                if let Some(l) = layer {
+                if layer.is_some() {
                     if paths::game_running() {
                         self.say(self.t("m_close_game"), Kind::Warning);
                     } else {
-                        let ask = fmt(
-                            self.t("m_clear"),
-                            &[&paths::folder_mb(&l.home.join("cache")).to_string()],
-                        );
-                        self.ask(ask, Kind::Question, Then::ClearCache);
+                        self.ask(self.t("m_clear"), Kind::Question, Then::ClearCache);
                     }
                 }
             }
             "reset" => self.ask(self.t("m_reset"), Kind::Question, Then::Reset),
             "export" | "import" => self.start_share(act == "export"),
+            "check" => self.start_files_check(true),
             "page" => paths::open(paths::REPO_URL),
             _ => {}
         }
@@ -1824,9 +1841,49 @@ mod paste_tests {
         assert!(requested);
         assert!(app.highlights.find(4, "extra").is_some());
         let mut input = egui::RawInput::default();
-        let data = "LARP_MESH_SKIP_BINDS=0; LARP_MESH_RECORDS_BATCH=128";
+        let data = "LARP_MESH_SKIP_BINDS=0; LARP_CARD_TIMES=1";
         input.events.push(egui::Event::Paste(data.to_owned()));
         ctx.run_ui(input, |ui| app.extra_field(ui, row)).textures_delta.clear();
         assert_eq!(app.s.get("extra"), data);
+    }
+}
+
+#[cfg(test)]
+mod advanced_tests {
+    use super::*;
+    #[test]
+    fn tab_goes_through_the_advanced_page_row_by_row() {
+        let dir = std::env::temp_dir().join(format!("vista-test-advanced-{}", std::process::id()));
+        let mut app = App::new(Root::at(&dir), Some("en".into()), Some(4));
+        // With five threads the async compute switch can be reached too.
+        app.s.set("recording_threads", "5");
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        let mut stops: Vec<Rect> = Vec::new();
+        for frame in 0..10 {
+            let mut input = egui::RawInput { screen_rect: Some(area(0., 0., 560., 700.)), ..Default::default() };
+            if frame > 0 {
+                input.events.push(egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            ctx.run_ui(input, |ui| app.page_advanced(ui)).textures_delta.clear();
+            if let Some(r) = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)) {
+                stops.push(r.rect);
+            }
+        }
+        // Threads and async compute, reuse and defer, at the menu and the wait, panel and audio, variables.
+        assert_eq!(stops.len(), 9, "{stops:?}");
+        for pair in stops[..8].chunks(2) {
+            assert!(pair[0].right() < pair[1].left() && (pair[0].center().y - pair[1].center().y).abs() < 30., "{pair:?}");
+        }
+        for (a, b) in stops.iter().step_by(2).zip(stops.iter().skip(2).step_by(2)) {
+            assert!(a.bottom() < b.top(), "{a:?} {b:?}");
+        }
     }
 }

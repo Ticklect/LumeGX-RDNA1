@@ -63,6 +63,14 @@ pub(crate) struct Caps {
     pub(crate) tearing: bool,
 }
 
+/// The maker of the card the title draws with (its PCI `VendorId`), 0 until the device is made.
+static VENDOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The PCI `VendorId` of the card the title draws with; none before the device is made.
+pub fn card_vendor() -> Option<u32> {
+    Some(VENDOR.load(std::sync::atomic::Ordering::Acquire)).filter(|&v| v != 0)
+}
+
 /// `device`'s answer to `feature` in a `T`, if it gives one.
 fn ask<T: Default>(device: &ID3D12Device, feature: D3D12_FEATURE) -> Option<T> {
     let mut data = T::default();
@@ -195,6 +203,7 @@ impl Caps {
 
     /// Says [`Caps::lines`], one `host can:` line each.
     pub(crate) fn say(&self) {
+        VENDOR.store(self.ids.map_or(0, |(vendor, _)| vendor), std::sync::atomic::Ordering::Release);
         for (name, value) in self.lines() {
             tracing::info!("host can: {name}: {value}");
         }

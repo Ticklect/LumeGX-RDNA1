@@ -79,3 +79,13 @@ Yes — once unpacked, both contain the same Xbox Series `game_scarlett_master.e
 
 ### 10. `sync_interval = 0` is rejected in `settings.ini`. How do I turn V-Sync off?
 `sync_interval` is the title's own V-Sync: how many display refreshes each frame is shown for, `1` to `4` (or `default`). The title has no `0`, so the layer refuses it with `'0' is not a value of sync_interval (default, 1, 2, 3, 4), ignored` in `play.log` and keeps the title's value. The frame rate itself is `frame_rate` (`30`, `40` or `60`, the launcher's **Frame rate**); `sync_interval` only sets it while the title's frame-rate cap is 0. To see what any option takes, look at its comment in `settings.ini` or at the warning `play.log` prints for a value it refuses.
+
+---
+
+### 11. I have Windows 10, or Windows 11 before 24H2. How do I get the faster memory access of Resizable BAR?
+On these versions Windows lets the game write straight into the card's memory only with **Developer Mode** on. You need three things:
+1. **Resizable BAR** (AMD: **Smart Access Memory**) on in the BIOS, with a card that has it.
+2. A **recent graphics driver**.
+3. **Developer Mode** on in Windows' settings (the launcher's **Game** page has a button that opens them while it is off). It also lets Windows install apps from outside the Store, so turn it on only if you are fine with that.
+
+Windows 11 **24H2 and later** need no Developer Mode. Without it the game runs as before, only slower on such cards. We have not yet tested this on these older Windows versions ourselves.

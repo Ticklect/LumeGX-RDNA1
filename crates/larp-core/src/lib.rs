@@ -4,12 +4,14 @@
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
+//! * [`recording`]: the title's recording threads by the PC's processors.
 
 pub mod config;
 pub mod i18n;
 pub mod logging;
 pub mod pad;
 pub mod policy;
+pub mod recording;
 pub mod switch;
 
 pub use config::Config;

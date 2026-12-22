@@ -39,3 +39,9 @@ ouro e platina. Os dois tiveram o silêncio do começo cortado, o volume ajustad
 
 "Last Exit Before Dawn", a música de fundo do launcher, foi gerada por IA (Google) para o LumeGX; o volume foi igualado
 ao das faixas anteriores.
+
+## Console PS5 Pro
+
+Console "PS5 Pro" (página Jogo): usa o preset gráfico PS5 Pro que vem nos arquivos do próprio jogo. O lugar onde
+o jogo escolhe o preset e as chaves dos presets vêm do PengVIn (`console_preset.rs`, GPL-3.0), que credita o
+build Linux de Hufflez. Os valores de console usados para comparar vêm das tabelas do PengVIn.
