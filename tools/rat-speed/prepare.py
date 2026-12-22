@@ -29,7 +29,7 @@ def prepare(source: Path, name: str) -> Path:
         for folder in [".cargo", "apps", "crates", "shaders", "locales"]:
             shutil.copytree(ROOT / folder, work / folder)
         for f in ["Cargo.lock", "Cargo.toml", "rust-toolchain.toml", "VERSION",
-                  "README.md", "CHANGELOG.md", "LICENSE", ".larp-root"]:
+                  "README.md", "CHANGELOG.md", "LICENSE", "NOTICE", ".larp-root"]:
             shutil.copy2(ROOT / f, work / f)
         # Only the staging tree drops the old hand-written shadow pass.
         (work / SHADOW).unlink(missing_ok=True)

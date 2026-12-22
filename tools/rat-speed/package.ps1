@@ -22,13 +22,12 @@ if ($Cache) {
     if ($absolute -match '[;\r\n]') {throw 'Invalid cache directory'}
     $extra+=";LARP_CACHE_DIR=$absolute"
 }
-$ini=$ini -replace '(?m)^mesh_batch = [^\r\n]+','mesh_batch = 128'
 $ini=$ini -replace '(?m)^extra = ([^\r\n]*)',('$0'+$extra)
 [IO.File]::WriteAllText("$dest\launcher.ini",$ini)
 $p=Start-Process -FilePath "$dest\larp-launcher.exe" -WindowStyle Hidden -Wait -PassThru -ArgumentList '--dry-run' -RedirectStandardOutput "$Build\preview.txt" -RedirectStandardError "$Build\preview-errors.txt"
 if ($p.ExitCode) {throw 'Launcher preview failed.'}
 $preview=[IO.File]::ReadAllText("$Build\preview.txt")
-foreach ($flag in 'LARP_MESH_RECORDS_BATCH=128','LARP_RECORDS_CORNER_WEIGHTS=1','LARP_FOG_LOCAL_LIGHTS=1','LARP_SCREEN_PROBES=title',"$dest\larp.exe") {
+foreach ($flag in 'LARP_RECORDS_CORNER_WEIGHTS=1','LARP_FOG_LOCAL_LIGHTS=1','LARP_SCREEN_PROBES=title',"$dest\larp.exe") {
     if (!$preview.Contains($flag)) {throw "Missing from launcher preview: $flag"}
 }
 Write-Output "$dest\larp-launcher.exe"
