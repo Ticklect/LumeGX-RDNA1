@@ -98,6 +98,8 @@ pub(crate) struct Parts<'a> {
 enum Stop {
     /// A phi whose incoming value has no DXIL form was read: redo with it missing.
     Retry(Value, Why),
+    /// [`Stop::Retry`] for every join a round found, the first found first.
+    Retries(Vec<(Value, Why)>),
     /// Branches a stripped form left out (by block) with a meeting of the group behind
     /// them: redo with the whole group asked there whether a lane is left ([`Lower::gone`]);
     /// and those behind which lanes may not leave loops on their own ([`Lower::exit`]);
@@ -107,7 +109,24 @@ enum Stop {
     Fail(ShaderError),
 }
 
+thread_local! {
+    /// [`super::unseen_old::unseen_old`] of the program [`lower`] is lowering, by the branches
+    /// left out: kept across its attempts, emptied at its start and end.
+    static UNSEEN_OLD: std::cell::RefCell<HashMap<Vec<bool>, HashSet<Value>>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// Empties [`UNSEEN_OLD`] when dropped.
+struct UnseenOldKept;
+
+impl Drop for UnseenOldKept {
+    fn drop(&mut self) {
+        UNSEEN_OLD.with_borrow_mut(HashMap::clear);
+    }
+}
+
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
+    UNSEEN_OLD.with_borrow_mut(HashMap::clear);
+    let _kept = UnseenOldKept;
     let _zone = larp_tracy::zone!("shader: lower");
     let mut bad = HashMap::new();
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
@@ -122,6 +141,22 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
                         offset: 0,
                         what: "a phi that does not settle",
                     });
+                }
+            }
+            // As one [`Stop::Retry`] an attempt, the first found deciding (the later ones
+            // would have been found by the attempts after it).
+            Err(Stop::Retries(found)) => {
+                let mut found = found.into_iter();
+                if let Some((v, why)) = found.next()
+                    && bad.insert(v, why).is_some()
+                {
+                    return Err(ShaderError::Unsupported {
+                        offset: 0,
+                        what: "a phi that does not settle",
+                    });
+                }
+                for (v, why) in found {
+                    bad.entry(v).or_insert(why);
                 }
             }
             Err(Stop::Ask(sites, held, own)) => {
@@ -568,6 +603,10 @@ struct Lower<'a> {
     free_on: bool,
     /// The joins of `free` values, filled like the other joins: (phi, IR block, phi index).
     free_phis: Vec<(V, usize, usize)>,
+    /// Joins of numbers a round of [`Self::fill_round`] found without a DXIL form, in the
+    /// order found: all of them go back to [`lower`] at once ([`Stop::Retries`]), not one an
+    /// attempt.
+    retries: Vec<(Value, Why)>,
     /// Lane masks (low dwords) written by a compare of `scalars.compares` lowered that way:
     /// `lane_bits` holds the compare's answer for them in every thread.
     free_bits: HashSet<Value>,
@@ -2322,6 +2361,13 @@ pub fn host_barycentrics() -> bool {
     !off && HOST_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The DXIL shape of the image access at `offset` of the console's array dimension: a 2D array
+/// (7), or a cube array (9) where the program in hand samples one there
+/// (`by_hash::CUBE_ARRAYS`).
+fn array_kind(offset: usize) -> u8 {
+    if super::by_hash::current_lowering().cube_array == Some(offset) { 9 } else { 7 }
+}
+
 /// Whether a heap index that is not marked non-uniform is read as one value for the wave
 /// (`WaveReadLaneFirst`) before its handle is made ([`super::shader::Shader::heap_handle`]):
 /// on by default on [`set_host_rdna2`] hosts, else off; `LARP_HEAP_FIRST_LANE=0|1` overrides.
@@ -3411,6 +3457,7 @@ impl<'a> Lower<'a> {
             free: HashMap::new(),
             free_on: false,
             free_phis: Vec::new(),
+            retries: Vec::new(),
             free_bits: HashSet::new(),
             sections: HashMap::new(),
             section_out: HashSet::new(),
@@ -4084,7 +4131,13 @@ impl<'a> Lower<'a> {
         }
         if super::unseen_old::trim_guards() && self.exchange.is_none() && !self.split_lds && self.halves.is_none() {
             let gone: Vec<bool> = self.inner.iter().map(Option::is_some).collect();
-            self.unseen_old = super::unseen_old::unseen_old(p, self.x.st, &self.x.res, &gone);
+            // The same program, structure and resources in every attempt of one `lower`:
+            // only the branches left out (`gone`) can differ between attempts.
+            self.unseen_old = UNSEEN_OLD.with_borrow_mut(|kept| {
+                kept.entry(gone)
+                    .or_insert_with_key(|gone| super::unseen_old::unseen_old(p, self.x.st, &self.x.res, gone))
+                    .clone()
+            });
         }
         self.cur = self.s.entry;
         self.find_sections();
@@ -5788,7 +5841,7 @@ impl<'a> Lower<'a> {
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
-        if super::legacy_mul_plain() {
+        if super::legacy_mul_plain() && !super::by_hash::current_lowering().legacy_zero {
             return self.s.m.bin(c, Bin::Mul, a, b);
         }
         for (x, k) in [(a, b), (b, a)] {
@@ -9119,14 +9172,15 @@ impl<'a> Lower<'a> {
         // BatchCullPreSkinnedMeshlets, BatchCullBatchCSMeshlets) reads its
         // batch records, mesh headers and instance transforms this way, so
         // it passed no meshlet and every indirect mesh draw ran empty.
-        // The host's table of strides by heap slot tells a buffer view
-        // (not 0) from anything else, which is still read as a constant
-        // buffer; only the load that fits the slot runs.
+        // The host's table of strides by heap slot tells a buffer view (a
+        // stride) from a constant buffer view (`VIEW_CONSTANT`) and from
+        // anything else (0), which reads zeros: only the load that fits the
+        // slot runs, and none reads a texture's descriptor as a buffer's.
         let picked = match kind {
-            None => self.slot_stride(src)?,
+            None => self.slot_stride(src)?.zip(self.slot_word(src)?),
             Some(_) => None,
         };
-        if let Some(stride) = picked {
+        if let Some((stride, word)) = picked {
             let zero = self.s.m.i32(0);
             let is_buffer = self.s.m.cmp(self.cur, pred::NE, stride, zero);
             let at = self.begin_guarded(Some(is_buffer));
@@ -9139,8 +9193,9 @@ impl<'a> Lower<'a> {
                 raw.push((x, zero));
             }
             let raw = self.end_guarded(at, &raw);
-            let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
-            let at = self.begin_guarded(Some(other));
+            let constant = self.s.m.i32(super::shader::VIEW_CONSTANT);
+            let is_constant = self.s.m.cmp(self.cur, pred::EQ, word, constant);
+            let at = self.begin_guarded(Some(is_constant));
             let h = self.handle(site, src, false, (13, 0x1_0000))?;
             let mut both = Vec::new();
             for (k, &r) in raw.iter().enumerate() {
@@ -9322,7 +9377,7 @@ impl<'a> Lower<'a> {
                         1 => 2,
                         2 => 4,
                         4 => 6,
-                        5 => 7,
+                        5 => array_kind(ui.machine.offset).into(),
                         _ => return Err("an image dimension (cube or MSAA)"),
                     };
                     ((kind | u, 0x409), Some(kind))
@@ -13888,7 +13943,7 @@ impl<'a> Lower<'a> {
                 (5, 3)
             }
             4 => (6, 2),
-            5 => (7, 3),
+            5 => (array_kind(inst.machine.offset).into(), 3),
             _ => return Err("an image dimension (cube loads or MSAA)"),
         };
         // Address VGPRs in order.
@@ -14181,7 +14236,9 @@ impl<'a> Lower<'a> {
             // gradients (x then y) come before the coordinates.
             let spatial = coords - usize::from(kind == 6 || kind == 7);
             // A cube's gradients are the two of its face coordinates.
-            let grads = if kind == 5 { 2 } else { spatial };
+            // (Kind 9: a cube array, `array_kind`.)
+            let cube = kind == 5 || kind == 9;
+            let grads = if cube { 2 } else { spatial };
             let deriv_regs = if op == 63 {
                 if *a16 {
                     grads.div_ceil(2)
@@ -14201,7 +14258,7 @@ impl<'a> Lower<'a> {
                     l.as_float(x)
                 }
             };
-            if kind == 5 && (*unorm || op == 81) {
+            if cube && (*unorm || op == 81) {
                 return Err("a cube sample with texel coordinates or a level query");
             }
             // The coordinates the host's sampler takes, of the coordinate VGPRs' values `raw`
@@ -14222,9 +14279,17 @@ impl<'a> Lower<'a> {
                     }
                     *slot = to_float(l, x);
                 }
-                if kind == 5 {
-                    let dir = l.cube_direction(cs[0], cs[1], cs[2]);
+                if cube {
+                    let (mut face, mut slice) = (cs[2], None);
+                    if kind == 9 {
+                        let (f, n) = l.cube_array_face(face);
+                        (face, slice) = (f, Some(n));
+                    }
+                    let dir = l.cube_direction(cs[0], cs[1], face);
                     cs[..3].copy_from_slice(&dir);
+                    if let Some(n) = slice {
+                        cs[3] = n;
+                    }
                 }
                 if *unorm {
                     // Texel coordinates: divided by the size of level 0.
@@ -14278,7 +14343,7 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
-            let offsets = if kind == 5 {
+            let offsets = if cube {
                 0
             } else {
                 (coords - usize::from(kind == 6 || kind == 7)).min(3)
@@ -14366,7 +14431,7 @@ impl<'a> Lower<'a> {
                     let [c0, c1, c2] = lanes.map(|raw| make_coords(self, &raw));
                     let scale = bias.map(|b| self.unary(21, b)); // 2^bias (Exp is base 2)
                     let mut g = vec![fu; 6];
-                    for k in 0..if kind == 5 { 3 } else { spatial } {
+                    for k in 0..if cube { 3 } else { spatial } {
                         let mut dx = self.s.m.bin(c, Bin::Sub, c1[k], c0[k]);
                         let mut dy = self.s.m.bin(c, Bin::Sub, c2[k], c0[k]);
                         if let Some(s) = scale {
@@ -14405,7 +14470,7 @@ impl<'a> Lower<'a> {
                         Some(("sampleLevel.f32", 62))
                     }
                 }
-                63 if kind == 5 => {
+                63 if cube => {
                     // A cube with explicit gradients: the host wants them
                     // as changes of the direction, the console gives the
                     // changes of the face coordinates (the face is one
@@ -14763,8 +14828,8 @@ impl<'a> Lower<'a> {
     /// console takes s and t in [1, 2] (`v_cubesc`/`v_cubetc` over
     /// `|v_cubema|`, plus 1.5) and the face id (`v_cubeid`), which the
     /// host's cube sampling turns back into the same texel.
-    // shortcut: the view is taken as a cube, not a cube array (whose face
-    // operand adds 8 × the slice).
+    // shortcut: the view is taken as a cube unless the program is known to
+    // sample a cube array ([`array_kind`], [`Self::cube_array_face`]).
     fn cube_direction(&mut self, s: V, t: V, face: V) -> [V; 3] {
         let c = self.cur;
         let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());
@@ -14795,6 +14860,18 @@ impl<'a> Lower<'a> {
             }
             r
         })
+    }
+
+    /// The face and the slice (a float, as the host's sampler takes it) of a cube array's
+    /// face operand, which is the face plus 8 times the slice.
+    fn cube_array_face(&mut self, face: V) -> (V, V) {
+        let c = self.cur;
+        let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+        let n = self.s.m.cast(c, Cast::FpToUi, face, i32t);
+        let (three, seven) = (self.s.m.i32(3), self.s.m.i32(7));
+        let slice = self.s.m.bin(c, Bin::LShr, n, three);
+        let face = self.s.m.bin(c, Bin::And, n, seven);
+        (self.s.m.cast(c, Cast::UiToFp, face, f32t), self.s.m.cast(c, Cast::UiToFp, slice, f32t))
     }
 
     /// A buffer atomic `op` (an `atomicBinOp` operation, or `u32::MAX` for
@@ -15987,11 +16064,17 @@ impl<'a> Lower<'a> {
     fn live_edges(&self) -> HashSet<(Value, usize)> {
         const MAX_KNOWN: usize = 4;
         let (p, st) = (self.x.p, self.x.st);
-        let mut work: Vec<(Value, Vec<(Bool, bool)>)> =
-            self.read_phis.iter().map(|&v| (v, Vec::new())).collect();
+        // The walk takes the steps known of the fewest branches first: one known of fewer
+        // lanes than an earlier one adds nothing, so those of more branches are mostly let
+        // go below, and the walk does not depend on the order it meets the joins in (by the
+        // order of a hash set's, it took from milliseconds to a minute on one program).
+        let mut work: [Vec<(Value, Vec<(Bool, bool)>)>; MAX_KNOWN + 1] = Default::default();
+        let mut first: Vec<Value> = self.read_phis.iter().copied().collect();
+        first.sort_unstable();
+        work[0] = first.into_iter().rev().map(|v| (v, Vec::new())).collect();
         let mut live = HashSet::new();
         let mut seen = HashMap::<Value, Vec<Vec<(Bool, bool)>>>::new();
-        while let Some((v, known)) = work.pop() {
+        while let Some((v, known)) = work.iter_mut().find_map(Vec::pop) {
             let Some(&(b, i)) = self.phi_at.get(&v) else {
                 continue;
             };
@@ -16041,7 +16124,7 @@ impl<'a> Lower<'a> {
                 live.insert((v, n));
                 let arg = p.blocks[b].phis[i].args[n];
                 if self.phi_at.contains_key(&arg) {
-                    work.push((arg, k));
+                    work[k.len()].push((arg, k));
                 }
             }
         }
@@ -16049,6 +16132,17 @@ impl<'a> Lower<'a> {
     }
 
     fn fill_phis(&mut self) -> Result<(), Stop> {
+        let filled = self.fill_phis_found();
+        // Every join found without a form goes back at once; what else stopped the filling
+        // after the first of them would have come, if at all, in a later attempt.
+        if !self.retries.is_empty() {
+            return Err(Stop::Retries(std::mem::take(&mut self.retries)));
+        }
+        filled
+    }
+
+    /// [`Self::fill_phis`] before its joins without a form are handed back.
+    fn fill_phis_found(&mut self) -> Result<(), Stop> {
         // What an edge brings to a join of one kind may ask for a join of another (a mask
         // joined with numbers comes as its ballot, which asks for the mask's own join), so
         // rounds until none is left without its edges.
@@ -16183,7 +16277,10 @@ impl<'a> Lower<'a> {
                     {
                         match self.mask_dword(arg) {
                             Ok(x) => x,
-                            Err(why) => return Err(Stop::Retry(phi.value, why)),
+                            Err(why) => {
+                                self.retries.push((phi.value, why));
+                                self.s.m.i32(0)
+                            }
                         }
                     }
                     // SCC of a mask operation ("some lane is left") joined with a scalar test:
@@ -16205,21 +16302,29 @@ impl<'a> Lower<'a> {
                             for &other in p.blocks[b].preds.iter().filter(|&&o| o != q) {
                                 need(other);
                             }
-                            return Err(Stop::Retry(phi.value, LANE_MASK));
-                        }
-                        match self.scc_some(arg) {
-                            Ok(x) => x,
-                            Err(why) => return Err(Stop::Retry(phi.value, why)),
+                            self.retries.push((phi.value, LANE_MASK));
+                            self.s.m.bool(false)
+                        } else {
+                            match self.scc_some(arg) {
+                                Ok(x) => x,
+                                Err(why) => {
+                                    self.retries.push((phi.value, why));
+                                    self.s.m.bool(false)
+                                }
+                            }
                         }
                     }
                     (Some(Val::Bit(_)), false) if read => {
-                        return Err(Stop::Retry(phi.value, "an SCC joined with SGPR values"));
+                        self.retries.push((phi.value, "an SCC joined with SGPR values"));
+                        if bit { self.s.m.bool(false) } else { self.s.m.i32(0) }
                     }
                     (Some(Val::Missing(why)), _) if read => {
-                        return Err(Stop::Retry(phi.value, why));
+                        self.retries.push((phi.value, why));
+                        if bit { self.s.m.bool(false) } else { self.s.m.i32(0) }
                     }
                     _ if read => {
-                        return Err(Stop::Retry(phi.value, "a join of mismatched values"));
+                        self.retries.push((phi.value, "a join of mismatched values"));
+                        if bit { self.s.m.bool(false) } else { self.s.m.i32(0) }
                     }
                     (val, _) => {
                         zeroed.push((

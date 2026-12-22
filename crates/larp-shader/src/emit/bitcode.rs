@@ -744,6 +744,60 @@ impl Module {
         }
     }
 
+    /// Makes the last count of each loop that counts to a constant a value the host's compiler
+    /// does not know for one, so that it does not write the passes out one after the other
+    /// ([`super::by_hash`], `KEPT_LOOPS`): the constant plus 0, the 0 made of `of`'s bits (a
+    /// 32-bit value of the entry block) as whether their square ends in the bits 101. No square
+    /// does: it is 0, 1 or 4 modulo 8. Returns how many loops it did so for.
+    pub fn hide_counts(&mut self, of: V) -> usize {
+        let rpo = self.analyze().0;
+        let mut place = vec![usize::MAX; self.blocks.len()];
+        for (n, &b) in rpo.iter().enumerate() {
+            place[b] = n;
+        }
+        let ends: Vec<(u32, Ty)> = rpo
+            .iter()
+            .filter_map(|&b| {
+                let Some(Term::CondBr(V::Inst(c), t, f)) = self.blocks[b].term else { return None };
+                let back = [t, f].iter().any(|&to| place[to] <= place[b]);
+                match self.insts[c as usize].op {
+                    Op::Cmp(pred::EQ..=pred::SLE, _, end @ V::Const(_)) if back => Some((c, self.type_of(end))),
+                    _ => None,
+                }
+            })
+            .collect();
+        let i32t = self.int(32);
+        if ends.is_empty() {
+            return 0;
+        }
+        let bits = if self.type_of(of) == i32t { of } else { self.cast(0, Cast::Bitcast, of, i32t) };
+        let square = self.bin(0, Bin::Mul, bits, bits);
+        let (seven, five) = (self.i32(7), self.i32(5));
+        let low = self.bin(0, Bin::And, square, seven);
+        let never = self.cmp(0, pred::EQ, low, five);
+        let zero = self.cast(0, Cast::ZExt, never, i32t);
+        let mut hidden = 0;
+        for (c, ty) in ends {
+            let Op::Cmp(p, count, end) = self.insts[c as usize].op else { continue };
+            if ty == i32t {
+                let end = self.bin(0, Bin::Add, end, zero);
+                self.insts[c as usize].op = Op::Cmp(p, count, end);
+                hidden += 1;
+            }
+        }
+        hidden
+    }
+
+    /// The first 32-bit value the entry block has from a call: an input of the stage.
+    pub fn first_input(&mut self) -> Option<V> {
+        let (f32t, i32t) = (self.float(), self.int(32));
+        let found = self.blocks[0].body.iter().copied().find(|&i| {
+            let inst = &self.insts[i as usize];
+            (inst.ty == f32t || inst.ty == i32t) && matches!(inst.op, Op::Call(..))
+        });
+        found.map(V::Inst)
+    }
+
     /// Defers `dx.op.discard` calls in reachable `Term::Ret` blocks into a
     /// single unified exit block with a `phi i1` condition when a pixel shader
     /// has two or more reachable returns. Avoids an AMD RDNA 2 `amdxc64.dll`
@@ -1976,5 +2030,44 @@ mod tests {
             }
             assert!(!m.write().is_empty());
         }
+    }
+    #[test]
+    fn hidden_counts_are_the_same_counts() {
+        assert!((0..8u32).all(|x| x.wrapping_mul(x) & 7 != 5));
+        let mut m = Module::default();
+        let (void, i32t) = (m.void(), m.int(32));
+        let main_ty = m.func_ty(void, vec![]);
+        let _ = m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let input_ty = m.func_ty(i32t, vec![]);
+        let _ = m.ptr(input_ty);
+        let input = m.function("dx.op.loadInput.i32", input_ty, Some(Attr::NoUnwind), false);
+        let [entry, body, tail, exit] = std::array::from_fn(|_| m.new_block());
+        let of = m.call(entry, input, vec![]);
+        let (zero, four, last) = (m.i32(0), m.i32(4), m.i32(1024));
+        let branch = m.cmp(entry, pred::EQ, of, four);
+        m.terminate(entry, Term::CondBr(branch, body, exit));
+        let count = m.phi(body, i32t);
+        let next = m.bin(body, Bin::Add, count, four);
+        m.set_phi(count, vec![(zero, entry), (next, tail)]);
+        m.terminate(body, Term::Br(tail));
+        let end = m.cmp(tail, pred::EQ, next, last);
+        m.terminate(tail, Term::CondBr(end, exit, body));
+        m.terminate(exit, Term::Ret);
+
+        assert_eq!(m.first_input(), Some(of));
+        assert_eq!(m.hide_counts(of), 1);
+        let op = |v: V| match v {
+            V::Inst(i) => m.insts[i as usize].op.clone(),
+            other => panic!("{other:?}"),
+        };
+        // The branch that is no loop's end is as it was; the loop's end is 1024 plus the 0.
+        assert!(matches!(op(branch), Op::Cmp(pred::EQ, _, b) if b == four));
+        let Op::Cmp(pred::EQ, a, hidden) = op(end) else { panic!() };
+        assert_eq!(a, next);
+        let Op::Bin(Bin::Add, b, never) = op(hidden) else { panic!() };
+        assert_eq!(b, last);
+        assert!(matches!(op(never), Op::Cast(Cast::ZExt, _)));
+        assert!(!m.write().is_empty());
     }
 }

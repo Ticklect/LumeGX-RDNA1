@@ -21,7 +21,7 @@
 //! - Rules by the program's own hash ([`Rule`], [`WHOLE`], [`IDLE_LDS_READS`], and the
 //!   lowering lists [`ALIKE`], [`HALF_WAVE_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
 //!   [`CHOSEN_SAMPLERS`], [`OWN_BARRIERS`], [`ORDERED_VIEWS`], [`EXCHANGED_ADDS`],
-//!   [`STRIPPED_GONE`]): a
+//!   [`CUBE_ARRAYS`], [`LEGACY_ZERO`], [`KEPT_LOOPS`], [`STRIPPED_GONE`]): a
 //!   form chosen for the program in `emit`, or a lowering detail ([`rule`], [`idle_lds_reads`],
 //!   [`lowering`], [`stripped_gone`]: the lists' analyses are general, the lists say for which
 //!   programs they are on). The key is the hash a program is known by ([`hash`]): the first 16 hex digits of the BLAKE3 of
@@ -352,6 +352,22 @@ const ORDERED_VIEWS: &[u64] = include!("by_hash/ordered_views.rs");
 /// the driver refuses: with the entries.
 const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 
+/// Programs with a sample of a cube array, and that sample's place in the code (the console has
+/// one image dimension for 2D arrays and cube arrays, so the instruction does not tell which it
+/// means; the view bound is a cube array's, and a program that declares another shape reads
+/// nothing from it). How it is told: with the entries.
+const CUBE_ARRAYS: &[(u64, usize)] = include!("by_hash/cube_arrays.rs");
+
+/// Programs whose legacy products keep the console's `0 * x = 0` where the others have the plain
+/// product (`emit::legacy_mul_plain`). Why these: with the entries.
+const LEGACY_ZERO: &[u64] = include!("by_hash/legacy_zero.rs");
+
+/// Programs whose loops keep their form in the host's compiler: the constant a loop counts to is
+/// not given it as a constant (`bitcode::Module::hide_counts`), so it cannot write the passes out
+/// one after the other. The loops make the same passes with the same values. Why these: with the
+/// entries.
+const KEPT_LOOPS: &[u64] = include!("by_hash/kept_loops.rs");
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -371,6 +387,12 @@ pub(super) struct Lowering {
     pub ordered_views: bool,
     /// [`EXCHANGED_ADDS`].
     pub exchanged_adds: bool,
+    /// [`CUBE_ARRAYS`]: the place of the sample.
+    pub cube_array: Option<usize>,
+    /// [`LEGACY_ZERO`].
+    pub legacy_zero: bool,
+    /// [`KEPT_LOOPS`].
+    pub kept_loops: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
 }
@@ -390,6 +412,9 @@ fn lowering_of(h: u64) -> Lowering {
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
+        cube_array: CUBE_ARRAYS.iter().find(|e| e.0 == h).map(|e| e.1),
+        legacy_zero: LEGACY_ZERO.contains(&h),
+        kept_loops: KEPT_LOOPS.contains(&h),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
@@ -408,6 +433,9 @@ thread_local! {
             own_barriers: None,
             ordered_views: false,
             exchanged_adds: false,
+            cube_array: None,
+            legacy_zero: false,
+            kept_loops: false,
             uint_buffer: None,
         }) };
 }
@@ -546,7 +574,8 @@ pub fn rules_for_code(container: &[u8], code: Option<(usize, u64)>) -> [u8; 32] 
     let l = lowering_of(h);
     if l != Lowering::default() {
         let Lowering {
-            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, uint_buffer,
+            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, cube_array,
+            legacy_zero, kept_loops, uint_buffer,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -565,6 +594,17 @@ pub fn rules_for_code(container: &[u8], code: Option<(usize, u64)>) -> [u8; 32] 
             f.u64(8);
             f.u64(u64::from(user_data));
             f.u32(dword);
+        }
+        // (After the rest, and only where they hold: the other programs' keys stay.)
+        if let Some(at) = cube_array {
+            f.u64(9);
+            f.usize(at);
+        }
+        if legacy_zero {
+            f.u64(10);
+        }
+        if kept_loops {
+            f.u64(11);
         }
         any = true;
     }
@@ -649,4 +689,41 @@ mod cascade_tests {
 
 
 
+}
+
+#[cfg(test)]
+mod picture_rules_tests {
+    use super::{CUBE_ARRAYS, KEPT_LOOPS, LEGACY_ZERO, code_rules_of, lowering_of};
+
+    #[test]
+    fn each_program_is_named_once_and_gets_its_rule() {
+        for (i, &(h, at)) in CUBE_ARRAYS.iter().enumerate() {
+            assert!(CUBE_ARRAYS[..i].iter().all(|e| e.0 != h), "{h:016x} twice");
+            assert_eq!((lowering_of(h).cube_array, at % 4), (Some(at), 0));
+        }
+        for (i, &h) in KEPT_LOOPS.iter().enumerate() {
+            assert!(!KEPT_LOOPS[..i].contains(&h), "{h:016x} twice");
+            assert_eq!(lowering_of(h), super::Lowering { kept_loops: true, ..Default::default() });
+        }
+        for (i, &h) in LEGACY_ZERO.iter().enumerate() {
+            assert!(!LEGACY_ZERO[..i].contains(&h), "{h:016x} twice");
+            assert!(lowering_of(h).legacy_zero);
+        }
+        assert_eq!(LEGACY_ZERO.len(), 23);
+        assert_eq!(lowering_of(0), super::Lowering::default());
+    }
+
+    #[test]
+    fn the_suns_tiles_keep_four_bits_of_the_or() {
+        let rules: Vec<_> = code_rules_of((7424, 0x7c6d_ae8c_1b0c_607b)).map(|r| (r.from, r.to, r.words)).collect();
+        assert_eq!(rules, [(0x1330, 0x1334, &[0x8709_8F14][..]), (0x1354, 0x1358, &[0x98AE_0809][..])]);
+        // What the two instructions make of the console's two, for every byte's worth.
+        for or in [0u32, 1, 0xF, 0x10, 0x1F, 0xFF, u32::MAX] {
+            for and in 0u32..16 {
+                let byte = ((or & 15) << 4).wrapping_add(and);
+                assert_eq!(byte, (and | or << 4) & 0xFF);
+            }
+        }
+        assert_eq!(code_rules_of((7428, 0x7c6d_ae8c_1b0c_607b)).count(), 0);
+    }
 }

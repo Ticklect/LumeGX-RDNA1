@@ -750,5 +750,30 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             // 1d8 s_nop 0
         ],
     },
+    // CS_DepthProcessingHBO (2f03a2df10503cef) packs two numbers of 4 bits into the byte that says
+    // of a tile which cascades of the sun's shadow it needs: the AND over its lanes, masked
+    // (s_and_b32 s12, s21, 15 at 0x1318), and the OR over them, shifted up and not masked
+    // (s_lshl_b32 s9, s20, 4 at 0x1330, s_or_b32 s46, s8, s9 at 0x1354). What the lanes OR has up
+    // to six bits (45 is among it, 0xb90), so the byte is asked to take more than it holds, and
+    // the tile stands in a black square in sunlight. Masked first, then shifted and
+    // added in one: s8 is below 16, so nothing carries, s9 and s46 are read nowhere else before
+    // they are written again, and what both leave in SCC is not read before 0x1390 writes it.
+    // By frizzynero (Whiskey v0.1.1, GPL-3.0).
+    Code {
+        len: 7424,
+        fnv: 0x7c6d_ae8c_1b0c_607b,
+        from: 0x1330,
+        to: 0x1334,
+        words: &[0x8709_8F14], // s_and_b32 s9, s20, 15
+        every_host: true,
+    },
+    Code {
+        len: 7424,
+        fnv: 0x7c6d_ae8c_1b0c_607b,
+        from: 0x1354,
+        to: 0x1358,
+        words: &[0x98AE_0809], // s_lshl4_add_u32 s46, s9, s8
+        every_host: true,
+    },
 ]
 }
