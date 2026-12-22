@@ -1,5 +1,6 @@
 //! "Support us with automated logs": the same zip "Report a problem" makes (`larp.exe zip-logs`:
-//! logs, settings and crash notes, user and computer names stripped) is sent after a session to
+//! logs, settings and crash notes, user and computer names stripped), with a few lines about the
+//! upload added ([`ABOUT`]), is sent after a session to
 //! the project's log intake, a Cloudflare Worker that keeps it in R2, so that patterns across
 //! cards and settings show. Off until the player says yes ([`may_send`]): the launcher
 //! asks with a card on Home, at each open until it is answered, and no answer is not a
@@ -129,13 +130,89 @@ fn unsent_by(log_time: i64, start: Option<i64>, crash: Option<i64>, sent: i64) -
     Some((log_time, reason))
 }
 
-/// What goes with the zip, besides it: the launcher's and the game's versions, and the same card
+/// What goes with the zip, besides it and in it ([`ABOUT`]): the launcher's and the game's versions, and the same card
 /// and system lines the bug report form gets (see [`crate::system::report_lines`]).
 pub struct About {
     pub launcher: String,
     pub game: String,
     pub card: String,
     pub system: String,
+}
+
+/// The text file added to an upload's zip, so that a zip kept without what was sent beside it
+/// still says what it is of.
+pub const ABOUT: &str = "about.txt";
+
+/// What [`ABOUT`] says: the values sent beside the zip and nothing more, each as it is sent
+/// ([`header_safe`]). None of them holds the Windows user's or the computer's name.
+fn about_text(reason: Reason, about: &About) -> String {
+    [
+        ("LumeGX", about.game.as_str()),
+        ("Launcher", about.launcher.as_str()),
+        ("Reason", reason.word()),
+        ("Card", about.card.as_str()),
+        ("System", about.system.as_str()),
+    ]
+    .map(|(name, value)| format!("{name}: {}\r\n", header_safe(value)))
+    .concat()
+}
+
+/// The zip `zip` with one more file, `name`, stored as it is, after those it has, which are not
+/// touched. None where `zip` does not end as `larp.exe zip-logs` ends one (its last record, with
+/// no comment), or has that file: it is then sent as it is.
+fn with_file(zip: &[u8], name: &str, data: &[u8]) -> Option<Vec<u8>> {
+    let end = zip.len().checked_sub(22)?;
+    let u16_at = |at: usize| Some(u16::from_le_bytes(zip.get(at..at + 2)?.try_into().ok()?));
+    let u32_at = |at: usize| Some(u32::from_le_bytes(zip.get(at..at + 4)?.try_into().ok()?));
+    let (count, size, start) = (u16_at(end + 10)?, u32_at(end + 12)?, u32_at(end + 16)?);
+    let listed = start as usize..end;
+    if u32_at(end)? != 0x0605_4B50 || u16_at(end + 20)? != 0 || (start as usize).checked_add(size as usize)? != end {
+        return None;
+    }
+    let list = zip.get(listed)?;
+    if list.windows(name.len()).any(|w| w == name.as_bytes()) {
+        return None;
+    }
+    // What the file's own header and its line in the list both say, from the version needed on.
+    let mut both = Vec::new();
+    for v in [20u16, 0, 0, 0, 0] {
+        both.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [crc32(data), data.len() as u32, data.len() as u32] {
+        both.extend_from_slice(&v.to_le_bytes());
+    }
+    both.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    both.extend_from_slice(&[0; 2]);
+
+    let mut out = zip[..start as usize].to_vec();
+    out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+    out.extend_from_slice(&both);
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(data);
+    let list_at = u32::try_from(out.len()).ok()?;
+    out.extend_from_slice(list);
+    out.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+    out.extend_from_slice(&20u16.to_le_bytes());
+    out.extend_from_slice(&both);
+    // No comment, the first disk, no attributes; then where its header is.
+    out.extend_from_slice(&[0; 10]);
+    out.extend_from_slice(&start.to_le_bytes());
+    out.extend_from_slice(name.as_bytes());
+    let list_size = u32::try_from(out.len()).ok()? - list_at;
+    out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    for _ in 0..2 {
+        out.extend_from_slice(&count.checked_add(1)?.to_le_bytes());
+    }
+    out.extend_from_slice(&list_size.to_le_bytes());
+    out.extend_from_slice(&list_at.to_le_bytes());
+    out.extend_from_slice(&[0; 2]);
+    Some(out)
+}
+
+/// The CRC-32 a zip keeps of each file.
+fn crc32(data: &[u8]) -> u32 {
+    !data.iter().fold(!0u32, |crc, &b| (0..8).fold(crc ^ u32::from(b), |c, _| if c & 1 == 1 { c >> 1 ^ 0xEDB8_8320 } else { c >> 1 }))
 }
 
 /// The one name an upload's zip has in `logs`: a launcher closed in the middle of an upload
@@ -159,6 +236,7 @@ pub fn send(layer: &Layer, install: &str, reason: Reason, about: &About, stop: &
 
 fn post(url: &str, zip: &Path, install: &str, reason: Reason, about: &About, stop: &AtomicBool) -> Result<()> {
     let bytes = std::fs::read(zip).with_context(|| format!("reading {}", zip.display()))?;
+    let bytes = with_file(&bytes, ABOUT, about_text(reason, about).as_bytes()).unwrap_or(bytes);
     let headers = [
         ("Content-Type", "application/zip"),
         ("X-Install-Id", install),
@@ -202,6 +280,53 @@ mod tests {
         assert_eq!(unsent_by(200, Some(160), Some(150), 100), Some((200, Reason::Session)), "in an earlier one, not sent");
         assert_eq!(unsent_by(200, Some(160), Some(150), 0), Some((200, Reason::Session)), "an old crash at the first send");
         assert_eq!(unsent_by(200, Some(140), Some(50), 100), Some((200, Reason::Session)), "the crash was already sent");
+    }
+
+    fn an_about() -> About {
+        About {
+            launcher: "3.1.2".into(),
+            game: "1.0.11".into(),
+            card: "AMD Radeon RX 5700 XT, 8 GB".into(),
+            system: "AMD Ryzen 7 5800X, 32 GB,\r\nWindows 10 Pro 21H2 (19044)".into(),
+        }
+    }
+
+    #[test]
+    fn the_upload_says_what_it_is_of_a_line_each() {
+        assert_eq!(
+            about_text(Reason::Crash, &an_about()),
+            "LumeGX: 1.0.11\r\nLauncher: 3.1.2\r\nReason: crash\r\nCard: AMD Radeon RX 5700 XT, 8 GB\r\n\
+             System: AMD Ryzen 7 5800X, 32 GB,Windows 10 Pro 21H2 (19044)\r\n"
+        );
+    }
+
+    /// An empty zip, then one file, then a second beside it: Windows' own `tar` reads each back.
+    #[test]
+    fn a_file_is_added_to_a_zip_and_the_others_stay() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926, "the CRC's own check value");
+        let empty = [&0x0605_4B50u32.to_le_bytes()[..], &[0; 18]].concat();
+        let log = b"INFO larp: a line\n".repeat(500);
+        let one = with_file(&empty, "logs/play.log", &log).expect("a zip of one");
+        let two = with_file(&one, ABOUT, b"LumeGX: 1.0.11\r\n").expect("a zip of two");
+        let kept = one.len() - 22 - (46 + "logs/play.log".len());
+        assert_eq!(two[..kept], one[..kept], "what was there is as it was");
+        assert!(with_file(&two, ABOUT, b"again").is_none(), "it has one");
+        assert!(with_file(&two[..two.len() - 1], "x", b"").is_none(), "cut short");
+        assert!(with_file(b"", "x", b"").is_none());
+
+        let path = std::env::temp_dir().join(format!("larp-about-{}.zip", std::process::id()));
+        std::fs::write(&path, &two).unwrap();
+        let tar = |args: &[&str]| {
+            let system = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+            let out = std::process::Command::new(Path::new(&system).join("System32").join("tar.exe")).arg(args[0]).arg(&path).args(&args[1..]).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            out.stdout
+        };
+        let names = String::from_utf8(tar(&["-tf"])).unwrap();
+        assert_eq!(names.lines().map(str::trim).collect::<Vec<_>>(), ["logs/play.log", ABOUT]);
+        assert_eq!(tar(&["-xOf", "logs/play.log"]), log);
+        assert_eq!(tar(&["-xOf", ABOUT]), b"LumeGX: 1.0.11\r\n");
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
