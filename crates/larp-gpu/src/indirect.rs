@@ -612,48 +612,6 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
     clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS, [0; 8]).then_some((dst, at))
 }
 
-/// `LARP_INDIRECT_CLAMP=1`: the records an indirect execution would read as
-/// the title made them (`crate::draw`: every draw and dispatch but those run
-/// in parts or as mesh records) are clamped too ([`clamped`]), at the cost of
-/// a pass and a global barrier each. Where a pass of the title's runs
-/// otherwise than on the console (no mesh shaders, rays that miss), what it
-/// leaves for a later execution may ask billions of groups: the card then
-/// runs for seconds, takes the preemption the system asks for, and no
-/// timeout detection ends it.
-pub(crate) fn clamp_all() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("LARP_INDIRECT_CLAMP").is_ok_and(|v| v.trim() == "1");
-        if on {
-            tracing::info!("indirect execution: every record clamped (LARP_INDIRECT_CLAMP=1)");
-        }
-        on
-    })
-}
-
-/// Records, in `list`, the clamp of the `records` records of `kind` (0
-/// draws, 1 indexed draws, 2 dispatches) at `src`, `stride` bytes apart and
-/// bounded by `count`, into a place of the list's scratch buffer, the same
-/// layout: [`clamp_all`]. The scratch buffer and where in it the records
-/// are; none if the layout does not fit the clamp.
-pub(crate) fn clamped(
-    list: &HostList,
-    src: (&ID3D12Resource, u64),
-    count: Option<(&ID3D12Resource, u64)>,
-    kind: u32,
-    stride: u32,
-    records: u32,
-) -> Option<(ID3D12Resource, u64)> {
-    if kind > 2 {
-        return None;
-    }
-    let spec = (kind, stride, records);
-    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
-    let (c, budget) = (clamp()?, list.budget()?);
-    let (dst, at) = list.indirect_slot(bytes)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, 0, [0; 8]).then_some((dst, at))
-}
-
 /// Bytes the clamp writes for one part of a mesh record run as records
 /// ([`mesh_records_args`]): a dispatch's three words, then a draw's four.
 pub(crate) const RECORD_PART_BYTES: u64 = 32;

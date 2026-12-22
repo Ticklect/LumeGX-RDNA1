@@ -3115,6 +3115,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // SAFETY: a live buffer.
         let base = unsafe { out.GetGPUVirtualAddress() };
         let mut at = 0u64;
+        // The decoders read what the title may have written just before its build call: the
+        // indices and vertices of geometry its own programs skin or deform. The title's barriers
+        // order those writes before the build, which is not what reads them here, and name no
+        // resource of the host's: one for all, before the first of them.
+        l.noted_barrier();
+        // SAFETY: an open list.
+        unsafe { l.list().ResourceBarrier(&[uav_barrier()]) };
         if jobs.iter().any(|j| !j.decodes.is_empty()) {
             ready.decode.bind(l);
         }

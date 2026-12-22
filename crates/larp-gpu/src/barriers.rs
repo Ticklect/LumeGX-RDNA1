@@ -110,7 +110,7 @@ const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
 pub(crate) const LAYOUT_COMMON: u32 = 0;
 const LAYOUT_GENERIC_READ: u32 = 1;
-const LAYOUT_RENDER_TARGET: u32 = 2;
+pub(crate) const LAYOUT_RENDER_TARGET: u32 = 2;
 pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
 const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
 const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
@@ -294,13 +294,24 @@ pub(crate) fn state_layout(state: u32) -> u32 {
 /// (one of COPY_SOURCE, COPY_DEST, SHADER_RESOURCE) with no change of
 /// layout, by the specification's table of the accesses each layout is
 /// compatible with.
-fn holds(layout: u32, access: u32) -> bool {
+pub(crate) fn holds(layout: u32, access: u32) -> bool {
     match access {
         ACCESS_SHADER_RESOURCE => matches!(layout, 0 | 1 | 6 | 18 | 19 | 21),
         ACCESS_COPY_SOURCE => matches!(layout, 0 | 1 | 7 | 18 | 19 | 22),
         ACCESS_COPY_DEST => matches!(layout, 0 | 8 | 18 | 23),
         _ => false,
     }
+}
+
+/// Whether a barrier's range `sub` names subresource `index` of a texture
+/// of `shape` (mips, slices, planes).
+pub(crate) fn names(sub: [u32; 6], shape: [u32; 3], index: u32) -> bool {
+    let [mips, slices, _] = shape;
+    if sub[1] == 0 {
+        return sub[0] == ALL_SUBRESOURCES || sub[0] == index;
+    }
+    let at = [index % mips, index / mips % slices, index / (mips * slices)];
+    (0..3).all(|i| at[i] >= sub[2 * i] && at[i] - sub[2 * i] < sub[2 * i + 1])
 }
 
 /// The texture barriers that take host texture `texture` of a title

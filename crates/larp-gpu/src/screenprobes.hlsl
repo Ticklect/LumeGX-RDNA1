@@ -961,7 +961,7 @@ void filter(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 // a word a cell in `words` (1: leaves), rows of half the width. The pixel's normal is taken from the depth and
 // its mirror ray marched against the depth as a probe's is; it leaves once it is clearly behind the frame of an
 // opening (the sky, or a surface outside the room, behind it) and reaches nothing after. For the reflections:
-// on a host without ray queries every reflected ray misses, and only these see the sky. With EXIT_FIRST a ray that
+// on a host without ray queries every reflected ray misses, and only these see the sky. A ray that
 // has crossed an opening looks for no other frame (the word is the same: only a hit after it undoes the crossing).
 [numthreads(8, 8, 1)]
 void reflect_exits(uint3 id : SV_DispatchThreadID)
@@ -993,9 +993,7 @@ void reflect_exits(uint3 id : SV_DispatchThreadID)
             float ds = depth[at];
             if (ds > 0 && figure_at(at)) { last = t; continue; }
             if (ds <= 0) {
-#ifdef EXIT_FIRST
                 [branch] if (!crossed)
-#endif
                 {
                     float frame = frame_depth(at, hi, 6, q.z);
                     if (frame > 0 && q.z >= 1.1 * frame) crossed = true;
@@ -1004,9 +1002,7 @@ void reflect_exits(uint3 id : SV_DispatchThreadID)
                 continue;
             }
             float zs = lin_depth(ds);
-#ifdef EXIT_FIRST
             [branch] if (!crossed)
-#endif
             if (q.z < zs && (stencil[at].g & stencil_bits) == 0) {
                 float frame = room_frame_depth(at, hi, 6, q.z);
                 if (frame > 0 && q.z >= 1.1 * frame) crossed = true;

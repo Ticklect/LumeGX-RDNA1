@@ -1448,6 +1448,7 @@ dependencies = [
  "anyhow",
  "eframe",
  "image",
+ "larp-core",
  "larp-net",
  "lumegx_hero",
  "rodio",

@@ -105,6 +105,7 @@ struct State {
 impl Drop for Pooled {
     fn drop(&mut self) {
         COUNTS[ALIVE].fetch_sub(1, Relaxed);
+        crate::listguard::gone(&self.allocator);
     }
 }
 
@@ -152,7 +153,7 @@ fn free(pooled: Arc<Pooled>) {
     };
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
-    if let Err(e) = unsafe { pooled.allocator.Reset() } {
+    if let Err(e) = unsafe { crate::listguard::reset(&pooled.allocator) } {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
@@ -351,7 +352,11 @@ fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> wind
 pub(crate) fn open(kind: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<Lease> {
     // SAFETY: a closed list of ours, onto an allocator of its type no other
     // list is recording on.
-    open_with(kind, |allocator| unsafe { list.Reset(allocator, None) }).map(|(lease, ())| lease)
+    open_with(kind, |allocator| {
+        crate::listguard::opened(list, allocator);
+        unsafe { list.Reset(allocator, None) }
+    })
+    .map(|(lease, ())| lease)
 }
 
 /// A new list of `kind`, open for recording on one of this thread's
@@ -359,7 +364,11 @@ pub(crate) fn open(kind: usize, list: &ID3D12GraphicsCommandList) -> windows::co
 pub(crate) fn create(kind: usize, device: &ID3D12Device) -> windows::core::Result<(Lease, ID3D12GraphicsCommandList)> {
     // SAFETY: plain object creation, on an allocator of its type no other
     // list is recording on.
-    open_with(kind, |allocator| unsafe { device.CreateCommandList(0, KINDS[kind], allocator, None) })
+    open_with(kind, |allocator| {
+        let list: ID3D12GraphicsCommandList = unsafe { device.CreateCommandList(0, KINDS[kind], allocator, None) }?;
+        crate::listguard::opened(&list, allocator);
+        Ok(list)
+    })
 }
 
 /// A new list of `kind`, closed, on no allocator ([`open`] opens it).

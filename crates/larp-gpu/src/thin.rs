@@ -35,10 +35,16 @@
 //!   since the recording needs processors the title's threads leave free.
 //! - `LARP_LIST_THIN_WORKERS`: the pool's threads (by default half the processors past eight,
 //!   one to eight).
+//! - `LARP_LIST_THIN_SHARE=0|1` (unset: on from 16 to 23 processors, [`shared_by_default`]): a list
+//!   of few calls ([`SMALL`]), and any list closed while every thread of the pool has one, is
+//!   recorded by the thread that closed it, there and then ([`Room`]): the pool's threads are
+//!   kept for the long lists, and no list stands in a queue for a submission to find unrecorded.
+//! - `LARP_LIST_THIN_BOOST=0|1` (unset: as above): a pool thread runs above normal priority from when a
+//!   thread sleeps on the list it is recording to that list's end.
 
 use std::cell::{Cell, UnsafeCell};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::object::This;
@@ -54,7 +60,7 @@ use ops::{Op, Ops};
 const AUTO_FROM: usize = 16;
 
 fn processors() -> usize {
-    std::thread::available_parallelism().map_or(1, usize::from)
+    crate::threadpol::usable_processors()
 }
 
 /// Whether new title lists are made with the table that writes their calls down (the newer
@@ -91,11 +97,84 @@ fn paged() -> bool {
 
 
 fn workers() -> usize {
+    static WORKERS: OnceLock<usize> = OnceLock::new();
+    *WORKERS.get_or_init(workers_asked)
+}
+
+fn workers_asked() -> usize {
     std::env::var("LARP_LIST_THIN_WORKERS")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .unwrap_or_else(|| processors().saturating_sub(8) / 2)
         .clamp(1, 8)
+}
+
+/// Whether a host of `processors` shares the lists between the pool and the title's threads
+/// ([`share`], [`boost`]) where nothing says: those with a pool of a few threads, on which every
+/// list handed over made frames uneven. From 24 the pool keeps up.
+fn shared_by_default(processors: usize) -> bool {
+    (AUTO_FROM..24).contains(&processors)
+}
+
+/// A switch that is on or off as asked, else by [`shared_by_default`].
+fn asked_or_shared(value: Result<String, std::env::VarError>, processors: usize) -> bool {
+    match value.as_deref().map(str::trim) {
+        Ok("1") => true,
+        Ok("0" | "off") => false,
+        _ => shared_by_default(processors),
+    }
+}
+
+/// Whether a short list, or one closed while the pool has no thread free, is its closing
+/// thread's to record (`LARP_LIST_THIN_SHARE`).
+fn share() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = asked_or_shared(std::env::var("LARP_LIST_THIN_SHARE"), processors());
+        if on {
+            tracing::info!("command lists: a short one, or one closed while every thread that records them is busy, is recorded by its own thread (LARP_LIST_THIN_SHARE)");
+        }
+        on
+    })
+}
+
+/// With [`share`], a list of fewer calls than this is recorded where it is closed: most of a
+/// frame's some 200 lists are short, and took the pool's threads from the few long ones.
+const SMALL: usize = 256;
+
+/// Whether a pool thread another sleeps on is raised (`LARP_LIST_THIN_BOOST`). The title's
+/// recording threads run at highest and its task workers too: on a full machine a pool thread
+/// at normal can be left waiting for a processor with a submission waiting for it.
+fn boost() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = asked_or_shared(std::env::var("LARP_LIST_THIN_BOOST"), processors());
+        if on {
+            tracing::info!("command lists: a thread recording one that another thread sleeps on runs above normal priority (LARP_LIST_THIN_BOOST)");
+        }
+        on
+    })
+}
+
+/// The jobs handed to the pool and not yet let go of by it.
+struct Room(AtomicUsize);
+
+static ROOM: Room = Room(AtomicUsize::new(0));
+
+impl Room {
+    /// Takes a place among `threads` for a job, if one is free.
+    fn take(&self, threads: usize) -> bool {
+        self.0.fetch_update(AcqRel, Relaxed, |n| (n < threads).then_some(n + 1)).is_ok()
+    }
+
+    /// A place whether or not one is free.
+    fn add(&self) {
+        self.0.fetch_add(1, Relaxed);
+    }
+
+    fn leave(&self) {
+        self.0.fetch_sub(1, Release);
+    }
 }
 
 /// What a title list holds for this.
@@ -235,6 +314,11 @@ struct Job {
     state: AtomicU8,
     done: Mutex<bool>,
     told: Condvar,
+    /// The pool thread recording it, as a handle to set its priority by (0: none, or not a pool
+    /// thread), and whether a thread that sleeps on the job raised it: set with `done` locked
+    /// and not yet true, so that the pool thread finds it once it has told `done`.
+    runner: AtomicUsize,
+    raised: AtomicBool,
     /// For the submission trace (`crate::timeline::links`), else `None`.
     trace: Option<Traced>,
 }
@@ -417,6 +501,8 @@ impl Job {
             state: AtomicU8::new(QUEUED),
             done: Mutex::new(false),
             told: Condvar::new(),
+            runner: AtomicUsize::new(0),
+            raised: AtomicBool::new(false),
             trace,
         }
     }
@@ -491,12 +577,20 @@ impl Job {
         let started = std::time::Instant::now();
         let start = if self.trace.is_some() { crate::timeline::now() } else { 0 };
         let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        if !*done && boost() {
+            let runner = self.runner.load(Acquire);
+            if runner != 0 && !self.raised.swap(true, Relaxed) {
+                COUNTS[RAISED].fetch_add(1, Relaxed);
+                crate::threadpol::raise(runner, true);
+            }
+        }
         while !*done {
             done = self.told.wait(done).unwrap_or_else(|e| e.into_inner());
         }
         drop(done);
         COUNTS[WAITS].fetch_add(1, Relaxed);
         COUNTS[WAITED_US].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+        crate::stutter::add(crate::stutter::Work::Lists, started.elapsed().as_micros() as u64);
         let end = if self.trace.is_some() { crate::timeline::now() } else { 0 };
         Settled::Waited { start, end }
     }
@@ -531,6 +625,7 @@ fn pool() -> &'static Pool {
         );
         for n in 0..workers() {
             let made = std::thread::Builder::new().name(format!("larp: records lists {n}")).spawn(move || {
+                let own = if boost() { crate::threadpol::own_handle() } else { 0 };
                 loop {
                     let job = {
                         let mut queue = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -544,9 +639,14 @@ fn pool() -> &'static Pool {
                     // (Not if a thread that needed it has begun it meanwhile.)
                     if job.state.compare_exchange(QUEUED, RUNNING, AcqRel, Acquire).is_ok() {
                         COUNTS[POOLED].fetch_add(1, Relaxed);
+                        job.runner.store(own, Release);
                         job.run(BY_POOL);
+                        if job.raised.load(Relaxed) {
+                            crate::threadpol::raise(own, false);
+                        }
                         job_row(&job);
                     }
+                    ROOM.leave();
                 }
             });
             if let Err(e) = made {
@@ -1140,8 +1240,13 @@ extern "system" fn written_reset(this: This, allocator: This, pipeline: This, fl
     0
 }
 
-/// A close: the stream goes to the pool.
+/// A close: the stream goes to the pool, or with [`share`] and no thread of it free is
+/// recorded here.
 extern "system" fn written_close(this: This) -> i32 {
+    close(this, share())
+}
+
+fn close(this: This, share: bool) -> i32 {
     let on = on_of(this);
     if !on.recording.load(Relaxed) {
         // SAFETY: the method of that slot.
@@ -1153,11 +1258,25 @@ extern "system" fn written_close(this: This) -> i32 {
     let ops = std::mem::take(on.ops());
     // SAFETY: the recording thread's own pages (`OnList::pages`): they go with the stream.
     let pages = std::mem::take(unsafe { &mut *on.pages.get() });
-    COUNTS[OPS].fetch_add(ops.len() as u64, Relaxed);
+    let calls = ops.len();
+    COUNTS[OPS].fetch_add(calls as u64, Relaxed);
     let job = Arc::new(Job::new(this as usize, ops, trace_now()).with_pages(pages));
     *on.job.lock().unwrap_or_else(|e| e.into_inner()) = Some(job.clone());
     on.recording.store(false, Relaxed);
-    pool().push(job);
+    let pool = pool();
+    if !share {
+        ROOM.add();
+    } else if calls < SMALL || !ROOM.take(workers()) {
+        // (Nobody else has it: a list is submitted after its close returns.)
+        if job.state.compare_exchange(QUEUED, RUNNING, AcqRel, Acquire).is_ok() {
+            COUNTS[SHARED].fetch_add(1, Relaxed);
+            COUNTS[SHARED_OPS].fetch_add(calls as u64, Relaxed);
+            job.run(BY_SETTLE);
+            job_row(&job);
+        }
+        return 0;
+    }
+    pool.push(job);
     0
 }
 
@@ -1194,14 +1313,18 @@ const SETTLE_US: usize = 10;
 const SENT: usize = 11;
 const SENT_US: usize = 12;
 const HELD: usize = 13;
-const COUNTED: usize = 14;
+const SHARED: usize = 14;
+const SHARED_OPS: usize = 15;
+const RAISED: usize = 16;
+const COUNTED: usize = 17;
 /// Since the last report: lists closed with their calls written down and those calls; streams
 /// recorded by the pool and by a thread that needed one; waits for a stream being recorded and
 /// their microseconds; recordings under way recorded by their own thread for a call not
 /// written down, and the calls so recorded; streams recorded by a submission before it waited
 /// ([`help_first`]); title submissions' settles and their microseconds from entry to return
 /// (the send not); submissions sent by their own thread and their microseconds from entry to
-/// the first send ([`Submission`]), and those held for a later one.
+/// the first send ([`Submission`]), and those held for a later one; streams recorded by the
+/// thread that closed them and their calls ([`share`]); pool threads raised ([`boost`]).
 static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
 
 /// The report's line, while this is on.
@@ -1215,7 +1338,8 @@ pub(crate) fn report(frames: f64) {
          a thread that needed one {:.1}; {:.1} waits for one being recorded, {:.2} ms; {:.1} recordings recorded by their \
          own thread for a call not written down ({:.0} calls); {:.1} recorded by a submission before it waited; {:.1} \
          submissions' settles, {:.2} ms from entry to return; {:.1} sent, {:.2} ms from entry to their first send, {:.1} \
-         held for a later send; argument pages held at most {} KiB over all lists",
+         held for a later send; {:.1} recorded at their close ({:.0} calls); {:.1} pool threads raised; argument pages held at most {} KiB \
+         over all lists",
         c[LISTS],
         c[OPS],
         c[POOLED],
@@ -1230,6 +1354,9 @@ pub(crate) fn report(frames: f64) {
         c[SENT],
         c[SENT_US] / 1e3,
         c[HELD],
+        c[SHARED],
+        c[SHARED_OPS],
+        c[RAISED],
         crate::argpages::peak_taken() / 1024,
     );
 }
@@ -1253,6 +1380,49 @@ mod tests {
         assert_eq!(running.state_now(), RUNNING, "left to the thread recording it");
         assert!(!help(&done));
     }
+
+    #[test]
+    fn lists_are_shared_where_the_pool_is_small() {
+        let unset = || Err(std::env::VarError::NotPresent);
+        let on: Vec<usize> = [8, 12, 15, 16, 20, 23, 24, 32].into_iter().filter(|&n| asked_or_shared(unset(), n)).collect();
+        assert_eq!(on, [16, 20, 23]);
+        assert!(asked_or_shared(Ok("1".into()), 12));
+        assert!(!asked_or_shared(Ok("0".into()), 16));
+    }
+
+    #[test]
+    fn the_pool_has_room_for_a_job_a_thread() {
+        let room = Room(AtomicUsize::new(0));
+        assert!(room.take(2) && room.take(2));
+        assert!(!room.take(2), "every thread has one");
+        room.leave();
+        assert!(room.take(2));
+        // A job handed over whatever the room counts against the next.
+        room.add();
+        room.leave();
+        assert!(!room.take(2));
+    }
+
+    /// A pool thread is raised while another sleeps on its job and is back at normal after it.
+    #[test]
+    fn a_raised_thread_goes_back_to_normal() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+        std::thread::spawn(|| {
+            // SAFETY: this thread's own pseudo-handle.
+            let now = || unsafe { GetThreadPriority(GetCurrentThread()) };
+            let own = crate::threadpol::own_handle();
+            assert_ne!(own, 0);
+            crate::threadpol::raise(own, true);
+            assert_eq!(now(), 1);
+            crate::threadpol::raise(own, false);
+            assert_eq!(now(), 0);
+            crate::threadpol::raise(0, true);
+            assert_eq!(now(), 0);
+        })
+        .join()
+        .unwrap();
+    }
+
     use crate::timeline::links::Row;
 
     fn traced_job(number: u64, state: u8) -> Arc<Job> {

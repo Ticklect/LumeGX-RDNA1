@@ -569,12 +569,12 @@ const HY_RESET: u32 = 1;
 
 const SOURCE: &str = include_str!("screenprobes.hlsl");
 /// The pass's source with `screenprobes_sky.hlsli` and the lamps' level pasted where they are named (the compiler
-/// is given no files), the set's opening plane and its log turned on in the text where their switches are, and with
-/// [`exit_first`] its definition in front: each a text of its own, so our passes' cache keeps another entry for it.
+/// is given no files), the set's opening plane and its log turned on in the text where their switches are, and the
+/// definitions of the parts that are on in front: each a text of its own, so our passes' cache keeps another entry for it.
 fn source() -> &'static str {
     static S: OnceLock<String> = OnceLock::new();
     S.get_or_init(|| {
-        let defined: Vec<&str> = [(exit_first(), "EXIT_FIRST"), (worldcache::switched(), "WORLD_CACHE"), (terms::on(), "PROBE_TERMS")]
+        let defined: Vec<&str> = [(worldcache::switched(), "WORLD_CACHE"), (terms::on(), "PROBE_TERMS")]
             .into_iter()
             .filter_map(|(on, name)| on.then_some(name))
             .collect();
@@ -612,20 +612,6 @@ fn source_with(plane: bool, log: bool, defined: &[&str]) -> String {
         head.push_str(include_str!("screenprobes_cache.hlsli"));
     }
     head
-}
-
-/// Whether a mirror ray that has crossed an opening looks for no other opening's frame on its way
-/// (`LARP_MIRROR_EXIT_FIRST=1`; off when not set). Its word is the same either way: only a hit after the crossing
-/// undoes it, and the ray still looks for hits.
-fn exit_first() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("LARP_MIRROR_EXIT_FIRST").is_ok_and(|v| v.trim() == "1");
-        if on {
-            tracing::info!("screen probes: a mirror ray that crossed an opening looks for no other (LARP_MIRROR_EXIT_FIRST)");
-        }
-        on
-    })
 }
 
 /// The exits' buffer: a word a cell of 2 x 2 pixels, for a scene of up to 3840 x 2176.
@@ -1838,37 +1824,31 @@ mod tests {
         }
     }
 
-    /// Without the marches' definition the pass's text is the file's with its parts pasted, no line added (so the
-    /// programs, and the names they are kept under, are those of before); each definition adds only its line.
+    /// Without a definition the pass's text is the file's with its parts pasted, no line added (so the programs, and
+    /// the names they are kept under, are those of the file).
     #[test]
-    fn the_march_switches_leave_the_text_alone_when_off() {
+    fn the_text_is_the_files_without_a_definition() {
         let pasted = super::lampterm::included(
             &super::SOURCE.replace("#include \"screenprobes_sky.hlsli\"", include_str!("screenprobes_sky.hlsli")),
         );
         assert_eq!(super::source_with(false, false, &[]), pasted);
-        assert!(!pasted.contains("#define EXIT_FIRST"));
-        assert_eq!(super::source_with(false, false, &["EXIT_FIRST"]), format!("#define EXIT_FIRST 1\r\n{pasted}"));
     }
 
-    /// The march definition compiles, to other code, in the programs it changes, and leaves the others' code alone.
+    /// A mirror ray that crossed an opening looks for no other: the tests for it are in the exits' code, and only there.
     #[test]
-    fn the_march_switches_compile_both_ways() {
-        let off = super::source_with(false, false, &[]);
-        for (name, entries) in [("EXIT_FIRST", &["reflect_exits"][..])] {
-            let on = super::source_with(false, false, &[name]);
-            for entry in [s!("trace"), s!("filter"), s!("reflect_exits"), s!("place")] {
-                // SAFETY: a static string.
-                let label = unsafe { entry.to_string() }.unwrap_or_default();
-                let a = crate::host::compile(&off, entry, s!("cs_5_1")).unwrap_or_else(|e| panic!("{label} without {name}: {e}"));
-                let b = crate::host::compile(&on, entry, s!("cs_5_1")).unwrap_or_else(|e| panic!("{label} with {name}: {e}"));
-                if entries.contains(&label.as_str()) {
-                    assert_ne!(a, b, "{label}: {name} changed nothing");
-                } else {
-                    assert_eq!(a, b, "{label}: {name} changed it");
-                }
-            }
+    fn a_mirror_ray_that_crossed_looks_for_no_other_opening() {
+        let first = super::source_with(false, false, &[]);
+        assert_eq!(first.matches("[branch] if (!crossed)").count(), 2);
+        let every = first.replace("[branch] if (!crossed)", "");
+        for entry in [s!("trace"), s!("filter"), s!("reflect_exits"), s!("place")] {
+            // SAFETY: a static string.
+            let label = unsafe { entry.to_string() }.unwrap_or_default();
+            let a = crate::host::compile(&every, entry, s!("cs_5_1")).unwrap_or_else(|e| panic!("{label} with every search: {e}"));
+            let b = crate::host::compile(&first, entry, s!("cs_5_1")).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!(a != b, label == "reflect_exits", "{label}");
         }
     }
+
 
     /// A jump of the camera is held off for two traces, then taken; a cut takes it at once; small moves follow.
     #[test]
