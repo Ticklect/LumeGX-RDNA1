@@ -91,6 +91,20 @@ impl Default for GraphicsState {
     }
 }
 
+/// Whether `targets` are those of a scene draw that a frame without it does not miss for longer
+/// than that ([`GraphicsState::draws_scene`]). What the title draws once and keeps (decoration
+/// bakes, trails), light and reflection caches, sky, terrain, the mirrors, shadow maps, the
+/// interface and the passes over the whole picture have others, and are waited for.
+fn scene_targets(targets: &[DXGI_FORMAT], blended: bool) -> bool {
+    const RGBA8: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
+    match targets {
+        [DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, RGBA8, RGBA8, RGBA8, RGBA8 | DXGI_FORMAT_R16G16_FLOAT, RGBA8] => true,
+        [DXGI_FORMAT_R16G16B16A16_FLOAT] => blended,
+        [DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UNORM] => true,
+        _ => false,
+    }
+}
+
 /// Integer render target formats: D3D12 cannot blend into them.
 fn integer_format(f: DXGI_FORMAT) -> bool {
     matches!(
@@ -271,6 +285,24 @@ impl GraphicsState {
     /// format (`make::listed`'s choice of quad mask variants).
     pub(crate) fn target_set(&self) -> String {
         format!("{:?} {}", self.targets, self.depth_format.0)
+    }
+
+    #[cfg(test)]
+    pub(super) fn of_the_gbuffer() -> GraphicsState {
+        let mut state = GraphicsState { depth_format: DXGI_FORMAT_D32_FLOAT, ..Default::default() };
+        state.depth.DepthEnable = true.into();
+        state.targets.NumRenderTargets = 6;
+        state.targets.RTFormats = [29, 28, 28, 28, 34, 28, 0, 0].map(DXGI_FORMAT);
+        state
+    }
+
+    /// Whether it draws to the scene's own targets, which every frame clears and draws again,
+    /// with the scene's depth: the G-buffer, the alpha prepass, or blended over the lit scene
+    /// (glass, particles).
+    pub(super) fn draws_scene(&self) -> bool {
+        let targets = &self.targets.RTFormats[..(self.targets.NumRenderTargets as usize).min(8)];
+        let blended = self.blend.RenderTarget[0].BlendEnable.as_bool();
+        self.depth.DepthEnable.as_bool() && self.depth_format != DXGI_FORMAT_UNKNOWN && scene_targets(targets, blended)
     }
 
     fn depth1(&self) -> D3D12_DEPTH_STENCIL_DESC1 {
@@ -712,9 +744,10 @@ pub(crate) struct MeshRecords {
 /// shader that binds nothing; its quad mask variant is itself.
 fn own_pixel(dxil: &[u8]) -> Arc<Shader> {
     let translated = || Translated {
+        code: super::kept::Code::fixed(dxil.to_vec()),
         host: larp_shader::emit::HostShader {
             stage: larp_shader::HwStage::Ps,
-            dxil: dxil.to_vec(),
+            dxil: Vec::new(),
             user_data: Vec::new(),
             samplers: Vec::new(),
             static_samplers: Vec::new(),
@@ -740,7 +773,7 @@ fn own_pixel(dxil: &[u8]) -> Arc<Shader> {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
         hash: format!("own-{:02x}{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2], digest[3]),
-        container: Vec::new(),
+        container: super::kept::Container::new(&[]),
         translated: std::sync::OnceLock::from(Some(translated())),
         quad: std::sync::OnceLock::from(Some(translated())),
     })
@@ -772,14 +805,25 @@ impl HostPipeline {
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
+        // The host's own time in it (`super::make::host_time`): less the translations and the
+        // host's creation calls this thread makes meanwhile.
+        let began = std::time::Instant::now();
+        let (translating, creating) = (super::translation_here_ns(), super::blobs::creation_here_us());
         // A mesh program translated as records (`super::mesh_records`): a compute pass writes
         // them, a draw of ours reads them.
-        if let Some(ms) = shaders.iter().find(|s| s.stage == "mesh")
+        let made = if let Some(ms) = shaders.iter().find(|s| s.stage == "mesh")
             && ms.translated().is_some_and(|t| t.host.stage == larp_shader::HwStage::Cs)
         {
-            return Self::records(ms, shaders, g, quad);
-        }
-        Self::make(shaders, g, quad, false)
+            Self::records(ms, shaders, g, quad)
+        } else {
+            Self::make(shaders, g, quad, false)
+        };
+        super::make::host_time(
+            began.elapsed(),
+            super::translation_here_ns().saturating_sub(translating),
+            super::blobs::creation_here_us().saturating_sub(creating),
+        );
+        made
     }
 
     /// The draw pipeline of a mesh pipeline run as records, holding the compute pipeline that
@@ -796,7 +840,7 @@ impl HostPipeline {
         if shaders.iter().any(|s| !matches!(s.stage, "mesh" | "pixel")) {
             return refuse("mesh records: a mesh pipeline with a stage other than mesh and pixel", shaders);
         }
-        let layout = match larp_shader::emit::mesh_record_layout(&ms.container) {
+        let layout = match larp_shader::emit::mesh_record_layout(&ms.container.bytes()) {
             Ok(layout) => layout,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "mesh records: no layout, the pipeline's draws are dropped");
@@ -815,14 +859,17 @@ impl HostPipeline {
         };
         // The vertex shader takes the registers of the pixel stage the draw runs.
         let ps_code = match ps {
-            Some(ps) => Some(if quad { ps.quad_translated() } else { ps.translated() }?),
+            Some(ps) => {
+                let t = if quad { ps.quad_translated() } else { ps.translated() }?;
+                Some((t, ps.code(t)?))
+            }
             None => None,
         };
         let writes_indices = cs
             .stages
             .iter()
             .any(|s| s.root_uavs.iter().any(|&(slot, _)| slot == larp_shader::emit::SLOT_MESH_INDICES));
-        let ps_dxil = ps_code.map(|t| &t.host.dxil[..]);
+        let ps_dxil = ps_code.as_ref().map(|(_, code)| &code[..]);
         let indexed_vs = if writes_indices && crate::meshrecords::indexed_on() {
             match crate::shader_cache::records_vs(&layout, ps_dxil, crate::shader_cache::Form::RecordsVsIndexed) {
                 Ok(vs) => Some(vs),
@@ -851,19 +898,21 @@ impl HostPipeline {
                 );
             }
         }
-        let vs = match indexed_vs.map_or_else(|| crate::shader_cache::records_vs(&layout, ps_dxil, crate::shader_cache::Form::RecordsVs), Ok) {
+        let mut vs = match indexed_vs.map_or_else(|| crate::shader_cache::records_vs(&layout, ps_dxil, crate::shader_cache::Form::RecordsVs), Ok) {
             Ok(vs) => vs,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "mesh records: no vertex shader, the pipeline's draws are dropped");
                 return None;
             }
         };
+        let code = super::kept::Code::fixed(std::mem::take(&mut vs.dxil));
         let vs = Arc::new(Shader {
             stage: "vertex",
             // (not a program's hash: nothing is found by it)
             hash: if indexed { format!("{}-records-indexed", ms.hash) } else { format!("{}-records", ms.hash) },
-            container: Vec::new(),
+            container: super::kept::Container::new(&[]),
             translated: std::sync::OnceLock::from(Some(Translated {
+                code,
                 host: vs,
                 used: Vec::new(),
                 stores: false,
@@ -1112,14 +1161,16 @@ impl HostPipeline {
                 return None;
             }
         };
+        // Each stage's code, held until the pipeline is made (`super::kept`).
+        let codes = stages
+            .iter()
+            .map(|&(s, _, quad)| s.code(translation(s, quad)?))
+            .collect::<Option<Vec<Arc<Vec<u8>>>>>()?;
         let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
-                D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
-                },
-            )
+            codes.get(i).map_or(D3D12_SHADER_BYTECODE::default(), |code| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: code.as_ptr().cast(),
+                BytecodeLength: code.len(),
+            })
         };
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -1240,7 +1291,7 @@ impl HostPipeline {
         // shader made. Without it (refused here or by the host) the draws
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
-        let ps_code = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
+        let ps_code = codes.get(1).map(|code| &code[..]);
         // A pixel program that reads barycentrics or one vertex's value on a host without
         // barycentrics reads inputs of ours (`larp_shader::emit::barycentrics_gs`), which a
         // geometry stage of ours writes from the vertex shader's outputs. Without it the
@@ -1249,9 +1300,9 @@ impl HostPipeline {
             Some(ps) if stages[0].0.hash.ends_with("-records")
                 && g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
                 && records_barycentrics()
-                && larp_shader::emit::records_corner_weights(&ps.host.dxil) => None,
-            Some(ps) if !larp_shader::emit::host_barycentrics() && larp_shader::emit::needs_barycentrics_gs(&ps.host.dxil) => {
-                let vs = &stages[0].0.translated()?.host.dxil;
+                && larp_shader::emit::records_corner_weights(ps) => None,
+            Some(ps) if !larp_shader::emit::host_barycentrics() && larp_shader::emit::needs_barycentrics_gs(ps) => {
+                let vs = codes.first()?;
                 let triangles = g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE || g.topology.0 == QUADS;
                 if !triangles {
                     return refuse("barycentrics stage: the pixel program reads barycentrics of points, lines or rectangles", shaders);
@@ -1259,7 +1310,7 @@ impl HostPipeline {
                 if stages[0].0.hash.ends_with("-records") && !records_barycentrics() {
                     return refuse("barycentrics stage: left out where mesh records are drawn (LARP_RECORDS_BARYCENTRICS=0)", shaders);
                 }
-                match larp_shader::emit::barycentrics_gs(vs, &ps.host.dxil) {
+                match larp_shader::emit::barycentrics_gs(vs, ps) {
                     Ok(gs) => Some(gs),
                     Err(e) => {
                         tracing::warn!(error = %e, ?shaders, "barycentrics stage: not made, the pipeline's draws are dropped");
@@ -1270,8 +1321,8 @@ impl HostPipeline {
             _ => None,
         };
         if g.topology.0 == RECTANGLES {
-            let vs = &stages[0].0.translated()?.host.dxil;
-            match larp_shader::emit::rect_list_gs(vs, ps_code.map(|t| &t.host.dxil[..])) {
+            let vs = codes.first()?;
+            match larp_shader::emit::rect_list_gs(vs, ps_code) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }
@@ -1950,6 +2001,7 @@ mod plan_block_tests {
             slot_views: vec![(2, 70), (2, 1), (4, EVERY_ENTRY)],
         };
         let t = Translated {
+            code: super::super::kept::Code::fixed(Vec::new()),
             host,
             used: vec![
                 used(2, 0, ResourceType::Srv),
@@ -1985,5 +2037,39 @@ mod plan_block_tests {
         assert_eq!(plan.named_bits(c), [1 << 5]);
         // Slot 9: its dword alone.
         assert!(plan.named(d).is_empty() && plan.named_bits(d).is_empty() && plan.halves(d).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod scene_target_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_scenes_own_targets_may_miss_a_draw() {
+        let of = |formats: &[i32], blended| {
+            let formats: Vec<DXGI_FORMAT> = formats.iter().map(|&f| DXGI_FORMAT(f)).collect();
+            scene_targets(&formats, blended)
+        };
+        assert!(of(&[29, 28, 28, 28, 28, 28], false) && of(&[29, 28, 28, 28, 34, 28], false));
+        assert!(of(&[10], true) && of(&[41, 61, 61], false));
+        // Lit into the scene unblended (sky, water), terrain, mirrors, entity masks, a bake's
+        // five, depth alone.
+        for formats in [&[10][..], &[10, 42], &[26], &[28, 49], &[86, 56], &[29, 28, 28, 28, 28], &[28], &[]] {
+            assert!(!of(formats, false), "{formats:?}");
+        }
+        assert!(!of(&[26], true) && !of(&[28], true));
+    }
+
+    #[test]
+    fn a_draw_without_the_scenes_depth_is_waited_for() {
+        let mut state = GraphicsState::default();
+        state.targets.NumRenderTargets = 3;
+        state.targets.RTFormats[..3].copy_from_slice(&[DXGI_FORMAT(41), DXGI_FORMAT(61), DXGI_FORMAT(61)]);
+        state.depth.DepthEnable = true.into();
+        assert!(!state.draws_scene(), "no depth format");
+        state.depth_format = DXGI_FORMAT_D32_FLOAT;
+        assert!(state.draws_scene());
+        state.depth.DepthEnable = false.into();
+        assert!(!state.draws_scene());
     }
 }

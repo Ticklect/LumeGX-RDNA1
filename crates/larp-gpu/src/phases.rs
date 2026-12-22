@@ -187,6 +187,54 @@ pub fn leave(before: Entered) {
     NOW.set(before.0);
 }
 
+/// Whether the time threads lose inside phases is counted (`LARP_STUTTER`).
+pub fn timed() -> bool {
+    crate::stutter::on()
+}
+
+thread_local! {
+    /// This thread is inside a phase [`Ran`] counts: one called from it is part of it.
+    static INSIDE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A phase from here to the drop, for the late frames' counters: its time, and the part of it the
+/// thread did not run. The title's render thread waits for every item and then for every recording
+/// thread, so one thread without a processor holds the frame up by its whole wait.
+pub struct Ran(Option<(std::time::Instant, u64, u64)>);
+
+/// The title calls a render phase on this thread; nothing is counted unless [`timed`].
+pub fn ran() -> Ran {
+    Ran((timed() && !INSIDE.replace(true)).then(|| (std::time::Instant::now(), timestamp(), thread_cycles())))
+}
+
+impl Drop for Ran {
+    fn drop(&mut self) {
+        let Some((began, stamp, cycles)) = self.0 else { return };
+        INSIDE.set(false);
+        let ran = thread_cycles().saturating_sub(cycles);
+        let us = began.elapsed().as_micros() as u64;
+        crate::stutter::add(crate::stutter::Work::Phases, us);
+        let lost = not_run_us(us, timestamp().saturating_sub(stamp), ran);
+        if lost >= crate::stutter::HELD_AT_LEAST_US {
+            crate::stutter::add(crate::stutter::Work::Held, lost);
+        }
+    }
+}
+
+fn timestamp() -> u64 {
+    // SAFETY: reading the timestamp counter has no preconditions on x86-64.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+/// Of `us` microseconds in which the timestamp counter went on by `ticks`, those a thread that ran
+/// `ran` cycles did not run.
+fn not_run_us(us: u64, ticks: u64, ran: u64) -> u64 {
+    if ticks == 0 {
+        return 0;
+    }
+    (us as f64 * (ticks.saturating_sub(ran) as f64 / ticks as f64)) as u64
+}
+
 /// Behind the frame line: per frame over `frames`, the phases by time, heaviest first.
 pub(crate) fn report(frames: f64) {
     if !on() {
@@ -273,4 +321,22 @@ pub(crate) fn report(frames: f64) {
         all[3],
         rows.into_iter().map(|r| r.1).collect::<Vec<_>>().join("; ")
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_thread_that_slept_did_not_run_and_one_that_worked_did() {
+        assert_eq!(not_run_us(20_000, 82_000_000, 82_000_000), 0);
+        assert_eq!(not_run_us(20_000, 82_000_000, 20_500_000), 15_000);
+        assert_eq!(not_run_us(20_000, 82_000_000, 90_000_000), 0, "the two are not read at one moment");
+        assert_eq!(not_run_us(5, 0, 0), 0);
+        let (stamp, cycles, began) = (timestamp(), thread_cycles(), std::time::Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let us = began.elapsed().as_micros() as u64;
+        let lost = not_run_us(us, timestamp() - stamp, thread_cycles() - cycles);
+        assert!(lost > us / 2, "{lost} of {us}");
+    }
 }

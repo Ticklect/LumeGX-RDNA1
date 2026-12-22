@@ -60,7 +60,7 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    container: Vec<u8>,
+    container: kept::Container,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
@@ -75,21 +75,17 @@ impl std::fmt::Debug for Shader {
 /// Every container seen, by full content hash.
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
-/// For the memory lines: containers kept and their bytes, translations
-/// kept and the bytes of their host code. None of them is ever let go.
-static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
-
 /// What the shader table keeps in memory: containers and their bytes,
-/// translations and their bytes.
+/// translations and the bytes of their host code ([`kept`](mod@kept)).
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn kept() -> [u64; 4] {
-    use std::sync::atomic::Ordering::Relaxed;
-    [
-        KEPT[0].load(Relaxed),
-        KEPT[1].load(Relaxed),
-        KEPT[2].load(Relaxed),
-        KEPT[3].load(Relaxed),
-    ]
+    kept::in_memory()
+}
+
+/// Every shader of the table, with its container's hash.
+fn all_shaders() -> Vec<([u8; 32], Arc<Shader>)> {
+    let shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+    shaders.iter().flatten().map(|(hash, s)| (*hash, s.clone())).collect()
 }
 
 /// The shared container for `bytes`.
@@ -104,12 +100,12 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
         .get_or_insert_with(HashMap::new)
         .entry(*full.as_bytes())
         .or_insert_with(|| {
-            KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            let container = kept::Container::new(bytes);
+            container.count();
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
-                container: bytes.to_vec(),
+                container,
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
             })
@@ -119,7 +115,10 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
 
 /// A translated shader and the console resources its code reads.
 pub(crate) struct Translated {
+    /// All of it but its code: `dxil` is empty once it is sealed ([`Translated::sealed`]).
     pub(crate) host: larp_shader::emit::HostShader,
+    /// The host code (DXIL), which may be let go ([`Shader::code`]).
+    pub(crate) code: kept::Code,
     pub(crate) used: Vec<larp_shader::UsedResource>,
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
@@ -145,13 +144,18 @@ impl Shader {
             &self.translated,
             || {
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false, self.stage);
+                let container = self.container.bytes();
+                let mut cached = None;
+                let mut done = translate(&container, false, self.stage).map(|(t, from)| {
+                    cached = Some(from);
+                    t
+                });
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
                 let mut without = false;
                 if let Err(e) = &done
-                    && let Some(t) = untranslated(&self.container, &self.hash, self.stage)
+                    && let Some(t) = untranslated(&container, &self.hash, self.stage)
                 {
                     tracing::debug!(
                         stage = self.stage,
@@ -168,7 +172,7 @@ impl Shader {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
+                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &container[..]);
                     if let Ok(t) = &done {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
                     }
@@ -207,8 +211,6 @@ impl Shader {
                              since they met"
                         );
                     }
-                    KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 match &done {
                     Ok(t) => tracing::trace!(
@@ -235,7 +237,7 @@ impl Shader {
                 }
                 #[cfg(feature = "diagnostics")]
                 if done.is_ok() && self.stage == "pixel" {
-                    let kills = larp_shader::emit::live_quad_kills(&self.container);
+                    let kills = larp_shader::emit::live_quad_kills(&container);
                     if kills > 0 {
                         use std::sync::atomic::Ordering::Relaxed;
                         LIVE_QUADS[0].fetch_add(1, Relaxed);
@@ -246,14 +248,19 @@ impl Shader {
                 #[cfg(feature = "diagnostics")]
                 if done.is_ok() {
                     use std::sync::atomic::Ordering::Relaxed;
-                    for (k, n) in larp_shader::emit::lane_reads(&self.container).into_iter().enumerate() {
+                    for (k, n) in larp_shader::emit::lane_reads(&container).into_iter().enumerate() {
                         if n > 0 {
                             LANE_READS[2 * k].fetch_add(1, Relaxed);
                             LANE_READS[2 * k + 1].fetch_add(n as u64, Relaxed);
                         }
                     }
                 }
-                done.ok()
+                // A replacement's code is made by `shader_replace` alone, not read back.
+                let t = done.ok()?;
+                let from = cached.filter(|_| !t.replaced);
+                let t = t.sealed(from);
+                t.code.count();
+                Some(t)
             },
         )
     }
@@ -280,13 +287,16 @@ impl Shader {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true, self.stage);
+                let container = self.container.bytes();
+                let done = translate(&container, true, self.stage);
                 drop(zone);
                 match done {
-                    Ok(t) => {
+                    Ok((t, from)) => {
+                        let t = t.sealed(Some(from));
+                        t.code.count();
                         // (decoded only for the trace and the diagnostics' counts)
                         let first = (cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::TRACE))
-                            && depth_first(&self.container);
+                            && depth_first(&container);
                         let stores = t.stores || t.stores_images;
                         tracing::trace!(
                             hash = %self.hash,
@@ -309,6 +319,35 @@ impl Shader {
                 }
             },
         )
+    }
+
+    /// The host code of `t`, one of this shader's translations: from memory, or read back from
+    /// the shader cache if it was let go. Held for as long as a description points at it.
+    pub(crate) fn code(&self, t: &Translated) -> Option<Arc<Vec<u8>>> {
+        let afresh = |form: crate::shader_cache::Form| form.make(&self.container.bytes()).map_err(|e| e.to_string());
+        match t.code.get(&t.host, |form| self.read_back(form), afresh) {
+            Ok(code) => Some(code),
+            Err(e) => {
+                tracing::error!(
+                    stage = self.stage,
+                    hash = %self.hash,
+                    error = %e,
+                    "shaders: host code let go could not be had again, a pipeline with it is not made"
+                );
+                None
+            }
+        }
+    }
+
+    /// The cache's `form` of this shader's program, and whether it had an entry (else it is
+    /// translated again, and the entry written anew).
+    fn read_back(&self, form: crate::shader_cache::Form) -> Result<(larp_shader::emit::HostShader, bool), String> {
+        let _zone = larp_tracy::zone!("shader code: read back", "{} {}", self.stage, self.hash);
+        crate::descriptor::host::probe_view_limit();
+        let done = from_cache(form, &self.container.bytes());
+        // (what a translation leaves for the first one's line)
+        let _ = larp_shader::emit::live_quads_fell_back();
+        done.map(|(host, _, hit)| (host, hit))
     }
 }
 
@@ -334,7 +373,19 @@ fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Tran
     });
     let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
     TRANSLATION_NS[usize::from(!made_here)].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+    TRANSLATION_HERE_NS.set(TRANSLATION_HERE_NS.get().saturating_add(ns));
     t.as_ref()
+}
+
+std::thread_local! {
+    /// This thread's part of [`TRANSLATION_NS`], both kinds (`host::HostPipeline::new` takes it
+    /// out of the host's own time).
+    static TRANSLATION_HERE_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// This thread's time making or waiting for translations so far, in ns.
+pub(crate) fn translation_here_ns() -> u64 {
+    TRANSLATION_HERE_NS.get()
 }
 
 /// Whether the console depth-tests the pixel program of `container` before it
@@ -361,7 +412,7 @@ fn depth_first(container: &[u8]) -> bool {
 /// its first stage `first` (`larp_shader::emit::quad_mask_ps`): it reads
 /// nothing of the title's and stores nothing.
 pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let host = match larp_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
+    let mut host = match larp_shader::emit::quad_mask_ps(&first.code(first.translated()?)?) {
         Ok(host) => host,
         Err(e) => {
             tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
@@ -370,6 +421,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
     };
     let translated = OnceLock::new();
     let _ = translated.set(Some(Translated {
+        code: kept::Code::fixed(std::mem::take(&mut host.dxil)),
         host,
         used: Vec::new(),
         stores: false,
@@ -382,7 +434,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
-        container: Vec::new(),
+        container: kept::Container::new(&[]),
         translated,
         quad: OnceLock::new(),
     }))
@@ -401,53 +453,55 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
     Some(Translated::of(host, crate::shader_cache::Facts::of(&programs)))
 }
 
+/// Which form of the shader cache a translation is, and whether it was read from its entry.
+type Cached = (crate::shader_cache::Form, bool);
+
+/// `shader_cache::translation`, and whether it is known to have come from an entry: no miss was
+/// counted meanwhile, where another thread's says the same as one of this call.
+fn from_cache(
+    form: crate::shader_cache::Form,
+    container: &[u8],
+) -> Result<(larp_shader::emit::HostShader, crate::shader_cache::Facts, bool), String> {
+    let misses = || crate::shader_cache::counts().1;
+    let before = misses();
+    let (host, facts) = crate::shader_cache::translation(form, container)?;
+    Ok((host, facts, misses() == before))
+}
+
 /// The translation of `container`, or with `quad_masked` its quad mask variant
 /// (`larp_shader::emit::translate_quad_masked`), for a stage the title made it as (`stage`):
 /// the kept form the host asks for (`shader_cache::Form::kept_for`) and the facts of its console
-/// programs. With `LARP_SHADER_CACHE_FACTS=1` the form is chosen by the stage and the facts are
-/// the entry's on a hit (nothing decoded); a container whose programs say otherwise is
-/// translated again in their form. Off, they are decoded first, as before, and compared with
-/// the entry's.
-fn translate(container: &[u8], quad_masked: bool, stage: &str) -> Result<Translated, String> {
-    use crate::shader_cache::{Facts, Form, compare_facts, facts_kept, native_programs, translation};
+/// programs. The form is chosen by the stage and the facts are the entry's on a hit (nothing
+/// decoded); a container whose programs say otherwise is translated again in their form.
+fn translate(container: &[u8], quad_masked: bool, stage: &str) -> Result<(Translated, Cached), String> {
+    use crate::shader_cache::{Facts, Form, native_programs};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
     let records = mesh_records_on();
-    let decoded = if facts_kept() { None } else { Some(Facts::of(&native_programs(container)?)) };
-    let mesh = decoded.as_ref().map_or(stage == "mesh", |f| f.mesh);
-    let form = Form::kept_for(quad_masked, records && mesh);
-    let first = translation(form, container, decoded.clone());
-    if decoded.is_none() {
-        // The stage chose the form: the programs' facts (the entry's, or decoded when there is
-        // no translation) confirm it, or the programs' own form is made.
-        let mesh = match &first {
-            Ok((_, facts, _)) => facts.mesh,
-            Err(_) => Facts::of(&native_programs(container)?).mesh,
-        };
-        let asked = Form::kept_for(quad_masked, records && mesh);
-        if asked != form {
-            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                tracing::warn!(
-                    stage,
-                    form = ?form,
-                    asked = ?asked,
-                    "shader cache: a program's stage is not the one its programs say; translated in their form \
-                     (said once)"
-                );
-            }
-            let (host, facts, _) = translation(asked, container, None)?;
-            return Ok(Translated::of(host, facts));
+    let form = Form::kept_for(quad_masked, records && stage == "mesh");
+    let first = from_cache(form, container);
+    // The stage chose the form: the programs' facts (the entry's, or decoded when there is no
+    // translation) confirm it, or the programs' own form is made.
+    let mesh = match &first {
+        Ok((_, facts, _)) => facts.mesh,
+        Err(_) => Facts::of(&native_programs(container)?).mesh,
+    };
+    let asked = Form::kept_for(quad_masked, records && mesh);
+    let (host, facts, hit) = if asked == form {
+        first?
+    } else {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(
+                stage,
+                form = ?form,
+                asked = ?asked,
+                "shader cache: a program's stage is not the one its programs say; translated in their form (said once)"
+            );
         }
-    }
-    let (host, facts, hit) = first?;
-    if let Some(decoded) = decoded {
-        if hit {
-            compare_facts(&decoded, &facts, container);
-        }
-        return Ok(Translated::of(host, decoded));
-    }
-    Ok(Translated::of(host, facts))
+        from_cache(asked, container)?
+    };
+    Ok((Translated::of(host, facts), (asked, hit)))
 }
 
 static MESH_RECORDS_ON: OnceLock<bool> = OnceLock::new();
@@ -482,7 +536,18 @@ impl Translated {
     /// The translation `host` with the facts of its container's console programs.
     pub(crate) fn of(host: larp_shader::emit::HostShader, facts: crate::shader_cache::Facts) -> Translated {
         let crate::shader_cache::Facts { used, stores, stores_by_address, stores_images, threads, .. } = facts;
-        Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+        let code = kept::Code::fixed(Vec::new());
+        Translated { host, code, used, stores, stores_by_address, stores_images, threads, replaced: false }
+    }
+
+    /// Itself with the code taken out of `host`, to be let go and read back as `from` says.
+    fn sealed(mut self, from: Option<Cached>) -> Translated {
+        let bytes = std::mem::take(&mut self.host.dxil);
+        self.code = match from {
+            Some((form, hit)) => kept::Code::cached(bytes, form, hit),
+            None => kept::Code::fixed(bytes),
+        };
+        self
     }
 }
 
@@ -498,7 +563,8 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
     if shader.stage != "compute" {
         return false;
     }
-    let Ok(c) = Container::parse(&shader.container) else {
+    let container = shader.container.bytes();
+    let Ok(c) = Container::parse(&container) else {
         return false;
     };
     c.part(FourCC::DXIL)
@@ -558,7 +624,7 @@ pub(crate) fn bound(this: This) {
     }
     let frame = crate::frame::current();
     for shader in &p.shaders {
-        tracing::trace!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "pipeline: first bind");
+        tracing::trace!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.bytes().len(), hash = %shader.hash, "pipeline: first bind");
     }
 }
 
@@ -958,6 +1024,10 @@ static FUNCTIONS: Table<24> = {
 
 mod blobs;
 mod created;
+mod kept;
+mod lost;
+mod shipped;
+mod took;
 pub(crate) mod host;
 mod make;
 pub(crate) use make::{CardWaitFeed, card_wait_feeds};
@@ -985,6 +1055,12 @@ pub fn stacks_at_stall(dump: fn()) {
 /// creates, in `dir` (a folder of the cache) across runs.
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     blobs::use_pipeline_cache(dir);
+}
+
+/// Takes the list of the pipelines play asks for on any PC (`shipped`), before
+/// the title creates its first.
+pub fn use_shipped_pipelines(text: &'static str) {
+    shipped::use_list(text);
 }
 
 /// The pipeline cache's folder, if the run keeps one (`crate::ours` keeps our

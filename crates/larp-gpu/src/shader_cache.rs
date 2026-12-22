@@ -22,8 +22,7 @@
 //! Every form of a translation the layer asks for is one [`Form`]: the
 //! runtime, the check tool and the spot check make each by [`Form::make`].
 //! An entry ([`Entry`]) keeps with the translation the facts of the
-//! console program the layer reads ([`Facts`]: no decode on a hit with
-//! `LARP_SHADER_CACHE_FACTS=1`) and the digest of its rules by hash. A miss
+//! console program the layer reads ([`Facts`]: a hit decodes nothing) and the digest of its rules by hash. A miss
 //! gives its translation at once; the entry is written by the cache's
 //! writer thread, and a write that is dropped or fails costs only the entry
 //! (`larp_pipeline::Cache::get_or_insert_with`).
@@ -466,7 +465,8 @@ pub(crate) fn records_vs(layout: &MeshRecordLayout, ps: Option<&[u8]>, form: For
 }
 
 /// What the layer reads of a container's console programs beside its translation, kept with
-/// it so that a hit decodes nothing (`LARP_SHADER_CACHE_FACTS=1`).
+/// it so that a hit decodes nothing. An entry that is missing, damaged or of another encoding is
+/// made again, facts and all ([`usable`]); the spot check compares kept facts too ([`spot_check`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Facts {
     /// The stage of the program the translation is made from (its vertex, pixel, compute or
@@ -626,30 +626,6 @@ pub(crate) fn make_entry(form: Form, container: &[u8], known: Option<Facts>) -> 
     Ok(Entry { facts, rules, made })
 }
 
-/// `LARP_SHADER_CACHE_FACTS=1`: a hit takes the console programs' facts kept with the entry,
-/// and decodes nothing. Off (the default): they are decoded as before and compared with the
-/// kept ones ([`compare_facts`]), which the cache's summary counts. Said once.
-pub(crate) fn facts_kept() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("LARP_SHADER_CACHE_FACTS").is_ok_and(|v| v.trim() == "1");
-        tracing::info!(
-            on,
-            "shader cache: a kept translation's console facts are taken from its entry, no program is decoded \
-             (LARP_SHADER_CACHE_FACTS=1; off: decoded and compared with the entry's)"
-        );
-        on
-    })
-}
-
-/// `LARP_SHADER_CACHE_REFUSALS=1`: a form the translator refuses is kept as such under its
-/// key, and not made again at the next start (the replacements are still tried). Off (the
-/// default): a refusal is made again at every start, as before.
-fn refusals_kept() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_SHADER_CACHE_REFUSALS").is_ok_and(|v| v.trim() == "1"))
-}
-
 /// Kept translations checked against this translator in a run ([`spot_check`]).
 const SPOT_CHECKS: u64 = 16;
 
@@ -724,26 +700,6 @@ fn spot_check(form: Form, container: &[u8], kept: &Entry) {
     }
 }
 
-/// Hits that were kept refusals ([`refusals_kept`]).
-static REFUSED_HITS: AtomicU64 = AtomicU64::new(0);
-/// Hits whose kept facts were compared with the decoded ones ([`compare_facts`]): agreeing, differing.
-static FACTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-
-/// Compares a hit's kept facts with those decoded from its container (with
-/// `LARP_SHADER_CACHE_FACTS` off): counted, the first difference said.
-pub(crate) fn compare_facts(decoded: &Facts, kept: &Facts, container: &[u8]) {
-    let differs = decoded != kept;
-    if FACTS[usize::from(differs)].fetch_add(1, Ordering::Relaxed) == 0 && differs {
-        tracing::warn!(
-            program = &blake3::hash(container).to_hex()[..16],
-            ?decoded,
-            ?kept,
-            "shader cache: a kept translation's console facts differ from its program's (the decoded ones are used; \
-             keep LARP_SHADER_CACHE_FACTS off)"
-        );
-    }
-}
-
 /// Waits up to `timeout` for the entries handed to the cache's writer to be written, and says
 /// so (`why`: what came to an end). At the end of the pipeline hold (on a thread of its own,
 /// [`drain_soon`]) and when the process ends by its normal path (`pipeline::save_pipeline_cache`):
@@ -789,24 +745,29 @@ pub(crate) fn say_summary() {
         not_written_queue_full = s.dropped,
         not_written_failed = s.failed,
         torn_entries_replaced = s.corrupt,
-        refusals_from_entries = REFUSED_HITS.load(Ordering::Relaxed),
-        facts_agreeing = FACTS[0].load(Ordering::Relaxed),
-        facts_differing = FACTS[1].load(Ordering::Relaxed),
         "shader cache: since the start"
     );
 }
 
+/// The entry in `bytes` if a hit on `container` may be served from it: whole and of this
+/// encoding ([`decode_entry`]), with a translation (a refusal is made again at every start),
+/// and with the rules that apply now (a rule of the program's code added, edited or removed
+/// makes it again). Its facts are the hit's.
+fn usable(bytes: &[u8], container: &[u8]) -> Option<Entry> {
+    decode_entry(bytes)
+        .filter(|e| e.made.is_ok() && e.rules == larp_shader::emit::rules_for_code(container, e.facts.code))
+}
+
 /// The kept form `form` of a console shader container, from the cache when there is one, and
-/// the facts of its console programs (`known`, when the caller decoded them; else the
-/// entry's on a hit, decoded on a miss), and whether it was a hit. A miss gives what it made
+/// the facts of its console programs (the entry's on a hit, decoded on a miss). A miss gives what it made
 /// at once and leaves the entry to the cache's writer: a write that fails loses the entry,
 /// not the translation.
-pub(crate) fn translation(form: Form, container: &[u8], known: Option<Facts>) -> Result<(HostShader, Facts, bool), String> {
+pub(crate) fn translation(form: Form, container: &[u8]) -> Result<(HostShader, Facts), String> {
     debug_assert!(form.kept(), "{form:?} is not kept");
     let Some(cache) = CACHE.get() else {
         MISSES.fetch_add(1, Ordering::Relaxed);
-        let entry = make_entry(form, container, known)?;
-        return entry.made.map(|shader| (shader, entry.facts, false)).map_err(|r| r.message);
+        let entry = make_entry(form, container, None)?;
+        return entry.made.map(|shader| (shader, entry.facts)).map_err(|r| r.message);
     };
     let key = key_of(
         form,
@@ -819,18 +780,10 @@ pub(crate) fn translation(form: Form, container: &[u8], known: Option<Facts>) ->
     );
     let got = cache.get_or_insert_with(
         &key,
-        // An entry whose rules are not those that apply now (a rule of the program's code
-        // added, edited or removed) is made again; so is a kept refusal, unless they are kept.
-        |bytes| {
-            decode_entry(bytes).filter(|e| {
-                (e.made.is_ok() || refusals_kept()) && e.rules == larp_shader::emit::rules_for_code(container, e.facts.code)
-            })
-        },
+        |bytes| usable(bytes, container),
         || {
-            let entry = make_entry(form, container, known).map_err(anyhow::Error::msg)?;
-            if let Err(refusal) = &entry.made
-                && !refusals_kept()
-            {
+            let entry = make_entry(form, container, None).map_err(anyhow::Error::msg)?;
+            if let Err(refusal) = &entry.made {
                 anyhow::bail!("{}", refusal.message);
             }
             let bytes = {
@@ -851,15 +804,7 @@ pub(crate) fn translation(form: Form, container: &[u8], known: Option<Facts>) ->
     if hit && BY_REVISIONS.load(Ordering::Relaxed) && spot_check_due(count) {
         spot_check(form, container, &entry);
     }
-    match entry.made {
-        Ok(shader) => Ok((shader, entry.facts, hit)),
-        Err(refusal) => {
-            if hit {
-                REFUSED_HITS.fetch_add(1, Ordering::Relaxed);
-            }
-            Err(refusal.message)
-        }
-    }
+    entry.made.map(|shader| (shader, entry.facts)).map_err(|r| r.message)
 }
 
 /// The entries' converter: only its name and version, part of each key ([`key_of`]).
@@ -1372,6 +1317,56 @@ mod tests {
             assert_eq!(decode_entry(&[&b"VSH1"[..], &bytes[4..]].concat()), None);
             assert_eq!(decode_entry(&vec![0; bytes.len()]), None);
         }
+    }
+
+    /// A hit's facts are its entry's, with nothing decoded (the container here holds no
+    /// program); an entry that is missing, damaged, of an older encoding, a refusal or made
+    /// under other rules is made again with its facts, and served from the next start on.
+    #[test]
+    fn facts_come_from_the_entry_and_a_missing_damaged_or_old_one_is_made_again() {
+        let root = std::env::temp_dir().join(format!("larp-shader-facts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let container = b"no program in it";
+        let facts = facts(HwStage::Cs);
+        let rules = larp_shader::emit::rules_for_code(container, facts.code);
+        let whole = Entry { facts, rules, made: Ok(shader(b"dxil bytes")) };
+        let key = key_of(Form::Ordinary, &[1; 32], false, false, &[2; 32], false, container);
+        // One start: whether it was a hit, and what it was served.
+        let start = || {
+            let cache = Cache::open(&root).unwrap();
+            let (entry, hit) = cache
+                .get_or_insert_with(&key, |b| usable(b, container), || Ok((whole.clone(), encode_entry(&whole))))
+                .unwrap();
+            assert!(cache.flush(std::time::Duration::from_secs(10)));
+            assert_eq!(entry, whole);
+            hit
+        };
+        // Missing, then kept.
+        assert!(!start());
+        assert!(start());
+        let path = Cache::open(&root).unwrap().path_for(&key);
+        let kept = std::fs::read(&path).unwrap();
+        // One bit of the facts turned (byte 8: the flags), the end cut off, and nothing left.
+        let mut turned = kept.clone();
+        turned[8] ^= 2;
+        for damaged in [&turned[..], &kept[..kept.len() - 5], &[]] {
+            std::fs::write(&path, damaged).unwrap();
+            assert!(!start(), "{} bytes", damaged.len());
+            assert!(start());
+        }
+        // Whole on disk but not to be served: an older encoding, a refusal, other rules.
+        let old = [&b"VSH1"[..], &encode_entry(&whole)[4..]].concat();
+        let refused = Entry { made: Err(Refusal { class: 3, message: "no".into() }), ..whole.clone() };
+        let other_rules = Entry { rules: rules.map(|b| !b), ..whole.clone() };
+        for bytes in [old, encode_entry(&refused), encode_entry(&other_rules)] {
+            std::fs::remove_file(&path).unwrap();
+            let cache = Cache::open(&root).unwrap();
+            cache.get_or_insert_with(&key, |_| None::<()>, || Ok(((), bytes.clone()))).unwrap();
+            assert!(cache.flush(std::time::Duration::from_secs(10)));
+            assert!(!start());
+            assert!(start());
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

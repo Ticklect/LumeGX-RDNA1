@@ -67,7 +67,7 @@ pub(crate) fn dir() -> Option<&'static PathBuf> {
 /// the process, which the host takes no other run's pipelines with
 /// (`crate::pix`), and under vkd3d-proton one for each host the blobs are
 /// made for ([`vkd3d_host`]).
-fn entries() -> Option<PathBuf> {
+pub(super) fn entries() -> Option<PathBuf> {
     static ENTRIES: OnceLock<PathBuf> = OnceLock::new();
     let dir = DIR.get()?;
     Some(
@@ -144,6 +144,7 @@ fn vkd3d_host() -> Option<&'static str> {
 /// Appends the title's creations the list on disk lacks
 /// (`super::created::save`), and says so.
 pub(crate) fn save_created() {
+    super::took::save();
     match super::created::save() {
         Some(Ok((new, listed))) if new > 0 => {
             tracing::debug!(new, listed, "pipeline creations: listed for the next start")
@@ -502,6 +503,25 @@ static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 /// Pipelines not created because their entry was there ([`unless_on_disk`]).
 pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 
+std::thread_local! {
+    /// This thread's time in the host's creation calls, in microseconds.
+    static HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// This thread's time in the host's creation calls so far, in microseconds.
+pub(crate) fn creation_here_us() -> u64 {
+    HERE.get()
+}
+
+fn created_here(took: Duration) {
+    HERE.set(HERE.get() + took.as_micros() as u64);
+}
+
+/// Creation calls of every kind, and their time in microseconds (all threads).
+pub(crate) fn creation_us() -> (u64, u64) {
+    COUNTS.with_blob.iter().chain(&COUNTS.without).fold((0, 0), |(n, us), t| (n + t.n(), us + t.0[1].load(Relaxed)))
+}
+
 /// Blobs handed to the writer and not on disk yet, by name: a second
 /// pipeline of the same name meanwhile is given this one.
 static QUEUED: Mutex<Option<HashMap<String, Arc<[u8]>>>> = Mutex::new(None);
@@ -528,9 +548,11 @@ pub(crate) fn pipeline(
                 let _call = call("load", name);
                 guarded(|| create(Some(&blob)))
             };
+            created_here(created.elapsed());
             match made {
                 Ok(pso) => {
                     COUNTS.with_blob[kind].add(created.elapsed());
+                    super::lost::made(kind == 0, super::lost::How::Blob, created.elapsed());
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
@@ -573,9 +595,13 @@ pub(crate) fn pipeline(
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);
-        guarded(|| create(None))?
+        let made = guarded(|| create(None));
+        created_here(created.elapsed());
+        made?
     };
     COUNTS.without[kind].add(created.elapsed());
+    let how = if replace { super::lost::How::Refused } else { super::lost::How::New };
+    super::lost::made(kind == 0, how, created.elapsed());
     MADE.fetch_add(1, Relaxed);
     crate::host::trail(|| {
         format!(

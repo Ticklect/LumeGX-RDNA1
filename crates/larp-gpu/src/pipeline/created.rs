@@ -358,11 +358,12 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
             }
         };
     if !new_shaders.is_empty() {
+        let containers: Vec<_> = new_shaders.iter().map(|s| s.container.bytes()).collect();
         match append(
             &dir.join(SHADERS_FILE),
             disk.shaders_whole,
             SHADERS_TAG,
-            new_shaders.iter().map(|s| s.container.as_slice()),
+            containers.iter().map(|c| &c[..]),
         ) {
             Ok(whole) => {
                 disk.shaders_whole = whole;
@@ -472,6 +473,30 @@ fn visit_shaders<'a>(bytes: &'a [u8], mut visit: impl FnMut(blake3::Hash, &'a [u
         visit(blake3::hash(container), container);
     }
     whole as u64
+}
+
+/// Where each container lies in a mapping of the file, by its whole hash.
+pub(super) type Places = HashMap<[u8; 32], std::ops::Range<usize>>;
+
+/// The containers' file mapped, and where each container lies in it, hashed there. `None`
+/// while the file ends in a record cut short: the next save cuts it to its last whole one,
+/// which a mapped file does not allow.
+pub(super) fn mapped_containers() -> Option<(Arc<super::kept::Mapping>, Places)> {
+    let dir = super::blobs::dir()?;
+    // No save meanwhile.
+    let _disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
+    places_in(&dir.join(SHADERS_FILE))
+}
+
+fn places_in(path: &Path) -> Option<(Arc<super::kept::Mapping>, Places)> {
+    let map = super::kept::Mapping::of(&std::fs::File::open(path).ok()?).ok()?;
+    let mut places = HashMap::new();
+    let base = map.as_ptr() as usize;
+    let whole = visit_shaders(&map, |hash, container| {
+        let at = container.as_ptr() as usize - base;
+        places.insert(*hash.as_bytes(), at..at + container.len());
+    });
+    (whole == map.len() as u64).then(|| (Arc::new(map), places))
 }
 
 pub(crate) fn container_bytes() -> Vec<u8> {
@@ -865,6 +890,43 @@ mod tests {
         let mut stored = ListedShaders::new(&file);
         assert!(stored.resolve("pixel", "not in the file").is_none());
         for _ in 0..2 { assert!(Arc::ptr_eq(&live, &stored.resolve("pixel", &live.hash).unwrap())); }
+    }
+
+    /// Containers move from our copies into the mapped file, which saves go on appending to; a
+    /// container changed on disk, and a file cut short, are left where they are.
+    #[test]
+    fn containers_are_read_from_the_mapped_file() {
+        use super::super::kept::{Bytes, Container};
+        let dir = std::env::temp_dir().join(format!("larp-containers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(SHADERS_FILE);
+        let programs: Vec<Vec<u8>> = (1..=4u8).map(|n| vec![n; 5000 * usize::from(n)]).collect();
+        let hash = |p: &[u8]| *blake3::hash(p).as_bytes();
+        let whole = append(&path, 0, SHADERS_TAG, programs.iter().map(|p| &p[..])).unwrap();
+        {
+            let (map, places) = places_in(&path).unwrap();
+            let held = Container::new(&programs[2]);
+            assert_eq!(held.move_to(&map, places[&hash(&programs[2])].clone()), Some(15000));
+            assert!(matches!(held.bytes(), Bytes::File(..)));
+            assert_eq!(held.bytes()[..], programs[2][..]);
+            // A later save, while it is mapped.
+            let more = append(&path, whole, SHADERS_TAG, [&b"more"[..]].into_iter()).unwrap();
+            assert_eq!(more, whole + 8);
+            assert_eq!(held.bytes()[..], programs[2][..]);
+            assert_eq!(places_in(&path).unwrap().1.len(), 5);
+        }
+        // One container changed on disk: not found by its hash, so its copy stays.
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[8 + 4 + 10] ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+        let (map, places) = places_in(&path).unwrap();
+        assert!(!places.contains_key(&hash(&programs[0])) && places.contains_key(&hash(&programs[1])));
+        drop(map);
+        // The last one cut short; no file.
+        std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+        assert!(places_in(&path).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(places_in(&path).is_none());
     }
 
     /// Every listed pixel program with a kill whose killed lanes go on with their quad, in
