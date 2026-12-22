@@ -574,7 +574,7 @@ const SOURCE: &str = include_str!("screenprobes.hlsl");
 fn source() -> &'static str {
     static S: OnceLock<String> = OnceLock::new();
     S.get_or_init(|| {
-        let defined: Vec<&str> = [(worldcache::switched(), "WORLD_CACHE"), (terms::on(), "PROBE_TERMS")]
+        let defined: Vec<&str> = [(worldcache::switched(), "WORLD_CACHE"), (terms::on(), "PROBE_TERMS"), (sky::occ_own(), "OCC_OWN")]
             .into_iter()
             .filter_map(|(on, name)| on.then_some(name))
             .collect();
@@ -1813,6 +1813,7 @@ mod tests {
             s!("occ_solid"),
             s!("reflection_fill"),
         ];
+        crate::host::compile(&super::source_with(true, false, &["WORLD_CACHE", "OCC_OWN"]), s!("trace"), s!("cs_5_1")).expect("the trace compiles with OCC_OWN");
         // Side by side (`crate::ours::codes`, as the pass makes them) each is the code compiled alone.
         let together = crate::ours::codes(super::source(), &entries, s!("cs_5_1")).expect("the entries compile");
         for (entry, code) in entries.into_iter().zip(&together) {

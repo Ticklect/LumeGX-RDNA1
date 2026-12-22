@@ -116,22 +116,42 @@ bool occ_open(float3 o, float3 n, float3 d, bool inside) {
 static const uint OCC_WAY_OPEN = 0;
 static const uint OCC_WAY_BLOCKED = 1;
 static const uint OCC_WAY_UNSEEN = 2;
-uint occ_way(float3 o, float3 n, float3 d) {
+#ifdef OCC_OWN
+// Whether the solid cell c holds only the surface the ray starts on (at o from the camera e, normal n), and so does not
+// block it (`LARP_PROBE_OCC_OWN`): some of the cell lies under that surface's plane, or less than OCC_OWN_CLEAR above it,
+// and the cell over it is not solid. A road a few centimetres above a cell's edge makes the cell its own rays start in
+// solid: a third to a half of them stopped there, and a soft dark lane lay along the road's crown. A wall or a vehicle
+// stands more than a cell high and still blocks.
+static const float OCC_OWN_CLEAR = 0.1;
+bool occ_own(int3 c, float3 e, float3 o, float3 n, int3 origin) {
+    float3 a = abs(n);
+    float lowest = dot(n, (float3(c) + 0.5) * occ_cell - e - o) - 0.5 * occ_cell * (a.x + a.y + a.z);
+    if (lowest > OCC_OWN_CLEAR) return false;
+    int3 over = a.z >= max(a.x, a.y) ? int3(0, 0, n.z < 0 ? -1 : 1) : (a.x >= a.y ? int3(n.x < 0 ? -1 : 1, 0, 0) : int3(0, n.y < 0 ? -1 : 1, 0));
+    int cell = occ_at(c + over, origin);
+    return cell < 0 || occ.Load(cell) != OCC_SOLID;
+}
+#endif
+uint occ_way_from(float3 e, float3 o, float3 n, float3 d) {
     if ((g4_flags & G4_OCC) == 0 || (g4_flags & G4_SKY) == 0) return OCC_WAY_OPEN;
-    float3 e = eye();
     int3 origin = int3(floor(e / occ_cell)) - int(occ_cells / 2);
     float3 from = e + o + n * (0.5 * occ_cell);
     uint way = OCC_WAY_OPEN;
     [loop] for (uint i = 0; i < 16; i++) {
         float t = occ_cell * (0.7 + 1.1 * i) + 0.03 * i * i;
-        int cell = occ_at(int3(floor((from + d * t) / occ_cell)), origin);
+        int3 c = int3(floor((from + d * t) / occ_cell));
+        int cell = occ_at(c, origin);
         if (cell < 0) break;
         uint w = occ.Load(cell);
+#ifdef OCC_OWN
+        if (w == OCC_SOLID && occ_own(c, e, o, n, origin)) continue;
+#endif
         if (w == OCC_SOLID) return OCC_WAY_BLOCKED;
         if (w == OCC_UNSEEN) way = OCC_WAY_UNSEEN;
     }
     return way;
 }
+uint occ_way(float3 o, float3 n, float3 d) { return occ_way_from(eye(), o, n, d); }
 
 // The cube's light that way (the scene's units), its sun held: no more than four times the luminance of the sky's
 // level (the cube 30 degrees up, four ways round).

@@ -74,6 +74,19 @@ pub(super) fn occ_wanted() -> bool {
     sky_term() || openings()
 }
 
+/// Whether a probe's ray outside passes the solid cells that hold only the surface it starts on
+/// (`LARP_PROBE_OCC_OWN=1`; off): the shader's `occ_own`, a `#define` of the pass's text.
+pub(super) fn occ_own() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = sky_term() && std::env::var("LARP_PROBE_OCC_OWN").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("screen probes: a ray outside is not blocked by the grid's cells of its own surface (LARP_PROBE_OCC_OWN=1)");
+        }
+        on
+    })
+}
+
 /// The occupancy grid's side in cells (a power of two; the shader's `occ_cells`, `occ_cell` 0.5 m).
 const OCC_CELLS: u32 = 64;
 /// A cell's size in metres (the shader's `occ_cell`).
@@ -469,6 +482,7 @@ pub(crate) fn reflections_filled(list: &HostList, state: &mut crate::draw::State
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::core::s;
 
     /// The occupancy grid's slot of a world cell (the shader's `occ_at`, inside the window).
@@ -502,7 +516,6 @@ mod tests {
     #[test]
     #[ignore = "needs a D3D12 device"]
     fn a_curtain_at_the_opening_shuts_it() {
-        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         let entry = "\nRWByteAddressBuffer plane_out : register(u9);\n[numthreads(1, 1, 1)]\nvoid plane_check(uint3 id : SV_DispatchThreadID)\n{\n    float4 c0 = asfloat(portals.Load4(id.x * 64)), c1 = asfloat(portals.Load4(id.x * 64 + 16));\n    float4 c2 = asfloat(portals.Load4(id.x * 64 + 32)), c3 = asfloat(portals.Load4(id.x * 64 + 48));\n    float3 probe = asfloat(uint3(g4_unused0, g4_unused1, g4_unused2));\n    int3 origin = int3(floor(probe / occ_cell)) - int(occ_cells / 2);\n    uint shut, total;\n    float open = opening_plane_open(c0.xyz, c1.xyz, c2.xyz, c3.xyz, c0.w >= 4, probe, origin, shut, total);\n    plane_out.Store3(id.x * 12, uint3(asuint(open), shut, total));\n}\n";
         let text = format!("{}{entry}", super::super::source_with(false, false, &[]));
         let code = crate::host::compile(&text, s!("plane_check"), s!("cs_5_1")).expect("the check compiles");
@@ -540,111 +553,155 @@ mod tests {
         assert_eq!(most[0], (0.0, 9, 9), "a curtain over four fifths: the cells (0.5 m) see it whole");
         assert_eq!(open[1], (1.0, 0, 0), "a window under a metre across is not tested");
         assert_eq!(shut[1], (1.0, 0, 0));
+    }
 
-        /// Runs `plane_check` over `portals` with `grid` as the occupancy grid; each opening's (share, shut, points).
-        unsafe fn dispatch(code: &[u8], grid: &[u32], portals: &[[f32; 16]], probe: [f32; 3]) -> Vec<(f32, u32, u32)> {
-            // SAFETY: as the caller's.
-            unsafe {
-                let mut device: Option<ID3D12Device> = None;
-                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).expect("a device");
-                let device = device.expect("a device");
-                let params = [
-                    crate::host::root_param_constants(1, G4_CONSTANTS),
-                    root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 8),
-                    root_view(D3D12_ROOT_PARAMETER_TYPE_SRV, 12),
-                    root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 9),
-                ];
-                let desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: params.len() as u32, pParameters: params.as_ptr(), ..Default::default() };
-                let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
-                D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).expect("the root signature");
-                let blob = blob.expect("the root signature");
-                let root: ID3D12RootSignature =
-                    device.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())).expect("the root");
-                let pso: ID3D12PipelineState = device
-                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                        pRootSignature: std::mem::transmute_copy(&root),
-                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
-                        ..Default::default()
-                    })
-                    .expect("the pipeline");
-                let made = |kind: D3D12_HEAP_TYPE, bytes: u64, uav: bool, state: D3D12_RESOURCE_STATES| -> ID3D12Resource {
-                    let mut r: Option<ID3D12Resource> = None;
-                    device
-                        .CreateCommittedResource(
-                            &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
-                            D3D12_HEAP_FLAG_NONE,
-                            &D3D12_RESOURCE_DESC {
-                                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                                Width: bytes,
-                                Height: 1,
-                                DepthOrArraySize: 1,
-                                MipLevels: 1,
-                                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                                Flags: if uav { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
-                                ..Default::default()
-                            },
-                            state,
-                            None,
-                            &mut r,
-                        )
-                        .expect("a buffer");
-                    r.expect("a buffer")
-                };
-                let filled = |bytes: &[u8]| -> ID3D12Resource {
-                    let r = made(D3D12_HEAP_TYPE_UPLOAD, bytes.len() as u64, false, D3D12_RESOURCE_STATE_GENERIC_READ);
-                    let mut p = std::ptr::null_mut();
-                    r.Map(0, None, Some(&mut p)).expect("mapped");
-                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.cast::<u8>(), bytes.len());
-                    r.Unmap(0, None);
-                    r
-                };
-                let bytes = |w: &[u32]| std::slice::from_raw_parts(w.as_ptr().cast::<u8>(), w.len() * 4).to_vec();
-                let grid_up = filled(&bytes(grid));
-                let occ = made(D3D12_HEAP_TYPE_DEFAULT, grid_up.GetDesc().Width, true, D3D12_RESOURCE_STATE_COMMON);
-                let flat: Vec<u32> = portals.iter().flatten().map(|f| f.to_bits()).collect();
-                let records = filled(&bytes(&flat));
-                let out = made(D3D12_HEAP_TYPE_DEFAULT, 4096, true, D3D12_RESOURCE_STATE_COMMON);
-                let back = made(D3D12_HEAP_TYPE_READBACK, 4096, false, D3D12_RESOURCE_STATE_COPY_DEST);
-                let queue: ID3D12CommandQueue =
-                    device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).expect("a queue");
-                let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("an allocator");
-                let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, &pso).expect("a list");
-                let list7: ID3D12GraphicsCommandList7 = list.cast().expect("enhanced barriers");
-                let global = |sb, sa, ab, aa| D3D12_GLOBAL_BARRIER { SyncBefore: sb, SyncAfter: sa, AccessBefore: ab, AccessAfter: aa };
-                let group = |g: &D3D12_GLOBAL_BARRIER| D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_GLOBAL, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: g } };
-                list.CopyBufferRegion(&occ, 0, &grid_up, 0, grid_up.GetDesc().Width);
-                let g = global(D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
-                list7.Barrier(&[group(&g)]);
-                list.SetComputeRootSignature(&root);
-                let mut g4 = [0u32; G4_CONSTANTS as usize];
-                g4[0] = G4_OCC | (portals.len() as u32) << 8;
-                g4[3] = probe[0].to_bits();
-                g4[4] = probe[1].to_bits();
-                g4[5] = probe[2].to_bits();
-                list.SetComputeRoot32BitConstants(0, G4_CONSTANTS, g4.as_ptr().cast(), 0);
-                list.SetComputeRootUnorderedAccessView(1, occ.GetGPUVirtualAddress());
-                list.SetComputeRootShaderResourceView(2, records.GetGPUVirtualAddress());
-                list.SetComputeRootUnorderedAccessView(3, out.GetGPUVirtualAddress());
-                list.Dispatch(portals.len() as u32, 1, 1);
-                let g = global(D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_COPY_SOURCE);
-                list7.Barrier(&[group(&g)]);
-                list.CopyBufferRegion(&back, 0, &out, 0, 4096);
-                list.Close().expect("closed");
-                queue.ExecuteCommandLists(&[Some(list.cast().expect("a list"))]);
-                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("a fence");
-                queue.Signal(&fence, 1).expect("signalled");
-                while fence.GetCompletedValue() < 1 {
-                    assert!(device.GetDeviceRemovedReason().is_ok(), "the device stays");
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                let mut p = std::ptr::null_mut();
-                back.Map(0, None, Some(&mut p)).expect("mapped");
-                let w = std::slice::from_raw_parts(p.cast::<u32>(), portals.len() * 3);
-                let got = (0..portals.len()).map(|k| (f32::from_bits(w[k * 3]), w[k * 3 + 1], w[k * 3 + 2])).collect();
-                back.Unmap(0, None);
-                got
+    /// A street whose road lies 3 cm above a cell's edge, so that its own cells are solid, with a wall (3 m high) and a
+    /// vehicle's side (z to 1.5 m) on it. With `OCC_OWN` the road's rays reach the sky, and the ones towards the wall,
+    /// the vehicle and a ceiling stay blocked; without it the road's own cells stop them.
+    #[test]
+    #[ignore = "needs a D3D12 device"]
+    fn a_road_does_not_block_its_own_rays() {
+        let entry = "\nRWByteAddressBuffer way_out : register(u9);\n[numthreads(1, 1, 1)]\nvoid way_check(uint3 id : SV_DispatchThreadID)\n{\n    float3 o = asfloat(portals.Load3(id.x * 64)), n = asfloat(portals.Load3(id.x * 64 + 16)), d = asfloat(portals.Load3(id.x * 64 + 32));\n    float3 e = asfloat(uint3(g4_unused0, g4_unused1, g4_unused2));\n    way_out.Store3(id.x * 12, uint3(asuint(1.0), occ_way_from(e, o - e, n, normalize(d)), 0));\n}\n";
+        let eye = [4.0f32, 4.0, 5.0];
+        let road = 2.03f32;
+        let mut grid = vec![1u32; (OCC_BYTES / 4) as usize];
+        for y in -12..24 {
+            for x in -12..24 {
+                grid[slot([x, y, 4])] = 2;
             }
+        }
+        surface(&mut grid, 8.1, [-6.0, 12.0], [road, road + 3.0], None);
+        surface(&mut grid, 0.1, [-6.0, 12.0], [road, road + 1.5], None);
+        let up = [0.0f32, 0.0, 1.0];
+        let ray = |p: [f32; 3], n: [f32; 3], d: [f32; 3]| -> [f32; 16] {
+            [p[0], p[1], p[2], 0.0, n[0], n[1], n[2], 0.0, d[0], d[1], d[2], 0.0, 0.0, 0.0, 0.0, 0.0]
+        };
+        let on_road = |x: f32| [x, 4.0, road + 0.04];
+        let rays = [
+            ray(on_road(4.0), up, [0.0, 1.0, 0.15]),
+            ray(on_road(4.0), up, [0.0, 1.0, 0.4]),
+            ray(on_road(4.0), up, up),
+            ray(on_road(6.6), up, [1.0, 0.0, 0.3]),
+            ray(on_road(7.7), up, [1.0, 0.0, 0.05]),
+            ray(on_road(1.2), up, [-1.0, 0.0, 0.3]),
+            ray([8.06, 4.0, 3.2], [-1.0, 0.0, 0.0], [-1.0, 0.0, 1.0]),
+        ];
+        let ways = |own: bool| -> Vec<u32> {
+            let defined: &[&str] = if own { &["OCC_OWN"] } else { &[] };
+            let text = format!("{}{entry}", super::super::source_with(false, false, defined));
+            let code = crate::host::compile(&text, s!("way_check"), s!("cs_5_1")).expect("the check compiles");
+            // SAFETY: plain D3D12 calls on objects made here, waited for before they go.
+            unsafe { dispatch(&code, &grid, &rays, eye) }.into_iter().map(|r| r.1).collect()
+        };
+        let (before, after) = (ways(false), ways(true));
+        assert_eq!(&before[..2], &[1, 1], "the road's own cells stop its low rays");
+        assert_eq!(after, [0, 0, 0, 1, 1, 1, 0], "the road's rays pass, the wall and the vehicle block, the wall's ray leaves it");
+    }
+
+    /// Runs `code` over `portals` (a record a group) with `grid` as the occupancy grid; each record's three words (for
+    /// `plane_check` the share, shut, points).
+    unsafe fn dispatch(code: &[u8], grid: &[u32], portals: &[[f32; 16]], probe: [f32; 3]) -> Vec<(f32, u32, u32)> {
+        // SAFETY: as the caller's.
+        unsafe {
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).expect("a device");
+            let device = device.expect("a device");
+            let params = [
+                crate::host::root_param_constants(1, G4_CONSTANTS),
+                root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 8),
+                root_view(D3D12_ROOT_PARAMETER_TYPE_SRV, 12),
+                root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 9),
+            ];
+            let desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: params.len() as u32, pParameters: params.as_ptr(), ..Default::default() };
+            let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).expect("the root signature");
+            let blob = blob.expect("the root signature");
+            let root: ID3D12RootSignature =
+                device.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())).expect("the root");
+            let pso: ID3D12PipelineState = device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                })
+                .expect("the pipeline");
+            let made = |kind: D3D12_HEAP_TYPE, bytes: u64, uav: bool, state: D3D12_RESOURCE_STATES| -> ID3D12Resource {
+                let mut r: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: bytes,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            Flags: if uav { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
+                            ..Default::default()
+                        },
+                        state,
+                        None,
+                        &mut r,
+                    )
+                    .expect("a buffer");
+                r.expect("a buffer")
+            };
+            let filled = |bytes: &[u8]| -> ID3D12Resource {
+                let r = made(D3D12_HEAP_TYPE_UPLOAD, bytes.len() as u64, false, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let mut p = std::ptr::null_mut();
+                r.Map(0, None, Some(&mut p)).expect("mapped");
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.cast::<u8>(), bytes.len());
+                r.Unmap(0, None);
+                r
+            };
+            let bytes = |w: &[u32]| std::slice::from_raw_parts(w.as_ptr().cast::<u8>(), w.len() * 4).to_vec();
+            let grid_up = filled(&bytes(grid));
+            let occ = made(D3D12_HEAP_TYPE_DEFAULT, grid_up.GetDesc().Width, true, D3D12_RESOURCE_STATE_COMMON);
+            let flat: Vec<u32> = portals.iter().flatten().map(|f| f.to_bits()).collect();
+            let records = filled(&bytes(&flat));
+            let out = made(D3D12_HEAP_TYPE_DEFAULT, 4096, true, D3D12_RESOURCE_STATE_COMMON);
+            let back = made(D3D12_HEAP_TYPE_READBACK, 4096, false, D3D12_RESOURCE_STATE_COPY_DEST);
+            let queue: ID3D12CommandQueue =
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).expect("a queue");
+            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("an allocator");
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, &pso).expect("a list");
+            let list7: ID3D12GraphicsCommandList7 = list.cast().expect("enhanced barriers");
+            let global = |sb, sa, ab, aa| D3D12_GLOBAL_BARRIER { SyncBefore: sb, SyncAfter: sa, AccessBefore: ab, AccessAfter: aa };
+            let group = |g: &D3D12_GLOBAL_BARRIER| D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_GLOBAL, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: g } };
+            list.CopyBufferRegion(&occ, 0, &grid_up, 0, grid_up.GetDesc().Width);
+            let g = global(D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+            list7.Barrier(&[group(&g)]);
+            list.SetComputeRootSignature(&root);
+            let mut g4 = [0u32; G4_CONSTANTS as usize];
+            g4[0] = G4_OCC | G4_SKY | (portals.len() as u32) << 8;
+            g4[3] = probe[0].to_bits();
+            g4[4] = probe[1].to_bits();
+            g4[5] = probe[2].to_bits();
+            list.SetComputeRoot32BitConstants(0, G4_CONSTANTS, g4.as_ptr().cast(), 0);
+            list.SetComputeRootUnorderedAccessView(1, occ.GetGPUVirtualAddress());
+            list.SetComputeRootShaderResourceView(2, records.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(3, out.GetGPUVirtualAddress());
+            list.Dispatch(portals.len() as u32, 1, 1);
+            let g = global(D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_COPY_SOURCE);
+            list7.Barrier(&[group(&g)]);
+            list.CopyBufferRegion(&back, 0, &out, 0, 4096);
+            list.Close().expect("closed");
+            queue.ExecuteCommandLists(&[Some(list.cast().expect("a list"))]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("a fence");
+            queue.Signal(&fence, 1).expect("signalled");
+            while fence.GetCompletedValue() < 1 {
+                assert!(device.GetDeviceRemovedReason().is_ok(), "the device stays");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let mut p = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut p)).expect("mapped");
+            let w = std::slice::from_raw_parts(p.cast::<u32>(), portals.len() * 3);
+            let got = (0..portals.len()).map(|k| (f32::from_bits(w[k * 3]), w[k * 3 + 1], w[k * 3 + 2])).collect();
+            back.Unmap(0, None);
+            got
         }
     }
 }
