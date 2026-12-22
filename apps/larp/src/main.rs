@@ -7,6 +7,7 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
+mod discord;
 mod heap_events;
 mod hooks;
 mod inspect;

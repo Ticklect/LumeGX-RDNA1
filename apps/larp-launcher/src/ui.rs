@@ -316,6 +316,8 @@ pub struct App {
     /// The game the launcher started, while it runs: a thread waits on its process and says
     /// when it ends (see [`App::watch_game`]). Meanwhile nothing else is looked at.
     game_rx: Option<Receiver<()>>,
+    /// LumeGX on the player's Discord profile while this window is open (`App::on_discord`).
+    discord: larp_net::discord::Presence,
 }
 
 /// How often the launcher looks for a game it did not start itself (one started from
@@ -366,6 +368,7 @@ impl App {
             logs_stop: Arc::default(),
             notice,
             game_rx: None,
+            discord: Default::default(),
             s,
             lang,
             has_nvidia: system::has_nvidia(),
@@ -1108,6 +1111,12 @@ impl App {
         self.game_was_running = true;
     }
 
+    /// What the player's Discord profile shows for the launcher: LumeGX, unless the player has
+    /// turned that off, and nothing while a game runs, which shows itself (`LARP_DISCORD`).
+    fn on_discord(&self) -> Option<larp_net::discord::Card> {
+        (self.s.on("discord") && !self.game_was_running).then(|| larp_net::discord::Card::launcher(self.t("discord_here")))
+    }
+
     /// The game is over and none runs: the music comes back, if it is on.
     fn music_after_game(&mut self, ctx: &egui::Context) {
         if !self.game_was_running && self.s.on("music") && let Some(audio) = self.audio.as_mut() {
@@ -1356,6 +1365,7 @@ impl eframe::App for App {
             if let Err(err)=self.s.save(&self.root.ini()){self.say(err.to_string(),Kind::Error);}
             self.saved = self.s.clone();
         }
+        self.discord.want(self.on_discord());
     }
 }
 
@@ -1382,6 +1392,19 @@ mod game_watch {
             assert!(support::answered(&back));
             assert_eq!(support::may_send(&back), yes);
         }
+    }
+
+    #[test]
+    fn discord_shows_the_launcher_unless_turned_off_and_makes_way_for_the_game() {
+        use larp_net::discord::Card;
+        let dir = std::env::temp_dir().join(format!("larp-discord-{}", std::process::id()));
+        let mut app = App::new(Root::at(&dir), Some("pt".into()), None);
+        assert_eq!(app.on_discord(), Some(Card::launcher("No launcher")));
+        app.game_was_running = true;
+        assert_eq!(app.on_discord(), None, "the game shows itself");
+        app.game_was_running = false;
+        app.s.set("discord", "off");
+        assert_eq!(app.on_discord(), None, "turned off by the player");
     }
 
     #[test]

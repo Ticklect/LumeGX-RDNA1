@@ -6,8 +6,12 @@
 //! Scripts that downloaded and unpacked by themselves were taken by antivirus heuristics for
 //! downloaders (Kaspersky named the PowerShell launcher `HEUR:Trojan.PowerShell.Agent`), so this
 //! is done in the executables.
+//!
+//! [`discord`], the player's Discord profile, is here because both show something on it.
 
 #![cfg(windows)]
+
+pub mod discord;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};

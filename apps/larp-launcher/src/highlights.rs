@@ -32,6 +32,12 @@ const FEATURES: &[Feature] = &[
         revision: "3.0.2",
         kind: ChangeKind::Improved,
     },
+    Feature {
+        page: 0,
+        key: "discord",
+        revision: "3.1.1",
+        kind: ChangeKind::New,
+    },
 ];
 
 #[derive(Default)]

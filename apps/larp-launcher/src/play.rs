@@ -604,6 +604,10 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if let Ok(n @ 5..=8) = s.get("cpu_workers").parse::<u8>() {
         set(&mut e, "LARP_SUBRENDER_WORKERS", n.to_string());
     }
+    // The game on the player's Discord profile; the layer shows nothing unless asked.
+    if s.on("discord") {
+        set(&mut e, "LARP_DISCORD", "1".into());
+    }
     for piece in s.get("extra").split(';') {
         let Some((name, value)) = piece.split_once('=') else { continue };
         let name = name.trim();
@@ -1054,6 +1058,16 @@ mod tests {
         let hold = |s: &Settings| environment(s, &layer, true, "").into_iter().find(|(k, _)| k == "LARP_PIPELINE_HOLD").map(|(_, v)| v);
         assert_eq!(hold(&Settings::default()).as_deref(), Some("all"));
         assert_eq!(hold(&Settings::parse("pipelines_all = off\n")).as_deref(), Some("drawn"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_game_shows_on_discord_unless_turned_off() {
+        let dir = scratch("discord");
+        let layer = layer_in(&dir, false, false);
+        let asked = |s: &Settings| environment(s, &layer, true, "").into_iter().find(|(k, _)| k == "LARP_DISCORD").map(|(_, v)| v);
+        assert_eq!(asked(&Settings::default()).as_deref(), Some("1"));
+        assert_eq!(asked(&Settings::parse("discord = off\n")), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

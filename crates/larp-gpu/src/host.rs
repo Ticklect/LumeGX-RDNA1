@@ -14666,8 +14666,32 @@ impl Plots {
 
 mod window;
 
-/// The frame rate, shown in the window's caption every second and logged
-/// every few seconds.
+/// The name the title's window goes by ([`name_window`]).
+static WINDOW_NAME: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// Names the title's window `name`, in place of the title's own name for it
+/// and the frame rate after that. Called before the title runs. (Discord
+/// names a program the player adds to their games by its window.)
+pub fn name_window(name: &'static str) {
+    let _ = WINDOW_NAME.set(name);
+}
+
+/// The name [`name_window`] gave, if any.
+pub fn window_name() -> Option<&'static str> {
+    WINDOW_NAME.get().copied()
+}
+
+/// The window's own text, read without a message.
+fn window_text(hwnd: HWND) -> Vec<u16> {
+    let mut buffer = vec![0u16; 512];
+    // SAFETY: a window handle and a buffer of that length.
+    let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
+    buffer.truncate(n.max(0) as usize);
+    buffer
+}
+
+/// The frame rate, shown in the window's caption every second (unless
+/// [`name_window`] named it) and logged every few seconds.
 struct Meter {
     since: std::time::Instant,
     frames: u32,
@@ -15151,17 +15175,18 @@ impl Meter {
                 }
             }
         }
-        if self.caption.is_none() {
-            // The window's own text, read without a message.
-            let mut buffer = vec![0u16; 512];
-            // SAFETY: a window handle and a buffer of that length.
-            let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
-            buffer.truncate(n.max(0) as usize);
-            self.caption = Some(buffer);
-        }
-        let Some(caption) = &self.caption else { return };
-        let text = format!(" | larp {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame{}{}{}", crate::ambient::title(), crate::exposure::title(), crate::postsweep::title());
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
+        let mut text: Vec<u16> = if let Some(name) = window_name() {
+            let name: Vec<u16> = name.encode_utf16().collect();
+            // Named as it was made: only a title that named it again has it written.
+            if window_text(hwnd) == name {
+                return;
+            }
+            name
+        } else {
+            let caption = self.caption.get_or_insert_with(|| window_text(hwnd));
+            let text = format!(" | larp {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame{}{}{}", crate::ambient::title(), crate::exposure::title(), crate::postsweep::title());
+            caption.iter().copied().chain(text.encode_utf16()).collect()
+        };
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
         // which may not pump for a while), so a thread of ours does it and

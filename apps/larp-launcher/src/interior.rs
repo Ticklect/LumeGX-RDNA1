@@ -720,6 +720,8 @@ impl App {
             "\u{e7fc}",
             true,
         );
+        let row = slot(ui, 64.);
+        self.switch(ui, row, "discord", "discord", "discord_note", "\u{e8bd}");
         self.pad(ui);
         // The suggestion for this PC.
         let pair = slot(ui, 65.);

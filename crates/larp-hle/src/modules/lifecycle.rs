@@ -81,6 +81,7 @@ pub extern "system" fn CreateWindowExW(
         )
     };
     hook(hwnd);
+    rename(hwnd, parent);
     hwnd
 }
 
@@ -107,7 +108,21 @@ pub extern "system" fn CreateWindowExA(
         )
     };
     hook(hwnd);
+    rename(hwnd, parent);
     hwnd
+}
+
+/// The name `larp_gpu::name_window` gave for the title's window, over the title's own, before
+/// anything outside reads it.
+fn rename(hwnd: HWND, parent: HWND) {
+    if hwnd.is_null() || !parent.is_null() {
+        return;
+    }
+    if let Some(name) = larp_gpu::window_name() {
+        let name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: a window this thread just created, and a NUL-terminated text.
+        unsafe { wm::SetWindowTextW(hwnd, name.as_ptr()) };
+    }
 }
 
 /// A console title sizes its window to its render target (
@@ -242,6 +257,12 @@ extern "system" fn window_proc(
     }
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
+    }
+    // The name the layer gives the window, kept from the title's procedure: an ANSI one, which
+    // makes a `?` of a character its code page lacks.
+    if message == wm::WM_SETTEXT && larp_gpu::window_name().is_some() {
+        // SAFETY: the window's own message, answered as the system does.
+        return unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) };
     }
     // Darner's mouse and keyboard (`LARP_MNK=1`) take the window's mouse and key messages
     // in place of the built-in mouse and keyboard, which then sees none of them.

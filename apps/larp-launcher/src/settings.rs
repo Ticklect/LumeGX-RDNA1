@@ -48,6 +48,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("nv_heap", "ask"),
     ("nv_heap_crash", "0"),
     ("update_check", "on"),
+    // LumeGX and the game on the player's Discord profile, with nothing to set up, as on a console.
+    ("discord", "on"),
     ("saves_import", "ask"),
     ("crash_seen", "0"),
     // Off until the player says yes (see `support::may_send`).
@@ -60,8 +62,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
 
 /// The keys a Reset puts back to their defaults: every choice of the pages (the game folder is
 /// kept by the caller); the hidden keys are not touched. Nor is the player's answer about
-/// automated logs: a Reset must not turn them back on.
-pub const RESET_KEEPS: &[&str] = &["music", "music_volume", "music_cap", "game_dir", "nv_heap", "nv_heap_crash", "update_check", "saves_import", "crash_seen", "share_logs", "install_id", "logs_sent", "logs_notice"];
+/// automated logs, nor a Discord profile turned off: a Reset must not turn them back on.
+pub const RESET_KEEPS: &[&str] = &["music", "music_volume", "music_cap", "game_dir", "nv_heap", "nv_heap_crash", "update_check", "saves_import", "crash_seen", "share_logs", "install_id", "logs_sent", "logs_notice", "discord"];
 
 /// Keys of earlier launchers that nothing reads any more: a file that has them loads as without
 /// them, and the next save leaves them out (they are not kept as another launcher's options).
@@ -205,7 +207,10 @@ mod tests {
         s.set("pipelines_all", "off");
         assert_eq!(s.get("share_logs"), "off", "automated logs are off until the player says yes");
         s.set("logs_notice", "answered");
+        assert!(s.on("discord"), "on without a word from the player");
+        s.set("discord", "off");
         s.reset("C:\\g");
+        assert!(!s.on("discord"), "a Reset does not put a profile turned off back on Discord");
         assert_eq!(s.get("share_logs"), "off", "a Reset does not turn automated logs on");
         assert_eq!(s.get("logs_notice"), "answered", "nor ask again");
         assert_eq!(s.get("upscaler"), "fsr balanced");

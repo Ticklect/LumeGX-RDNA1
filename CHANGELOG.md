@@ -3,6 +3,13 @@
 Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Launcher
+
+#### Added
+- **The game on your Discord profile, with nothing to set up** (`LARP_DISCORD=1`): while you play, Discord shows Grand Theft Auto VI with its icon and the time played; with only the launcher open it shows LumeGX. It comes by itself when the game starts, comes back a few seconds after Discord is opened or restarts, and goes away when they close. A switch on the Game page turns it off, and Reset leaves it off. The game's window is then called Grand Theft Auto VI, without the frame rate (F9 shows it). Discord's own panel above your name, which only you see, still needs the game added once under its Registered Games, while the game runs.
+
 ## [1.0.10] - 2026-12-21
 
 The stable release of the work in 1.0.9-beta1 and 1.0.9-beta2 below, with the new launcher.

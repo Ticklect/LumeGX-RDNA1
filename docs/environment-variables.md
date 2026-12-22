@@ -53,6 +53,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 ### Mods, AMD Workarounds, Performance & Diagnostics
 | Variable | Values | Default | Description |
 |---|---|---|---|
+| `LARP_DISCORD` | `0`, `1` | `0` (the launcher sets `1` unless its **Game** page switch is off) | Discord Rich Presence: while the game runs, the player's Discord profile shows "Grand Theft Auto VI" with its icon and the time played. Said to the Discord app on this PC over its own pipe; goes away when the game ends. The window is then called "Grand Theft Auto VI", without the frame rate (`F9` shows it): added once under Discord's Registered Games, the game also has Discord's panel, with its icon. |
 | `LARP_NO_MODS` | `0`, `1` | `0` | Skips loading `.dll`/`.asi` files from `mods\` when `1`. |
 | `LARP_TRAINER` | `0`, `1` | `0` | Maps Z-ROX shared controller-hold page at `0x5A52_4F58_0000`. |
 | `LARP_AMD_GLASS_PREPASS` | `0`, `1` | `0` | Keeps breakable-glass shader `cad3ecfdcdcf2a7d` on AMD GPUs when `1` (skipped by default on AMD to prevent `amdxc64` crash). |
