@@ -485,17 +485,15 @@ impl App {
     /// Where the popup stands in the game and how big it is: a small screen that shows it and is
     /// clicked where it is wanted, and the same by name.
     fn trophies_popup(&mut self, ui: &mut egui::Ui) {
-        let (es, pt) = (self.lang.code() == "es", self.lang.code().starts_with("pt"));
-        let say = |s: &'static str, b: &'static str, e: &'static str| if es { s } else if pt { b } else { e };
         let places = [
             ("bottom", "Original"),
-            ("top", say("Arriba", "Em cima", "Top")),
-            ("top-left", say("Arriba a la izquierda", "Superior esquerdo", "Top left")),
-            ("top-right", say("Arriba a la derecha", "Superior direito", "Top right")),
-            ("bottom-left", say("Abajo a la izquierda", "Inferior esquerdo", "Bottom left")),
-            ("bottom-right", say("Abajo a la derecha", "Inferior direito", "Bottom right")),
+            ("top", self.tr("Arriba", "Em cima", "Top")),
+            ("top-left", self.tr("Arriba a la izquierda", "Superior esquerdo", "Top left")),
+            ("top-right", self.tr("Arriba a la derecha", "Superior direito", "Top right")),
+            ("bottom-left", self.tr("Abajo a la izquierda", "Inferior esquerdo", "Bottom left")),
+            ("bottom-right", self.tr("Abajo a la derecha", "Inferior direito", "Bottom right")),
         ];
-        let sizes = [("small", say("Pequeño", "Pequeno", "Small")), ("medium", say("Mediano", "Médio", "Medium")), ("large", say("Grande", "Grande", "Large"))];
+        let sizes = [("small", self.tr("Pequeño", "Pequeno", "Small")), ("medium", self.tr("Mediano", "Médio", "Medium")), ("large", self.tr("Grande", "Grande", "Large"))];
         // The names of the places take a second line in a narrow window.
         let wide = |ui: &egui::Ui, label: &str| ui.painter().layout_no_wrap(label.to_owned(), face("semibold", 13.), c::WHITE).size().x + 26.;
         let all: f32 = places.iter().map(|(_, label)| wide(ui, label) + 7.).sum();
@@ -531,10 +529,10 @@ impl App {
             asked
         };
         let first = r.top() + 20.;
-        let by_name = pills(ui, first, say("Posición", "Posição", "Place"), &places, &place);
+        let by_name = pills(ui, first, self.tr("Posición", "Posição", "Place"), &places, &place);
         let second = first + 40. + more;
-        let by_size = pills(ui, second, say("Tamaño", "Tamanho", "Size"), &sizes, &size);
-        let note = say(
+        let by_size = pills(ui, second, self.tr("Tamaño", "Tamanho", "Size"), &sizes, &size);
+        let note = self.tr(
             "Vale desde la próxima vez que abras el juego.",
             "Vale a partir da próxima vez que você abrir o jogo.",
             "Applies the next time you open the game.",
