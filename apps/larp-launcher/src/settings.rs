@@ -40,6 +40,11 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("world_lod", "keep"),
     ("extra", ""),
     ("close_on_play", "on"),
+    // An achievement unlocked is shown over the game (`LARP_ACHIEVEMENT_POPUP`).
+    ("achievement_popup", "on"),
+    // Where it stands and how big it is (`LARP_ACHIEVEMENT_PLACE`, `LARP_ACHIEVEMENT_SIZE`).
+    ("achievement_place", "bottom"),
+    ("achievement_size", "medium"),
     ("music", "on"),
     ("music_volume", "60"),
     // Hidden (no control in the window): how loud the music is at the slider's top, in percent

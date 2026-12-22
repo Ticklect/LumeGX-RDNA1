@@ -18,3 +18,19 @@ foi reaplicado o suporte ao Preset K do HelixSR (deps.rs, interior.rs e os texto
 as autoatualizações do Vista vêm de gabztoo/LumeGX-RDNA1 (releases v3.x com LumeGX-Vista-<versão>.exe
 e .sha256); o pacote do Lab continua vindo da release v3.1.0 de dgm21/LumeGX-Vista.
 Dependências de terceiros: ver THIRD-PARTY.txt do Vista.
+
+## Conquistas e Steam
+
+O sistema de conquistas (formato dos arquivos), o atalho na biblioteca da Steam (`steam.rs`) e a forma de
+chegar à página do jogo na Steam (`steam_page.rs`, `steam_page.js`) seguem o **Cinder Deck** 4.0.1, de
+**Doug-metria** (https://github.com/Doug-metria/cinder-deck), Apache-2.0, que por sua vez deriva do **Taiga
+Launcher**, de GabrielTaiga (Apache-2.0), e se inspira no **NativeGameLink for Steam** e no **Millennium** (MIT).
+O código aqui foi reescrito em Rust e JavaScript para o LumeGX; nenhuma imagem ou pacote deles vem junto.
+
+As figuras das 55 conquistas (`crates/larp-achievements/art`) são do LumeGX: silhuetas geradas por IA (Google Gemini)
+a partir de descrições próprias, com a moldura, a textura e as cores aplicadas por código do projeto. Nenhuma é da
+Rockstar nem foi copiada de outro jogo.
+
+Os sons do aviso no jogo (`crates/larp-hle/assets`) vêm do Pixabay (Pixabay Content License): "Level Up", de
+**Universfield** (nº 191997), nas conquistas comuns, e "Success Vibraphone Triad", de **chisper** (nº 638320), nas de
+ouro e platina. Os dois tiveram o silêncio do começo cortado, o volume ajustado e o fim suavizado.

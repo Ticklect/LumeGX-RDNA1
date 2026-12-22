@@ -604,6 +604,16 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if let Ok(n @ 5..=8) = s.get("cpu_workers").parse::<u8>() {
         set(&mut e, "LARP_SUBRENDER_WORKERS", n.to_string());
     }
+    if !s.on("achievement_popup") {
+        set(&mut e, "LARP_ACHIEVEMENT_POPUP", "0".into());
+    }
+    // The original place and size are the layer's own.
+    if let place @ ("top" | "top-left" | "top-right" | "bottom-left" | "bottom-right") = s.get("achievement_place") {
+        set(&mut e, "LARP_ACHIEVEMENT_PLACE", place.into());
+    }
+    if let size @ ("small" | "large") = s.get("achievement_size") {
+        set(&mut e, "LARP_ACHIEVEMENT_SIZE", size.into());
+    }
     for piece in s.get("extra").split(';') {
         let Some((name, value)) = piece.split_once('=') else { continue };
         let name = name.trim();
@@ -615,6 +625,11 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         }
     }
     e
+}
+
+/// The file the game keeps its achievements in; none while the game folder is not known.
+pub fn achievements_file(s: &Settings, layer: Option<&Layer>) -> Option<std::path::PathBuf> {
+    Some(layer?.home.join("data").join(crate::paths::title_id(s.get("game_dir"))?).join(larp_achievements::FILE))
 }
 
 /// The game's command line after `larp.exe`.
@@ -1055,6 +1070,30 @@ mod tests {
         assert_eq!(hold(&Settings::default()).as_deref(), Some("all"));
         assert_eq!(hold(&Settings::parse("pipelines_all = off\n")).as_deref(), Some("drawn"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_achievement_popup_is_told_only_what_is_not_the_original() {
+        let d = scratch("popup-place");
+        let layer = layer_in(&d, false, false);
+        let told = |place: &str, size: &str, popup: &str| {
+            let mut s = Settings::default();
+            for (key, value) in [("achievement_place", place), ("achievement_size", size), ("achievement_popup", popup)] {
+                s.set(key, value);
+            }
+            // As the file keeps it, so that the keys are ones it knows.
+            let e = environment(&Settings::parse(&s.text()), &layer, true, "20260101-000000");
+            ["PLACE", "SIZE", "POPUP"].map(|n| e.iter().find(|(k, _)| *k == format!("LARP_ACHIEVEMENT_{n}")).map(|(_, v)| v.clone()))
+        };
+        assert_eq!(told("bottom", "medium", "on"), [None, None, None]);
+        for place in ["top", "top-left", "top-right", "bottom-left", "bottom-right"] {
+            assert_eq!(told(place, "medium", "on"), [Some(place.to_owned()), None, None]);
+        }
+        for size in ["small", "large"] {
+            assert_eq!(told("bottom", size, "on"), [None, Some(size.to_owned()), None]);
+        }
+        assert_eq!(told("middle", "huge", "off"), [None, None, Some("0".to_owned())]);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

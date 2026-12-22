@@ -32,6 +32,12 @@ const FEATURES: &[Feature] = &[
         revision: "3.0.2",
         kind: ChangeKind::Improved,
     },
+    Feature {
+        page: 9,
+        key: "achievement_popup",
+        revision: "3.1.0",
+        kind: ChangeKind::New,
+    },
 ];
 
 #[derive(Default)]

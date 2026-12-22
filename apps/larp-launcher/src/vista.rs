@@ -465,6 +465,7 @@ impl App {
             self.t("tab_advanced"),
             self.t("tab_tools"),
             self.tr("Comunidad", "Comunidade", "Community"),
+            self.tr("Logros", "Conquistas", "Achievements"),
         ];
         let size = if w < 970. {
             11.6
@@ -480,9 +481,9 @@ impl App {
                 .x
         });
         let mut x = l + if w < 990. { 174. } else { 185. };
-        let interval = ((zoom_btn.left() - x - 14. - widths.iter().sum::<f32>()) / 7.).clamp(4., 27.);
+        let interval = ((zoom_btn.left() - x - 14. - widths.iter().sum::<f32>()) / 8.).clamp(4., 27.);
         for (i, name) in labels.iter().enumerate() {
-            let page = if i == 7 { 7 } else { (i + 6) % 7 };
+            let page = [6, 0, 1, 2, 3, 4, 5, 7, TROPHIES][i];
             let active = page == self.page;
             let rect = area(
                 x - interval * 0.4,
@@ -1153,6 +1154,10 @@ impl App {
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(c::PAGE))
                 .show(ui, |ui| self.news(ui));
+        } else if self.page == TROPHIES {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(c::PAGE))
+                .show(ui, |ui| self.trophies_page(ui));
         } else if self.page == 6 {
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(c::PAGE))

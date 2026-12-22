@@ -64,7 +64,9 @@ impl Lang {
     }
 }
 
-static ES: [(&str, &str); 263] = [
+static ES: [(&str, &str); 265] = [
+    ("achievement_popup", "Aviso en el juego"),
+    ("achievement_popup_note", "Muestra un aviso con sonido sobre el juego al desbloquear un logro. Se guardan igual con esto apagado."),
     ("agility_missing", "Falta este componente obligatorio"),
     ("all_pipes", "Crear todas las canalizaciones en el menú"),
     ("all_pipes_note", "Activado: todas se crean en el menú antes de jugar; el primer inicio tarda más y no queda ninguna por crear durante el juego. Desactivado: solo las que usaron partidas anteriores; el resto se crea mientras juegas."),
@@ -330,7 +332,9 @@ static ES: [(&str, &str); 263] = [
     ("xess_missing", "Sin instalar o incompleto. Descarga 73 MB para usar Intel XeSS (reescalado y generación de fotogramas)."),
 ];
 
-static EN: [(&str, &str); 263] = [
+static EN: [(&str, &str); 265] = [
+    ("achievement_popup", "Popup in the game"),
+    ("achievement_popup_note", "Shows a popup with a chime over the game when an achievement unlocks. They are kept all the same with this off."),
     ("agility_missing", "missing (required)"),
     ("all_pipes", "Make every pipeline at the menu"),
     ("all_pipes_note", "On: every pipeline is made at the menu before play; a longer first start, nothing left to make while you play. Off: only those earlier runs drew; the rest are made during play"),
@@ -596,7 +600,9 @@ static EN: [(&str, &str); 263] = [
     ("xess_missing", "not there or incomplete: Get it (73 MB) for the Intel XeSS upscaler and frame generation choices"),
 ];
 
-static PT: [(&str, &str); 263] = [
+static PT: [(&str, &str); 265] = [
+    ("achievement_popup", "Aviso no jogo"),
+    ("achievement_popup_note", "Mostra um aviso com som sobre o jogo quando uma conquista desbloqueia. Elas são guardadas mesmo com isto desligado."),
     ("agility_missing", "faltando (obrigatório)"),
     ("all_pipes", "Criar todos os pipelines no menu"),
     ("all_pipes_note", "Ligado: todos são criados no menu antes de jogar; a primeira abertura demora mais e nenhum fica para criar durante o jogo. Desligado: só os que partidas anteriores usaram; o resto é criado enquanto você joga"),

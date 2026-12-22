@@ -237,6 +237,8 @@ enum Then {
     Reset,
     /// The new launcher opened, this one closed (after an update).
     Relaunch,
+    /// The game put in the player's Steam library, taken out of it, or Steam opened for it.
+    Steam(SteamWork),
 }
 
 /// A question or a note, shown in the launcher's own window. Not Windows' message box:
@@ -255,6 +257,10 @@ pub struct App {
     highlights: Highlights,
     hub: Hub,
     news: News,
+    trophies: Trophies,
+    /// Started by Steam's shortcut, and something was in the way of the game: PLAY is pressed
+    /// once the window is there, so that it says what.
+    pub play_first: bool,
     gallery: Option<egui::TextureHandle>,
     /// Home's coast art, alive (palms, clouds, water, birds): made at Home's first paint.
     /// None with `hero_tried` set: its art did not load, and the still picture is shown.
@@ -335,9 +341,8 @@ impl App {
             s.set("share_logs", "off");
         }
         play::sync_from_game(&mut s, root.layer.as_ref());
-        let pref = std::fs::read_to_string(root.dir.join("LumeVista.lang")).unwrap_or_default();
-        let lang = Self::lang_of(lang_arg.as_deref().unwrap_or(pref.trim()));
-        let page = if page_arg == Some(8) { 7 } else { page_arg.filter(|&p|p<=7).unwrap_or(6) };
+        let lang = Self::lang_of(&lang_arg.unwrap_or_else(|| Self::saved_lang(&root)));
+        let page = if page_arg == Some(8) { 7 } else { page_arg.filter(|&p| p <= 7 || p == TROPHIES).unwrap_or(6) };
         let layer = root.layer.clone();
         let (tx, rx) = channel();
         std::thread::spawn(move || {
@@ -348,6 +353,8 @@ impl App {
             highlights: Highlights::load(&root.dir, first_open),
             hub: Hub::new(&root),
             news: News::default(),
+            trophies: Trophies::default(),
+            play_first: false,
             gallery: None,
             hero: None,
             hero_tried: false,
@@ -396,7 +403,12 @@ impl App {
         Some(rx)
     }
 
-    fn lang_of(code: &str) -> Lang {
+    /// The language chosen in the window (its code), empty where none was.
+    pub fn saved_lang(root: &Root) -> String {
+        std::fs::read_to_string(root.dir.join("LumeVista.lang")).unwrap_or_default().trim().to_owned()
+    }
+
+    pub fn lang_of(code: &str) -> Lang {
         Lang::from_code(code).unwrap_or_else(|| {
             use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
             // SAFETY: a plain query.
@@ -520,6 +532,7 @@ impl App {
             Then::ShowCenter(_) => {self.page=5;self.hub.jump=true;}
             Then::ReviewUpdate(release) => self.confirm_release(release),
             Then::Nothing => {}
+            Then::Steam(work) => self.start_steam(work),
             Then::Deps(sets) => self.start_task(Work::Deps(sets)),
             Then::Saves(None) => self.s.set("saves_import", "declined"),
             Then::Saves(Some(folder)) => self.import_saves(&folder),
@@ -1146,6 +1159,7 @@ impl App {
                 self.music_after_game(ctx);
             }
         }
+        self.poll_steam();
         if let Some(rx) = &self.logs_rx
             && let Ok(done) = rx.try_recv()
         {
@@ -1261,6 +1275,7 @@ impl App {
         ctx.input(|i| {
             if i.modifiers.ctrl && !i.modifiers.alt {
                 if i.key_pressed(egui::Key::Num7){self.page=7;}
+                if i.key_pressed(egui::Key::Num8) {self.page = TROPHIES;}
                 if i.key_pressed(egui::Key::Num0) {self.page=6;}
                 let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6];
                 for (n, k) in keys.iter().enumerate() {
@@ -1269,10 +1284,10 @@ impl App {
                     }
                 }
                 if i.key_pressed(egui::Key::PageDown) {
-                    self.page = [1,2,3,4,5,7,0,6][self.page];
+                    self.page = [1, 2, 3, 4, 5, 7, 0, TROPHIES, 6, 6][self.page];
                 }
                 if i.key_pressed(egui::Key::PageUp) {
-                    self.page = [6,0,1,2,3,4,7,5][self.page];
+                    self.page = [6, 0, 1, 2, 3, 4, TROPHIES, 5, 6, 7][self.page];
                 }
             } else if i.key_pressed(egui::Key::Enter) && !i.modifiers.any() {
                 play = true;
@@ -1328,6 +1343,15 @@ fn banner(ui: &mut egui::Ui, s: &str, warn: bool) {
 include!("highlights.rs");
 include!("interior.rs");
 impl eframe::App for App {
+    /// Called before every drawing, and alone where Windows lost the one asked for: the page that
+    /// looks at the achievements' file would then sleep until the mouse came by.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // A minimized window is drawn as it comes back, and looks then.
+        if self.page == TROPHIES && ctx.input(|i| i.viewport().minimized) != Some(true) {
+            ctx.request_repaint_after(TROPHIES_LOOK);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.first_frames(&ctx);
@@ -1341,7 +1365,8 @@ impl eframe::App for App {
         }
         paint_glows(&ctx);
         if self.updating() && ctx.input(|i|i.viewport().close_requested()){ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);}
-        if enter && self.page!=7 && self.page!=5 && self.root.layer.is_some() {
+        let first = self.frames > 3 && std::mem::take(&mut self.play_first);
+        if first || (enter && self.page!=7 && self.page!=5 && self.root.layer.is_some()) {
             self.play(&ctx, 0);
         }
         // No question is put to the player over the opening: it waits for the window.
@@ -1411,6 +1436,7 @@ include!("icons.rs");
 include!("news.rs");
 include!("lab_ui.rs");
 include!("center.rs");
+include!("trophies.rs");
 
 
 
