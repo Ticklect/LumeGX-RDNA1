@@ -32,7 +32,7 @@ pub const EPOCH: u32 = 2;
 /// says which a host takes). Raised for a change to what that path makes.
 pub const REVISIONS: &[(&str, u32)] = &[
     // Programs lowered with the forms for 32-lane waves (`host_uses_wave32`).
-    ("wave32", 1),
+    ("wave32", 3),
     // A host of 64-lane waves retrying with the 32-lane forms what does not
     // translate for 64 (`host_runs_wave64`).
     ("wave64_retry", 1),
@@ -64,6 +64,10 @@ pub const REVISIONS: &[(&str, u32)] = &[
     ("structured_exits", 1),
     // Branches on a negation made branches on the condition, on AMD (on unless `LARP_AMD_BRANCHES=0`).
     ("amd_branches", 1),
+    // Graphics stages' user data read at rows the driver cannot know (`lower::hidden_user_rows`).
+    ("hidden_user_rows", 1),
+    // Reciprocals a rounding reads soon, rounded to nearest (`lower::nearest_reciprocals`).
+    ("nearest_reciprocals", 1),
 ];
 
 /// Whether this host takes the path of the revision named `name`; one not
@@ -86,6 +90,8 @@ fn takes(name: &str) -> bool {
         "same_loads" => super::unseen_old::same_loads(),
         "structured_exits" => super::structured_exits(),
         "amd_branches" => super::amd_branches(),
+        "hidden_user_rows" => lower::hidden_user_rows(),
+        "nearest_reciprocals" => lower::nearest_reciprocals(),
         _ => true,
     }
 }

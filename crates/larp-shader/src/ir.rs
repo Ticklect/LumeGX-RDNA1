@@ -753,10 +753,7 @@ thread_local! {
 
 /// Runs `f` with [`gone_on`] for the program being translated on this thread.
 pub(crate) fn with_gone<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let before = GONE.replace(on);
-    let r = f();
-    GONE.set(before);
-    r
+    crate::setting::with(&GONE, on, f)
 }
 
 /// The natural loops of a reducible graph: per header, the blocks of its loop (the header,

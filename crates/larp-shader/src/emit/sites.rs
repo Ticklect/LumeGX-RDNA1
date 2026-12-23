@@ -435,6 +435,11 @@ pub(super) fn feed(hash: u64, f: &mut super::by_hash::Feed) -> bool {
     };
     f.u64(7);
     f.list(sites, feed_site);
+    if super::host_ray_queries() {
+        // The committed hit is asked only of a query that has one (`rayquery::ray_committed`):
+        // raised for a change to what the sites' queries make, on the hosts that trace them.
+        f.u64(1);
+    }
     if counted() {
         f.u32(first_ordinal(hash));
     }

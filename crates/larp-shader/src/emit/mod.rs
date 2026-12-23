@@ -586,15 +586,24 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
     let b = s.entry;
     let h = s.user_data_handle();
     s.user_data = 1;
-    let row = s.m.i32(0);
-    let r = s.op(b, "cbufferLoadLegacy.i32", bitcode::Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, row]);
+    let mut user_data = vec![UserData { index: 0, slot: 0, root: RootType::Other(USER_QUAD_MASK), dword: 0 }];
+    let mut row = s.m.i32(0);
+    let load = |s: &mut shader::Shader, row| s.op(b, "cbufferLoadLegacy.i32", bitcode::Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, row]);
+    if lower::hidden_user_rows() {
+        // (`shader::USER_ZERO`: the row of the mask is one the driver cannot know)
+        s.user_data = 2;
+        user_data.push(UserData { index: 1, slot: 0, root: RootType::Other(shader::USER_ZERO), dword: 0 });
+        let r = load(&mut s, row);
+        row = s.m.extract(b, r, 1);
+    }
+    let r = load(&mut s, row);
     let mask = s.m.extract(b, r, 0);
     s.kill_by_quad_mask(b, 0, mask);
     s.m.terminate(b, bitcode::Term::Ret);
     Ok(HostShader {
         stage: HwStage::Ps,
         dxil: s.finish(),
-        user_data: vec![UserData { index: 0, slot: 0, root: RootType::Other(USER_QUAD_MASK), dword: 0 }],
+        user_data,
         samplers: Vec::new(),
         static_samplers: Vec::new(),
         root_cbvs: Vec::new(),
@@ -929,7 +938,10 @@ fn emit_forms(
             return local.map(|(shader, _)| shader);
         }
     }
-    let original = emit_program(c, native, p, st, io, res);
+    // (a form that would leave a barrier behind a branch the group's console waves may take
+    // apart, here or below: the program as lane pairs, which put in none)
+    let pairs = || lane_pairs(c, native, p);
+    let original = pairs_if_apart(emit_program(c, native, p, st, io, res), pairs);
     // A console wave64 compute program on a host that runs the console's waves (64 lanes,
     // AMD) refused where not every lane runs: once more without its early-outs, then
     // without its skips, as the 32-lane forms below do. Both forms are the program as it
@@ -972,7 +984,7 @@ fn emit_forms(
         // A program named in [`by_hash`]: as the console runs it, two console lanes to a
         // host thread ([`lane_pairs`]).
         if by_hash::rule(c) == Some(by_hash::Rule::LanePairs) {
-            let paired = lane_pairs(c, native, p);
+            let paired = pairs();
             if done(&paired) {
                 return paired.map(|(shader, _)| shader);
             }
@@ -1021,7 +1033,7 @@ fn emit_forms(
         let forms = [form(ir::without_early_outs(p)), form(ir::without_skips(p, false))];
         for f in &forms {
             if let Some((p, st, io, res)) = f {
-                let again = emit_program(c, native, p, st, io, res);
+                let again = pairs_if_apart(emit_program(c, native, p, st, io, res), pairs);
                 if done(&again) {
                     return again.map(|(shader, _)| shader);
                 }
@@ -1037,7 +1049,7 @@ fn emit_forms(
                 // lane runs, where the two host waves can exchange.
                 let deep = form(ir::without_skips(p, true));
                 if let Some((p, st, io, res)) = &deep {
-                    let again = emit_program(c, native, p, st, io, res);
+                    let again = pairs_if_apart(emit_program(c, native, p, st, io, res), pairs);
                     if done(&again) {
                         return again.map(|(shader, _)| shader);
                     }
@@ -1166,6 +1178,8 @@ fn emit_forms(
 #[cfg(test)]
 thread_local! {
     /// How many branches the last [`widen`] on this thread took wave-wide, for tests.
+    /// Programs taken as lane pairs ([`lane_pairs`]).
+    pub(super) static PAIRED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static WIDENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -1280,6 +1294,21 @@ fn corner_index_mask() -> u32 {
     }
 }
 
+/// `form`; where it was refused because its barriers would stand where the group's console
+/// waves may not all come ([`lower::WAVES_APART`]), the program as `pairs` makes it, before
+/// any form is tried that has each half wave on its own. The refusal stays if that is none.
+fn pairs_if_apart(
+    form: Result<(HostShader, Option<u32>), ShaderError>,
+    pairs: impl FnOnce() -> Result<(HostShader, Option<u32>), ShaderError>,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    if matches!(&form, Err(ShaderError::Unsupported { what, .. }) if *what == lower::WAVES_APART)
+        && let Ok(paired) = pairs()
+    {
+        return Ok(paired);
+    }
+    form
+}
+
 /// A console wave64 compute program for a host of 32-lane waves, exact and without a group
 /// barrier in its body: the program as the console runs it, each host thread running two
 /// console lanes.
@@ -1292,9 +1321,11 @@ fn corner_index_mask() -> u32 {
 /// `n + 32` of a console wave: a host wave of 32 holds all 64, and a ballot, a reduction, a
 /// first-lane read is the console wave's without anything crossing between host waves.
 ///
-/// For a thread group of whole console waves that uses no group memory (the console waves of
-/// a group then share nothing; each is a host wave of the group's `threads / 2` host
-/// threads).
+/// For a thread group of whole console waves (each is a host wave of the group's
+/// `threads / 2` host threads). Group memory is read and written by each of a thread's two
+/// lanes for itself, first lane first, as the console wave's lanes do at one instruction;
+/// the group's barriers are met by every host thread as often as by every console thread
+/// (none inside a per-lane branch: the rewrite refuses those).
 fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<(HostShader, Option<u32>), ShaderError> {
     let per_lane = structure::structure(p)?;
     let wide: std::collections::HashSet<usize> =
@@ -1302,6 +1333,8 @@ fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<
     let st = structure::structure_wide(p, &wide)?;
     let io = io::raise(p, native)?;
     let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+    #[cfg(test)]
+    PAIRED.set(PAIRED.get() + 1);
     lower::take_needs();
     let r = lower::with_lane_pairs(|| emit_program(c, native, p, &st, &io, &res));
     lower::take_needs();

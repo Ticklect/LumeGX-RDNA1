@@ -18,9 +18,12 @@
 // above 255; it counts where the relative difference of its depth to the pixel's (with the dwords at +8 of table 1
 // +0's constants) is below a bound made from the normal. The lane stores the weighted means of value and class the
 // same way (0x242c). The lanes whose cell value at +0xa0 is above 10 and whose class is 0 (0x21b8, 0x21e8, 0x220c)
-// store instead the square root of the sum of their value and the values of eight lanes of the wave at dx, dy =
+// store instead the square root of the mean of their value and the values of eight lanes of the wave at dx, dy =
 // +-2 (below, "The eight reads"). The constants' names are not read; the arithmetic and the addresses are the
-// console's.
+// console's, but for the mean of the nine.
+// The mean is ours: the console adds the nine values and divides by nothing, so where more than a ninth of the light
+// arrives the value outgrows its six bits and runs into the class above it. Every other lane stores one value of
+// 0 to 1 in those bits. Found by Zedjones (vodka 951bb665).
 //
 // Made from the translation, decompiled, its bindings restored as shaders/replace/README.md states them: heap views
 // through ResourceDescriptorHeap typed as the translation's handles (Texture2D<float4>, RWTexture2D<float4>,
@@ -1550,7 +1553,7 @@ void comp_main()
     {
         _5311 = xch[_5307];
     }
-    precise float _5349 = asfloat(_5311) + asfloat(_5305);
+    precise float _5349 = (asfloat(_5311) + asfloat(_5305)) * (1.0f / 9.0f);
     uint _5351 = _4915 ? asuint(_5349) : _4854;
     precise float _5357 = 0.5f + asfloat(_1103 ? (_4852 ? _1077 : (_1103 ? asuint((_4839 || (_4845 == 0.0f)) ? 0.0f : _4846) : _4805)) : _4805);
     uint _5371 = _1103 ? ((_926 ? false : (0.0f == asfloat(_4826))) ? 0u : (_1103 ? uint(asfloat(_1103 ? asuint(_5357) : _5351)) : _5351)) : _5351;

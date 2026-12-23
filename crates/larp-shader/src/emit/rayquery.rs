@@ -460,8 +460,10 @@ impl<'a> Lower<'a> {
     }
 
     /// At X', under the guard: the outputs and the committed field registers from the
-    /// committed hit, in lanes that traced; a miss elsewhere. Diagnostics builds count the
-    /// hits and keep samples of them.
+    /// committed hit, in lanes that traced; a miss elsewhere. What only a hit has (its distance,
+    /// face, barycentrics and numbers) is asked of the query only where there is one: DXR leaves
+    /// the answer, and the asking, undefined on a miss. Diagnostics builds count the hits and
+    /// keep samples of them.
     fn ray_committed(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
         let (rq, traced, ray) = self.open_query(s)?;
         let (i1, i32t, f32t) = (self.s.t.i1, self.s.t.i32, self.s.t.f32);
@@ -477,6 +479,8 @@ impl<'a> Lower<'a> {
         // (COMMITTED_TRIANGLE_HIT)
         let one = self.s.m.i32(1);
         let hit = self.s.m.cmp(d, pred::EQ, status, one);
+        let on_hit = self.begin_guarded(Some(hit));
+        let d = self.cur;
         let t = self.s.op(d, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
         let front = self.s.op(d, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]);
         let needs_bary = site.outputs.iter().any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ));
@@ -485,10 +489,13 @@ impl<'a> Lower<'a> {
         // (for the samples: the geometry index itself)
         let geometry = self.s.op(d, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
         let (fls, zero, no_t) = (self.s.m.bool(false), self.s.m.i32(0), self.s.m.f32(0));
-        let mut values = vec![(hit, fls), (t, no_t), (front, fls), (geometry, zero)];
+        let mut values = vec![(t, no_t), (front, fls), (geometry, zero)];
         values.extend(bary.iter().flatten().map(|&v| (v, no_t)));
         values.extend(fields.iter().map(|&v| (v, zero)));
-        let out = self.end_guarded(gate, &values);
+        let of_hit = self.end_guarded(on_hit, &values);
+        let mut traced_values = vec![(hit, fls)];
+        traced_values.extend(of_hit.into_iter().zip(&values).map(|(v, &(_, miss))| (v, miss)));
+        let out = self.end_guarded(gate, &traced_values);
         let j = self.cur;
         let (hit, t, front, geometry) = (out[0], self.as_int(out[1]), out[2], out[3]);
         let bary: Vec<V> = out[4..4 + 2 * usize::from(needs_bary)].iter().map(|&v| self.as_int(v)).collect();

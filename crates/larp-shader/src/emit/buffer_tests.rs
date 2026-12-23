@@ -92,6 +92,41 @@ fn nearest(a: u32, d: u32) -> u32 {
     best
 }
 
+/// A model of `Lower::nearest_reciprocal`: the bits of `1 / a` from the bits `q` of a quotient
+/// some steps off.
+fn model_reciprocal(a: u32, q: u32) -> u32 {
+    let e = a >> 23 & 0xFF;
+    if !(1..=252).contains(&e) {
+        return q;
+    }
+    let m = a & 0x7F_FFFF | 0x80_0000;
+    let x = (q & 0x7FFF_FFFF).wrapping_sub(252u32.wrapping_sub(e) << 23);
+    let steps = m.wrapping_mul(9).wrapping_sub(m.wrapping_mul(x).wrapping_mul(2)) / (2 * m);
+    q.wrapping_add(steps).wrapping_sub(4)
+}
+
+/// A quotient up to three steps off its reciprocal, as D3D lets a divide be, is moved to the
+/// nearest one, at every exponent whose reciprocal is a normal number; the others stay.
+#[test]
+fn a_reciprocal_some_steps_off_is_moved_to_the_nearest() {
+    let mantissas = (0..1 << 23).step_by(8191).chain([1, 2, 0x7F_FFFE, 0x7F_FFFF, 984 << 14 & 0x7F_FFFF]);
+    for m in mantissas {
+        for e in (1..=252).step_by(1 + (m as usize % 7)) {
+            for sign in [0, 1 << 31] {
+                let a = sign | e << 23 | m;
+                let want = (1.0 / f32::from_bits(a)).to_bits();
+                for off in -3i32..=3 {
+                    assert_eq!(model_reciprocal(a, want.wrapping_add_signed(off)), want, "1 / {a:#010x}, {off} steps off");
+                }
+            }
+        }
+    }
+    for a in [0f32, -0.0, f32::INFINITY, f32::NAN, 1e-40, f32::from_bits(253 << 23), f32::MAX] {
+        let q = (1.0 / a).to_bits();
+        assert_eq!(model_reciprocal(a.to_bits(), q), q);
+    }
+}
+
 /// Every code of every width from 2 to 16 gives the nearest float by the
 /// method `norm_quotient` takes for its width, and by `exact_norm` for any.
 #[test]
@@ -190,14 +225,23 @@ mod gpu {
     /// `ResourceHeap` parameter; the body sets `s7`), for descriptors the
     /// body picks from it.
     fn build_cs(body: &[u32], heap: bool) -> HostShader {
-        build_cs_full(body, heap, [1, 1, 1], false, false, None, |_| {})
+        build_cs_full(body, heap, [1, 1, 1], false, false, None, 0, |_| {})
     }
 
     /// [`build_cs`] for `threads`, a wave64 program with `wave64`; `emitted`: through
     /// [`super::super::emit`] (its retries included, such as taking per-lane branches
     /// wave-wide), else lowered once.
     fn build_cs_with(body: &[u32], heap: bool, threads: [u32; 3], wave64: bool, emitted: bool) -> HostShader {
-        build_cs_full(body, heap, threads, wave64, emitted, None, |_| {})
+        build_cs_full(body, heap, threads, wave64, emitted, None, 0, |_| {})
+    }
+
+    /// `body` as `emit` translates it for a host of 32-lane or 64-lane waves, with `lds` blocks
+    /// of 512 bytes of shared memory.
+    fn build_lds_cs(body: &[u32], threads: [u32; 3], wave64: bool, lds: u32, host_wave32: bool) -> HostShader {
+        let was = lower::TEST_HOST_WAVE32.replace(Some(host_wave32));
+        let shader = build_cs_full(body, false, threads, wave64, true, None, lds, |_| {});
+        lower::TEST_HOST_WAVE32.set(was);
+        shader
     }
 
     fn build_cs_with_table_entry(
@@ -206,7 +250,7 @@ mod gpu {
         extra_uav: Option<u32>,
         check: impl FnOnce(&lower::Lowered),
     ) -> HostShader {
-        build_cs_full(body, heap, [1, 1, 1], false, false, extra_uav, check)
+        build_cs_full(body, heap, [1, 1, 1], false, false, extra_uav, 0, check)
     }
 
     fn build_cs_full(
@@ -216,6 +260,7 @@ mod gpu {
         wave64: bool,
         emitted: bool,
         extra_uav: Option<u32>,
+        lds_blocks: u32,
         check: impl FnOnce(&lower::Lowered),
     ) -> HostShader {
         let mut words = vec![s_mov_b32(5, 0x80)];
@@ -259,7 +304,7 @@ mod gpu {
                 slot: 1,
             }],
             io: StageIo::Cs(ComputeIo {
-                rsrc2: 5 << 1, // 5 user SGPRs: s0..s4
+                rsrc2: 5 << 1 | lds_blocks << 15, // 5 user SGPRs: s0..s4
                 threads,
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -1030,6 +1075,176 @@ mod gpu {
             assert_eq!(widened, 0, "wave32 host {host_wave32}: {handles:?}");
             assert!(all_non_uniform(&handles), "wave32 host {host_wave32}: {handles:?}");
         }
+    }
+
+    /// A branch each wave takes by its own count of lanes (`v_cmp_eq_u32 vcc, k, v0`,
+    /// `s_bcnt1_i32_b64 s20, vcc`, `s_cbranch_scc0`; `k`: a constant 0..=64, or a scalar of the
+    /// group alone for `None`) around a read of lane 32, which the halves of a wave on a
+    /// 32-lane host exchange at a barrier, and an `s_barrier` too if `own`.
+    fn wave_branch(by_lane: bool, own: bool) -> Vec<u32> {
+        // v_readlane_b32 s21, v0, 32; v_mov_b32 v1, s21
+        let mut region = vec![0xD760_0000 | 21, 256 | 160 << 9, vop1(0x001, 1, sgpr(21))];
+        if own {
+            region.push(S_BARRIER);
+        }
+        let skip = region.len() as u32;
+        let mut body = if by_lane {
+            vec![v_cmp_eq_v0(3), 0xBE80_0000 | 20 << 16 | 0x10 << 8 | VCC_LO]
+        } else {
+            // s_cmp_lg_u32 s0, 0
+            vec![0xBF00_0000 | 7 << 16 | 128 << 8]
+        };
+        body.push(0xBF84_0000 | skip); // s_cbranch_scc0
+        body.extend(region);
+        body
+    }
+
+    /// `body` translated for a host of 32-lane or 64-lane waves in a group of `threads`, and how
+    /// often it was tried as lane pairs.
+    fn paired(body: &[u32], threads: u32, host_wave32: bool) -> (HostShader, usize) {
+        super::super::PAIRED.set(0);
+        let was = lower::TEST_HOST_WAVE32.replace(Some(host_wave32));
+        let shader = build_cs_with(body, false, [threads, 1, 1], true, true);
+        lower::TEST_HOST_WAVE32.set(was);
+        (shader, super::super::PAIRED.get())
+    }
+
+    /// On a host of 32-lane waves a group of several console waves is not left with a barrier of
+    /// ours behind a branch each wave takes by its own lanes: the program is made as lane pairs.
+    /// Not where one console wave is the whole group, where the group decides as one, where the
+    /// program has a barrier of its own there, or on a host of 64-lane waves.
+    #[test]
+    fn a_barrier_of_ours_behind_a_branch_the_waves_take_apart_is_refused() {
+        for (by_lane, own, threads, host_wave32, want) in [
+            (true, false, 256, true, 1),
+            (true, false, 64, true, 0),
+            (false, false, 256, true, 0),
+            (true, true, 256, true, 0),
+            (true, false, 256, false, 0),
+        ] {
+            let (_, tried) = paired(&wave_branch(by_lane, own), threads, host_wave32);
+            assert_eq!(tried, want, "by lane {by_lane}, own barrier {own}, {threads} threads, wave32 host {host_wave32}");
+        }
+    }
+
+    /// Only that refusal asks for lane pairs, before anything else is tried; where they do not
+    /// translate the refusal stands and the later forms are tried.
+    #[test]
+    fn lane_pairs_come_first_after_that_refusal_and_after_no_other() {
+        use super::super::pairs_if_apart;
+        let (shader, _) = paired(&wave_branch(true, false), 256, true);
+        let refused = |what| Err(crate::ShaderError::Unsupported { offset: 0, what });
+        let asked = std::cell::Cell::new(0);
+        let pairs = || {
+            asked.set(asked.get() + 1);
+            Ok((shader.clone(), Some(32)))
+        };
+        assert!(matches!(pairs_if_apart(refused(lower::WAVES_APART), pairs), Ok((_, Some(32)))));
+        assert_eq!(asked.get(), 1);
+        assert!(pairs_if_apart(refused(lower::MASK_ELSEWHERE), pairs).is_err());
+        assert!(matches!(pairs_if_apart(Ok((shader.clone(), None)), pairs), Ok((_, None))));
+        assert_eq!(asked.get(), 1);
+        let kept = pairs_if_apart(refused(lower::WAVES_APART), || refused("no pairs"));
+        assert!(matches!(kept, Err(crate::ShaderError::Unsupported { what, .. }) if what == lower::WAVES_APART));
+        assert!(lower::needs_every_lane(lower::WAVES_APART));
+    }
+
+    /// VOP2 `op vdst, src0, v<vsrc1>`.
+    const fn vop2(op: u8, vdst: u8, src0: u16, vsrc1: u8) -> u32 {
+        (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    /// DS `op vdst, v<addr>, v<data> offset:offset`.
+    const fn ds(op: u8, vdst: u8, addr: u8, data: u8, offset: u16) -> [u32; 2] {
+        [0x36 << 26 | (op as u32) << 18 | offset as u32, (vdst as u32) << 24 | (data as u32) << 8 | addr as u32]
+    }
+
+    /// The body of a 64-thread, 64-lane program in which each lane takes a place from `counters`
+    /// counters in shared memory; `v0` is 0 where every lane had the same place at each. Lanes 32
+    /// to 63 wait for a load before the first counter, lanes 0 to 31 before the others.
+    fn places(counters: u16) -> Vec<u32> {
+        // v5 = 1 + a zero from memory in the lanes the comparison `op` (32, v3) names
+        let late = |body: &mut Vec<u32>, op: u32| {
+            body.push(0x7C00_0000 | op << 17 | 3 << 9 | 160); // v_cmp vcc, 32, v3
+            body.push(vop1(0x001, 5, 128));
+            body.push(0xBE80_0000 | 20 << 16 | 4 << 8 | 126); // s_mov_b64 s[20:21], exec
+            body.push(0x8000_0000 | 0x0F << 23 | 126 << 16 | 106 << 8 | 126); // s_and_b64 exec, exec, vcc
+            body.extend(mubuf(0x0C, 5, 0, 8, false, 128)); // buffer_load_dword v5
+            body.push(0xBE80_0000 | 126 << 16 | 4 << 8 | 20); // s_mov_b64 exec, s[20:21]
+            body.push(vop2(0x25, 5, 129, 5)); // v_add_nc_u32 v5, 1, v5
+        };
+        let mut body = vec![vop1(0x001, 7, 128), vop1(0x001, 3, vgpr(0))]; // v7 = 0, v3 = the thread
+        for k in 0..=counters {
+            body.extend(ds(0x0D, 0, 7, 7, 4 * k)); // ds_write_b32
+        }
+        body.push(S_BARRIER);
+        late(&mut body, 0xC3); // v_cmp_le_u32
+        body.extend(ds(0x20, 6, 7, 5, 0)); // ds_add_rtn_u32 v6
+        for k in 1..counters {
+            late(&mut body, 0xC4); // v_cmp_gt_u32
+            body.extend(ds(0x20, 2, 7, 5, 4 * k)); // v2
+            body.push(vop2(0x1D, 2, vgpr(6), 2)); // v_xor_b32 v2, v6, v2
+            body.extend(ds(0x0A, 0, 7, 2, 4 * counters)); // ds_or_b32
+        }
+        body.push(S_BARRIER);
+        body.extend(ds(0x36, 0, 7, 0, 4 * counters)); // ds_read_b32 v0
+        body
+    }
+
+    /// The atomics on shared memory in a translation (`atomicrmw` records).
+    fn atomics(shader: &HostShader) -> usize {
+        let mut n = 0;
+        lower::int_image_load_tests::dxil_records(&shader.dxil, |blk, code, _| n += usize::from(blk == Some(12) && code == 38));
+        n
+    }
+
+    /// The two host waves of a 64-lane wave alone in its group take turns at its counters where
+    /// it has several: each counter twice, once for either half. One counter alone gives each
+    /// lane a place in some order, which is all it can mean.
+    #[test]
+    fn the_halves_of_a_wave_take_turns_at_several_counters() {
+        let build = |counters, threads: u32, wave32| build_lds_cs(&places(counters), [threads, 1, 1], true, 1, wave32);
+        let of = |counters, threads, wave32| atomics(&build(counters, threads, wave32));
+        assert_eq!(of(3, 64, true), 2 * 3 + of(3, 64, false) - 3 + (of(1, 64, true) - of(1, 64, false)));
+        assert_eq!(of(2, 128, true) - of(2, 128, false), of(1, 128, true) - of(1, 128, false));
+        // On the card each lane has one place at all of them, group after group. (WARP's waves
+        // are narrower than 32 lanes: it takes no such program.)
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        match device(false) {
+            Ok(host) => {
+                let got = run(&host, &build(3, 64, true), &vec![[0; 4]; 4096], None).expect("the card");
+                let wrong = got.iter().filter(|&&v| v != 0).count();
+                assert_eq!(wrong, 0, "groups with a lane of different places, of {}", got.len());
+            }
+            Err(e) => eprintln!("no SM 6.6 hardware device ({e}); skipped"),
+        }
+    }
+
+    /// A reciprocal a rounding reads soon is the nearest one on a host of 32-lane waves,
+    /// 1 / 984 among them; and it is found through moves and one multiply, not through two.
+    #[test]
+    fn a_reciprocal_that_is_rounded_soon_is_the_nearest() {
+        const RCP: u16 = 0x02A;
+        const CEIL: u16 = 0x022;
+        let build = |body: &[u32], wave32| build_lds_cs(body, [1, 1, 1], false, 0, wave32);
+        let rcp = vop1(RCP, 0, vgpr(1));
+        let mul = |d, s| vop2(0x08, d, vgpr(s), 2); // v_mul_f32 vd, vs, v2
+        let grows = |body: &[u32]| build(body, true).dxil.len() > build(body, false).dxil.len();
+        assert!(grows(&[rcp, vop1(CEIL, 5, vgpr(0)), vop1(0x001, 0, vgpr(5))]));
+        assert!(grows(&[rcp, mul(5, 0), vop1(0x001, 6, vgpr(5)), vop1(CEIL, 0, vgpr(6))]));
+        assert!(!grows(&[rcp, mul(5, 0), mul(5, 5), vop1(CEIL, 0, vgpr(5))]));
+        assert!(!grows(&[rcp]));
+        assert!(!grows(&[vop1(0x02B, 0, vgpr(1)), vop1(CEIL, 0, vgpr(0))])); // v_rcp_iflag_f32
+        // The value itself: ceil(rcp) is kept in v5 and rcp stored.
+        let shader = build(&[rcp, vop1(CEIL, 5, vgpr(0)), vop2(0x1D, 5, vgpr(5), 5), vop2(0x1C, 0, vgpr(0), 5)], true);
+        let mut cases: Vec<[u32; 4]> = (1..=4096u32).map(|n| [(n as f32).to_bits(), 0, 0, 0]).collect();
+        cases.extend((0..2048u32).map(|n| [n.wrapping_mul(0x9E37_79B9) & 0xBFFF_FFFF | 0x0080_0000, 0, 0, 0]));
+        run_cases(&shader, &cases, |backend, [a, ..], got| {
+            let want = 1.0 / f32::from_bits(a);
+            if want.is_normal() {
+                assert_eq!(got, want.to_bits(), "{backend}: 1 / {}", f32::from_bits(a));
+            }
+        });
     }
 
     /// A panic inside [`lower::with_split_joins`] (caught, as a compile worker does) leaves the

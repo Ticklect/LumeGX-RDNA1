@@ -29,6 +29,8 @@
     0xf8f50ab85e7b10bb, // CS_DrawBatch (without skips; 18 branches left out)
     0xdf3cf10a274e26ca, // CS_Emit_Static_Cylinder (without skips; 10 branches left out)
     0x92c12c7a7d607a9a, // CS_GenBlurArgs (without skips; 4 branches left out)
+    0x1e39de85388c6540, // CS_GenerateNonPowerOfTwoAlongXMips (the same code as the next)
+    0xb208a056b297b48d, // CS_GenerateNonPowerOfTwoAlongXYMips (the same code as the next)
     0x7c4002c5baa28f33, // CS_GenerateNonPowerOfTwoAlongYMips (without skips; 4 branches left out)
     0x647443e8b7b68415, // CS_GeneratePowerOfTwoMips (without skips; 4 branches left out)
     0x9d1d228b02e56a96, // CS_GenerateRayBinOffsets (without skips; 13 branches left out)

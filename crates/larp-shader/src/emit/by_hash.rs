@@ -241,9 +241,10 @@ pub(super) enum Rule {
     /// A console wave64 compute program on a host of 32-lane waves: before any other form
     /// for such a host, the program as the console runs it with every thread carrying two
     /// console lanes (`lane_pairs` in the parent module). A host wave then is a whole console
-    /// wave and gives the wave-wide values itself: no group barrier, no group memory but the
-    /// dword the host waves count themselves with. The entry's comment names the wave-wide
-    /// values and why each half-wave's own would be wrong.
+    /// wave and gives the wave-wide values itself: no group barrier and no group memory of its
+    /// own but the dword the host waves count themselves with (the program's own group memory
+    /// and barriers stay as they are). The entry's comment names the wave-wide values and why
+    /// each half-wave's own would be wrong.
     LanePairs,
     /// A console wave64 compute program whose thread group is one console wave, on a host of
     /// 32-lane waves: before any approximate form, the program as the console runs it. The
@@ -701,6 +702,9 @@ impl Feed {
 mod reflection_tests;
 
 #[cfg(test)]
+mod water_fog_tests;
+
+#[cfg(test)]
 mod cascade_tests {
     use super::*;
 
@@ -739,10 +743,42 @@ mod picture_rules_tests {
         assert_eq!(lowering_of(0), super::Lowering::default());
     }
 
+    /// Programs whose code is the same instruction for instruction under two hashes, of which
+    /// the title picks one by the size of the picture or by a setting: the same rules.
+    #[test]
+    fn programs_of_the_same_code_have_the_same_rules() {
+        use super::{rule_of, stripped_gone_of, Rule, IDLE_LDS_READS};
+        let mips = 0x7c40_02c5_baa2_8f33;
+        for h in [0x1e39_de85_388c_6540, 0xb208_a056_b297_b48d, 0x6474_43e8_b7b6_8415, mips] {
+            assert!(stripped_gone_of(h) && IDLE_LDS_READS.contains(&h), "{h:016x}");
+        }
+        // The lamps' mask pass: the title picks one of the three by the ray-traced lamp shadows'
+        // setting and by what the tile holds.
+        for h in [0x0a5e_cfee_6b79_e13b, 0xbc76_c37f_9fa3_672b, 0x12b0_005a_30bc_18a9] {
+            assert!(matches!(rule_of(h), Some(Rule::WaveWide)) && IDLE_LDS_READS.contains(&h), "{h:016x}");
+        }
+        // The sun's shadow tiles whose code decides for a whole wave where the waves of a group
+        // part: the title runs all of them in one frame, each on its own tiles.
+        for h in [
+            0x191e_caed_66ee_a3b1, 0xab54_55fc_6abb_804f, 0x1d44_a723_bdeb_bf27, 0xd7db_5773_1ada_919b,
+            0xb4b0_4272_3270_7598, 0xabd7_a221_0689_8c66, 0xbe6c_e5d8_49d5_1127, 0x922e_1d0e_e1e1_9a85,
+            0xce79_e9eb_a7ae_0348, 0x20b7_8ee1_2ecd_b57d, 0xfa0b_d10a_35bf_ef3c, 0xf133_e35e_fed2_a48a,
+            0x804b_342c_b4b9_d1e9, 0x65de_113e_23fa_4fdd, 0x31d7_0320_7b51_549a, 0x240c_b516_c1af_0bc3,
+            0x466e_c41d_3f9d_24c0, 0x56f3_bf2d_9388_e5a7,
+        ] {
+            assert!(matches!(rule_of(h), Some(Rule::LanePairs)), "{h:016x}");
+        }
+        let lights = [0xd3e5_b737_ea7c_c150, 0x55d2_bce9_1ec9_abcc].map(|h| rule_of(h));
+        assert!(matches!(lights, [Some(Rule::WaveWideMade), Some(Rule::WaveWideMade)]));
+    }
+
     #[test]
     fn the_suns_tiles_keep_four_bits_of_the_or() {
         let rules: Vec<_> = code_rules_of((7424, 0x7c6d_ae8c_1b0c_607b)).map(|r| (r.from, r.to, r.words)).collect();
         assert_eq!(rules, [(0x1330, 0x1334, &[0x8709_8F14][..]), (0x1354, 0x1358, &[0x98AE_0809][..])]);
+        // Its twin packs the byte the same way: neither goes without.
+        let twin: Vec<_> = code_rules_of((5376, 0xef59_5edc_73bc_edba)).map(|r| (r.from, r.to, r.words)).collect();
+        assert_eq!(twin, [(0xc6c, 0xc70, &[0x870B_8F10][..]), (0xca4, 0xca8, &[0x98AC_0A0B][..])]);
         // What the two instructions make of the console's two, for every byte's worth.
         for or in [0u32, 1, 0xF, 0x10, 0x1F, 0xFF, u32::MAX] {
             for and in 0u32..16 {

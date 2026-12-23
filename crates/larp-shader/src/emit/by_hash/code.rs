@@ -775,6 +775,25 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         words: &[0x98AE_0809], // s_lshl4_add_u32 s46, s9, s8
         every_host: true,
     },
+    // CS_DepthProcessing (6298cb5bfeb38e94), its twin: the same byte, made
+    // the same way (s_and_b32 s14, s17, 15 at 0xc68, s_lshl_b32 s11, s16, 4 at 0xc6c, s_or_b32 s44, s10, s11 at 0xca4;
+    // s10 is s14 or 2). s11 is loaded over at 0xca8, and 0xcd4 writes SCC before any reads it.
+    Code {
+        len: 5376,
+        fnv: 0xef59_5edc_73bc_edba,
+        from: 0xc6c,
+        to: 0xc70,
+        words: &[0x870B_8F10], // s_and_b32 s11, s16, 15
+        every_host: true,
+    },
+    Code {
+        len: 5376,
+        fnv: 0xef59_5edc_73bc_edba,
+        from: 0xca4,
+        to: 0xca8,
+        words: &[0x98AC_0A0B], // s_lshl4_add_u32 s44, s11, s10
+        every_host: true,
+    },
     // Full-resolution reflections (temporal resolves and spatial filters) by zeldapkmn,
     // LarpCity #5225. Backported by MarkPorohnja in VODKA #902.
     // The reflections' temporal resolves, CS_TemporalResolve2_Opaque_FrameStatistics
@@ -1488,6 +1507,111 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         every_host: true,
         words: &[
             0xBF82_F240, // 376c s_branch 0x70 (s_endpgm)
+        ],
+    },
+    // CS_TemporalResolve2_Water (9a33a94e28209a2f) for reflections at full resolution (found by
+    // Nerr, f73e22b; in larp-more-better 0.6.3 and vodka-rdna 215ce9c). The program is made for a
+    // ray for every second pixel each way: a lane takes the pixel at twice its place, halves the
+    // pixel its history names, and stores what it resolved at four pixels. s75 is 1 for such rays
+    // and 2 for a ray a pixel, for which every lane wrote over its neighbours' and three quarters
+    // of the picture were left with what others wrote. The shift between the two, 2 - s75, is
+    // kept in s96, which no instruction of the program names, from the head to the end.
+    Code {
+        len: 78528,
+        fnv: 0x50dd_1599_dd20_8467,
+        from: 0xfc,
+        to: 0x100,
+        every_host: true,
+        words: &[
+            0x81E0_4B82, // fc s_sub_i32 s96, 2, s75: 1 for half resolution, 0 for full (v_nop)
+        ],
+    },
+    Code {
+        len: 78528,
+        fnv: 0x50dd_1599_dd20_8467,
+        from: 0x1d0,
+        to: 0x1d8,
+        every_host: true,
+        words: &[
+            0x3402_1660, // 1d0 v_lshlrev_b32 v1, s96, v11 (by 1)
+            0x3400_1460, // 1d4 v_lshlrev_b32 v0, s96, v10 (by 1)
+        ],
+    },
+    // The history's pixel in the rays' picture. It is a whole number and not negative, so that
+    // to halve it before or after it is made an integer is the same.
+    Code {
+        len: 78528,
+        fnv: 0x50dd_1599_dd20_8467,
+        from: 0x11e90,
+        to: 0x11ea4,
+        every_host: true,
+        words: &[
+            0x7E1C_0F0E, // 11e90 v_cvt_u32_f32 v14, v14
+            0x7E1E_0F0F, // 11e94 v_cvt_u32_f32 v15, v15
+            0x87EA_067E, // 11e98 s_and_b64 vcc, exec, s[6:7] (for the branch at 0x11ea4, as before)
+            0x2C1C_1C60, // 11e9c v_lshrrev_b32 v14, s96, v14
+            0x2C1E_1E60, // 11ea0 v_lshrrev_b32 v15, s96, v15
+        ],
+    },
+    // The first store is the lane's own pixel; the three behind it are for half resolution.
+    // (Both words were waits, which the translation has no use for; nothing between them writes SCC.)
+    Code {
+        len: 78528,
+        fnv: 0x50dd_1599_dd20_8467,
+        from: 0x12f98,
+        to: 0x12f9c,
+        every_host: true,
+        words: &[
+            0xBF06_8060, // 12f98 s_cmp_eq_u32 s96, 0
+        ],
+    },
+    Code {
+        len: 78528,
+        fnv: 0x50dd_1599_dd20_8467,
+        from: 0x13048,
+        to: 0x1304c,
+        every_host: true,
+        words: &[
+            0xBF85_0062, // 13048 s_cbranch_scc1 0x131d4 (s_endpgm)
+        ],
+    },
+    // CS_GenerateRayCoords (022eb4531da1421b), the fog's tiles (after larp-more-better 0.6.3 and
+    // vodka-rdna 215ce9c). A thread group writes two by two tiles into two packed lists, and with
+    // an odd number of tiles the last group's reach past the edge: a tile outside took a place in
+    // a list all the same. Here a tile outside the grid (s4 by s5 tiles, the size the program
+    // takes the lists' length from) is no lane's: neither counted nor stored. The rest is the
+    // title's own work for a tile, (x << 16) + y to the place it is given in the one or the other
+    // list; the store stays where it is.
+    Code {
+        len: 2240,
+        fnv: 0x344d_95a2_00f6_26b7,
+        from: 0x750,
+        to: 0x7ac,
+        every_host: true,
+        words: &[
+            0xF424_0118, // 750 s_buffer_load_dwordx2 s[4:5], s[48:51], 0xb90: the grid
+            0xFA00_0B90, // 754
+            0xBF8C_C07F, // 758 s_waitcnt lgkmcnt(0)
+            0x7DA8_0004, // 75c v_cmpx_gt_u32 s4, v0: x inside
+            0x7DA8_0A05, // 760 v_cmpx_gt_u32 s5, v5: y inside
+            0xD76F_0000, // 764 v_lshl_or_b32 v0, v0, 16, v5
+            0x0415_2100, // 768
+            0x7E02_0280, // 76c v_mov_b32 v1, 0
+            0xD488_0006, // 770 v_cmp_class_f32 s6, v2, 0x1f8
+            0x0001_FF02, // 774
+            0x0000_01F8, // 778
+            0xD501_0002, // 77c v_cndmask_b32 v2, 0, 1, s6
+            0x0019_0280, // 780
+            0x3A04_0481, // 784 v_xor_b32 v2, 1, v2: the list
+            0x3406_0485, // 788 v_lshlrev_b32 v3, 5, v2
+            0x4C04_0480, // 78c v_sub_nc_u32 v2, 0, v2
+            0xE0C8_5000, // 790 buffer_atomic_add v4, v3, glc: the place
+            0x8002_0403, // 794
+            0x7E06_0280, // 798 v_mov_b32 v3, 0
+            0x9304_0405, // 79c s_mul_i32 s4, s5, s4
+            0x360C_0404, // 7a0 v_and_b32 v6, s4, v2
+            0x7E04_0280, // 7a4 v_mov_b32 v2, 0
+            0x4A08_0906, // 7a8 v_add_nc_u32 v4, v6, v4
         ],
     },
 ]

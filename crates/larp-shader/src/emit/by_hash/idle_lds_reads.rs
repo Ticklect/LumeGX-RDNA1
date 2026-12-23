@@ -11,6 +11,9 @@
     //   reads of the 8 x 8 cache (0x67c-0xb5c), and every lane but thread 0 at 0x1fc0.
     // - CS_GenerateShadowMasks_HairOnly: the read at 0x7ad8, which the wave-wide branches keep
     //   under EXEC as a guard.
+    //   The other four programs of that code that run with those branches: the read at 0x7aa8
+    //   (CS_GenerateShadowMasks), 0x7a18 (.._Raytraced), 0x4f9c (CS_SampleHairScreenSpace) and
+    //   0x4fcc (.._HairOnly); the zero address is made under the same mask just before it.
     // - CS_Tiling_Generate_Opaque: in the class loop the read of LDS[0] at 0x49c by the lanes
     //   that are not in it (their address register holds a gathered value's bits), and every
     //   lane but thread 0 at the read at 0x758 behind it.
@@ -20,6 +23,10 @@
     0xf0aa2b1e79275592, // CS_ScanMip3
     0x71883e40620a567a, // CS_TemporalResolve2_Opaque_FrameStatistics
     0x0a5ecfee6b79e13b, // CS_GenerateShadowMasks_HairOnly
+    0xbc76c37f9fa3672b, // CS_GenerateShadowMasks
+    0x12b0005a30bc18a9, // CS_GenerateShadowMasks_Raytraced
+    0x2889c21328c69e58, // CS_SampleHairScreenSpace
+    0x888af37a584acf98, // CS_SampleHairScreenSpace_HairOnly
     0x2cc4c197ee29e291, // CS_Tiling_Generate_Opaque
     // - CS_DensityShadowMapMips: three reductions through LDS, each under an EXEC that a
     //   `v_cmpx_eq_u32` on the lane's coordinate bits narrows in front of an `s_cbranch_execz`
@@ -38,6 +45,8 @@
     0x7168dd781ca7efb9, // CS_RayPrePass_Opaque_SSR
     0x78c04f8d197a2904, // CS_AmbientMapSkyClassified32
     0x7c4002c5baa28f33, // CS_GenerateNonPowerOfTwoAlongYMips
+    0x1e39de85388c6540, // CS_GenerateNonPowerOfTwoAlongXMips (the same code)
+    0xb208a056b297b48d, // CS_GenerateNonPowerOfTwoAlongXYMips (the same code)
     0x89d08e561897d4e5, // CS_Tree_BatchCull_ImposterOnly
     0xd2b169b82f67ec5b, // CS_RayPrePass_Alpha
     0xdd411d22d78b3625, // CS_GenerateRayBins
