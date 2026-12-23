@@ -20,16 +20,7 @@ pub struct Crash {
 }
 
 pub fn last_crash(layer: Option<&Layer>) -> Option<Crash> {
-    let data = layer?.home.join("data");
-    let mut best: Option<Crash> = None;
-    for title in std::fs::read_dir(&data).ok()?.flatten() {
-        let Ok(text) = std::fs::read_to_string(title.path().join("crashes.log")) else { continue };
-        if let Some(c) = newest_in(&text)
-            && best.as_ref().is_none_or(|b| c.when > b.when)
-        {
-            best = Some(c);
-        }
-    }
+    let best = written_crash(layer?);
     // A full crash (the PC went down) leaves no line in `crashes.log`: the newer of the two.
     // A crash the game wrote in that same session keeps its own error line: `play.log` is
     // written a moment after `crashes.log`, which alone would make the full crash the newer.
@@ -38,6 +29,14 @@ pub fn last_crash(layer: Option<&Layer>) -> Option<Crash> {
         (c, f) => c.or(f),
     }?;
     (crate::paths::unix_now() - best.when <= 3 * 24 * 3600).then_some(best)
+}
+
+/// The newest crash the games' `crashes.log` hold, however old.
+pub fn written_crash(layer: &Layer) -> Option<Crash> {
+    let titles = std::fs::read_dir(layer.home.join("data")).ok()?.flatten();
+    let newest = titles.filter_map(|title| newest_in(&std::fs::read_to_string(title.path().join("crashes.log")).ok()?));
+    // (of two at the same second, the first)
+    newest.reduce(|best, c| if c.when > best.when { c } else { best })
 }
 
 /// What a full crash says in place of the error line.
@@ -66,7 +65,7 @@ fn ended(tail: &str) -> bool {
 }
 
 /// The last `most` bytes of the file at `path`, as text (bytes that are not UTF-8 replaced).
-fn log_tail(path: &Path, most: u64) -> Option<String> {
+pub fn log_tail(path: &Path, most: u64) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
@@ -260,6 +259,20 @@ fn full_in(log: &str) -> Option<(u64, u64)> {
     let said = log.split_once("card memory: full, ")?.1;
     let (used, rest) = said.split_once(" MB in use of a budget of ")?;
     Some((used.parse().ok()?, rest.split_once(" MB")?.0.parse().ok()?))
+}
+
+/// Whether the session in `play.log` had no graphics device, the card or its driver having no
+/// D3D12 enhanced barriers: larp says so when it first looks for one, early in the log, and the
+/// game crashes some way on, on whatever it could not make.
+pub fn card_refused(layer: &Layer) -> bool {
+    use std::io::Read;
+    let mut head = Vec::new();
+    let Ok(log) = std::fs::File::open(layer.home.join("logs").join("play.log")) else { return false };
+    log.take(4 << 20).read_to_end(&mut head).is_ok() && no_device(&String::from_utf8_lossy(&head))
+}
+
+fn no_device(log: &str) -> bool {
+    log.lines().any(|l| l.contains("host device: no D3D12 device") && l.contains("enhanced barriers"))
 }
 
 /// The last thing the game said in `play.log`: its error where it gave one, without the
@@ -561,6 +574,18 @@ mod tests {
         for code in [None, Some(0), Some(1), Some(3), Some(0x887A_0005_u32 as i32)] {
             assert!(!by_exception(code), "{code:?}");
         }
+    }
+
+    #[test]
+    fn a_session_with_no_device_for_want_of_a_feature_is_known_by_its_log() {
+        let line = |said: &str| format!("\u{1b}[2m2026-12-22T13:46:45.186767Z\u{1b}[0m \u{1b}[31mERROR\u{1b}[0m \u{1b}[2mlarp_gpu::host\u{1b}[0m\u{1b}[2m:\u{1b}[0m {said}\n");
+        let barriers = "the host device has no D3D12 enhanced barriers (D3D12_OPTIONS12.EnhancedBarriersSupported), which the layer requires (0x887A0004)";
+        let none = "host device: no D3D12 device; command lists will not run \u{1b}[3merror\u{1b}[0m\u{1b}[2m=\u{1b}[0m";
+        assert!(no_device(&(line("start") + &line(&format!("{none}{barriers}")) + "larp: unhandled exception 0xc0000005\n")));
+        // The weaker card of two passed over, and the other taken.
+        let skipped = line(&format!("host device: skipping adapter without enhanced barriers error={barriers}"));
+        assert!(!no_device(&(skipped + &line("host device: selected high-performance adapter"))));
+        assert!(!no_device(&line(&format!("{none}The parameter is incorrect. (0x80070057)"))));
     }
 
     #[test]

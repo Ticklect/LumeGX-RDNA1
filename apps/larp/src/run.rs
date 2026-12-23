@@ -119,6 +119,7 @@ pub fn run(
         inner: &resolver,
         dlls: &dlls,
     };
+    let with_dlls = larp_hle::modules::bink::SkipIntro { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",

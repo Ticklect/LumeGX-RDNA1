@@ -64,7 +64,7 @@ impl Lang {
     }
 }
 
-static ES: [(&str, &str); 337] = [
+static ES: [(&str, &str); 341] = [
     ("achievement_popup", "Aviso en el juego"),
     ("achievement_popup_note", "Muestra un aviso con sonido sobre el juego al desbloquear un logro. Se guardan igual con esto apagado."),
     ("agility_missing", "Falta este componente obligatorio"),
@@ -127,7 +127,6 @@ static ES: [(&str, &str); 337] = [
     ("chk_value", "{0}, línea {1}: \"{3}\" no es un valor que admita {2}"),
     ("chk_variable", "Variable {2}: esta versión no la lee"),
     ("chk_vars", "Las variables desconocidas también se quitan de la lista del lanzador."),
-    ("close_on_play", "Cerrar el lanzador al jugar"),
     ("console", "Consola"),
     ("console_note", "Series S reduce el consumo de memoria y el detalle gráfico."),
     ("dev_mode", "Tu Windows necesita el Modo de desarrollador activado para un acceso más rápido a la memoria (tarjetas con Resizable BAR)."),
@@ -183,6 +182,7 @@ static ES: [(&str, &str); 337] = [
     ("helixfsr_missing", "Sin instalar. Obtener (descarga 281 MB) para FSR 4 en GPU sin él"),
     ("helixsr_missing", "Sin instalar. La instalación de DLSS ocupa unos 400 MB y tarda entre 10 y 20 minutos."),
     ("helixsr_tip", "Descarga HelixSR 3.4.1 de GitHub, verifica su SHA-256 y prepara la red DLSS en este PC."),
+    ("hide_on_play", "Ocultar esta ventana mientras juegas"),
     ("home_upd", "Disponible la versión {0}"),
     ("home_upd_note", "Descarga y verifica el paquete oficial de GitHub. Conserva tus partidas, ajustes y caché."),
     ("input", "Dispositivo de entrada"),
@@ -196,6 +196,8 @@ static ES: [(&str, &str); 337] = [
     ("logs_notice", "LumeGX mejora gracias a lo que aprendemos de los jugadores. Cuanta más gente juega, más a menudo conocemos los problemas, y para entender qué pasa en distintos PC, este lanzador puede enviar registros del juego depurados (se quitan tu usuario de Windows y el nombre del equipo). ¿Te parece bien?"),
     ("logs_thanks", "¡Gracias!"),
     ("m_agility", "Falta D3D12Core.dll en bin\\D3D12. No se podrá crear el dispositivo. ¿Intentar iniciar igualmente?"),
+    ("m_card", "El juego no puede funcionar con la tarjeta gráfica de este PC y el controlador que tiene ahora. LumeGX necesita una función de DirectX 12 (enhanced barriers) que la tarjeta o su controlador no ofrece.\n\nInstala el controlador más reciente desde la web del fabricante de la tarjeta y abre de nuevo el lanzador. Si este aviso vuelve a salir, lo más probable es que la tarjeta no tenga esa función, y ningún ajuste lo cambia."),
+    ("m_card_anyway", "¿Intentar iniciar igualmente?"),
     ("m_chk_ok", "Los archivos de ajustes están en orden."),
     ("m_clear", "¿Vaciar la caché de shaders? El siguiente inicio recompilará todo y puede tardar 10 minutos o más."),
     ("m_close_game", "Cierra el juego primero."),
@@ -297,6 +299,8 @@ static ES: [(&str, &str); 337] = [
     ("sharpening_note", "Usa el ajuste de FSR."),
     ("simple_light", "Iluminación simple"),
     ("simple_light_note", "Una luz suave y sencilla en lugar de nuestra iluminación, para tarjetas sin trazado de rayos; se ignora donde se usa el trazado de rayos."),
+    ("skip_intro", "Omitir el vídeo de inicio"),
+    ("skip_intro_note", "El juego se inicia directo en el menú. Requiere un LumeGX posterior a 1.0.11."),
     ("st_agility", "Direct3D 12 Agility SDK"),
     ("st_cache", "Caché de shaders"),
     ("st_dlss", "NVIDIA DLSS · Opcional"),
@@ -404,7 +408,7 @@ static ES: [(&str, &str); 337] = [
     ("xess_missing", "Sin instalar o incompleto. Descarga 73 MB para usar Intel XeSS (reescalado y generación de fotogramas)."),
 ];
 
-static EN: [(&str, &str); 337] = [
+static EN: [(&str, &str); 341] = [
     ("achievement_popup", "Popup in the game"),
     ("achievement_popup_note", "Shows a popup with a chime over the game when an achievement unlocks. They are kept all the same with this off."),
     ("agility_missing", "missing (required)"),
@@ -467,7 +471,6 @@ static EN: [(&str, &str); 337] = [
     ("chk_value", "{0}, line {1}: \"{3}\" is not a value {2} takes"),
     ("chk_variable", "Variable {2}: this build does not read it"),
     ("chk_vars", "The unknown variables are also taken out of the launcher's own list."),
-    ("close_on_play", "Close this window when the game starts"),
     ("console", "Console"),
     ("console_note", "Series S: less memory, lower settings"),
     ("dev_mode", "Your Windows version needs Developer Mode on for faster memory access (Resizable BAR cards)."),
@@ -523,6 +526,7 @@ static EN: [(&str, &str); 337] = [
     ("helixfsr_missing", "not there: Get it (281 MB download) for FSR 4 on cards without it"),
     ("helixsr_missing", "not there: Get it (about 400 MB, 10 to 20 minutes) for DLSS on this card"),
     ("helixsr_tip", "Downloads HelixSR 3.4.1 from its GitHub release (SHA-256 checked) and builds DLSS's network on this PC"),
+    ("hide_on_play", "Hide this window while the game runs"),
     ("home_upd", "New version: v{0}"),
     ("home_upd_note", "Update downloads it from GitHub, checks it and installs it over this folder; your saves, settings and cache stay"),
     ("input", "Input"),
@@ -536,6 +540,8 @@ static EN: [(&str, &str); 337] = [
     ("logs_notice", "LumeGX gets better because of what we learn from players. The more people play, the more often we hear about problems, and to understand what's happening across different PCs, this launcher can send sanitized game logs (your Windows user and computer names are removed). Is that okay?"),
     ("logs_thanks", "Thank you!"),
     ("m_agility", "bin\\D3D12 has no D3D12Core.dll: no device can be made. Start anyway?"),
+    ("m_card", "The game can't run on this PC's graphics card with the driver it has now. LumeGX needs a DirectX 12 feature (enhanced barriers) that the card or its driver doesn't have.\n\nInstall the newest driver from the card maker's site and open the launcher again. If this message comes back, the card most likely doesn't have the feature, and no setting changes that."),
+    ("m_card_anyway", "Start anyway?"),
     ("m_chk_ok", "The settings files are in order."),
     ("m_clear", "Delete the shader cache? The next start compiles every shader again (10 minutes or more)."),
     ("m_close_game", "Close the game first."),
@@ -637,6 +643,8 @@ static EN: [(&str, &str); 337] = [
     ("sharpening_note", "FSR's own"),
     ("simple_light", "Simple lighting"),
     ("simple_light_note", "A softer, simpler light instead of ours, for cards running without ray tracing; ignored where ray tracing is used"),
+    ("skip_intro", "Skip startup video"),
+    ("skip_intro_note", "The game starts straight at its menu. Needs a LumeGX newer than 1.0.11."),
     ("st_agility", "Direct3D 12 Agility SDK"),
     ("st_cache", "Shader cache"),
     ("st_dlss", "NVIDIA DLSS, optional"),
@@ -744,7 +752,7 @@ static EN: [(&str, &str); 337] = [
     ("xess_missing", "not there or incomplete: Get it (73 MB) for the Intel XeSS upscaler and frame generation choices"),
 ];
 
-static PT: [(&str, &str); 337] = [
+static PT: [(&str, &str); 341] = [
     ("achievement_popup", "Aviso no jogo"),
     ("achievement_popup_note", "Mostra um aviso com som sobre o jogo quando uma conquista desbloqueia. Elas são guardadas mesmo com isto desligado."),
     ("agility_missing", "faltando (obrigatório)"),
@@ -807,7 +815,6 @@ static PT: [(&str, &str); 337] = [
     ("chk_value", "{0}, linha {1}: \"{3}\" não é um valor que {2} aceite"),
     ("chk_variable", "Variável {2}: esta versão não a lê"),
     ("chk_vars", "As variáveis desconhecidas também saem da lista do lançador."),
-    ("close_on_play", "Fechar esta janela quando o jogo abrir"),
     ("console", "Console"),
     ("console_note", "Series S: menos memória, ajustes menores"),
     ("dev_mode", "Sua versão do Windows precisa do Modo de Desenvolvedor ligado para um acesso mais rápido à memória (placas com Resizable BAR)."),
@@ -863,6 +870,7 @@ static PT: [(&str, &str); 337] = [
     ("helixfsr_missing", "ausente: Baixar (281 MB) para ter FSR 4 em placas sem ele"),
     ("helixsr_missing", "ausente: Baixar (uns 400 MB, 10 a 20 minutos) para ter DLSS nesta placa"),
     ("helixsr_tip", "Baixa o HelixSR 3.4.1 da release no GitHub (SHA-256 conferido) e monta a rede do DLSS neste PC"),
+    ("hide_on_play", "Ocultar esta janela durante o jogo"),
     ("home_upd", "Nova versão disponível: v{0}"),
     ("home_upd_note", "Atualizar baixa do GitHub, confere e instala por cima desta pasta; os saves, as configurações e o cache ficam"),
     ("input", "Entrada"),
@@ -876,6 +884,8 @@ static PT: [(&str, &str); 337] = [
     ("logs_notice", "O LumeGX melhora com o que aprendemos com os jogadores. Quanto mais gente joga, mais vezes ficamos sabendo de problemas, e para entender o que acontece em PCs diferentes, este launcher pode enviar logs do jogo limpos (seu usuário do Windows e o nome do computador são removidos). Tudo bem?"),
     ("logs_thanks", "Obrigado!"),
     ("m_agility", "bin\\D3D12 não tem o D3D12Core.dll: nenhum dispositivo pode ser criado. Abrir mesmo assim?"),
+    ("m_card", "O jogo não roda na placa de vídeo deste PC com o driver que ela tem agora. O LumeGX precisa de um recurso do DirectX 12 (enhanced barriers) que a placa ou o driver dela não tem.\n\nInstale o driver mais recente pelo site do fabricante da placa e abra o launcher de novo. Se este aviso voltar, o mais provável é que a placa não tenha esse recurso, e nenhum ajuste muda isso."),
+    ("m_card_anyway", "Abrir mesmo assim?"),
     ("m_chk_ok", "Os arquivos de ajustes estão em ordem."),
     ("m_clear", "Apagar o cache de shaders? A próxima abertura compila todos os shaders de novo (10 minutos ou mais)."),
     ("m_close_game", "Feche o jogo primeiro."),
@@ -977,6 +987,8 @@ static PT: [(&str, &str); 337] = [
     ("sharpening_note", "A do próprio FSR"),
     ("simple_light", "Iluminação simples"),
     ("simple_light_note", "Uma luz suave e simples no lugar da nossa iluminação, para placas sem ray tracing; ignorada onde o ray tracing é usado"),
+    ("skip_intro", "Pular o vídeo inicial"),
+    ("skip_intro_note", "O jogo abre direto no menu. Requer um LumeGX mais novo que o 1.0.11."),
     ("st_agility", "Direct3D 12 Agility SDK"),
     ("st_cache", "Cache de shaders"),
     ("st_dlss", "NVIDIA DLSS, opcional"),

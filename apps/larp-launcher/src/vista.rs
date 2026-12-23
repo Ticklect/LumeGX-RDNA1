@@ -200,6 +200,12 @@ fn music_gain(s: &Settings) -> f32 {
     let cap = s.get("music_cap").parse::<f32>().unwrap_or(35.).clamp(0., 100.);
     cap / 100. * level / 100.
 }
+/// The intro sound's level: 0.18 of full at the slider's top and never more, less as the slider
+/// goes down, none with the music off.
+fn intro_gain(s: &Settings) -> f32 {
+    let level = s.get("music_volume").parse::<f32>().unwrap_or(60.).clamp(0., 100.);
+    if s.on("music") { 0.18 * level / 100. } else { 0. }
+}
 /// A heart, `size` across, centred on `at`: two round lobes and a point below.
 fn heart(p: &egui::Painter, at: Pos2, size: f32, color: Color32) {
     let r = size * 0.27;
@@ -599,7 +605,7 @@ impl App {
             .unwrap_or_else(|| self.t("reco_wait").into());
         center(p, pos2(r.left() + 34., cy), "\u{e950}", icon(12.), c::SUB);
         let g = txt(p, pos2(r.left() + 52., cy), &gpu, strong(), c::SUB);
-        let label = self.t("close_on_play");
+        let label = self.t("hide_on_play");
         let text = p.text(
             pos2(r.right() - 30., cy),
             Align2::RIGHT_CENTER,
@@ -608,15 +614,15 @@ impl App {
             c::SUB,
         );
         let sw = area(text.left() - 47., cy - 9., 36., 18.);
-        let close = hit(
+        let hide = hit(
             ui,
             Rect::from_min_max(sw.left_top(), text.right_bottom()).expand(4.),
-            "close_after_play",
+            "hide_on_play",
         );
-        let mut on = self.s.on("close_on_play");
-        if close.clicked() {
+        let mut on = self.s.on("hide_on_play");
+        if hide.clicked() {
             on = !on;
-            self.s.set("close_on_play", if on { "on" } else { "off" });
+            self.s.set("hide_on_play", if on { "on" } else { "off" });
         }
         p.rect_filled(sw, 9., if on { c::ACCENT } else { c::OFF });
         p.circle_filled(
@@ -635,6 +641,7 @@ impl App {
             let playing = self.s.on("music") && !self.game_was_running;
             if let Some(audio) = self.audio.as_mut() {
                 audio.set_music_volume(gain, playing);
+                audio.set_intro_volume(intro_gain(&self.s));
             }
         }
         let grab = grab.on_hover_text(format!("{level:.0} %"));
@@ -654,6 +661,7 @@ impl App {
             self.s.set("music", if playing { "on" } else { "off" });
             if let Some(audio) = self.audio.as_mut() {
                 audio.set_music(playing);
+                audio.set_intro_volume(intro_gain(&self.s));
             }
         }
         p.rect_filled(msw, 9., if playing { c::ACCENT } else { c::OFF });
@@ -869,6 +877,17 @@ impl App {
         if access.clicked() {
             paths::open(&self.root.dir.display().to_string());
         }
+        // Under PLAY: the game's own startup video, skipped or not. The footer's kind of switch.
+        let sw = area(l + 1., b.bottom() + 19., 36., 18.);
+        let mut on = self.s.on("skip_intro");
+        let name = txt(&p, pos2(sw.right() + 11., sw.center().y), self.t("skip_intro"), body(), if on { c::TEXT } else { c::SUB });
+        let skip = hit(ui, sw.union(name).expand(5.), "skip_intro").on_hover_text(self.t("skip_intro_note"));
+        if skip.clicked() {
+            on = !on;
+            self.s.set("skip_intro", if on { "on" } else { "off" });
+        }
+        p.rect_filled(sw, 9., if on { c::ACCENT } else { c::OFF });
+        p.circle_filled(pos2(if on { sw.right() - 9. } else { sw.left() + 9. }, sw.center().y), 6., c::WHITE);
         let p = ui.painter();
         let top = hero.bottom() + 14.;
         let heading = self.tr("AJUSTES RÁPIDOS", "AJUSTES RÁPIDOS", "QUICK SETTINGS");
@@ -942,9 +961,9 @@ impl App {
         let now = ctx.input(|i| i.time);
         if self.intro.is_none() {
             // The sound starts with the intro's first frame; the songs are scheduled behind it.
-            // Quiet by default: the slider's 60 % is about a fifth of full, and the intro sound keeps
-            // the balance with it that the sound's author set (0.9 to 0.8).
-            let mut audio = crate::launcher_audio::LauncherAudio::start(0.24, music_gain(&self.s));
+            // Quiet by default: the slider's 60 % is about a fifth of full for the songs. The intro
+            // sound goes by the same switch and slider.
+            let mut audio = crate::launcher_audio::LauncherAudio::start(intro_gain(&self.s), music_gain(&self.s));
             // Nor over a game that runs already (`poll` has looked by now).
             if !self.s.on("music") || self.game_was_running {
                 audio.mute_music_now();
@@ -1210,3 +1229,23 @@ impl App {
 }
 
 
+
+#[cfg(test)]
+mod sound {
+    use super::*;
+
+    #[test]
+    fn the_intro_sound_goes_by_the_music_switch_and_slider_and_never_over_its_top() {
+        let gain = |ini: &str| intro_gain(&Settings::parse(ini));
+        for (ini, want) in [
+            ("music_volume = 100\n", 0.18),
+            ("music_volume = 900\n", 0.18),
+            ("music_volume = 100\nmusic_cap = 100\n", 0.18),
+            ("music_volume = 50\n", 0.09),
+            ("music_volume = 0\n", 0.),
+            ("music = off\nmusic_volume = 100\n", 0.),
+        ] {
+            assert!((gain(ini) - want).abs() < 1e-6, "{ini}: {}", gain(ini));
+        }
+    }
+}

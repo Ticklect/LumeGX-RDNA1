@@ -1,5 +1,5 @@
 //! The window: the header (name, version, status, language), the pages on the left (Game,
-//! Display, Quality, Controls, Advanced, Tools), the footer (close on play, PLAY), as
+//! Display, Quality, Controls, Advanced, Tools), the footer (hide on play, PLAY), as
 //! `launcher.ps1` drew them, and the work behind them (the update check, the downloads, the
 //! update) on threads of their own so that the window is never held.
 
@@ -189,6 +189,22 @@ fn dark_title_bar() {
     unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(each), 0) };
 }
 
+/// Whether Windows animates this window as it is minimized and brought back.
+fn animated(on: bool) {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::EnumThreadWindows;
+    unsafe extern "system" fn each(hwnd: HWND, off: LPARAM) -> windows_sys::core::BOOL {
+        let off = off as u32;
+        // SAFETY: a window of this thread; an attribute of four bytes.
+        unsafe { DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED as u32, (&raw const off).cast(), 4) };
+        1
+    }
+    // SAFETY: the windows of this thread, each given to `each`.
+    unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(each), isize::from(!on)) };
+}
+
 /// The launcher's argument as an update opens it again.
 pub const UPDATED: &str = "--updated";
 
@@ -374,9 +390,11 @@ pub struct App {
     /// when it ends (see [`App::watch_game`]). Meanwhile nothing else is looked at.
     /// Its exit code, if it has one.
     game_rx: Option<Receiver<Option<i32>>>,
-    /// When that game was started, and whether the window closes once it stays up ([`STAYS_UP`]).
+    /// When that game was started, and whether the window hides once it stays up ([`STAYS_UP`]).
     game_started: Option<std::time::Instant>,
-    close_when_up: bool,
+    hide_when_up: bool,
+    /// The launcher minimized the window for the game: it comes back when the game is over.
+    hidden: bool,
     /// The window closes whatever is under way: the player said so.
     leaving: bool,
     /// A report's zip (none: no logs) and its address, while they are made.
@@ -393,8 +411,8 @@ pub struct App {
 /// elsewhere, or running when the launcher opened). A game it started tells it when it ends.
 const GAME_LOOK: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// A game that ends sooner than this did not start, and is said so: with "close on play" the
-/// window waits for it before it closes.
+/// A game that ends sooner than this did not start, and is said so: with "hide on play" the
+/// window waits for it before it hides.
 const STAYS_UP: std::time::Duration = std::time::Duration::from_secs(6);
 
 impl App {
@@ -446,7 +464,8 @@ impl App {
             notice,
             game_rx: None,
             game_started: None,
-            close_when_up: false,
+            hide_when_up: false,
+            hidden: false,
             leaving: false,
             report_rx: None,
             nv_rx: None,
@@ -911,8 +930,8 @@ impl App {
     }
 
     /// Once the player has said yes to automated logs: the last session, if not sent yet and the game
-    /// is closed, zipped and sent on a thread of its own. Called when the launcher opens (the
-    /// launcher closes on PLAY by default, or the PC went down) and when it sees the game end.
+    /// is closed, zipped and sent on a thread of its own. Called when the launcher opens (it
+    /// was closed while the game ran, or the PC went down) and when it sees the game end.
     fn send_logs(&mut self) {
         if support::URL.is_none() || !support::may_send(&self.s) || self.logs_rx.is_some() {
             return;
@@ -929,6 +948,8 @@ impl App {
         if paths::game_running() {
             return;
         }
+        // Read now: a PLAY pressed next begins the log anew.
+        let ended = support::ended(&layer, sent);
         let hw = self.hw.clone();
         let game = self.root.version.clone();
         let (tx, rx) = channel();
@@ -938,7 +959,7 @@ impl App {
         std::thread::spawn(move || {
             let hw = hw.unwrap_or_else(|| system::hardware(Some(&layer)));
             let (card, system) = system::report_lines(&hw);
-            let about = support::About { launcher: update::VISTA.to_owned(), game, card, system };
+            let about = support::About { launcher: update::VISTA.to_owned(), game, card, system, ended };
             let done = support::send(&layer, &install, reason, &about, &stop)
                 .map(|()| log_time)
                 .map_err(|e| format!("{e:#}"));
@@ -962,6 +983,14 @@ impl App {
         // Kept at once: a launcher closed by force or by a crash would ask about it again.
         self.s.set("crash_seen", crash.when.to_string());
         let _ = self.keep();
+        // One on a card that cannot run the game is no fault to report: the player is told why.
+        if let Some(layer) = &self.root.layer
+            && support::play_log_start(layer).is_some_and(|start| crash.when >= start)
+            && services::card_refused(layer)
+        {
+            self.say(self.t("m_card"), Kind::Error);
+            return;
+        }
         let mut what = crash.what.clone();
         if what.chars().count() > 300 {
             what = what.chars().take(300).collect::<String>() + "...";
@@ -1381,14 +1410,14 @@ impl App {
 
     // ---- PLAY ----
 
-    /// PLAY from its check `from` on: 0 the game's file, 1 the memory, 2 the Agility SDK, 3
+    /// PLAY from its check `from` on: 0 the game's file, 1 the memory, 2 the Agility SDK and the card, 3
     /// a game already running, 4 NVIDIA's shader heap, 5 the start. A question stops it; its
     /// Yes goes on from the next check.
     fn play(&mut self, ctx: &egui::Context, from: u8) {
         if self.updating() {
             return;
         }
-        // The window may close with the game's start, and Steam would stay closed.
+        // The game would start while Steam closes, and miss it.
         if self.trophies.work.is_some() {
             self.say(self.steam_busy(), Kind::Info);
             return;
@@ -1488,6 +1517,12 @@ impl App {
             }
             return;
         }
+        // Said before the start, and the start still the player's: the driver may have changed since
+        // the launcher looked.
+        if from <= 2 && self.hw.as_ref().is_some_and(|h| h.card_refused) {
+            self.ask(format!("{}\n\n{}", self.t("m_card"), self.t("m_card_anyway")), Kind::Warning, Then::Play(3));
+            return;
+        }
         if from <= 3 {
             let here = paths::game_processes_of(&layer.exe);
             if !here.is_empty() {
@@ -1515,7 +1550,7 @@ impl App {
                 if let Some(audio) = self.audio.as_mut() {
                     audio.fade_out_music(1.5);
                 }
-                self.close_when_up = self.s.on("close_on_play");
+                self.hide_when_up = self.s.on("hide_on_play");
                 self.watch_game(game, ctx);
             }
             Err(e) => {
@@ -1758,16 +1793,23 @@ impl App {
 
     /// The game just ended, with `code`: one that never came up is said so, with the last thing
     /// it said; a crash it wrote down is offered as at the launcher's start.
-    fn game_ended(&mut self, code: Option<i32>) {
+    fn game_ended(&mut self, code: Option<i32>, ctx: &egui::Context) {
         let short = self.game_started.take().is_some_and(|t| t.elapsed() < STAYS_UP);
-        self.close_when_up = false;
+        self.hide_when_up = false;
         // F10's restart ends one game and starts another.
         if self.game_was_running {
             return;
         }
+        self.come_back(ctx);
         let asked = self.dialogs.len();
         self.offer_crash();
-        if short && code != Some(0) && self.dialogs.len() == asked {
+        if code == Some(0) || self.dialogs.len() != asked {
+            return;
+        }
+        // Without a crash written down, it is the log that says so.
+        if self.root.layer.as_ref().is_some_and(services::card_refused) {
+            self.say(self.t("m_card"), Kind::Error);
+        } else if short {
             let said = self.root.layer.as_ref().and_then(services::last_words).unwrap_or_default();
             let code = code.map_or_else(|| "?".to_owned(), |c| format!("{:#x}", c as u32));
             let text = fmt(
@@ -1781,6 +1823,20 @@ impl App {
             self.say(text, Kind::Error);
         }
         self.offer_lighter();
+    }
+
+    /// The window the launcher hid for the game, back and in front. One the player brought back
+    /// meanwhile is left where it is.
+    fn come_back(&mut self, ctx: &egui::Context) {
+        if !std::mem::take(&mut self.hidden) {
+            return;
+        }
+        animated(true);
+        if ctx.input(|i| i.viewport().minimized) == Some(true) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.request_repaint();
+        }
     }
 
     /// What the player's Discord profile shows for the launcher: LumeGX, unless the player has
@@ -1810,12 +1866,15 @@ impl App {
                 self.game_was_running = paths::game_running();
                 self.music_after_game(ctx);
                 self.game_checked = Some(std::time::Instant::now());
-                self.game_ended(ended.ok().flatten());
+                self.game_ended(ended.ok().flatten(), ctx);
                 self.send_logs();
-            } else if self.close_when_up {
+            } else if self.hide_when_up {
                 if self.game_started.is_none_or(|t| t.elapsed() >= STAYS_UP) {
-                    self.close_when_up = false;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    self.hide_when_up = false;
+                    self.hidden = true;
+                    // The game is on the screen by now: the window's way down is not shown over it.
+                    animated(false);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 }
                 ctx.request_repaint_after(std::time::Duration::from_millis(250));
             }
@@ -1834,6 +1893,10 @@ impl App {
             self.game_was_running = running;
             if ended {
                 self.music_after_game(ctx);
+                // The game F10's restart started in place of the one the window was hidden for.
+                if self.hidden {
+                    self.game_ended(None, ctx);
+                }
             }
         }
     }
@@ -2133,6 +2196,9 @@ impl eframe::App for App {
         self.hold_close(&ctx);
         let first = self.frames > 3 && std::mem::take(&mut self.play_first);
         if first || (enter && self.page!=7 && self.page!=5 && self.root.layer.is_some()) {
+            // That Enter is PLAY's: a question PLAY asks is drawn in this same frame, and took it for
+            // its Yes before it was ever seen.
+            ctx.input_mut(take_enter);
             self.play(&ctx, 0);
         }
         // No question is put to the player over the opening: it waits for the window.
@@ -2303,6 +2369,44 @@ mod game_watch {
         app.game_was_running = false;
         app.s.set("discord", "off");
         assert_eq!(app.on_discord(), None, "turned off by the player");
+    }
+
+    /// What `each` asks of the window, in a frame of one that is `minimized` or not.
+    fn asked(ctx: &egui::Context, minimized: bool, each: impl FnOnce()) -> Vec<egui::ViewportCommand> {
+        let mut input = egui::RawInput::default();
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(minimized);
+        let mut each = Some(each);
+        let mut out = ctx.run_ui(input, |_| if let Some(each) = each.take() { each() });
+        out.textures_delta.clear();
+        // (egui adds some of its own)
+        let of_hiding = |c: &egui::ViewportCommand| matches!(c, egui::ViewportCommand::Minimized(_) | egui::ViewportCommand::Focus | egui::ViewportCommand::Close);
+        out.viewport_output[&egui::ViewportId::ROOT].commands.iter().filter(|c| of_hiding(c)).cloned().collect()
+    }
+
+    #[test]
+    fn the_window_hides_for_the_game_and_comes_back_after_it() {
+        use egui::ViewportCommand::{Focus, Minimized};
+        let dir = std::env::temp_dir().join(format!("larp-hide-{}", std::process::id()));
+        let mut app = App::new(Root::at(&dir), Some("en".into()), None);
+        let ctx = egui::Context::default();
+        let (_game, rx) = channel();
+        app.game_rx = Some(rx);
+        app.hide_when_up = true;
+        app.game_started = Some(std::time::Instant::now());
+        assert!(asked(&ctx, false, || app.look_at_game(&ctx)).is_empty(), "it may not have started: its error is said here");
+        app.game_started = std::time::Instant::now().checked_sub(STAYS_UP);
+        assert_eq!(asked(&ctx, false, || app.look_at_game(&ctx)), [Minimized(true)]);
+        assert!(asked(&ctx, true, || app.look_at_game(&ctx)).is_empty(), "once");
+        // F10's restart: another game runs in its place.
+        app.game_was_running = true;
+        assert!(asked(&ctx, true, || app.game_ended(Some(0), &ctx)).is_empty());
+        app.game_was_running = false;
+        assert_eq!(asked(&ctx, true, || app.game_ended(Some(0), &ctx)), [Minimized(false), Focus]);
+        // Minimized by the player, or brought back by them: left as it is.
+        assert!(asked(&ctx, true, || app.game_ended(Some(0), &ctx)).is_empty());
+        app.hidden = true;
+        assert!(asked(&ctx, false, || app.game_ended(Some(0), &ctx)).is_empty());
+        assert!(!app.hidden);
     }
 
     #[test]
