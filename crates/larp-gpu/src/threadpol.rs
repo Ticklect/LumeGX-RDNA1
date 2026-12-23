@@ -12,7 +12,8 @@
 //! the threads apart: "title update", "title render", "title record N",
 //! "title submit", "title audio".
 //!
-//! `LARP_FRAME_THREADS=<policy>` (default `ranked`) changes priorities:
+//! `LARP_FRAME_THREADS=<policy>` changes priorities. Not set, it is `ranked` on a
+//! host of [`RANKED_MOST`] processors or fewer and `record` on more ([`Policy::of`]):
 //! - `ranked`: one order for all of them ([`ranked`]), top first: the title's
 //!   mixer and its submitting thread (time critical, as it asks), the recording
 //!   threads (highest, as many as the host has room for, [`ranked_room`]), the
@@ -193,13 +194,20 @@ fn ranked(role: Role, asked: i32, seat: bool) -> i32 {
     }
 }
 
-fn policy() -> Policy {
-    static POLICY: OnceLock<Policy> = OnceLock::new();
-    *POLICY.get_or_init(|| {
-        let text = std::env::var("LARP_FRAME_THREADS").unwrap_or_default();
-        let mut policy = match text.trim() {
+/// The most processors on which [`ranked`] is the default. It was measured on 12 (33.2 to
+/// 29.2 ms a frame). With more, holding the title's job threads back is no gain we know of, and
+/// clancy-larp (e7dde182) lost some 10 frames a second to it on 16 with the recording threads at
+/// highest.
+const RANKED_MOST: usize = 12;
+
+impl Policy {
+    /// What `text` (`LARP_FRAME_THREADS`) asks for on a host of `logical` processors.
+    fn of(text: &str, logical: usize) -> Policy {
+        match text.trim() {
+            "" if logical <= RANKED_MOST => Policy::of("ranked", logical),
+            "" => Policy::of("record", logical),
             "off" => Policy::default(),
-            "" | "ranked" => Policy { ranked: true, record: true, ..Policy::default() },
+            "ranked" => Policy { ranked: true, record: true, ..Policy::default() },
             "record" => Policy { record: true, ..Policy::default() },
             "record+all" => Policy { record: true, all: true, ..Policy::default() },
             "frame" => Policy { frame: true, ..Policy::default() },
@@ -211,11 +219,36 @@ fn policy() -> Policy {
                 );
                 Policy::default()
             }
-        };
+        }
+    }
+
+    fn name(self) -> &'static str {
+        if self.ranked {
+            return "ranked";
+        }
+        match (self.record, self.all, self.frame, self.bg, self.audio) {
+            (true, true, ..) => "record+all",
+            (true, false, ..) => "record",
+            (false, _, true, true, true) => "frame+bg+audio",
+            (false, _, true, true, false) => "frame+bg",
+            (false, _, true, false, _) => "frame",
+            _ => "off",
+        }
+    }
+}
+
+fn policy() -> Policy {
+    static POLICY: OnceLock<Policy> = OnceLock::new();
+    *POLICY.get_or_init(|| {
+        let text = std::env::var("LARP_FRAME_THREADS").unwrap_or_default();
+        let mut policy = Policy::of(&text, processors());
         let audio_asked = std::env::var("LARP_AUDIO_WITH_RECORDERS").is_ok_and(|v| v.trim() == "1");
         policy.audio_up = audio_up(policy, audio_asked, processors());
         if policy.any() {
             tracing::info!(
+                policy = policy.name(),
+                chosen_by = if text.trim().is_empty() { "processors" } else { "LARP_FRAME_THREADS" },
+                processors = processors(),
                 ranked = policy.ranked,
                 ranked_room = ranked_room(processors()),
                 record = policy.record,
@@ -246,18 +279,7 @@ fn audio_up(policy: Policy, asked: bool, logical: usize) -> bool {
 /// The policy `LARP_FRAME_THREADS` came to, by its name (for the log's
 /// block of host features, `crate::caps`).
 pub(crate) fn policy_name() -> &'static str {
-    let p = policy();
-    if p.ranked {
-        return "ranked";
-    }
-    match (p.record, p.all, p.frame, p.bg, p.audio) {
-        (true, true, ..) => "record+all",
-        (true, false, ..) => "record",
-        (false, _, true, true, true) => "frame+bg+audio",
-        (false, _, true, true, false) => "frame+bg",
-        (false, _, true, false, _) => "frame",
-        _ => "off",
-    }
+    policy().name()
 }
 
 /// `LARP_FRAME_THREADS_ALTERNATE=<seconds>`.
@@ -688,6 +710,18 @@ mod tests {
     }
 
     const RANKED: Policy = Policy { ranked: true, record: true, all: false, frame: false, bg: false, audio: false, audio_up: false };
+
+    #[test]
+    fn ranked_is_the_default_up_to_twelve_processors_and_record_above() {
+        assert_eq!([2, 8, 12, 13, 16, 32].map(|n| Policy::of("", n).name()), ["ranked", "ranked", "ranked", "record", "record", "record"]);
+        for asked in ["ranked", "off", "record", "record+all", "frame", "frame+bg", "frame+bg+audio"] {
+            assert_eq!([8, 32].map(|n| Policy::of(asked, n).name()), [asked; 2]);
+        }
+        // Above: the title's own priorities and 1.0.11's for the sound's threads.
+        let record = order(Policy::of("", 16), true, 16, 6);
+        assert_eq!(record, order(Policy { record: true, ..Policy::default() }, true, 16, 6));
+        assert_eq!(record.2, [15, 15, 2, 1, 2]);
+    }
 
     #[test]
     fn ranked_is_one_order_from_the_sound_to_the_job_threads() {
