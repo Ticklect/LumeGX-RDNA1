@@ -16230,10 +16230,11 @@ impl Meter {
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
-                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions{kept}{exposure}{shadows}{zeros}",
+                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions{kept}{exposure}{shadows}{zeros}{ours}",
                 making = crate::pipeline::making(),
                 shadows = crate::shadowslots::line(elapsed.as_secs_f64()),
                 zeros = crate::draw::root_zeros_line(),
+                ours = crate::watch::our_writes_line(),
                 exposure = crate::dlss::exposure_line(),
                 kept = {
                     let mut kept = if crate::resource::twin_keep() {

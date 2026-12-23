@@ -3160,13 +3160,23 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For the tests: how often this thread told [`ours`] of a write.
+    pub(crate) static TOLD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// A write of the layer's own into title memory `[at, at + len)`
 /// (`crate::watch::writing`): an entry whose range it meets is counted and
-/// uploaded again at the next drain. `at` may be the pager's CPU window.
-pub(crate) fn ours(at: usize, len: usize) {
+/// uploaded again at the next drain. `at` may be the pager's CPU window. How
+/// many it met.
+pub(crate) fn ours(at: usize, len: usize) -> u64 {
+    #[cfg(test)]
+    TOLD.set(TOLD.get() + 1);
     if len == 0 {
-        return;
+        return 0;
     }
+    let mut met = 0;
     for from in [Some(at), crate::streamed::alias(at)].into_iter().flatten() {
         let (start, end) = (from as u64, (from as u64).saturating_add(len as u64));
         with_registry(|r| {
@@ -3178,6 +3188,7 @@ pub(crate) fn ours(at: usize, len: usize) {
                 for a in hit {
                     let Some(e) = r.entries.get(&a) else { continue };
                     add(OWN_WRITES, 1);
+                    met += 1;
                     // Followed until the entry has a later event or leaves.
                     #[cfg(feature = "diagnostics")]
                     follow(
@@ -3198,6 +3209,7 @@ pub(crate) fn ours(at: usize, len: usize) {
             });
         });
     }
+    met
 }
 
 /// Why the video write-back did nothing (`tex_bink_writeback_frame_planes`,

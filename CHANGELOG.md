@@ -35,6 +35,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Game
 
 #### Fixed
+- **A texture whose memory a shader has just written is no longer read half written.** LumeGX told the texture of the new bytes before they were all in place, so it could keep a mix of old and new. (By Ticklect.)
 - **An object can no longer be drawn with the values of the one before it.** Where LumeGX had no bytes for a block of a shader's values (the game had set none, or memory for them ran out), the block of the object drawn before stayed in place: a wrong place, colour or material for a frame. It now reads zeros. How often it happened is not known; the log counts it from now on. (By Ticklect.)
 - **Depth, masks and small textures are read as sharply as on the console.** Where the game asks for one texel, LumeGX had the card blend it with its neighbours, and with the next smaller version of the texture. That can show as soft or light outlines where near and far meet, and as smeared masks. (`LARP_POINT_SAMPLERS=0`: as before. Found by the Ravana project.) Not looked at in the game yet.
 - **One way to lose the graphics card is closed**: a slot for textures that still held an old entry of another kind made LumeGX give the driver something Direct3D 12 does not allow there. The Ravana project saw AMD's driver fail later from it; whether it was behind any of the losses players reported is not known. The log says when it happens.

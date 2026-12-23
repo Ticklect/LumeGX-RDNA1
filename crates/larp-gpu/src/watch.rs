@@ -1087,6 +1087,15 @@ fn write_told(at: usize, len: usize) {
     crate::texevents::ours(at, len);
 }
 
+/// Textures that lay where [`our_write`] wrote, since the start.
+static OUR_TEXTURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// For the frame-rate line: [`OUR_TEXTURES`].
+pub(crate) fn our_writes_line() -> String {
+    let n = OUR_TEXTURES.load(std::sync::atomic::Ordering::Relaxed);
+    format!("; textures under what shaders wrote back {n}")
+}
+
 /// [`writing`] and then our own write `write` into title memory `[at, at +
 /// len)` (`crate::host::write_mapped` of what shaders wrote), with the
 /// guards' lock held from the opening until the bytes are in. `write` may
@@ -1108,10 +1117,6 @@ pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> 
     crate::finals::written(at, len, true);
     // Buffer objects of `crate::bufobj`'s class there leave it.
     crate::bufobj::layer_writes(at, len);
-    // Textures of the title's events (`crate::texevents`) there: what the
-    // card wrote through a view of the memory is in title memory only now,
-    // so they are counted and uploaded again, as for [`writing`].
-    crate::texevents::ours(at, len);
     let end = at.saturating_add(len);
     let mut g = guards();
     open(&mut g, at, end);
@@ -1119,6 +1124,12 @@ pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> 
     unobserve(at, end);
     let r = write();
     drop(g);
+    // Textures of the title's events (`crate::texevents`) there: what the
+    // card wrote through a view of the memory is in title memory only now,
+    // so they are counted and uploaded again, as for [`writing`]. Told once
+    // the bytes are in ([`write_told`]): one that took them before had
+    // them half written, and nothing told it again.
+    OUR_TEXTURES.fetch_add(crate::texevents::ours(at, len), std::sync::atomic::Ordering::Relaxed);
     // In the heap fed in the card's memory: the bytes go up to it too.
     crate::heapfeed::layer_wrote(at, len);
     r
@@ -1782,4 +1793,22 @@ pub(crate) mod calls {
             words.join("; "),
         );
     }
+}
+
+/// A texture that reads title memory when it is told of a write finds the
+/// write's bytes there: it is told after they are in, not before.
+#[cfg(test)]
+#[test]
+fn our_write_tells_of_its_bytes_once_they_are_in() {
+    let mut bytes = [0u8; 64];
+    let told = || crate::texevents::TOLD.get();
+    let before = told();
+    let at = bytes.as_mut_ptr();
+    let during = our_write(at as usize, bytes.len(), || {
+        // SAFETY: the test's own bytes.
+        unsafe { at.write_bytes(1, 64) };
+        told()
+    });
+    assert_eq!(during, before, "told before the bytes were in");
+    assert_eq!(told(), before + 1);
 }
