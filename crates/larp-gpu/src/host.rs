@@ -2639,7 +2639,7 @@ fn say_features(caps: &crate::caps::Caps, native_half: bool, rdna2: bool) {
 /// enhanced barriers (`#852`), so hybrid-GPU laptops do not stall on an iGPU
 /// that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`. Falls back to the
 /// default adapter if `IDXGIFactory6` enumeration yields none.
-unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
+pub(crate) unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     unsafe { pick_host_device() }.map(|(device, _)| device)
 }
 
@@ -3991,7 +3991,7 @@ pub fn dred_after_crash() {
 /// Indirect mesh dispatches since the last frame line: the largest group
 /// count a record asked for, and the groups asked in all (from the lists'
 /// budget buffers, a run late).
-static MESH_GROUPS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static MESH_GROUPS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// The indirect budget the lists spent since the last frame line (a run
 /// late, as [`MESH_GROUPS`]): the most one list's run spent, and the runs
@@ -14211,10 +14211,13 @@ impl HostList {
                 // Word 10: batched mesh records the ring had no room for
                 // (`crate::indirect::mesh_records_batch_args`).
                 MESH_GROUPS[2].fetch_add(u64::from(words.add(10).read_volatile()), Ordering::Relaxed);
+                // Word 3: those that ran after their batch instead (`crate::meshrecords::again_now`).
+                MESH_GROUPS[4].fetch_add(u64::from(words.add(3).read_volatile()), Ordering::Relaxed);
                 // Word 11: the most one batch asked of the records buffer, in 256 bytes.
                 let asked = u64::from(words.add(11).read_volatile()) << 8;
                 MESH_GROUPS[3].fetch_max(asked, Ordering::Relaxed);
                 crate::meshrecords::asked(asked);
+                crate::meshrecords::groups_asked(largest);
                 for k in 0..12 {
                     words.add(k).write_volatile(0);
                 }
@@ -15825,8 +15828,6 @@ struct Presenter {
     height: u32,
     format: DXGI_FORMAT,
     buffers: u32,
-    /// The buffers are the presents' queue's ([`crate::presentqueue`]).
-    own: bool,
     copy: HostList,
     /// With presents sent ahead ([`late`]): a list for each
     /// present in the air, and the submission it last flew as (it is used
@@ -16113,6 +16114,7 @@ impl Meter {
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
         let batch_dropped = MESH_GROUPS[2].swap(0, Ordering::Relaxed);
         let batch_most = MESH_GROUPS[3].swap(0, Ordering::Relaxed);
+        let batch_again = MESH_GROUPS[4].swap(0, Ordering::Relaxed);
         // Each time the most of the run grows by a sixteenth of the room, and with every loss.
         static BATCH_TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let step = batch_most >> 23;
@@ -16121,6 +16123,14 @@ impl Meter {
                 most_mb = batch_most >> 20,
                 batches_of = crate::meshrecords::batch_now(),
                 "mesh records: the most one batch asked of its room in the records buffer since the last report"
+            );
+        }
+        if batch_again > 0 {
+            tracing::info!(
+                batch_again,
+                asked_mb = batch_most >> 20,
+                batches_of = crate::meshrecords::batch_now(),
+                "mesh records: batched records the ring had no room for ran after their batch since the last report (LARP_MESH_RECORDS_AGAIN)"
             );
         }
         if batch_dropped > 0 {
@@ -16564,8 +16574,9 @@ impl Host {
         }
         let p = presenter.as_mut()?;
         let buffers = buffers();
-        let own_queue = crate::presentqueue::wanted();
-        if (p.width, p.height, p.format, p.buffers, p.own) != (width, height, format, buffers, own_queue) {
+        // Frame generation was turned on: a swap chain on the presents' own queue.
+        let to_own = crate::presentqueue::own().is_none() && crate::presentqueue::wanted();
+        if to_own || (p.width, p.height, p.format, p.buffers) != (width, height, format, buffers) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             if !crate::dlssfg::before_resize() {
@@ -16577,16 +16588,10 @@ impl Host {
             }
             // No back buffer is held; every submission was waited for.
             let _noted = crate::stall::doing(crate::stall::Doing::Present, 1);
-            let resized = crate::presentqueue::resize(
-                &p.swap_chain,
-                self.graphics_queue(),
-                &self.device,
-                own_queue,
-                (buffers, [width, height], format, swap_chain_flags()),
-            );
+            // SAFETY: as said.
+            let resized = unsafe { p.swap_chain.ResizeBuffers(buffers, width, height, format, swap_chain_flags()) };
             match resized {
-                Ok(own) => {
-                    p.own = own;
+                Ok(()) => {
                     (p.width, p.height, p.format, p.buffers) = (width, height, format, buffers);
                     crate::hdr::apply_swap_chain(&p.swap_chain, format);
                     tracing::info!(
@@ -16605,6 +16610,23 @@ impl Host {
                 }
             }
         }
+        if to_own {
+            let was = presenter.take()?;
+            let Presenter { swap_chain, .. } = was;
+            match crate::presentqueue::remake(swap_chain, self.graphics_queue(), &self.device) {
+                Ok(swap_chain) => {
+                    crate::hdr::apply_swap_chain(&swap_chain, format);
+                    no_alt_enter(&swap_chain, was.hwnd);
+                    *presenter = Some(Presenter { swap_chain, ..was });
+                }
+                Err(e) => {
+                    // The next present makes one.
+                    tracing::warn!(error = %e, "swap chain: not made again on another queue");
+                    return None;
+                }
+            }
+        }
+        let p = presenter.as_mut()?;
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
@@ -16830,31 +16852,23 @@ impl Host {
             let swap_chain = match crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc) {
                 Some(intel) => intel,
                 None => {
-                    let swap_chain = factory
-                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                        .cast::<IDXGISwapChain3>()?;
-                    match crate::fsrfg::wrap(swap_chain, &self.queues[crate::queues::GRAPHICS]) {
-                        Ok(amd) => amd,
-                        Err(Some(ours)) => ours,
-                        Err(None) => factory
-                            .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                            .cast::<IDXGISwapChain3>()?,
+                    let graphics = self.graphics_queue();
+                    let make = |queue: &ID3D12CommandQueue| {
+                        factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()
+                    };
+                    if crate::fsrfg::proxy_asked() {
+                        match crate::fsrfg::wrap(make(graphics)?, graphics) {
+                            Ok(amd) => amd,
+                            Err(Some(ours)) => ours,
+                            Err(None) => make(graphics)?,
+                        }
+                    } else {
+                        crate::presentqueue::for_making(&self.device, graphics, make)?
                     }
                 }
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
-            // DXGI's own Alt+Enter puts the swap chain into its full-screen
-            // state, where a flip-model swap chain presents nothing until
-            // its buffers are made again for the screen; ours follow the
-            // title's picture. The layer takes the key itself
-            // ([`alt_enter`]). On the factory the swap chain names as its
-            // parent, which is the one whose association counts.
-            let associated = swap_chain
-                .GetParent::<IDXGIFactory1>()
-                .and_then(|parent| parent.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER));
-            if let Err(e) = associated {
-                tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
-            }
+            no_alt_enter(&swap_chain, hwnd);
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
             // Apply startup display mode (`LARP_DISPLAY_MODE=borderless|fullscreen|windowed`)
             // asynchronously via PostMessageW to the window thread so we never deadlock the
@@ -16896,13 +16910,30 @@ impl Host {
                 height,
                 format,
                 buffers,
-                own: false,
                 copy,
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
             })
         }
+    }
+}
+
+/// DXGI's own Alt+Enter puts the swap chain into its full-screen
+/// state, where a flip-model swap chain presents nothing until
+/// its buffers are made again for the screen; ours follow the
+/// title's picture. The layer takes the key itself
+/// ([`alt_enter`]). On the factory the swap chain names as its
+/// parent, which is the one whose association counts.
+fn no_alt_enter(swap_chain: &IDXGISwapChain3, hwnd: HWND) {
+    // SAFETY: plain calls on our swap chain and window.
+    let associated = unsafe {
+        swap_chain
+            .GetParent::<IDXGIFactory1>()
+            .and_then(|parent| parent.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER))
+    };
+    if let Err(e) = associated {
+        tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
     }
 }
 

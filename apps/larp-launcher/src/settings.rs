@@ -4,7 +4,8 @@
 
 use std::path::Path;
 
-/// Every key with its default, in the order they are written.
+/// Every key with what it is where a file does not name it, in the order they are written. What a
+/// new install and a Reset give is `play::fresh`.
 pub const DEFAULTS: &[(&str, &str)] = &[
     ("game_dir", ""),
     ("console", "series-s"),
@@ -18,10 +19,19 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("dlss_model", "e"),
     ("sharpening", "0.2"),
     ("frame_generation", "off"),
+    // The pictures of frame generation through a queue of their own: the player's choice only, as
+    // the card is lost with it on some PCs (no profile or suggestion sets it).
+    ("fg_queue", "off"),
     ("texture_detail", "full"),
-    // The limit of the textures' memory: auto (the game's default), off or MB.
-    ("texture_memory", "auto"),
+    // The limit of the textures' memory: off (the game's default), auto or MB.
+    ("texture_memory", "off"),
+    // Hidden: `was` where 1.0.12 had saved `auto`, its default, until the game's log has said that
+    // it is off now. A file without this key is of an earlier launcher.
+    ("texture_auto", ""),
     ("stream_budget", "auto"),
+    // Hidden: a saved streaming budget in MB that was too low for the card and is automatic now,
+    // until the game's log has said so (see `play::budget_floor`).
+    ("budget_raised", ""),
     ("input", "auto"),
     ("keyboard", "classic"),
     ("darner_mouse", "off"),
@@ -101,7 +111,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
 pub const DRAW_STEPS: &[&str] = &["20%", "30%", "40%", "50%", "60%", "70%", "80%", "90%", "100%", "125%", "150%"];
 pub const DENSITY_STEPS: &[&str] = &["0%", "10%", "25%", "40%", "50%", "65%", "75%", "85%", "100%", "125%", "150%"];
 
-/// The keys a Reset puts back to their defaults: every choice of the pages (the game folder is
+/// The keys a Reset (`play::reset`) leaves; it puts the others back to their defaults: every choice of the pages (the game folder is
 /// kept by the caller) but the language, as its question says; the hidden keys are not touched. Nor is the player's answer about
 /// automated logs, nor a Discord profile turned off: a Reset must not turn them back on.
 pub const RESET_KEEPS: &[&str] = &["music", "music_volume", "music_cap", "game_dir", "language", "nv_heap", "nv_heap_crash", "update_check", "auto_install", "update_skip", "update_done", "saves_import", "crash_seen", "full_told", "share_logs", "install_id", "logs_sent", "logs_notice", "discord", "game_seen"];
@@ -169,7 +179,7 @@ impl Settings {
     /// The defaults with every line of `text` that names a known key (`key = value`).
     pub fn parse(text: &str) -> Settings {
         let mut s = Settings::default();
-        let mut seen = false;
+        let (mut seen, mut limit) = (false, false);
         let (mut keyboard, mut threads, mut async_compute) = (false, false, false);
         let mut old = None;
         for line in text.lines() {
@@ -181,6 +191,7 @@ impl Settings {
             }
             keyboard |= key == "keyboard";
             seen |= key == "game_seen";
+            limit |= key == "texture_auto";
             threads |= key == "recording_threads";
             async_compute |= key == "async_compute";
             if key == "cpu_workers" {
@@ -199,6 +210,12 @@ impl Settings {
         }
         if !threads && let Some(old) = old {
             s.set("recording_threads", old_threads(old, async_compute));
+        }
+        // 1.0.12 wrote its default of the textures' limit into every file, chosen or not. It made
+        // textures very coarse on full cards: off now, once; chosen from here on it stays.
+        if !limit && s.get("texture_memory") == "auto" {
+            s.set("texture_memory", "off");
+            s.set("texture_auto", "was");
         }
         // Older files hold "off", their default, whether it was chosen or not; "never" is chosen.
         if s.get("pipeline_wait") == "off" {
@@ -260,12 +277,12 @@ impl Settings {
         crate::paths::write_whole(path, output)
     }
 
-    /// The choices back to their defaults, but the game folder (`game_dir`) and what
-    /// [`RESET_KEEPS`] names.
-    pub fn reset(&mut self, game_dir: &str) {
-        for (k, v) in DEFAULTS {
+    /// The choices back to `fresh`, a new install's (`play::fresh`), but the game folder
+    /// (`game_dir`) and what [`RESET_KEEPS`] names.
+    pub fn reset(&mut self, game_dir: &str, fresh: &Settings) {
+        for (k, v) in &fresh.values {
             if !RESET_KEEPS.contains(k) {
-                self.set(k, *v);
+                self.set(k, v.as_str());
             }
         }
         self.set("game_dir", game_dir);
@@ -319,6 +336,26 @@ mod tests {
     }
 
     #[test]
+    fn the_automatic_texture_limit_of_an_older_file_is_off_once() {
+        for (text, is, was) in [
+            ("", "off", ""),
+            ("console = series-s\n", "off", ""),
+            ("texture_memory = auto\n", "off", "was"),
+            ("texture_memory = off\n", "off", ""),
+            ("texture_memory = 800 MB\n", "800 MB", ""),
+            ("texture_memory = auto\ntexture_auto = \n", "auto", ""),
+        ] {
+            let s = Settings::parse(text);
+            assert_eq!((s.get("texture_memory"), s.get("texture_auto")), (is, was), "{text}");
+            assert_eq!(Settings::parse(&s.text()), s, "{text}");
+        }
+        // Chosen since, it stays.
+        let mut s = Settings::parse("texture_memory = auto\n");
+        s.set("texture_memory", "auto");
+        assert_eq!(Settings::parse(&s.text()).get("texture_memory"), "auto");
+    }
+
+    #[test]
     fn the_old_default_of_the_pipeline_wait_is_the_new_one() {
         for (saved, is) in [("off", "auto"), ("never", "never"), ("8", "8"), ("auto", "auto")] {
             assert_eq!(Settings::parse(&format!("pipeline_wait = {saved}\n")).get("pipeline_wait"), is);
@@ -338,7 +375,9 @@ mod tests {
         assert!(s.on("discord"), "on without a word from the player");
         s.set("discord", "off");
         s.set("language", "pt-BR");
-        s.reset("C:\\g");
+        let mut fresh = Settings::default();
+        fresh.apply_16gb(false);
+        s.reset("C:\\g", &fresh);
         assert!(!s.on("discord"), "a Reset does not put a profile turned off back on Discord");
         assert_eq!(s.get("share_logs"), "off", "a Reset does not turn automated logs on");
         assert_eq!(s.get("logs_notice"), "answered", "nor ask again");
@@ -347,11 +386,9 @@ mod tests {
         assert_eq!(s.get("crash_seen"), "42");
         assert_eq!(s.get("nv_heap"), "2048");
         assert_eq!(s.get("game_dir"), "C:\\g");
-        // A Reset gives what a new install's profile gives: only the pipelines play needs made at the menu.
+        // Only the pipelines play needs made at the menu, and the rest of a new install's profile.
         assert!(!s.on("pipelines_at_menu"));
-        let mut fresh = Settings::default();
-        fresh.apply_16gb(false);
-        assert_eq!(fresh.get("pipelines_at_menu"), Settings::default().get("pipelines_at_menu"));
+        assert_eq!((s.get("frame_rate"), s.get("window_mode")), ("30", "borderless"));
     }
 
     #[test]

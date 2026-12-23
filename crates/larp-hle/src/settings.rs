@@ -155,6 +155,31 @@ struct State {
     /// What this session started with, taken once when the settings were
     /// loaded (`restore`).
     launch: restore::Snapshot,
+    /// The options' defaults, by position ([`defaults`]).
+    defaults: Vec<Pick>,
+}
+
+impl State {
+    /// What a reset gives option `o`.
+    fn default_pick(&self, o: usize) -> Pick {
+        self.defaults.get(o).copied().flatten()
+    }
+}
+
+/// The options' defaults where the launcher has its own for them
+/// (`LARP_SETTING_DEFAULTS`: `key=value`s as the settings file takes them,
+/// parted by `;`), so that a reset in the menu gives what one in the launcher
+/// does; `None`, the title's or the layer's, for every other option.
+fn defaults(text: &str) -> Vec<Pick> {
+    let mut picks = vec![None; SETTINGS.len()];
+    for (key, value) in text.split(';').filter_map(|p| p.split_once('=')) {
+        let at = SETTINGS.iter().position(|s| s.key == key.trim());
+        match at.and_then(|i| Some((i, parse(&SETTINGS[i], value.trim())?))) {
+            Some((i, pick)) => picks[i] = pick,
+            None => tracing::warn!("settings: LARP_SETTING_DEFAULTS: {key}={value} is no value of an option, not used"),
+        }
+    }
+    picks
 }
 
 /// A state of the options as the file at its defaults gives them, with no
@@ -171,6 +196,7 @@ pub(crate) fn test_state() -> State {
         unlisted: vec![None; extra::STARTS.len()],
         console: None,
         keyboard_driving: false,
+        restored: None,
     };
     State {
         path: PathBuf::new(),
@@ -181,6 +207,7 @@ pub(crate) fn test_state() -> State {
         live: false,
         applied: false,
         launch,
+        defaults: vec![None; SETTINGS.len()],
     }
 }
 
@@ -476,7 +503,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Borderless => larp_gpu::ask_borderless(value.map(|v| v >= 0.5)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
-        Target::TextureMemory => larp_gpu::pager::limit::ask(value.unwrap_or(larp_gpu::pager::limit::AUTO_VALUE)),
+        Target::TextureMemory => larp_gpu::pager::limit::ask(value.unwrap_or(0.0)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::DarnerMouse => crate::modules::gameinput::mnk::set_enabled(value == Some(1.0)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
@@ -953,6 +980,7 @@ pub fn load(path: PathBuf) {
         live: false,
         applied: false,
         launch: restore::Snapshot::default(),
+        defaults: defaults(&std::env::var("LARP_SETTING_DEFAULTS").unwrap_or_default()),
     };
     // What this session started with, before any change in the menu.
     loaded.launch = restore::read(&loaded);
@@ -1899,7 +1927,7 @@ mod tests {
     #[test]
     fn the_texture_memorys_choice_comes_back_from_the_file() {
         let s = SETTINGS.iter().find(|s| s.key == "texture_memory").expect("the option");
-        assert_eq!((s.when, s.env, s.target.layer_default()), (When::Now, Some("LARP_TEXTURE_LIMIT"), Some("auto")));
+        assert_eq!((s.when, s.env, s.target.layer_default()), (When::Now, Some("LARP_TEXTURE_LIMIT"), Some("off")));
         for (i, c) in s.choices.iter().enumerate() {
             let mut file = file::File::parse(&file::default_text());
             file.set(s.key, c.text, s.page);

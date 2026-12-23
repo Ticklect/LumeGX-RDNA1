@@ -1370,6 +1370,28 @@ impl App {
             "\u{e9d9}",
             uses_fsr,
         );
+        // Only where it does something: the layer's own frame generation, as it runs here.
+        let runs = play::fg_actual(
+            self.s.get("frame_generation"),
+            self.has_rtx,
+            self.hw.as_ref().map(Hardware::is_intel),
+            play::has_xess(self.root.layer.as_ref()),
+            uses_fsr,
+        );
+        if play::fg_queue_applies(&runs.0) {
+            let row = slot(ui, 64.);
+            let was = self.s.on("fg_queue");
+            self.switch(ui, row, "fg_queue", "fg_queue", "fg_queue_note", "\u{e9d9}");
+            if !was && self.s.on("fg_queue") {
+                // On with the answer to its warning.
+                self.s.set("fg_queue", "off");
+                self.ask(fmt(self.t("m_fg_queue"), &[self.t("fg_queue_warn")]), Kind::Warning, Then::FgQueue);
+            }
+            banner(ui, self.t("fg_queue_warn"), true);
+            if let Some(dll) = play::other_dxgi(self.root.layer.as_ref()) {
+                banner(ui, &fmt(self.t("fg_queue_dxgi"), &[dll]), true);
+            }
+        }
         // Simple lighting: the layer ignores it where ray tracing is used.
         let row = slot(ui, 64.);
         self.switch(
@@ -1746,6 +1768,8 @@ impl App {
                     }
                 }
             }
+            // A game that runs would write its files again.
+            "reset" if paths::game_running() => self.say(self.t("m_close_game"), Kind::Warning),
             "reset" => self.ask(self.t("m_reset"), Kind::Question, Then::Reset),
             "export" | "import" => self.start_share(act == "export"),
             "check" => self.start_files_check(true),

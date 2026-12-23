@@ -14,8 +14,9 @@
 //! `index.bin`, one fixed record per entry (key, where its data record
 //! starts, its lengths, the decoded bytes' CRC-32, the record's own CRC-32),
 //! written after the data record. Both start with the store's identity: a
-//! magic and the BLAKE3 of the store's format, the BCPack decoder's source
-//! and tables, and this module's sources; another identity empties both.
+//! magic and the BLAKE3 of the store's format and the BCPack decoder's
+//! revision and tables; another identity empties both, but for those of
+//! releases whose decoder wrote the same bytes ([`EARLIER`]).
 //! At the start the index is read whole: a record whose CRC fails or that
 //! points past the data is ignored, a torn record at the end and data no
 //! record names (a run killed while writing) are cut off. A hit reads the
@@ -205,7 +206,7 @@ pub(crate) fn open(dir: PathBuf) {
     }
 }
 
-/// The store's identity: its format and the decoder (its source and
+/// The store's identity: its format and the decoder (its revision and
 /// tables), which fix an entry's bytes. A change to what a key means or
 /// to the stages before the decoder (`super::unpacked_source`) raises
 /// [`FORMAT`].
@@ -219,6 +220,31 @@ fn identity() -> [u8; 32] {
     // the A/B switch changes what the decoder writes for BC7
     hash.update(&[u8::from(larp_formats::bcpack::old_bc7_reading())]);
     *hash.finalize().as_bytes()
+}
+
+/// The identities of 1.0.11's and 1.0.12's stores, whose decoders write the
+/// same bytes as revision 1: they hashed the decoder's source, with either
+/// kind of line ending, so that 1.0.12 emptied the stores 1.0.11 had filled.
+const EARLIER: [&str; 4] = [
+    "e584b7263c9b90ae6fd63eb8c6036212ded09a8e7ff6206a04cf24d80999a87a",
+    "ff357dabe04cef99f0e6556b5f6298bfe23e9b4ae0f37d885c561239e4a5df56",
+    "518768791e42c85433e72de8d8a134b8cfd52f8443cad880710a6a499aa51ce5",
+    "d863afb11e8f118a743af2da67054c65dd5ba59c388423cf0031565b87dae16f",
+];
+
+/// The headers a store may have to be served from, this version's first.
+fn headers() -> Vec<[u8; HEADER as usize]> {
+    let same = larp_formats::bcpack::REVISION == 1 && FORMAT == 1 && !larp_formats::bcpack::old_bc7_reading();
+    let earlier = EARLIER.iter().filter(|_| same).filter_map(|hex| blake3::Hash::from_hex(hex).ok());
+    std::iter::once(identity())
+        .chain(earlier.map(|hash| *hash.as_bytes()))
+        .map(|identity| {
+            let mut header = [0u8; HEADER as usize];
+            header[..16].copy_from_slice(MAGIC);
+            header[16..].copy_from_slice(&identity);
+            header
+        })
+        .collect()
 }
 
 /// The open data and index files and where each ends.
@@ -295,14 +321,18 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
             .open(dir.join(name))
     };
     let (data, index) = (open("data.bin")?, open("index.bin")?);
-    let mut header = [0u8; HEADER as usize];
-    header[..16].copy_from_slice(MAGIC);
-    header[16..].copy_from_slice(&identity());
-    // Check both, even if the first was definitely stale. An I/O error
-    // on either is not permission to truncate an existing store.
-    let data_ours = header_matches(&header, |out| read_all_at(&data, out, 0))?;
-    let index_ours = header_matches(&header, |out| read_all_at(&index, out, 0))?;
-    if !(data_ours && index_ours) {
+    let headers = headers();
+    let header = headers[0];
+    // Both of one version. Check both, even if the first was definitely
+    // stale. An I/O error on either is not permission to truncate an
+    // existing store.
+    let mut ours = false;
+    for header in &headers {
+        let data_ours = header_matches(header, |out| read_all_at(&data, out, 0))?;
+        let index_ours = header_matches(header, |out| read_all_at(&index, out, 0))?;
+        ours |= data_ours && index_ours;
+    }
+    if !ours {
         let had = data.metadata()?.len();
         data.set_len(0)?;
         index.set_len(0)?;
@@ -958,6 +988,40 @@ mod tests {
         for kind in [ErrorKind::Interrupted, ErrorKind::PermissionDenied, ErrorKind::Other] {
             assert_eq!(header_matches(&header, |_| Err(kind.into())).unwrap_err().kind(), kind);
         }
+    }
+
+    /// A store 1.0.11 or 1.0.12 filled is served from, and one of another decoder, or of two
+    /// versions in one, is emptied.
+    #[test]
+    fn stores_of_versions_that_wrote_the_same_bytes_are_kept() {
+        assert_eq!(headers().len(), 1 + EARLIER.len());
+        let file = fake_file(r"G:\textures.rpf");
+        let kept = |data: &[u8; HEADER as usize], index: &[u8; HEADER as usize]| {
+            let dir = TempDir::new("versions");
+            let entry = make_entry(&file, 64, vec![9; 5000]);
+            {
+                let store = Store::new(&dir.0, 1 << 30);
+                let mut files = load(&store, &dir.0).unwrap();
+                assert!(matches!(append_entry(&store, &mut files, &entry, &mut Vec::new()), Ok(WriteOutcome::Stored)));
+                write_all_at(&files.data, data, 0).unwrap();
+                write_all_at(&files.index, index, 0).unwrap();
+            }
+            let store = Store::new(&dir.0, 1 << 30);
+            drop(load(&store, &dir.0).unwrap());
+            let wanted = Wanted { key: entry.key, file: &file };
+            wanted.get_from(&store).is_some_and(|s| s.bytes() == [9; 5000])
+        };
+        let of = headers();
+        for header in &of {
+            assert!(kept(header, header));
+        }
+        assert!(!kept(&of[1], &of[2]));
+        let mut other = of[0];
+        other[20] ^= 1;
+        assert!(!kept(&other, &other));
+        // The tables those versions had: with others `REVISION` goes up.
+        let tables = blake3::hash(larp_formats::bcpack::IDENTITY[1]).to_hex();
+        assert_eq!(tables.as_str(), "f0f032aa310e7cfd431c075d2816decdd39d21b1927cbffc38386599c0de73c0", "the decoder's tables have changed");
     }
 
     #[test]

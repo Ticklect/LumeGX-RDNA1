@@ -164,7 +164,8 @@ impl Pool {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
         // SAFETY: this thread's own pseudo handle.
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
-        // (Which has it below the recording threads and above the title's job threads.)
+        // (`ranked` puts it at above normal, below the recording threads and above the title's
+        // job threads; `record` leaves it at highest, as the title's mixer waits for it.)
         larp_gpu::threadpol::tag(larp_gpu::threadpol::Role::Opus);
         let _flushed = super::audio::Flushed::new();
         loop {

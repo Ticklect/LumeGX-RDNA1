@@ -215,15 +215,16 @@ pub fn cpu() -> (u32, u32) {
     (c, t)
 }
 
+/// The card with the most memory, by the registry alone: its name and memory in GB. Nothing is
+/// started for it, so it can be asked before there is a window. `None` when not known.
+pub fn main_card() -> Option<(String, f64)> {
+    let (name, _, mem) = adapters().into_iter().max_by_key(|a| a.2)?;
+    (mem > 0).then(|| (name, mem as f64 / f64::from(1u32 << 30)))
+}
+
 pub fn hardware(layer: Option<&Layer>) -> Hardware {
-    let (mut gpu, mut vram_gb) = layer.and_then(layer_adapter).unwrap_or_else(|| ("?".to_owned(), 0.0));
-    if vram_gb <= 0.0
-        && let Some((name, _, mem)) = adapters().into_iter().max_by_key(|a| a.2)
-        && mem > 0
-    {
-        gpu = name;
-        vram_gb = mem as f64 / f64::from(1u32 << 30);
-    }
+    let (gpu, vram_gb) =
+        layer.and_then(layer_adapter).filter(|a| a.1 > 0.0).or_else(main_card).unwrap_or_else(|| ("?".to_owned(), 0.0));
     let (w, h, hz) = screen();
     let (ram, _) = memory();
     let (cpu_cores, cpu_threads) = cpu();

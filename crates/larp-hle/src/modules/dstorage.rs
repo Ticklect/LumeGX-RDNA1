@@ -611,7 +611,9 @@ fn scheduler() -> Option<&'static Scheduler> {
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .map(|n| n.clamp(1, 64));
-        let (workers, below_normal) = storage_workers_for(larp_gpu::threadpol::usable_processors(), asked);
+        let priority = std::env::var("LARP_DSTORAGE_PRIORITY").ok();
+        let (workers, below_normal) =
+            storage_workers_for(larp_gpu::threadpol::usable_processors(), asked, priority.as_deref());
         let started = (0..workers)
             .filter(|&i| {
                 std::thread::Builder::new()
@@ -664,47 +666,46 @@ fn depth_now() -> (usize, usize) {
 }
 
 /// How many storage workers a PC with `logical` processors gets, and whether they run below
-/// normal priority. `asked` is `LARP_DSTORAGE_WORKERS`: that many, at normal priority.
+/// normal priority. `asked` is `LARP_DSTORAGE_WORKERS`, that many; `priority` is
+/// `LARP_DSTORAGE_PRIORITY`: `below` puts them below normal, else they run at normal.
 ///
-/// On 12 processors or fewer: one each, at most 4, at normal priority. On an i3-10105 (8 threads)
-/// 4 workers served the same bytes as 8 in half the workers' time, with fewer slow frames; on 6-
-/// and 8-core processors a worker per thread took turns with the title's own threads for little more read speed
-/// (ka1qux/clancy-larp 8d36fe3; victory-bogdy's 2 + 2 workers, 43.7 to 15.9 hitches a minute on a
-/// Ryzen 5 3600X). Not below normal there: with every processor busy, reads then wait for one.
+/// On 12 processors or fewer: one each, at most 4. On an i3-10105 (8 threads) 4 workers served
+/// the same bytes as 8 in half the workers' time, with fewer slow frames; on 6- and 8-core
+/// processors a worker per thread took turns with the title's own threads for little more read
+/// speed (ka1qux/clancy-larp 8d36fe3; victory-bogdy's 2 + 2 workers, 43.7 to 15.9 hitches a
+/// minute on a Ryzen 5 3600X). On more than 12: 12 workers. One per processor took them all.
 ///
-/// On more than 12: 12 workers, below normal, so that a burst of reads leaves processors to the
-/// threads the frame waits for. One worker per processor took them all.
-fn storage_workers_for(logical: usize, asked: Option<usize>) -> (usize, bool) {
-    match (asked, logical.max(1)) {
-        (Some(asked), _) => (asked, false),
-        (None, logical @ ..=12) => (logical.min(4), false),
-        (None, _) => (12, true),
+/// At normal on every PC: with every processor busy, reads below normal wait for one. From
+/// 1.0.10 to 1.0.12 they were below normal on more than 12 processors, to leave those to the
+/// threads the frame waits for. larp had given that up (97678cb3c, #233): on 6 threads reads
+/// stood in line for up to 0.2 s and scripted lines and messages came too late.
+fn storage_workers_for(logical: usize, asked: Option<usize>, priority: Option<&str>) -> (usize, bool) {
+    let workers = asked.unwrap_or(match logical.max(1) {
+        logical @ ..=12 => logical.min(4),
+        _ => 12,
+    });
+    (workers, priority.is_some_and(|p| p.trim().eq_ignore_ascii_case("below")))
+}
+
+#[cfg(test)]
+#[test]
+fn small_processors_get_four_storage_workers_and_large_ones_twelve() {
+    for (logical, workers) in [(0, 1), (3, 3), (8, 4), (12, 4), (13, 12), (16, 12), (32, 12)] {
+        assert_eq!(storage_workers_for(logical, None, None), (workers, false), "{logical}");
     }
 }
 
 #[cfg(test)]
 #[test]
-fn small_processors_get_four_storage_workers() {
-    assert_eq!(storage_workers_for(0, None), (1, false));
-    assert_eq!(storage_workers_for(3, None), (3, false));
-    assert_eq!(storage_workers_for(8, None), (4, false));
-    assert_eq!(storage_workers_for(12, None), (4, false));
-}
-
-#[cfg(test)]
-#[test]
-fn large_processors_get_twelve_storage_workers_below_normal() {
-    assert_eq!(storage_workers_for(13, None), (12, true));
-    assert_eq!(storage_workers_for(16, None), (12, true));
-    assert_eq!(storage_workers_for(32, None), (12, true));
-}
-
-#[cfg(test)]
-#[test]
-fn asked_storage_workers_keep_their_count_and_normal_priority() {
-    assert_eq!(storage_workers_for(32, Some(32)), (32, false));
-    assert_eq!(storage_workers_for(32, Some(12)), (12, false));
-    assert_eq!(storage_workers_for(8, Some(8)), (8, false));
+fn storage_workers_run_at_normal_priority_unless_below_is_asked_for() {
+    for asked in [None, Some(12)] {
+        assert_eq!(storage_workers_for(32, asked, Some("normal")), (12, false));
+        assert_eq!(storage_workers_for(32, asked, Some("")), (12, false));
+        assert_eq!(storage_workers_for(32, asked, Some(" Below ")), (12, true));
+    }
+    assert_eq!(storage_workers_for(8, None, Some("below")), (4, true));
+    assert_eq!(storage_workers_for(32, Some(32), None), (32, false));
+    assert_eq!(storage_workers_for(8, Some(8), None), (8, false));
 }
 
 /// A worker, numbered `index` from 0: runs the next read of the most deserving queue.
@@ -718,6 +719,7 @@ fn work(scheduler: &'static Scheduler, index: usize, below_normal: bool) {
     // (After its own priority: that is the base `LARP_FRAME_THREADS` goes back to.)
     larp_gpu::threadpol::tag(larp_gpu::threadpol::Role::Background);
     let counting = larp_gpu::storageworkers::counting();
+    stats::worker();
     let mut lanes = scheduler.lock();
     loop {
         // The storage workers' experiment (`LARP_DSTORAGE_WORKERS_ALTERNATE`) may have this
@@ -735,10 +737,10 @@ fn work(scheduler: &'static Scheduler, index: usize, below_normal: bool) {
         };
         drop(lanes);
         let waited = job.queued.elapsed();
-        let began = counting.then(std::time::Instant::now);
+        let began = std::time::Instant::now();
         stats::started(job.queued);
         let mut result = guarded(&job.request, "running the request", || execute(&job.request, job.into.as_ref()));
-        if let Some(began) = began {
+        if counting {
             larp_gpu::storageworkers::served(u64::from(job.request.destination_size), waited, began.elapsed());
         }
         // A read into a mip handle's transient buffer: its bytes are in
@@ -757,7 +759,9 @@ fn work(scheduler: &'static Scheduler, index: usize, below_normal: bool) {
                 result = Err(WORKER_PANICKED);
             }
         }
-        stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+        let how = *result.as_ref().unwrap_or(&Served::Failed);
+        stats::finished(&job.request, how);
+        stats::served(&job.request, how, waited, began.elapsed());
         // Before the title can see the read complete, and outside the
         // scheduler's lock: a file it has let go of closes here.
         job.request.let_go();
@@ -925,6 +929,11 @@ impl Lane {
             stats::status_written(status.submitted);
         }
     }
+}
+
+/// Whether a request's data is BCPack.
+fn is_packed(request: &Request) -> bool {
+    request.options & BCPACK != 0
 }
 
 /// Staging bytes a request holds while it runs: what it buffers between
@@ -1362,7 +1371,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
     let wanted = store::wanted(request, file_id(request));
-    let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
+    let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || stats::drive(stats::Drive::Store, || w.get())));
     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
         let bytes = stored.bytes();
         if store::check() {
@@ -1428,18 +1437,15 @@ fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRES
 /// `tables`, else zlib. Returns the bytes it produced.
 fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     match tables {
-        // (In pieces, the processor offered to others between them: a large texture is tens of
-        // milliseconds, and its records would be twice its size.)
-        Some(tables) => stats::timed(Phase::Unpack, || {
-            bcpack::decode_chunked(bc, source, out, tables, UNPACK_BLOCKS, &mut std::thread::yield_now)
-        })
+        // (In pieces: the records of a whole texture would be twice its size.)
+        Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode_chunked(bc, source, out, tables, UNPACK_BLOCKS))
             .map(|()| out.len())
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
         None => inflate_again(request, source, out),
     }
 }
 
-/// Blocks unpacked in one go ([`unpack`]): 64 KiB of BC7, a few milliseconds.
+/// Blocks unpacked in one go ([`unpack`]): 64 KiB of BC7.
 const UNPACK_BLOCKS: usize = 4096;
 
 /// [`inflate`] of a request's source. Where a file's bytes do not inflate they
@@ -1679,13 +1685,15 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let reader = state.reader();
     let file = reader.as_ref().unwrap_or(&state.file);
-    let read = read_whole(
-        out,
-        request.offset,
-        |buf, at| file.seek_read(buf, at),
-        std::thread::sleep,
-        std::time::Instant::now,
-    );
+    let read = stats::drive(stats::Drive::Game, || {
+        read_whole(
+            out,
+            request.offset,
+            |buf, at| file.seek_read(buf, at),
+            std::thread::sleep,
+            std::time::Instant::now,
+        )
+    });
     if let Some(reader) = reader {
         state.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
     }

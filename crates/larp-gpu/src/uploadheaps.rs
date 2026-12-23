@@ -109,6 +109,21 @@ pub(crate) fn own_folder() -> Option<std::path::PathBuf> {
     Some(std::env::current_exe().ok()?.parent()?.to_owned())
 }
 
+/// The `dxgi.dll` or `d3d12.dll` of another program that runs from our own
+/// folder (OptiScaler, say), by its name. Read once: such a file is loaded with
+/// the process, before the first device.
+pub fn proxy() -> Option<&'static str> {
+    static PROXY: OnceLock<Option<String>> = OnceLock::new();
+    PROXY
+        .get_or_init(|| {
+            let folder = own_folder()?.to_string_lossy().into_owned();
+            let modules = loaded_modules();
+            let path = proxy_beside(&folder, &modules)?;
+            Some(path.rsplit('\\').next().unwrap_or(path).to_owned())
+        })
+        .as_deref()
+}
+
 /// Windows' build number (`RtlGetVersion`, which no compatibility shim
 /// changes); 0 if not known.
 fn windows_build() -> u32 {
@@ -140,13 +155,11 @@ pub(crate) fn opt_in() -> OptIn {
         let build = windows_build();
         let switch = std::env::var("LARP_UPLOAD_HEAPS_OPT_IN").ok();
         let ask = should_ask(build, crate::host::on_wine(), switch.as_deref()).and_then(|()| {
-            let folder = own_folder().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-            let modules = loaded_modules();
-            let Some(proxy) = proxy_beside(&folder, &modules) else { return Ok(()) };
+            let Some(proxy) = proxy() else { return Ok(()) };
             tracing::info!(
                 "GPU upload heaps (LARP_UPLOAD_HEAPS_OPT_IN): not asked for, as a {} beside LumeGX is loaded (another \
                  program's, such as OptiScaler): a device it has made already would be removed by the request",
-                proxy.rsplit('\\').next().unwrap_or(proxy)
+                proxy
             );
             Err(OptIn::Proxy)
         });
@@ -217,6 +230,7 @@ mod tests {
         let modules = loaded_modules();
         assert!(modules.iter().any(|m| m.to_lowercase() == exe), "{exe} in {modules:?}");
         assert_eq!(proxy_beside(&own_folder().unwrap().to_string_lossy(), &modules), None);
+        assert_eq!(super::proxy(), None);
     }
 
     #[test]

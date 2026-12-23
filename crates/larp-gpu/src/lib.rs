@@ -46,7 +46,7 @@ mod texheap;
 mod barriers;
 mod byteviews;
 mod caps;
-pub use caps::{card_vendor, on_card};
+pub use caps::{card_memory_mb, card_vendor, on_card};
 mod pix;
 mod made;
 mod heaps;
@@ -224,7 +224,14 @@ pub use host::{
     on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report, window_name,
 };
 pub use hostmem::title_wc_heap;
+pub use uploadheaps::proxy as other_dxgi;
 pub use nodevice::no_device;
+
+/// Whether our own pass lights the title's screen probes, none of whose rays are traced then. Known once the host device is
+/// ([`no_device`]).
+pub fn probes_lit_here() -> bool {
+    screenprobes::lights()
+}
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,

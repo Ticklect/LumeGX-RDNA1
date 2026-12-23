@@ -148,7 +148,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.performance",
         &[
-            ("look.section.frame_rate", &["frame_rate", "sync_interval", "frame_generation", "frame_generator", "reflex", "antilag2"]),
+            ("look.section.frame_rate", &["frame_rate", "sync_interval", "frame_generation", "frame_generator", "+fg_present_queue", "reflex", "antilag2"]),
             ("look.section.world_draws", &["draw_scale", "crowd_density", "traffic_density"]),
             ("look.section.memory", &["texture_detail", "texture_memory", "+stream_budget", "+card_budget", "*heap"]),
         ],
@@ -208,7 +208,12 @@ fn tabs(s: &State) -> Vec<Tab> {
     let mut tabs = all_tabs(s);
     for t in &mut tabs {
         for section in &mut t.sections {
-            section.items.retain(|i| !matches!(*i, Item::Opt(o) if hidden(s, &s.opts[o])));
+            section.items.retain(|i| match *i {
+                Item::Opt(o) => !hidden(s, &s.opts[o]),
+                // Nothing for it to do with frame generation off, nor with XeSS's, for which the file has the layer's own off.
+                Item::Start(i) if super::extra::STARTS[i].key == super::extra::FG_QUEUE => is_on(s, "frame_generation") != Some(false),
+                _ => true,
+            });
         }
         t.sections.retain(|s| !s.items.is_empty());
     }
@@ -343,7 +348,10 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
             let now = super::extra::asked().or(super::extra::heap().flatten());
             Some((super::extra::HEAPS.len(), super::extra::HEAPS.iter().position(|&mb| Some(mb) == now).unwrap_or(0)))
         }
-        Item::Start(i) if !super::extra::fixed(i) => Some((super::extra::STARTS[i].values.len(), super::extra::current(s, i))),
+        Item::Start(i) if !super::extra::fixed(i) => {
+            let (listed, now) = (super::extra::listed(s, i), super::extra::current(s, i));
+            Some((listed.len(), listed.iter().position(|&j| j == now).unwrap_or(0)))
+        }
         Item::See => Some((menu::SEES.len(), menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(0))),
         Item::Console if !menu::console_fixed() => Some((2, usize::from(menu::series_s(s)))),
         Item::KeyboardDriving => Some((2, usize::from(mouse::keyboard_driving_wanted()))),
@@ -375,8 +383,10 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::Start(i) => {
-            if super::extra::current(s, i) != to {
-                super::extra::set(s, i, to);
+            if let Some(&to) = super::extra::listed(s, i).get(to)
+                && super::extra::current(s, i) != to
+            {
+                set_start(s, i, to);
             }
         }
         Item::See => menu::set_see(s, menu::SEES[to]),
@@ -388,6 +398,14 @@ fn set_to(s: &mut State, item: Item, to: usize) {
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
         Item::Profile => set_profile(s, mouse::Profile::ALL[to.min(mouse::Profile::ALL.len() - 1)]),
         Item::Restart | Item::Bind(_) | Item::ResetBinds | Item::Export | Item::Import | Item::RestoreLaunch | Item::RestoreBuiltin => {}
+    }
+}
+
+/// A start option set by its row; what can crash the game says so as it is turned on.
+fn set_start(s: &mut State, i: usize, to: usize) {
+    super::extra::set(s, i, to);
+    if super::extra::STARTS[i].key == super::extra::FG_QUEUE && to != 0 {
+        s.menu.note = Some(t("look.start.fg_present_queue.on").to_owned());
     }
 }
 
@@ -598,11 +616,17 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         if act & CONFIRM != 0 {
             // The rows not shown as the others stand too, but not what has no row at all.
             for item in rows(&all_tabs(s)[tab]) {
-                if let Item::Opt(o) = item
-                    && s.opts[o].env.is_none()
-                    && !WITHOUT_READER.contains(&s.opts[o].def.key)
-                {
-                    menu::change(s, o, None);
+                match item {
+                    Item::Opt(o) if s.opts[o].env.is_none() && !WITHOUT_READER.contains(&s.opts[o].def.key) => {
+                        let default = s.default_pick(o);
+                        menu::change(s, o, default);
+                    }
+                    Item::Start(i) if !super::extra::fixed(i) && !super::extra::is_default(s, i) => super::extra::set(s, i, 0),
+                    Item::Console if !menu::console_fixed() && menu::value(s, "console").is_some() => menu::set_value(s, "console", None),
+                    Item::KeyboardDriving if mouse::keyboard_driving_wanted() != mouse::keyboard_driving_default() => {
+                        menu::set_keyboard_driving(s, mouse::keyboard_driving_default());
+                    }
+                    _ => {}
                 }
             }
             s.menu.look.ask_reset = false;
@@ -702,10 +726,11 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 s.menu.note = Some(t("look.start.fixed").to_owned());
             }
             Some(&Item::Start(i)) => {
-                let n = super::extra::STARTS[i].values.len();
-                let now = super::extra::current(s, i);
+                let listed = super::extra::listed(s, i);
+                let (n, now) = (listed.len(), super::extra::current(s, i));
+                let now = listed.iter().position(|&j| j == now).unwrap_or(0);
                 let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
-                super::extra::set(s, i, to);
+                set_start(s, i, listed[to]);
             }
             Some(Item::See) => {
                 let now = menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(2);
@@ -727,7 +752,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             }
             Some(Item::KeyboardDriving) => {
                 let now = usize::from(mouse::keyboard_driving_wanted());
-                let to = if act & RESET != 0 { 0 } else { 1 - now };
+                let to = if act & RESET != 0 { usize::from(mouse::keyboard_driving_default()) } else { 1 - now };
                 if to != now {
                     menu::set_keyboard_driving(s, to != 0);
                 }
@@ -753,7 +778,10 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             }
             Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
                 Some(var) => s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var])),
-                None if act & RESET != 0 => menu::change(s, o, None),
+                None if act & RESET != 0 => {
+                    let default = s.default_pick(o);
+                    menu::change(s, o, default);
+                }
                 None => {
                     if let Some((count, now)) = values_of(s, &Item::Opt(o)) {
                         set_to(s, Item::Opt(o), if back { (now + count - 1) % count } else { (now + 1) % count });
@@ -990,14 +1018,14 @@ fn view(s: &State) -> View {
                     let o = &super::extra::STARTS[i];
                     let at = super::extra::current(s, i);
                     let fixed = super::extra::fixed(i);
-                    let values: Vec<String> = o.values.iter().map(|v| super::extra::name(v.1).to_owned()).collect();
+                    let values: Vec<String> = super::extra::listed(s, i).iter().map(|&j| super::extra::name(o.values[j].1).to_owned()).collect();
                     let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
                     // Kept for the next start: differs from what this run started with.
                     let pending = o.store == super::extra::Store::Menu && s.launch.starts.get(i).is_some_and(|&was| was != at);
                     pending_any |= pending;
                     Line::Row {
                         label: t(&format!("look.start.{}.label", o.key)).to_owned(),
-                        value: values[at].clone(),
+                        value: super::extra::name(o.values[at].1).to_owned(),
                         control: if off_on { Control::Switch(o.values[at].0 == "1") } else { Control::Choice },
                         values,
                         dim: fixed,
@@ -1143,10 +1171,13 @@ fn view(s: &State) -> View {
             if super::extra::fixed(i) {
                 notes.push(larp_core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));
             }
+            if o.key == super::extra::FG_QUEUE && let Some(dll) = larp_gpu::other_dxgi() {
+                notes.push(larp_core::i18n::format("look.start.fg_present_queue.other_dxgi", &[&dll]));
+            }
             (
                 t(&format!("look.start.{}.label", o.key)).to_owned(),
                 t(&format!("look.start.{}.about", o.key)).to_owned(),
-                o.values.iter().enumerate().map(|(j, v)| (super::extra::name(v.1).to_owned(), j == at)).collect(),
+                super::extra::listed(s, i).iter().map(|&j| (super::extra::name(o.values[j].1).to_owned(), j == at)).collect(),
                 notes,
             )
         }
@@ -2468,6 +2499,33 @@ mod tests {
     }
 
     /// A row that does nothing as the others stand is not there, and comes back when it does.
+    /// Resetting a tab puts back every row of it, those taken at the next start too, to the
+    /// launcher's default where it has one.
+    #[test]
+    fn a_tab_reset_covers_the_start_rows() {
+        let dir = std::env::temp_dir().join(format!("larp-tab-reset-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let mut s = crate::settings::test_state();
+        s.path = dir.join("settings.ini");
+        s.defaults = crate::settings::defaults("frame_rate=60");
+        for key in ["stream_budget", "card_budget", "stretch"] {
+            let start = crate::settings::extra::start(key).expect("a start option");
+            crate::settings::extra::set(&mut s, start, 1);
+        }
+        let at = |s: &State, key: &str| s.opts.iter().position(|o| o.def.key == key).expect(key);
+        let (rate, scale) = (at(&s, "frame_rate"), at(&s, "draw_scale"));
+        menu::change(&mut s, rate, Some(0));
+        menu::change(&mut s, scale, Some(0));
+        s.menu.look.tab = all_tabs(&s).iter().position(|t| t.name == "look.tab.performance").expect("the tab");
+        s.menu.look.ask_reset = true;
+        act_on(&mut s, CONFIRM);
+        let kept = crate::settings::menu_values(&s.path);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(s.opts[rate].text(s.opts[rate].wanted), "60");
+        assert_eq!(s.opts[scale].wanted, None);
+        assert_eq!(kept.keys().collect::<Vec<_>>(), ["stretch"], "of another tab");
+    }
+
     #[test]
     fn rows_that_do_nothing_are_not_shown() {
         let mut s = crate::settings::test_state();
@@ -2489,6 +2547,43 @@ mod tests {
         assert!(!shown(&s, "motion_blur_scale") && !shown(&s, "sync_interval"));
         s.opts[blur].wanted = Some(1);
         assert!(shown(&s, "motion_blur_scale"));
+    }
+
+    #[test]
+    fn smoother_frame_generation_is_offered_with_frame_generation_only_and_warns() {
+        let dir = std::env::temp_dir().join(format!("larp-fg-queue-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let mut s = crate::settings::test_state();
+        s.path = dir.join("settings.ini");
+        let i = crate::settings::extra::start("fg_present_queue").expect("a start option");
+        let row = |s: &State| tabs(s).iter().enumerate().find_map(|(tab, t)| Some((tab, rows(t).iter().position(|r| *r == Item::Start(i))?)));
+        assert_eq!(row(&s), None, "no frames are generated by default");
+        let generation = at(&s, "frame_generation");
+        s.opts[generation].wanted = Some(1);
+        let (tab, at) = row(&s).expect("its row");
+        assert_eq!(rows(&tabs(&s)[tab])[at - 1], Item::Opt(self::tests::at(&s, "frame_generator")));
+        s.menu.look.row.resize(tabs(&s).len(), 0);
+        (s.menu.look.tab, s.menu.look.row[tab]) = (tab, at);
+        // Off, with the warning in the help beside it, and that it is for the next start.
+        let v = view(&s);
+        assert_eq!(crate::settings::extra::current(&s, i), 0);
+        // (In whatever language: another test changes it.)
+        assert!(v.help_text.contains("OptiScaler") && !v.notes.is_empty());
+        act_on(&mut s, RIGHT);
+        assert!(s.menu.note.is_some());
+        assert_eq!(crate::settings::menu_value(&s.path, "fg_present_queue").as_deref(), Some("1"));
+        // Off again: nothing kept, nothing said; so with the tab's reset and the built-in defaults.
+        act_on(&mut s, RIGHT);
+        assert_eq!((s.menu.note.as_deref(), crate::settings::menu_value(&s.path, "fg_present_queue")), (None, None));
+        set_to(&mut s, Item::Start(i), 1);
+        assert!(s.menu.note.is_some());
+        s.menu.look.ask_reset = true;
+        act_on(&mut s, CONFIRM);
+        assert_eq!(crate::settings::menu_value(&s.path, "fg_present_queue"), None);
+        set_to(&mut s, Item::Start(i), 1);
+        crate::settings::restore::run(&mut s, crate::settings::restore::Kind::Builtin);
+        assert_eq!(crate::settings::menu_value(&s.path, "fg_present_queue"), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Each value of each option once, by a name of its own, and the one it has found again.
@@ -2729,11 +2824,17 @@ mod tests {
             for text in ["small", "xlarge"] {
                 let mut s = crate::settings::test_state();
                 s.menu.values = Some([("text".to_owned(), text.to_owned())].into());
+                let generation = at(&s, "frame_generation");
+                s.opts[generation].wanted = Some(1);
                 let count = tabs(&s).len();
                 for tab in 0..count {
                     s.menu.look.tab = tab;
-                    let n = rows(&tabs(&s)[tab]).len();
-                    for at in [0, n - 1] {
+                    let list = rows(&tabs(&s)[tab]);
+                    let n = list.len();
+                    // And the row with the longest help.
+                    let long = crate::settings::extra::start(crate::settings::extra::FG_QUEUE).map(Item::Start);
+                    let long = list.iter().position(|i| Some(*i) == long);
+                    for at in [0, n - 1].into_iter().chain(long) {
                         s.menu.look.row = vec![at; count];
                         let mut v = view(&s);
                         for (w, h) in OUTPUTS {

@@ -30,6 +30,8 @@ struct Hub {
     failures: u32,
     /// Files of this release are missing; and the player was asked about it.
     damaged: bool,
+    /// The damage is files of two releases: which ([`crate::recovery::two_releases`]).
+    mixed: Option<String>,
     repair_asked: bool,
     /// The update under way came by itself, not by a button.
     by_itself: bool,
@@ -127,6 +129,18 @@ impl App {
         }
         let Some(r) = self.same_version() else { return };
         self.hub.repair_asked = true;
+        if let Some(files) = &self.hub.mixed {
+            let text = fmt(
+                self.tr(
+                    "En esta carpeta hay archivos de dos versiones de LumeGX:\n\n{0}\n\n¿Descargar de nuevo la versión {1} y poner todos sus archivos? Tus partidas y ajustes se quedan.",
+                    "Esta pasta tem arquivos de duas versões do LumeGX:\n\n{0}\n\nBaixar de novo a versão {1} e pôr todos os arquivos dela? Seus saves e ajustes ficam.",
+                    "This folder holds files of two LumeGX releases:\n\n{0}\n\nDownload version {1} again and put all of its files in place? Your saves and settings stay.",
+                ),
+                &[files, &r.version_text()],
+            );
+            self.ask(text, Kind::Warning, Then::Update(r));
+            return;
+        }
         let text = fmt(
             self.tr(
                 "Faltan archivos de LumeGX; quizá los quitó un antivirus.\n\n¿Descargar de nuevo la versión {0} y reponerlos? Tus partidas y ajustes se quedan.",
@@ -143,6 +157,7 @@ impl App {
     fn on_catalog(&mut self, lookup: Lookup) {
         self.hub.failures = if lookup.port.is_err() { self.hub.failures + 1 } else { 0 };
         self.hub.damaged = crate::recovery::damaged(&self.root);
+        self.hub.mixed = std::env::current_exe().ok().and_then(|me| crate::recovery::two_releases(&self.root, &me)).filter(|_| self.hub.damaged);
         // What an earlier check found still stands where this one got no answer.
         let known = std::mem::take(&mut self.hub.port);
         self.check = match lookup.port {
@@ -508,7 +523,11 @@ impl App {
         {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new(self.tr("Faltan archivos en esta instalación", "Faltam arquivos nesta instalação", "Files are missing from this installation"))
+                    RichText::new(if self.hub.mixed.is_some() {
+                        self.tr("Esta instalación tiene archivos de dos versiones", "Esta instalação tem arquivos de duas versões", "This installation has files of two releases")
+                    } else {
+                        self.tr("Faltan archivos en esta instalación", "Faltam arquivos nesta instalação", "Files are missing from this installation")
+                    })
                         .font(strong())
                         .color(c::WARN),
                 );

@@ -103,7 +103,7 @@ pub(crate) fn on_unless_off(variable: &str) -> bool {
 }
 
 /// An experimental switch of a value already read: off unless it is an on word.
-fn opt_in(variable: &str, value: Option<&OsStr>) -> bool {
+pub(crate) fn opt_in(variable: &str, value: Option<&OsStr>) -> bool {
     asked_in(variable, value).unwrap_or(false)
 }
 

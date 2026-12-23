@@ -50,7 +50,7 @@ Não baixei nenhum zip de logs (anexos de usuários); onde a causa exata depende
 > Thanks for the report. The `0x887A0004 … no breadcrumbs` part is only because the debug data was off; the real reason is `0x887A0006` (the GPU hung). To find which effect hangs it I need one more run, please:
 > 1. Set `LARP_D3D12_DRED=1` (More variables in the launcher, or an env var).
 > 2. Reproduce, then `Tools > Logs for a bug report > Make zip` and attach it here.
-> Also tell me: GPU driver version, `texture_detail`, output resolution, and whether `card memory: full` shows in `play.log`. On 6 GB cards (5600 XT) try `texture_detail` 1 level down and `stream_budget = 2000` meanwhile.
+> Also tell me: GPU driver version, `texture_detail`, output resolution, and whether `card memory: full` shows in `play.log`. On 6 GB cards (5600 XT) try `texture_detail` 1 level down and `stream_budget = auto` meanwhile.
 
 (Versão PT, para #6, #22:)
 > Valeu pelo relato. O `0x887A0004 … no breadcrumbs` só aparece porque os dados de depuração estavam desligados; o motivo real é o `0x887A0006` (a GPU travou). Pra eu achar qual efeito trava, roda de novo com `LARP_D3D12_DRED=1`, reproduz, gera o zip em `Ferramentas > Logs para relatório de bug` e anexa aqui. Me diga também a versão do driver, o `texture_detail` e a resolução.

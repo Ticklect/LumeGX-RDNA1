@@ -36,10 +36,10 @@
 //!   the tail.
 //! - **A large buffer's memory** is where its pieces lie. The buffer is a
 //!   reserved one (`crate::sparse`, class `Geometry`), its memory mapped in
-//!   chunks of [`CHUNK`]: a piece holds the chunks it lies on from its
+//!   chunks of 1 to 4 MiB ([`chunk`]): a piece holds the chunks it lies on from its
 //!   making until its space is free again, and a chunk no piece holds is
 //!   unmapped after the reserved buffers' idle time. So the card holds the
-//!   pieces' bytes on [`CHUNK`], not [`LARGE`] bytes a buffer: a drive as a
+//!   pieces' bytes on those, not [`LARGE`] bytes a buffer: a drive as a
 //!   Series S had 611 MB of pieces in four large buffers, 1,024 MB. Pieces
 //!   are placed first fit, which keeps them low and the chunks few. Where
 //!   the host cannot do it (`crate::sparse` has from which tier and why)
@@ -130,12 +130,46 @@ const UNIT: u64 = 256;
 const UNITS: u32 = ((LARGE - TAIL) / UNIT) as u32;
 /// A piece over this many bytes gets a buffer of its own.
 const OWN: u64 = LARGE / 2;
-/// The bytes of a large buffer that get their memory together: large enough
+/// The bytes of a large buffer that get their memory together ([`chunk`]): large enough
 /// that the pieces made and released each frame map and unmap few of them
 /// (a mapping is an operation on the graphics queue, which the copy queue
 /// then waits for: `Host::copies_behind_tiles`), small against what a
 /// buffer holds.
 const CHUNK: u64 = 4 << 20;
+
+/// [`CHUNK`] on this host: `LARP_GEOMETRY_CHUNK_MB` (1, 2 or 4), else by the card's size
+/// ([`chunk_for`]). Said once.
+fn chunk() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let set = std::env::var("LARP_GEOMETRY_CHUNK_MB").ok();
+        let bytes = chunk_for(set.as_deref(), crate::cardmem::card_size());
+        tracing::info!(
+            mb = bytes >> 20,
+            "pieces: streamed geometry's buffers get their memory in chunks of this size (LARP_GEOMETRY_CHUNK_MB)"
+        );
+        bytes
+    })
+}
+
+/// [`chunk`] for the variable's value `set` and the card's `size`. A chunk keeps its memory while
+/// any piece lies on it: in long runs of an RX 5700 XT the pieces lay on 25 to 60 MB less in
+/// chunks of 1 MiB than in chunks of 4, up to 90 (of some 750). Chunks of 4 were mapped at most
+/// about once a frame there and on average once in 30 frames, so four times as many are still
+/// few, and those of one submission go to the queue together.
+fn chunk_for(set: Option<&str>, size: crate::cardmem::CardSize) -> u64 {
+    use crate::cardmem::CardSize;
+    match set.map(str::trim) {
+        Some("1") => 1 << 20,
+        Some("2") => 2 << 20,
+        Some("4") => CHUNK,
+        _ => match size {
+            CardSize::Gb4 | CardSize::Gb6 => 1 << 20,
+            CardSize::Gb8 => 2 << 20,
+            CardSize::Larger => CHUNK,
+        },
+    }
+}
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
@@ -423,7 +457,7 @@ impl State {
         let sparse = if large {
             let sparse = crate::sparse::Sparse::new(
                 size,
-                CHUNK,
+                chunk(),
                 windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
                 crate::sparse::Class::Geometry,
             );
@@ -1656,6 +1690,26 @@ pub(crate) fn report(frames: f64) {
         );
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod chunk_tests {
+    use super::{LARGE, chunk_for};
+    use crate::cardmem::CardSize::{Gb4, Gb6, Gb8, Larger};
+
+    #[test]
+    fn smaller_cards_map_geometry_in_smaller_chunks_unless_asked() {
+        assert_eq!([Gb4, Gb6, Gb8, Larger].map(|size| chunk_for(None, size) >> 20), [1, 1, 2, 4]);
+        for size in [Gb4, Gb6, Gb8, Larger] {
+            assert_eq!(["1", " 2 ", "4"].map(|v| chunk_for(Some(v), size) >> 20), [1, 2, 4]);
+            // No size of ours: as if not set.
+            for other in ["", "0", "3", "64", "big"] {
+                assert_eq!(chunk_for(Some(other), size), chunk_for(None, size));
+            }
+            // A large buffer is whole chunks of whole tiles.
+            assert!(LARGE.is_multiple_of(chunk_for(None, size)) && chunk_for(None, size).is_multiple_of(64 << 10));
         }
     }
 }

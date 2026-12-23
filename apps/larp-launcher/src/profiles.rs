@@ -137,7 +137,15 @@ pub struct Host {
     pub rt: bool,
 }
 
-const MODES: [&str; 4] = ["native", "quality", "balanced", "performance"];
+/// The upscalers' modes, the lightest last. The layer runs each with DLSS, FSR and XeSS.
+pub const MODES: [&str; 5] = ["native", "quality", "balanced", "performance", "ultra performance"];
+
+/// The mode one lighter; none below performance. Ultra performance draws a third of each side:
+/// only a card that needs it is given it ([`TINY_CARD`]), and never by a step down.
+fn step_lighter(mode: &str) -> Option<&'static str> {
+    let i = MODES.iter().position(|m| *m == mode)?;
+    MODES[..4].get(i + 1).copied()
+}
 
 fn family_of(upscaler: &str) -> Option<&'static str> {
     ["dlss", "fsr", "xess"].into_iter().find(|f| upscaler.strip_prefix(f).is_some_and(|r| r.starts_with(' ')))
@@ -148,7 +156,7 @@ fn family_of(upscaler: &str) -> Option<&'static str> {
 pub fn lighter_mode(upscaler: &str) -> Option<String> {
     let (family, mode) = upscaler.split_once(' ')?;
     family_of(upscaler)?;
-    let next = MODES.get(MODES.iter().position(|m| *m == mode)? + 1)?;
+    let next = step_lighter(mode)?;
     Some(format!("{family} {next}"))
 }
 
@@ -182,13 +190,29 @@ fn texture_rank(v: &str) -> u8 {
     }
 }
 
+/// Below this a card is a small one: Optimized, textures two levels down, also in what a new
+/// install starts with (`play::fresh`).
+pub const SMALL_CARD_GB: f64 = 7.0;
+/// Below this it has less memory than the game needs: [`TINY_CARD`] over that.
+pub const TINY_CARD_GB: f64 = 5.0;
+/// AURIX's world for such cards, Darner's upscaler mode for them, the screen's buffers being the
+/// most of what such a card holds, and nothing that costs more memory.
+const TINY_CARD: &[(&str, &str)] = &[
+    ("upscaler", "@ultra performance"),
+    ("draw_scale", "40%"),
+    ("crowd_density", "25%"),
+    ("traffic_density", "25%"),
+    ("frame_rate", "30"),
+    ("frame_generation", "off"),
+];
+
 /// The least a card of `vram_gb` should take off the textures (AURIX's memory tiers: under 9 GB
 /// a level, under 7 GB two; unknown is taken as 8 GB, since smaller textures are safe on a
 /// bigger card and full ones are not on a smaller).
 fn texture_floor(vram_gb: f64) -> u8 {
     if !vram_gb.is_finite() || vram_gb <= 0.0 {
         1 // Unknown: same conservative tier as an 8 GB card.
-    } else if vram_gb < 7.0 {
+    } else if vram_gb < SMALL_CARD_GB {
         2
     } else if vram_gb < 9.0 {
         1
@@ -358,7 +382,9 @@ pub fn advise(pc: &Pc) -> Advice {
     let v = pc.vram_gb;
     let (mut id, mut why) = if !v.is_finite() || v <= 0.0 || g.trim() == "?" || g.trim().is_empty() {
         (Id::Balanced, vec!["rec_unknown"])
-    } else if v < 7.0 {
+    } else if v < TINY_CARD_GB {
+        (Id::Optimized, vec!["rec_tiny_card"])
+    } else if v < SMALL_CARD_GB {
         (Id::Optimized, vec!["rec_small_card"])
     } else if v < 9.0 {
         if weak_cpu(pc) { (Id::Optimized, vec!["rec_8gb_weak_cpu"]) } else { (Id::Balanced, vec!["rec_8gb"]) }
@@ -381,6 +407,9 @@ pub fn advise(pc: &Pc) -> Advice {
         why.push("rec_ram");
     }
     let mut tweaks = Vec::new();
+    if why[0] == "rec_tiny_card" {
+        tweaks.extend(TINY_CARD.iter().map(|&(k, v)| (k, v.to_owned())));
+    }
     if crate::system::no_mesh_shaders(&g) {
         // Cards that draw mesh programs as compute: the frame rate they reach is the lower one,
         // an even 30 is what the earlier suggestion gave them too.
@@ -406,12 +435,22 @@ pub fn advised_values(pc: &Pc, s: &Settings, host: &Host) -> (Advice, Vec<(&'sta
     if pc.screen_h >= 2160
         && let Some(slot) = values.iter_mut().find(|(k, _)| *k == "upscaler")
         && let Some((family, mode)) = slot.1.split_once(' ')
-        && let Some(i) = MODES.iter().position(|m| *m == mode)
+        && let Some(next) = step_lighter(mode)
     {
-        slot.1 = format!("{family} {}", MODES[(i + 1).min(MODES.len() - 1)]);
+        slot.1 = format!("{family} {next}");
     }
     for (k, v) in &advice.tweaks {
-        match values.iter_mut().find(|(key, _)| key == k) {
+        let slot = values.iter_mut().find(|(key, _)| key == k);
+        // An upscaler's mode, of the family the profile found here; with none here there is none.
+        if let Some(mode) = v.strip_prefix('@') {
+            if let Some((_, up)) = slot
+                && let Some(family) = family_of(up)
+            {
+                *up = format!("{family} {mode}");
+            }
+            continue;
+        }
+        match slot {
             Some(slot) => slot.1 = v.clone(),
             None => values.push((k, v.clone())),
         }
@@ -446,6 +485,7 @@ mod tests {
             "stream_budget" => one(&["auto", "default", "3500", "3000", "2500", "2000"]),
             "world_lod" => one(&["keep", "default", "0.5"]),
             "simple_light" => one(&["on", "off"]),
+            "frame_generation" => value == "off",
             "draw_scale" => crate::settings::DRAW_STEPS.contains(&value),
             "crowd_density" | "traffic_density" => crate::settings::DENSITY_STEPS.contains(&value),
             _ => false,
@@ -456,7 +496,7 @@ mod tests {
     fn the_next_lighter_mode_stays_with_its_upscaler() {
         assert_eq!(lighter_mode("fsr native").as_deref(), Some("fsr quality"));
         assert_eq!(lighter_mode("dlss balanced").as_deref(), Some("dlss performance"));
-        for none in ["xess performance", "game taa", "off", "", "taa quality"] {
+        for none in ["xess performance", "fsr ultra performance", "game taa", "off", "", "taa quality"] {
             assert_eq!(lighter_mode(none), None, "{none}");
         }
     }
@@ -694,6 +734,33 @@ mod tests {
         let p = pc("NVIDIA GeForce RTX 2060", 6.0, 16.0, 8, 1080);
         assert_eq!(advise(&p).profile, Id::Optimized);
         assert_eq!(value(&values(&p, &host(6.0)), "texture_detail"), "2 levels down");
+        // A 4 GB card: that, with a lighter world yet, an even 30, no frame generation and
+        // the lightest upscaler mode, at 2160 lines too. The streaming budget stays automatic.
+        for (gpu, h) in [("AMD Radeon RX 5500 XT", 1080), ("AMD Radeon RX 6500 XT", 1080), ("AMD Radeon Pro 5500M", 2160)] {
+            let p = pc(gpu, 4.0, 16.0, 8, h);
+            let v = values(&p, &host(4.0));
+            for (key, want) in [
+                ("upscaler", "fsr ultra performance"), ("texture_detail", "2 levels down"), ("draw_scale", "40%"), ("crowd_density", "25%"),
+                ("traffic_density", "25%"), ("frame_rate", "30"), ("frame_generation", "off"), ("stream_budget", "auto"), ("console", "series-s"),
+                ("simple_light", "on"),
+            ] {
+                assert_eq!(value(&v, key), want, "{gpu}: {key}");
+            }
+            assert!(v.iter().all(|(k, v)| allowed(k, v)));
+            assert!(v.iter().enumerate().all(|(i, (k, _))| v[..i].iter().all(|(other, _)| other != k)), "a value twice");
+        }
+        // By the upscaler that is here; with none its lines are left alone.
+        let p = pc("NVIDIA GeForce RTX 3050 Laptop GPU", 4.0, 16.0, 8, 1080);
+        for (h, want) in [
+            (Host { nvidia: true, dlss: true, ..host(4.0) }, "dlss ultra performance"),
+            (Host { fsr: false, xess: true, ..host(4.0) }, "xess ultra performance"),
+            (Host { fsr: false, ..host(4.0) }, ""),
+        ] {
+            assert_eq!(value(&values(&p, &h), "upscaler"), want);
+        }
+        // A 6 GB card keeps the profile's world, and its frame generation is not named.
+        let v = values(&pc("AMD Radeon RX 6600M", 6.0, 16.0, 8, 1080), &host(6.0));
+        assert_eq!((value(&v, "draw_scale"), value(&v, "frame_rate"), value(&v, "frame_generation")), ("60%", "60", ""));
         // A 12 GB card with a good processor: Balanced.
         assert_eq!(advise(&pc("AMD Radeon RX 6700 XT", 12.0, 32.0, 8, 1440)).profile, Id::Balanced);
         // An unknown card: Balanced, nothing else said.
@@ -848,8 +915,11 @@ mod tests {
     #[test]
     fn the_recommendation_at_its_tier_edges() {
         let gpu = "AMD Radeon RX 6700 XT";
-        // Card memory is the main axis, at 7, 9 and 15 GB; the processor breaks the middle.
+        // Card memory is the main axis, at 5, 7, 9 and 15 GB; the processor breaks the middle.
         for (vram, cores, want, why) in [
+            (0.5, 8, Id::Optimized, "rec_tiny_card"),
+            (4.99, 8, Id::Optimized, "rec_tiny_card"),
+            (5.0, 8, Id::Optimized, "rec_small_card"),
             (6.99, 8, Id::Optimized, "rec_small_card"),
             (7.0, 6, Id::Optimized, "rec_8gb_weak_cpu"),
             (7.0, 8, Id::Balanced, "rec_8gb"),
@@ -894,7 +964,7 @@ mod tests {
         assert_eq!(value(&values(&p, &host(12.0)), "upscaler"), "fsr balanced");
         assert!(!advise(&p).why.contains(&"rec_4k"));
         let p = pc("NVIDIA GeForce RTX 2060", 6.0, 32.0, 8, 2160);
-        assert_eq!(value(&values(&p, &host(6.0)), "upscaler"), "fsr performance", "already the lightest");
+        assert_eq!(value(&values(&p, &host(6.0)), "upscaler"), "fsr performance", "no lighter by this rule");
         assert!(advise(&p).why.contains(&"rec_4k"));
         // The tweak wins over the profile's own frame rate (Balanced's 40, here).
         let p = pc("AMD Radeon RX 5700 XT", 8.0, 32.0, 8, 1080);
@@ -912,9 +982,7 @@ mod tests {
         assert_eq!(texts("crowd_density"), crate::settings::DENSITY_STEPS);
         assert_eq!(texts("traffic_density"), crate::settings::DENSITY_STEPS);
         assert_eq!(texts("texture_detail"), ["full", "1 level down", "2 levels down"]);
-        // Every mode a profile can name is a mode the title's option takes.
-        for mode in MODES {
-            assert!(texts("upscaler_mode").contains(&mode), "{mode}");
-        }
+        // The launcher's modes are the title's option's, all of them.
+        assert_eq!(texts("upscaler_mode"), MODES);
     }
 }

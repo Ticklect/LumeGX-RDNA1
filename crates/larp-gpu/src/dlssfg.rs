@@ -35,8 +35,10 @@
 //! the frame before still wait; the others and the title's own picture, kept in a
 //! texture of ours, are shown at even steps from when the card has made the first,
 //! by a thread of ours ([`pacer`], [`fgpace`]).
-//! The title's present call never waits for any of it, nor does the title's
-//! work on the card: the pictures are put into the swap chain's buffers on a
+//! The title's present call never waits for any of it. The pictures go through
+//! the title's graphics queue, and those that still wait at its next present are
+//! shown out there. With `LARP_FG_PRESENT_QUEUE=1` the title's work on the card
+//! does not wait for them either: they are put into the swap chain's buffers on a
 //! queue of their own ([`crate::presentqueue`]), and what they are read from is
 //! there twice ([`Presenting::pictures_for`]), so that the next frame's
 //! generation does not wait for the last one's pictures to be shown, and so that
@@ -598,6 +600,14 @@ const HOLD_PRESENTS: u32 = 30;
 /// Counts a present of the title's against `hold`; whether it is held.
 fn holds(hold: &AtomicU32) -> bool {
     hold.fetch_update(Relaxed, Relaxed, |left| left.checked_sub(1)).is_ok()
+}
+
+/// For card tests: a generator that offers one frame, none of whose code runs
+/// as no present has inputs.
+#[cfg(test)]
+pub(crate) fn offer_for_test() {
+    let _ = OFFERED[Generator::Fsr.index()].set(Ok(1));
+    ask_generator(Some(2));
 }
 
 /// The title's frame reset begins, whichever setting asked for it
@@ -2493,9 +2503,15 @@ pub(crate) fn before_resize() -> bool {
     p.earlier = None;
     let ended = p.wait(Duration::from_secs(2));
     if ended == Drained::Reached {
-        // (The buffers may go to another queue: `crate::presentqueue::resize`.)
+        // (Another swap chain may take this one's place: `crate::presentqueue::remake`.)
         p.shows = None;
         p.sets = [None, None];
+        if generated_each() == 0 && presentqueue::wanted() {
+            // Off, and only its lists were waited for: nothing holds the swap chain. (Without that
+            // queue the next present lets it go: [`release_parked`].)
+            *presenting = None;
+            PARKED.store(false, Relaxed);
+        }
     }
     ended != Drained::TimedOut
 }
@@ -2660,7 +2676,7 @@ mod queue_tests {
         let format = DXGI_FORMAT_R8G8B8A8_UNORM;
         let hwnd = crate::host::test_window();
         // SAFETY: plain creations.
-        let swap_chain: IDXGISwapChain3 = unsafe {
+        let mut swap_chain: IDXGISwapChain3 = unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("a factory");
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: WINDOW[0],
@@ -2677,15 +2693,15 @@ mod queue_tests {
         let mut p = Presenting::new(host, &swap_chain, (WINDOW, format)).expect("a presenting side");
         let mut behind = Vec::new();
         for own in [false, true] {
-            let got = presentqueue::resize(
-                &swap_chain,
-                host.graphics_queue(),
-                &host.device,
-                own,
-                (3, WINDOW, format, DXGI_SWAP_CHAIN_FLAG(0)),
-            )
-            .expect("resized");
-            assert_eq!(got, own);
+            // SAFETY: nothing of ours runs or holds a buffer.
+            unsafe { swap_chain.ResizeBuffers(3, WINDOW[0], WINDOW[1], format, DXGI_SWAP_CHAIN_FLAG(0)) }.expect("resized");
+            if own {
+                // Turned on: another swap chain, once nothing holds this one.
+                drop(p);
+                swap_chain = presentqueue::remake(swap_chain, host.graphics_queue(), &host.device).expect("made again");
+                p = Presenting::new(host, &swap_chain, (WINDOW, format)).expect("a presenting side");
+            }
+            assert_eq!(presentqueue::own().is_some(), own);
             let mut late = 0;
             for _ in 0..40 {
                 let pictures = p.pictures_for(SIZE, format, 1, &[]).expect("pictures");
@@ -2836,10 +2852,11 @@ mod queue_tests {
         }
         assert_eq!(p.wait(Duration::from_secs(5)), Drained::Reached);
         assert!(queue.drained(Duration::from_secs(5)));
-        let (graphics, device) = (host.graphics_queue(), &host.device);
-        let back = presentqueue::resize(&swap_chain, graphics, device, false, (2, WINDOW, format, DXGI_SWAP_CHAIN_FLAG(0)));
-        assert_eq!(back.ok(), Some(false));
-        assert!(presentqueue::own().is_none());
+        // Another count: the queue stays the one it was made on.
+        p.shows = None;
+        p.sets = [None, None];
+        // SAFETY: as above.
+        unsafe { swap_chain.ResizeBuffers(2, WINDOW[0], WINDOW[1], format, DXGI_SWAP_CHAIN_FLAG(0)) }.expect("resized");
         p.pictures_for(SIZE, format, 1, &[]).expect("pictures");
         p.show_kept(host);
         assert_eq!(p.wait(Duration::from_secs(5)), Drained::Reached);

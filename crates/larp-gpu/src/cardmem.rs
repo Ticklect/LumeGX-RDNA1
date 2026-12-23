@@ -110,6 +110,48 @@ pub fn ask(budget: Option<u64>) {
 /// and a 10 GB card, whose budget is about 9 GiB; not 12 GB and larger.
 pub(crate) const SMALL_CARD: u64 = 10 << 30;
 
+/// The size of card the layer's own stores are cut to, for the ones smaller than an 8 GB card
+/// needs ([`card_size`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum CardSize {
+    /// Under 5 GiB: the 4 GB cards.
+    Gb4,
+    /// Under 7 GiB: the 6 GB cards.
+    Gb6,
+    /// Under [`SMALL_CARD`]: the 8 GB cards.
+    Gb8,
+    /// The rest, a card whose memory is the PC's, and one not known.
+    Larger,
+}
+
+/// [`CardSize`] of this host's card, told once. By the card's own memory, not the system's budget
+/// at the start: other programs lower that, and a 6 GB card starts within a few hundred MB of the
+/// next size down.
+pub(crate) fn card_size() -> CardSize {
+    static SIZE: std::sync::OnceLock<CardSize> = std::sync::OnceLock::new();
+    if let Some(&size) = SIZE.get() {
+        return size;
+    }
+    let Some(host) = crate::host::host() else { return CardSize::Larger };
+    *SIZE.get_or_init(|| {
+        size_of(host.caps.dedicated_memory, HELD_BYTES.load(Relaxed), ASKED.load(Relaxed), host.caps.uma)
+    })
+}
+
+/// [`card_size`] of a card of `dedicated` bytes (0: not known), less what a test holds of it
+/// (`held`), or of the launch's budget `asked` (0: none) where that is lower.
+fn size_of(dedicated: u64, held: u64, asked: u64, uma: bool) -> CardSize {
+    let own = if dedicated == 0 { 0 } else { dedicated.saturating_sub(held).max(1) };
+    match budget_of(own, asked) {
+        _ if uma => CardSize::Larger,
+        0 => CardSize::Larger,
+        b if b < 5 << 30 => CardSize::Gb4,
+        b if b < 7 << 30 => CardSize::Gb6,
+        b if b < SMALL_CARD => CardSize::Gb8,
+        _ => CardSize::Larger,
+    }
+}
+
 /// The layer's budget of the card's memory from the system's `system` (0:
 /// not known): the launch's (`--card-budget`, [`ask`]) where it is lower or
 /// the system's is not known.
@@ -526,10 +568,48 @@ pub(crate) fn room() -> (u64, Option<u64>) {
     read_room(&ROOM_LOOK)
 }
 
+/// [`ROOM_LOOK`] for what goes into the streamed textures' heaps ([`texture_room_of`]): of the
+/// same count, written before it.
+static TEXTURE_ROOM_LOOK: AtomicU64 = AtomicU64::new(NO_FIGURES as u64);
+
+/// [`room`] for a load of textures alone, with the free space of their heaps
+/// ([`texture_room_of`]); its count is another where a look came in between.
+pub(crate) fn texture_room() -> (u64, Option<u64>) {
+    read_room(&TEXTURE_ROOM_LOOK)
+}
+
+/// The most of the free space of the streamed textures' heaps that is counted as room.
+const HEAP_SPACE_MOST: u64 = 512 << 20;
+
+/// What textures may take with the card's use at or under the target, `free` being free in their
+/// heaps: that space is in the use already, and a texture placed there adds nothing to it. At most
+/// [`HEAP_SPACE_MOST`] of it, as not every texture fits a hole; and past the target only what is
+/// left of that once it has made up for the excess. (That a card at its target has this room is
+/// from larp, e7b350ea8.)
+fn texture_room_of(f: Figures, free: u64) -> u64 {
+    f.target().saturating_add(free.min(HEAP_SPACE_MOST)).saturating_sub(f.used)
+}
+
+/// Publishes a look's `room` and, for textures, `textures`: that one first, so that who has read
+/// the look's room finds the other of it or of a later look.
+fn publish_rooms(room: Option<u64>, textures: Option<u64>) {
+    publish_room(&TEXTURE_ROOM_LOOK, textures);
+    publish_room(&ROOM_LOOK, room);
+}
+
 /// A look at the card that gave `room` (`None`: no figures), for tests.
 #[cfg(test)]
 pub(crate) fn set_room(room: Option<u64>) {
-    publish_room(&ROOM_LOOK, room);
+    publish_rooms(room, room);
+}
+
+/// A look at a card with `used` in use, its target at `target`, and `free` in the textures' heaps.
+#[cfg(test)]
+pub(crate) fn set_card(used: u64, target: u64, free: u64) {
+    let budget = target / 15 * 16;
+    let f = Figures { budget, system: budget, used };
+    assert_eq!(f.target(), target, "a budget the target is a sixteenth under");
+    publish_rooms(Some(target.saturating_sub(used)), Some(texture_room_of(f, free)));
 }
 
 
@@ -548,8 +628,12 @@ fn lock_look() -> std::sync::MutexGuard<'static, Look> {
         system,
         used,
     });
-    l.sample(figures, crate::texheap::bytes().map_or(0, |[heaps, _]| heaps));
-    publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
+    let [heaps, taken] = crate::texheap::bytes().unwrap_or_default();
+    l.sample(figures, heaps);
+    publish_rooms(
+        l.figures.map(|f| f.target().saturating_sub(f.used)),
+        l.figures.map(|f| texture_room_of(f, heaps.saturating_sub(taken))),
+    );
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
@@ -1077,6 +1161,26 @@ mod tests {
         assert_eq!(read_room(&word), (0, Some(ROOM_UNIT)));
     }
 
+    /// Free space of the textures' heaps is room for textures: once past the excess of a card over
+    /// its target, and no more of it than its bound.
+    #[test]
+    fn the_free_space_of_the_textures_heaps_is_room_for_textures() {
+        const MB: u64 = 1 << 20;
+        let f = |used| Figures { budget: 6400 * MB, system: 6400 * MB, used };
+        let target = f(0).target();
+        for (used, free, room) in [
+            (target - 300 * MB, 0, 300 * MB),
+            (target - 300 * MB, 200 * MB, 500 * MB),
+            (target, 400 * MB, 400 * MB),
+            (target, 900 * MB, HEAP_SPACE_MOST),
+            (target + 150 * MB, 400 * MB, 250 * MB),
+            (target + 400 * MB, 400 * MB, 0),
+            (target + 1100 * MB, 900 * MB, 0),
+        ] {
+            assert_eq!(texture_room_of(f(used), free), room, "{} {}", used / MB, free / MB);
+        }
+    }
+
     /// The room of the look with `count`, for the race test: a function of
     /// the count, so a read that pairs one look's count with another's room
     /// shows.
@@ -1283,6 +1387,29 @@ mod placement_budget_tests {
             assert!(!compact_for(On, true, gb << 30));
         }
         assert!(!compact_for(Auto, false, 0));
+    }
+
+    #[test]
+    fn cards_are_told_by_the_size_they_are_sold_as() {
+        const MIB: u64 = 1 << 20;
+        // What the cards report: an RX 5500 XT of 4 GB, an RX 5600 XT, an RX 5700 XT, a 10 GB card, a 12 GB one.
+        for (mb, size) in [
+            (4_064, CardSize::Gb4),
+            (6_128, CardSize::Gb6),
+            (8_150, CardSize::Gb8),
+            (10_053, CardSize::Gb8),
+            (12_272, CardSize::Larger),
+            (0, CardSize::Larger),
+        ] {
+            assert_eq!(size_of(mb * MIB, 0, 0, false), size, "{mb} MB");
+            assert_eq!(size_of(mb * MIB, 0, 0, true), CardSize::Larger);
+        }
+        // A test's holding, and a launch's budget, make a larger card a smaller one.
+        assert_eq!(size_of(8_150 * MIB, 2_048 * MIB, 0, false), CardSize::Gb6);
+        assert_eq!(size_of(8_150 * MIB, 4_096 * MIB, 0, false), CardSize::Gb4);
+        assert_eq!(size_of(8_150 * MIB, 0, 6_000 * MIB, false), CardSize::Gb6);
+        assert_eq!(size_of(6_128 * MIB, 0, 8_000 * MIB, false), CardSize::Gb6);
+        assert_eq!(size_of(0, 0, 4_000 * MIB, false), CardSize::Gb4);
     }
 
     #[test]

@@ -574,6 +574,11 @@ pub(crate) fn drawn() -> (HashSet<String>, u32) {
     (kept.iter().map(|(key, _)| key.clone()).collect(), *session)
 }
 
+/// The keys of [`drawn`] with the session each was last drawn in, the most recently drawn first.
+pub(crate) fn drawn_by_age() -> &'static [(String, u32)] {
+    &drawn_kept().0
+}
+
 /// The drawn list as this run reads it once ([`drawn_list`] of
 /// [`DRAWN_FILE`]): what it keeps, and this session's number. The run's
 /// first save writes it back so ([`save`]).

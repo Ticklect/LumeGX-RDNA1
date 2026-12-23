@@ -70,7 +70,12 @@ cbuffer Record : register(b0) {
     // from `alloc[0]` (rb bytes a group, from ring_lo/ring_hi on, at most
     // ring_bytes), its address written before the dispatch's and the
     // draw's words, BATCH_WORDS words a record. Bit 7: the batch's start,
-    // `alloc[0]` back to rb's bytes (0, or the middle for the second half). In a
+    // `alloc[0]` back to rb's bytes, or with bit 8 left where the batch
+    // before ended (the second of a pair takes what the first left). Bit 10,
+    // in a batched record: a second set of arguments follows those of all
+    // the records, with the groups of a record the ring had no room for, at
+    // the ring's start (empty for the others): it runs after the batch,
+    // alone in the ring. In a
     // batched record `spare` is its index k; its place is also written to
     // alloc[PLACES + k] for the place view.
     uint rb;
@@ -130,7 +135,7 @@ groupshared uint spots[64];
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if ((has_count & 128u) != 0) {
         if (id.x == 0) {
-            alloc[0] = rb / ROOM;
+            if ((has_count & 256u) == 0) alloc[0] = rb / ROOM;
             alloc[1] = 0u;
         }
         return;
@@ -331,9 +336,12 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     // A batched record's groups that run, and its place in the ring. The
     // group takes room for all its records at once; where that does not fit,
     // one thread gives it out in lane order, and only what does not fit runs
-    // empty (budget word 10): room is never taken for a record that is left
-    // out, and the same records are left out each time. Budget word 11: the
-    // most a batch asked for, fitted or not (`crate::meshrecords::asked`).
+    // empty (budget word 10; word 3 if it runs after the batch): room is
+    // never taken for a record that is left out, and the same records are
+    // left out each time. Budget word 11: the most a batch asked for, fitted
+    // or not (`crate::meshrecords::asked`).
+    bool again = batched && (has_count & 1024u) != 0;
+    uint again_n = 0u;
     uint room_n = 0u;
     uint room_spot = 0u;
     if (batched) {
@@ -394,7 +402,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                     at = old;
                 }
                 uint was;
-                InterlockedAdd(budget[10], lost, was);
+                if (again) InterlockedAdd(budget[3], lost, was);
+                else InterlockedAdd(budget[10], lost, was);
             }
         }
         GroupMemoryBarrierWithGroupSync();
@@ -405,6 +414,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 room_spot = spots[gi];
             }
             if (room_spot == NO_ROOM) {
+                again_n = room_n;
                 room_n = 0u;
                 room_spot = 0u;
             }
@@ -419,6 +429,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             dst_args[b] = ring_lo; dst_args[b + 1u] = ring_hi; dst_args[b + 2u] = 0u; dst_args[b + 3u] = 0u; dst_args[b + 4u] = 0u;
             dst_args[b + 5u] = ring_lo; dst_args[b + 6u] = ring_hi; dst_args[b + 7u] = cn; dst_args[b + 8u] = 0u;
             dst_args[b + 9u] = 0u; dst_args[b + 10u] = 0u; dst_args[b + 11u] = 0u;
+            if (again) {
+                for (uint w = 0; w < BATCH_WORDS; w++) dst_args[(records + id.x) * BATCH_WORDS + w] = 0u;
+            }
         } else if (records_mode && id.x < records) {
             for (uint k = 0; k < record_parts; k++) {
                 uint w = (id.x * record_parts + k) * RECORD_WORDS;
@@ -477,6 +490,13 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             dst_args[b] = lo; dst_args[b + 1u] = hi; dst_args[b + 2u] = n; dst_args[b + 3u] = 1u; dst_args[b + 4u] = 1u;
             dst_args[b + 5u] = lo; dst_args[b + 6u] = hi; dst_args[b + 7u] = cn; dst_args[b + 8u] = n;
             dst_args[b + 9u] = 0u; dst_args[b + 10u] = 0u; dst_args[b + 11u] = 0u;
+            if (again) {
+                // (a record left out has its place, above, at the ring's start already)
+                uint s = (records + id.x) * BATCH_WORDS;
+                dst_args[s] = ring_lo; dst_args[s + 1u] = ring_hi; dst_args[s + 2u] = again_n; dst_args[s + 3u] = 1u; dst_args[s + 4u] = 1u;
+                dst_args[s + 5u] = ring_lo; dst_args[s + 6u] = ring_hi; dst_args[s + 7u] = cn; dst_args[s + 8u] = again_n;
+                dst_args[s + 9u] = 0u; dst_args[s + 10u] = 0u; dst_args[s + 11u] = 0u;
+            }
             return;
         }
         if (records_mode) {
@@ -791,15 +811,14 @@ fn alloc_gpu() -> Option<u64> {
 }
 
 /// Records, in `list`, the start of a batch of mesh records: the ring's
-/// place back to 0 (the caller orders it before the batch's clamps).
-pub(crate) fn mesh_records_batch_start(list: &HostList, start: u64) -> bool {
+/// place back to 0, or with `after` left where the list's batch before
+/// ended (the caller orders it before the batch's clamps).
+pub(crate) fn mesh_records_batch_start(list: &HostList, after: bool) -> bool {
     let (Some(c), Some(budget), Some(alloc)) = (clamp(), list.budget(), alloc_gpu()) else {
         return false;
     };
     let mut constants = [0u32; CONSTANTS];
-    constants[4] = BATCH_START;
-    // Where the ring starts (the rb word).
-    constants[9] = start.min(u64::from(u32::MAX)) as u32;
+    constants[4] = if after { BATCH_START | BATCH_AFTER } else { BATCH_START };
     // SAFETY: an open list; our root signature and pipeline; live buffers.
     unsafe {
         let l = &list.list();
@@ -824,7 +843,8 @@ pub(crate) fn mesh_records_batch_start(list: &HostList, start: u64) -> bool {
 /// `ring` (`ring_bytes`), and the place's address with the dispatch's
 /// words, then with the draw's (`corners` vertices, the groups as
 /// instances), go into a place of the scratch buffer ([`BATCH_RECORD_BYTES`]);
-/// at most `per_part` groups. No barrier: the caller orders the batch's
+/// at most `per_part` groups. With `again`, the arguments of its run after
+/// the batch follow ([`Clamped`]). No barrier: the caller orders the batch's
 /// clamps before its executions.
 pub(crate) fn mesh_records_batch_args(
     list: &HostList,
@@ -834,13 +854,14 @@ pub(crate) fn mesh_records_batch_args(
     (per_part, corners, rb): (u32, u32, u32),
     (ring, ring_bytes): (u64, u64),
     k: usize,
-) -> Option<(ID3D12Resource, u64)> {
+    again: bool,
+) -> Option<Clamped> {
     let spec = (10, stride, 1);
     validate_layout(spec, src.1, count.map(|(_, off)| off))?;
     crate::meshsteps::lap(crate::meshsteps::Step::F_A_VALIDATE);
     let (c, budget) = (clamp()?, list.budget()?);
     crate::meshsteps::lap(crate::meshsteps::Step::F_A_LOOKUP);
-    let (dst, at) = list.indirect_slot(BATCH_RECORD_BYTES)?;
+    let (dst, at) = list.indirect_slot(BATCH_RECORD_BYTES * (1 + u64::from(again)))?;
     crate::meshsteps::lap(crate::meshsteps::Step::F_A_SLOT);
     let words = [
         per_part.min(most_record_groups()),
@@ -852,9 +873,14 @@ pub(crate) fn mesh_records_batch_args(
         ring_bytes.min(u64::from(u32::MAX)) as u32,
         k.min(PLACE_WORDS - 1) as u32,
     ];
-    record_clamp_at(c, &list.list(), (&dst, at), budget, src, count, spec, RECORDS | RECORDS_BATCHED, words)
-        .then_some((dst, at))
+    let how = RECORDS | RECORDS_BATCHED | if again { RECORDS_AGAIN } else { 0 };
+    record_clamp_at(c, &list.list(), (&dst, at), budget, src, count, spec, how, words)
+        .then_some((dst, at, at + BATCH_RECORD_BYTES))
 }
+
+/// A batched record's arguments: the buffer, where its own are, and where those of its run after
+/// the batch are (empty unless the ring had no room for it), if they were asked for (`again`).
+pub(crate) type Clamped = (ID3D12Resource, u64, u64);
 
 /// One record for [`mesh_batch_clamps`].
 pub(crate) struct FoldItem<'a> {
@@ -877,19 +903,21 @@ fn fold_on() -> bool {
 
 /// Clamps a batch's records in as few dispatches as possible: records whose arguments (and
 /// counts) live in the same buffers share one dispatch. Same output as
-/// [`mesh_records_batch_args`] per record; None where a record can't be clamped.
+/// [`mesh_records_batch_args`] per record; None where a record can't be clamped. `again`: with
+/// the arguments of a second run, after the batch, for what the ring has no room for.
 pub(crate) fn mesh_batch_clamps(
     list: &HostList,
     items: &[FoldItem<'_>],
     (ring, ring_bytes): (u64, u64),
-) -> Vec<Option<(ID3D12Resource, u64)>> {
+    again: bool,
+) -> Vec<Option<Clamped>> {
     if !fold_on() {
         return items
             .iter()
-            .map(|it| mesh_records_batch_args(list, it.src, it.count, it.stride, it.sizes, (ring, ring_bytes), it.k))
+            .map(|it| mesh_records_batch_args(list, it.src, it.count, it.stride, it.sizes, (ring, ring_bytes), it.k, again))
             .collect();
     }
-    let mut out: Vec<Option<(ID3D12Resource, u64)>> = (0..items.len()).map(|_| None).collect();
+    let mut out: Vec<Option<Clamped>> = (0..items.len()).map(|_| None).collect();
     let (Some(c), Some(budget)) = (clamp(), list.budget()) else { return out };
     let addressed: Vec<Option<(u64, u32, u64, u32, bool)>> = items
         .iter()
@@ -943,7 +971,7 @@ pub(crate) fn mesh_batch_clamps(
         }
         let n = j - i;
         let (Some((dst, at)), Some((table, words))) =
-            (list.indirect_slot(BATCH_RECORD_BYTES * n as u64), list.scratch((n * FOLD_WORDS * 4) as u64))
+            (list.indirect_slot(BATCH_RECORD_BYTES * n as u64 * (1 + u64::from(again))), list.scratch((n * FOLD_WORDS * 4) as u64))
         else {
             i = j;
             continue;
@@ -962,7 +990,7 @@ pub(crate) fn mesh_batch_clamps(
                 it.sizes.2,
                 0,
             ]);
-            out[i + m] = Some((dst.clone(), at + BATCH_RECORD_BYTES * m as u64));
+            out[i + m] = Some((dst.clone(), at + BATCH_RECORD_BYTES * m as u64, at + BATCH_RECORD_BYTES * (n + m) as u64));
         }
         let first = &items[i];
         let constants = [
@@ -970,7 +998,7 @@ pub(crate) fn mesh_batch_clamps(
             first.stride,
             n as u32,
             0,
-            RECORDS | RECORDS_BATCHED | RECORDS_FOLDED,
+            RECORDS | RECORDS_BATCHED | RECORDS_FOLDED | if again { RECORDS_AGAIN } else { 0 },
             0,
             first.sizes.0.min(most_record_groups()),
             first.sizes.1,
@@ -1006,8 +1034,12 @@ const RECORDS_INDEXED: u32 = 32;
 const RECORDS_BATCHED: u32 = 64;
 /// The start of a batch: the ring's place back to 0 ([`mesh_records_batch_start`]).
 const BATCH_START: u32 = 128;
+/// With [`BATCH_START`]: left where the batch before ended.
+const BATCH_AFTER: u32 = 256;
 /// With [`RECORDS_BATCHED`]: the whole batch in one dispatch ([`mesh_batch_clamps`]).
 const RECORDS_FOLDED: u32 = 512;
+/// With [`RECORDS_BATCHED`]: and the arguments of a second run for what the ring has no room for.
+const RECORDS_AGAIN: u32 = 1024;
 /// The check of a record executed as made ([`record_check`]).
 #[cfg(feature = "diagnostics")]
 const CHECK: u32 = 8;
@@ -1445,7 +1477,22 @@ mod tests {
     /// A batch's clamp run on `device`: records asking for `groups` groups of
     /// `rb` bytes, in the ring from `start` to `end`. Each record's place and
     /// groups, then budget words 10 (left out) and 11 (asked for).
-    fn batch_on(device: &ID3D12Device, groups: &[u32], rb: u32, (start, end): (u32, u32)) -> (Vec<(u32, u32)>, u32, u32) {
+    fn batch_on(device: &ID3D12Device, groups: &[u32], rb: u32, ring: (u32, u32)) -> (Vec<(u32, u32)>, u32, u32) {
+        let (places, budget) = batches_of(device, groups, &[groups.len()], rb, ring, false);
+        (places.iter().map(|p| (p.0, p.1)).collect(), budget[10], budget[11])
+    }
+
+    /// The clamps of batches of `sizes` records, one after the other, each from where the one
+    /// before ended: each record's place, groups, and (with `again`) groups of its second run;
+    /// then the budget words.
+    fn batches_of(
+        device: &ID3D12Device,
+        groups: &[u32],
+        sizes: &[usize],
+        rb: u32,
+        (start, end): (u32, u32),
+        again: bool,
+    ) -> (Vec<(u32, u32, u32)>, Vec<u32>) {
         use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
         use windows::core::Interface;
         let n = groups.len();
@@ -1478,7 +1525,7 @@ mod tests {
         for k in 0..n as u32 {
             words.extend([k * 12, 0, 0, k, 4096, 3, rb, 0]);
         }
-        let (dst_bytes, alloc_bytes) = (n * BATCH_RECORD_BYTES as usize, 8192);
+        let (dst_bytes, alloc_bytes) = (2 * n * BATCH_RECORD_BYTES as usize, 8192);
         let given = buffer(D3D12_HEAP_TYPE_UPLOAD, words.len() * 4);
         let [dst, budget, alloc] = [dst_bytes, 256, alloc_bytes].map(|b| buffer(D3D12_HEAP_TYPE_DEFAULT, b));
         let back = buffer(D3D12_HEAP_TYPE_READBACK, dst_bytes + 256);
@@ -1495,22 +1542,29 @@ mod tests {
             let at = given.GetGPUVirtualAddress();
             l.SetComputeRootSignature(&c.root);
             l.SetPipelineState(&c.pso);
-            for (param, gpu) in [(1, at), (2, at), (6, at + table_at as u64)] {
+            for (param, gpu) in [(1, at), (2, at)] {
                 l.SetComputeRootShaderResourceView(param, gpu);
             }
-            for (param, buffer) in [(3, &dst), (4, &budget), (5, &alloc)] {
+            for (param, buffer) in [(4, &budget), (5, &alloc)] {
                 l.SetComputeRootUnorderedAccessView(param, buffer.GetGPUVirtualAddress());
             }
-            let mut first = [0u32; CONSTANTS];
-            (first[4], first[9]) = (BATCH_START, start);
-            l.SetComputeRoot32BitConstants(0, CONSTANTS as u32, first.as_ptr().cast(), 0);
-            l.Dispatch(1, 1, 1);
             let uav = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
-            l.ResourceBarrier(std::slice::from_ref(&uav));
-            let how = RECORDS | RECORDS_BATCHED | RECORDS_FOLDED;
-            let all = [10, 12, n as u32, 0, how, 0, 4096, 3, 1, rb, 0, 0, end, 0];
-            l.SetComputeRoot32BitConstants(0, CONSTANTS as u32, all.as_ptr().cast(), 0);
-            l.Dispatch(n.div_ceil(64) as u32, 1, 1);
+            let mut from = 0usize;
+            for &size in sizes {
+                l.SetComputeRootShaderResourceView(6, at + (table_at + from * FOLD_WORDS * 4) as u64);
+                l.SetComputeRootUnorderedAccessView(3, dst.GetGPUVirtualAddress() + 2 * from as u64 * BATCH_RECORD_BYTES);
+                let mut first = [0u32; CONSTANTS];
+                (first[4], first[9]) = (if from == 0 { BATCH_START } else { BATCH_START | BATCH_AFTER }, start);
+                l.SetComputeRoot32BitConstants(0, CONSTANTS as u32, first.as_ptr().cast(), 0);
+                l.Dispatch(1, 1, 1);
+                l.ResourceBarrier(std::slice::from_ref(&uav));
+                let how = RECORDS | RECORDS_BATCHED | RECORDS_FOLDED | if again { RECORDS_AGAIN } else { 0 };
+                let all = [10, 12, size as u32, 0, how, 0, 4096, 3, 1, rb, 0, 0, end, 0];
+                l.SetComputeRoot32BitConstants(0, CONSTANTS as u32, all.as_ptr().cast(), 0);
+                l.Dispatch(size.div_ceil(64) as u32, 1, 1);
+                l.ResourceBarrier(std::slice::from_ref(&uav));
+                from += size;
+            }
             for (from, at, bytes) in [(&dst, 0, dst_bytes), (&budget, dst_bytes, 256)] {
                 l.ResourceBarrier(&[crate::host::transition(from, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 l.CopyBufferRegion(&back, at as u64, from, 0, bytes as u64);
@@ -1523,13 +1577,53 @@ mod tests {
             let mut from = std::ptr::null_mut();
             back.Map(0, None, Some(&mut from)).expect("mapped");
             let read = std::slice::from_raw_parts(from.cast::<u32>(), (dst_bytes + 256) / 4);
-            let places = (0..n).map(|k| (read[k * 12], read[k * 12 + 2])).collect();
-            for k in 0..n {
-                let w = &read[k * 12..k * 12 + 12];
-                assert_eq!((w[0], w[2]), (w[5], w[8]), "record {k}: its draw is not its dispatch's");
+            let mut places = Vec::new();
+            let mut from = 0usize;
+            for &size in sizes {
+                for k in 0..size {
+                    let [own, second] = [k, size + k].map(|k| &read[(2 * from + k) * 12..][..12]);
+                    for w in [own, second] {
+                        assert_eq!((w[0], w[2]), (w[5], w[8]), "record {k}: its draw is not its dispatch's");
+                    }
+                    assert_eq!(second[0], 0, "record {k}: its second run is not at the ring's start");
+                    places.push((own[0], own[2], second[2]));
+                }
+                from += size;
             }
-            let budget = &read[dst_bytes / 4..];
-            (places, budget[10], budget[11])
+            (places, read[dst_bytes / 4..].to_vec())
+        }
+    }
+
+    /// With `again`, what the ring has no room for has its groups in the second run, and nothing
+    /// else has; it is told apart from what is not drawn at all.
+    fn second_runs_on(device: &ID3D12Device) {
+        let (rb, mib) = (1000u32, 1u32 << 20);
+        let many: Vec<u32> = (0..128).map(|k| k * 7 % 40).collect();
+        let mut one_large = many[..60].to_vec();
+        one_large[9] = 1040;
+        for groups in [&many, &one_large, &vec![3; 70]] {
+            let (places, budget) = batches_of(device, groups, &[groups.len()], rb, (0, mib), true);
+            assert!(places.iter().zip(groups).all(|(p, &g)| p.1 + p.2 == g && (p.1 == 0 || p.2 == 0)));
+            let second = places.iter().filter(|p| p.2 > 0).count();
+            assert_eq!((budget[3] as usize, budget[10]), (second, 0));
+            assert_eq!(second > 0, groups.len() != 70);
+        }
+    }
+
+    /// The second batch of a pair takes what the first left, more than a half or less, and
+    /// touches nothing of the first's.
+    fn pairs_share_on(device: &ID3D12Device) {
+        let (rb, mib) = (1024u32, 1u32 << 20);
+        // (of 1,024 KiB: 700 and 300 fit, and 300 and 700; 700 and 400 do not)
+        for (sizes, lost) in [([700u32, 300], 0), ([300, 700], 0), ([700, 400], 1)] {
+            let groups: Vec<u32> = sizes.iter().flat_map(|&s| [s / 10; 10]).collect();
+            let (places, budget) = batches_of(device, &groups, &[10, 10], rb, (0, mib), false);
+            let mut taken: Vec<(u32, u32)> = places.iter().filter(|p| p.1 > 0).map(|p| (p.0, p.0 + p.1 * rb)).collect();
+            taken.sort_unstable();
+            assert!(taken.windows(2).all(|w| w[0].1 <= w[1].0) && taken.iter().all(|t| t.1 <= mib), "{sizes:?}");
+            assert_eq!(budget[10] > 0, lost > 0, "{sizes:?}");
+            // What one batch asked for, not the pair.
+            assert_eq!(budget[11] << 8, sizes[0].max(sizes[1]) * rb, "{sizes:?}");
         }
     }
 
@@ -1563,7 +1657,10 @@ mod tests {
                 assert!(out.iter().all(|&k| size(groups[k]) > left), "{name}: {out:?} left out with {left} bytes free");
                 assert_eq!(u64::from(asked) << 8, groups.iter().map(|&g| u64::from(size(g))).sum::<u64>(), "{name}");
                 if groups.len() <= 64 {
-                    assert_eq!(batch_on(device, groups, rb, (start, end)).0, places, "{name}: another choice");
+                    // (where each lies may change: a card with several waves a group gives places in their order)
+                    let groups_of = |places: &[(u32, u32)]| places.iter().map(|p| p.1).collect::<Vec<u32>>();
+                    let again = batch_on(device, groups, rb, (start, end)).0;
+                    assert_eq!(groups_of(&again), groups_of(&places), "{name}: another choice");
                 }
             }
         }
@@ -1577,6 +1674,9 @@ mod tests {
         // SAFETY: plain device creation on the default adapter. (The software
         // adapter faults on the clamp, as on the one before this test.)
         unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("a device");
-        batches_on(&device.expect("a device"));
+        let device = device.expect("a device");
+        batches_on(&device);
+        second_runs_on(&device);
+        pairs_share_on(&device);
     }
 }

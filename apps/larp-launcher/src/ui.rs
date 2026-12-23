@@ -230,6 +230,8 @@ enum Then {
     Reco(Vec<(&'static str, String)>),
     /// PLAY again from its check number `n` (see [`App::play`]).
     Play(u8),
+    /// The start with files of two releases in the folder all the same.
+    MixedAnyway,
     /// This folder's game left running (`pids`), ended; then PLAY goes on.
     EndGame(Vec<u32>),
     /// NVIDIA's shader heap: set (true) or declined; then PLAY goes on.
@@ -237,6 +239,8 @@ enum Then {
     Update(Release),
     ClearCache,
     Reset,
+    /// Smoother frame generation on, its warning read.
+    FgQueue,
     /// The settings files cleaned (or reset), and the unknown variables out of the launcher's list.
     CheckFix(bool, Vec<String>),
     /// The findings left as they are: their hash is remembered.
@@ -338,6 +342,8 @@ pub struct App {
     swaps: Vec<(deps::Set, deps::Swap)>,
     swaps_rx: Option<Receiver<Vec<(deps::Set, deps::Swap)>>>,
     reco_pending_first: bool,
+    /// PLAY goes on though the folder holds files of two releases: the player said so.
+    mixed_ok: bool,
     /// The questions and notes waiting, the first one shown.
     dialogs: VecDeque<Dialog>,
     /// The folder picker's answer, while it is open (on a thread of its own).
@@ -462,6 +468,7 @@ impl App {
             swaps: Vec::new(),
             swaps_rx: Self::check_swaps(&root),
             reco_pending_first: first_open,
+            mixed_ok: false,
             dialogs: VecDeque::new(),
             folder_rx: None,
             share_rx: None,
@@ -631,7 +638,7 @@ impl App {
         }
         if answer.is_none() {
             // What cannot be taken back is answered by its button only.
-            let by_button = matches!(d.yes, Then::Update(_) | Then::LabProgress(_) | Then::EndGame(_) | Then::Reset | Then::ClearCache | Then::CloseAnyway);
+            let by_button = matches!(d.yes, Then::Update(_) | Then::LabProgress(_) | Then::EndGame(_) | Then::Reset | Then::FgQueue | Then::ClearCache | Then::CloseAnyway);
             let enter = ctx.input_mut(take_enter) && !by_button;
             if enter {
                 answer = Some(1);
@@ -705,18 +712,28 @@ impl App {
             Then::Update(rel) => self.begin_update(rel, false),
             Then::ClearCache => self.start_task(Work::ClearCache),
             Then::Profile16 => self.s.apply_16gb(play::dlss_runs(self.root.layer.as_ref())),
+            Then::MixedAnyway => {
+                self.mixed_ok = true;
+                self.play(ctx, 0);
+            }
             Then::FilesAnyway(mark) => {
                 self.s.set("files_seen", mark);
                 self.play(ctx, 1);
             }
             Then::CheckLeave(hash) => self.s.set("check_seen", &hash),
             Then::CheckFix(reset, vars) => self.start_check_fix(reset, vars),
+            Then::FgQueue => self.s.set("fg_queue", "on"),
             Then::Reset => {
-                let dir = self.s.get("game_dir").to_owned();
-                // What the PS5 Pro console set in the title goes back too.
-                let gone: Vec<String> = profiles::decode(self.s.get("title_options")).into_iter().map(|(k, _)| k).collect();
-                self.s.reset(&dir);
-                self.write_title_options(&gone);
+                // (Started since the question.)
+                if paths::game_running() {
+                    self.say(self.t("m_close_game"), Kind::Warning);
+                    return;
+                }
+                match play::reset(&mut self.s, self.root.layer.as_ref()) {
+                    Ok(0) => {}
+                    Ok(_) => self.say(self.t("chk_done"), Kind::Info),
+                    Err(e) => self.say(fmt(self.t("m_share_failed"), &[&e]), Kind::Warning),
+                }
             }
             Then::Relaunch => {
                 // The new one reads them.
@@ -1142,6 +1159,7 @@ impl App {
                     "draw_scale" => "world_draw",
                     "crowd_density" => "world_crowd",
                     "traffic_density" => "world_traffic",
+                    "frame_generation" => "framegen",
                     _ => "simple_light",
                 };
                 lines.push(format!("{}: {}  ->  {}", self.t(label), self.label_of(key, &now), self.label_of(key, &want)));
@@ -1240,19 +1258,19 @@ impl App {
                 // HelixSR's DLSS on cards without NVIDIA's: the same modes, marked as its.
                 let helixsr = !self.has_rtx && play::helixsr_dll(self.root.layer.as_ref()).is_some();
                 if self.has_rtx || helixsr {
-                    for m in ["native", "quality", "balanced", "performance"] {
-                        let key = format!("v_dlss_{m}");
+                    for m in profiles::MODES {
+                        let key = format!("v_dlss_{}", m.replace(' ', "_"));
                         let text = self.t(&key).to_owned();
                         v.push((format!("dlss {m}"), if helixsr { format!("{text} (HelixSR)") } else { text }));
                     }
                 }
-                for m in ["native", "quality", "balanced", "performance"] {
-                    let key = format!("v_fsr_{m}");
+                for m in profiles::MODES {
+                    let key = format!("v_fsr_{}", m.replace(' ', "_"));
                     v.push((format!("fsr {m}"), self.t(&key).to_owned()));
                 }
                 if play::has_xess_sr(self.root.layer.as_ref()) {
-                    for m in ["native", "quality", "balanced", "performance"] {
-                        let key = format!("v_fsr_{m}");
+                    for m in profiles::MODES {
+                        let key = format!("v_fsr_{}", m.replace(' ', "_"));
                         v.push((format!("xess {m}"), self.t(&key).replace("FSR", "XeSS")));
                     }
                 }
@@ -1325,7 +1343,11 @@ impl App {
                 .chain(crate::play::TEXTURE_MEMORY.map(|v| (v.to_owned(), v.to_owned())))
                 .collect(),
             "texture_detail" => vec![("full".into(), t("v_full")), ("1 level down".into(), t("v_1down")), ("2 levels down".into(), t("v_2down"))],
-            "stream_budget" => vec![("auto".into(), t("v_auto")), ("default".into(), t("v_default")), ("3500".into(), "3500 MB".into()), ("3000".into(), "3000 MB".into()), ("2500".into(), "2500 MB".into()), ("2000".into(), "2000 MB".into())],
+            "stream_budget" => {
+                let mut v = vec![("auto".into(), t("v_auto")), ("default".into(), t("v_default"))];
+                v.extend(play::stream_budgets().iter().map(|mb| ((*mb).into(), format!("{mb} MB"))));
+                v
+            }
             "input" => vec![("auto".into(), t("v_auto")), ("mnk".into(), t("v_mnk")), ("pad".into(), t("v_pad"))],
             "keyboard" => vec![
                 ("classic".into(), t("v_kb_classic")),
@@ -1380,6 +1402,21 @@ impl App {
             return;
         }
         let Some(layer) = self.root.layer.clone() else { return };
+        if from == 0
+            && !self.mixed_ok
+            && let Some(files) = std::env::current_exe().ok().and_then(|me| crate::recovery::two_releases(&self.root, &me))
+        {
+            let ask = fmt(
+                self.tr(
+                    "En esta carpeta hay archivos de dos versiones de LumeGX:\n\n{0}\n\nAsí el juego puede no iniciarse o fallar después. Descomprime de nuevo la versión completa sobre esta carpeta y deja que reemplace todos los archivos. Tus partidas y ajustes se quedan.\n\n¿Iniciar igualmente?",
+                    "Esta pasta tem arquivos de duas versões do LumeGX:\n\n{0}\n\nAssim o jogo pode não abrir ou falhar depois. Descompacte de novo a versão completa sobre esta pasta e deixe substituir todos os arquivos. Seus saves e ajustes ficam.\n\nAbrir mesmo assim?",
+                    "This folder holds files of two LumeGX releases:\n\n{0}\n\nThe game may not start like this, or may fail later. Unpack the whole release again over this folder and let it replace every file. Your saves and settings stay.\n\nStart anyway?",
+                ),
+                &[&files],
+            );
+            self.ask(ask, Kind::Warning, Then::MixedAnyway);
+            return;
+        }
         if from == 0 {
             match self.game_state() {
                 GameExe::Ok => {}
@@ -2162,6 +2199,19 @@ mod enter_key {
         assert!(tells_full("100|fsr quality", 200, "fsr balanced"));
     }
 
+    /// Only the answer to its warning turns it on.
+    #[test]
+    fn smoother_frame_generation_is_turned_on_by_the_answer_to_its_warning() {
+        let (mut app, ctx) = app("fg-queue");
+        app.ask(fmt(app.t("m_fg_queue"), &[app.t("fg_queue_warn")]), Kind::Warning, Then::FgQueue);
+        assert!(app.dialogs[0].text.contains("OptiScaler") && app.dialogs[0].text.ends_with("Turn it on?"));
+        assert!(!app.s.on("fg_queue"));
+        app.run(Then::Nothing, &ctx);
+        assert!(!app.s.on("fg_queue"));
+        app.run(Then::FgQueue, &ctx);
+        assert!(app.s.on("fg_queue"));
+    }
+
     #[test]
     fn a_held_enter_answers_nothing_and_none_ends_the_running_game() {
         let (mut app, ctx) = app("held");
@@ -2170,7 +2220,7 @@ mod enter_key {
         assert!(frame(&ctx, 0.05, Some(true), || app.show_dialog(&ctx)).is_none(), "a repeat is not an answer");
         assert!(!frame(&ctx, 0.1, Some(true), || app.keys(&ctx)));
         assert!(matches!(frame(&ctx, 0.2, Some(false), || app.show_dialog(&ctx)), Some(Then::Play(3))));
-        for then in [Then::EndGame(vec![1]), Then::Reset, Then::ClearCache, Then::CloseAnyway] {
+        for then in [Then::EndGame(vec![1]), Then::Reset, Then::FgQueue, Then::ClearCache, Then::CloseAnyway] {
             app.ask("sure?", Kind::Warning, then);
             assert!(frame(&ctx, 1., Some(false), || app.show_dialog(&ctx)).is_none(), "its button only");
             assert_eq!(app.dialogs.len(), 1);

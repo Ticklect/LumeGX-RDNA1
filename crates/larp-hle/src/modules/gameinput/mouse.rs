@@ -1303,6 +1303,15 @@ pub(crate) fn controls_path() -> PathBuf {
     store().lock().unwrap_or_else(|e| e.into_inner()).path.clone()
 }
 
+/// `key = to` was written into the file at [`controls_path`] for the next
+/// start: noted here too, or the next key or profile saved would write the
+/// line as it was before.
+pub(crate) fn line_written(key: &str, to: &str) {
+    let mut s = store().lock().unwrap_or_else(|e| e.into_inner());
+    s.raw_text = upsert_ini_key(&s.raw_text, key, &[], to);
+    s.entries.insert(key.to_owned(), to.to_owned());
+}
+
 pub(crate) fn set_capturing_rebind(capturing: bool) {
     REBIND_CAPTURING.store(capturing, Ordering::Relaxed);
     REBIND_MOUSE_VK.store(0, Ordering::Relaxed);
@@ -2106,6 +2115,11 @@ pub fn vehicle_auto_center() -> bool {
 pub fn keyboard_driving_wanted() -> bool {
     let _ = load_config();
     KEYBOARD_DRIVING.load(Ordering::Relaxed)
+}
+
+/// What [`keyboard_driving_wanted`] is with nothing chosen: on in Classic PC.
+pub(crate) fn keyboard_driving_default() -> bool {
+    profile() == Profile::Classic
 }
 
 /// Whether any pilot-seat flight key is bound (`flight_*` / `flight_gear`):

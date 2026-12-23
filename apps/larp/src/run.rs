@@ -305,6 +305,8 @@ pub fn run(
         larp_loader::log_crash(&format!("larp: {why}"));
         anyhow::bail!(why);
     }
+    // With the device known: whether it traces the title's probe rays.
+    crate::hooks::gi_low_probes(&hash, image.base());
     // Start only after setup succeeds, immediately before title code can run.
     // The guard joins its worker before the mapped image is released.
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
@@ -762,7 +764,7 @@ pub fn menu_choices(exe: &Path, stream: Option<StreamBudget>, card: Option<u64>)
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 6] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 7] = [
         ("prompts", "LARP_PROMPTS", |v| match v {
             "xbox" => Some("xbox"),
             "playstation" => Some("playstation"),
@@ -776,6 +778,7 @@ pub fn menu_choices(exe: &Path, stream: Option<StreamBudget>, card: Option<u64>)
             _ => None,
         }),
         ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
+        ("fg_present_queue", "LARP_FG_PRESENT_QUEUE", |v| (v == "1").then_some("1")),
         ("perf_overlay", "LARP_PERF_OVERLAY", |v| match v {
             "1" => Some("1"),
             "compact" | "mini" => Some("compact"),

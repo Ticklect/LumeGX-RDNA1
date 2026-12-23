@@ -10,7 +10,7 @@
 //! ([`Cadence`]).
 //!
 //! Where the pictures have a queue of the card's of their own
-//! ([`crate::presentqueue`]), all of it goes by the card ([`Line`], `by_card`):
+//! ([`crate::presentqueue`], off by default), all of it goes by the card ([`Line`], `by_card`):
 //! the steps are parts of the time between two frames made, and what bounds them
 //! is the next frame made, not the title's next present. With the card behind
 //! the processor that present comes before this frame is even made; its frame
