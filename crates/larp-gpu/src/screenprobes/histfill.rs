@@ -177,25 +177,13 @@ bool in_room(int2 p) {\r
 void fill(uint3 id : SV_DispatchThreadID) {\r
     if (id.x >= width || id.y >= height) return;\r
     uint meta = counts[id.xy];\r
-    uint2 result = uint2(light[id.xy], meta);\r
+    // The pixel's own light is never written back (`back` writes only where the count changed, and then the\r
+    // neighbours' mean), and its depth is read only where the count lets it take theirs.\r
+    uint2 result = uint2(0, meta);\r
     uint c = meta & 15;\r
-    float z = abs(depth[id.xy]);\r
-    // The shade was moved for this frame.\r
-    if (cars != 0 && all(id.xy == 0)) shade.Store(now_half() + 72, 1);\r
-    if (meta < 64 && c + gap <= 15 && z > 0) {\r
-        bool shaded = false;\r
-        uint half_at = 0, tile = 1, across = 1;\r
-        float height = 0;\r
-        if (cars != 0) {\r
-            half_at = now_half();\r
-            tile = max(shade.Load(half_at + 64), 1);\r
-            across = shade.Load(half_at + 68);\r
-            shaded = across != 0 && by_vehicle(half_at, id.xy, tile, across);\r
-            if (shaded) {\r
-                View v = view_at(half_at);\r
-                height = v.at.z + place_of(v, id.xy, z).z;\r
-            }\r
-        }\r
+    float z = 0;\r
+    [branch] if (meta < 64 && c + gap <= 15) z = abs(depth[id.xy]);\r
+    if (z > 0) {\r
         int lived[32];\r
         int best = -1;\r
         float2 g = 0;\r
