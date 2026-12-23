@@ -168,6 +168,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Every wait of a second or more for a shader is named in the log**, however many came before it, and one that is still going on is named after 10 seconds.
 - **The log names the size and the memory left when the game asks for memory and gets none**, which often ends in a crash at a small fixed address. (By Ticklect.)
 
+#### Changed
+- The keys of a settings file that this version does not know are named together in a few lines, each with the known key it may have meant; before, a file of another build filled the log with a line for each. None of them is used, and all stay in the file. (From Ticklect.)
+
 ### Launcher
 
 #### Added

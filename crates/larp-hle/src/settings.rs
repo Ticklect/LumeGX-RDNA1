@@ -634,6 +634,161 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
     None
 }
 
+/// A key as comparisons see it: lower case, every run of characters that
+/// are not letters or digits one `_`, none at either end. So
+/// `Upscaler-Mode`, `upscaler mode` and `upscaler_mode` are one key.
+fn normalised_key(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    for c in key.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.is_empty() && !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    out.trim_end_matches('_').to_owned()
+}
+
+/// How many single-character edits turn `a` into `b` (Levenshtein).
+fn edit_distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut next = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            next.push((row[j] + cost).min(row[j + 1] + 1).min(next[j] + 1));
+        }
+        row = next;
+    }
+    row[b.len()]
+}
+
+/// The known key an unknown one most likely meant, for a warning only:
+/// the suggestion is never applied, the unknown key stays ignored and
+/// the option keeps whatever it already had. A key that is a known one
+/// but for case or separators, the menu label of one written as a key
+/// (another build's file: `texture_distance_all` for the option this
+/// build keys `tex_lod_scale_global` and labels "Texture distance,
+/// all"), a whole trailing part of one (`sharpening` for
+/// `upscaler_sharpening`), or within a few edits of exactly one known
+/// key or label is suggested; anything further, or as close to two
+/// known keys as to one (`shadow_quality`), suggests nothing rather
+/// than guess. `known` is each option's key and label.
+fn suggest_key<'a>(
+    unknown: &str,
+    known: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Option<&'a str> {
+    let want = normalised_key(unknown);
+    if want.is_empty() {
+        return None;
+    }
+    let known: Vec<(&'a str, String, String)> = known
+        .into_iter()
+        .map(|(k, label)| (k, normalised_key(k), normalised_key(label)))
+        .collect();
+    if let Some((k, _, _)) = known
+        .iter()
+        .find(|(_, n, label)| *n == want || *label == want)
+    {
+        return Some(k);
+    }
+    // A whole trailing part of exactly one known key.
+    let suffix: Vec<&'a str> = known
+        .iter()
+        .filter(|(_, n, _)| {
+            n.len() > want.len()
+                && n.ends_with(&want)
+                && n.as_bytes()[n.len() - want.len() - 1] == b'_'
+        })
+        .map(|(k, _, _)| *k)
+        .collect();
+    if suffix.len() == 1 {
+        return Some(suffix[0]);
+    }
+    if suffix.len() > 1 {
+        return None;
+    }
+    // A few edits from exactly one known key or label, starting with
+    // the same letter: without that, another build's `hud_scale` is
+    // two edits from `lod_scale` and would be offered as its typo.
+    // The allowance grows with the key, so a short key is not matched
+    // to a different short one.
+    let allowance = (want.len() / 4).clamp(1, 3);
+    let mut best: Option<(usize, &'a str)> = None;
+    let mut tied = false;
+    for (k, n, label) in &known {
+        let near = |candidate: &str| {
+            if candidate.as_bytes().first() == want.as_bytes().first() {
+                edit_distance(&want, candidate)
+            } else {
+                usize::MAX
+            }
+        };
+        let d = near(n).min(near(label));
+        if d > allowance {
+            continue;
+        }
+        match best {
+            Some((bd, _)) if d > bd => {}
+            Some((bd, _)) if d == bd => tied = true,
+            _ => {
+                best = Some((d, k));
+                tied = false;
+            }
+        }
+    }
+    if tied { None } else { best.map(|(_, k)| k) }
+}
+
+/// The unknown keys of a settings file as warning lines: how many there
+/// were in all, then each distinct key once with the lines it was on
+/// and, where one is close, the known key it may have meant. A file
+/// from another build can carry dozens; one line each buried the rest
+/// of the start-up log, and none of them was applied either way.
+fn unknown_key_warnings(path: &Path, unknown: &[(usize, String)]) -> Vec<String> {
+    if unknown.is_empty() {
+        return Vec::new();
+    }
+    let mut distinct: Vec<(&str, Vec<usize>)> = Vec::new();
+    for (line, key) in unknown {
+        match distinct.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, lines)) => lines.push(*line),
+            None => distinct.push((key, vec![*line])),
+        }
+    }
+    let known = || SETTINGS.iter().map(|s| (s.key, s.label));
+    let named: Vec<String> = distinct
+        .iter()
+        .map(|(key, lines)| {
+            let lines: Vec<String> = lines.iter().map(usize::to_string).collect();
+            match suggest_key(key, known()) {
+                Some(meant) => format!(
+                    "`{key}` (line {}; did you mean `{meant}`? not applied)",
+                    lines.join(", ")
+                ),
+                None => format!("`{key}` (line {})", lines.join(", ")),
+            }
+        })
+        .collect();
+    let mut out = vec![format!(
+        "settings: {}: {} unknown key{} ignored ({} distinct); no value from them is used, and a suggestion is never applied for you",
+        path.display(),
+        unknown.len(),
+        if unknown.len() == 1 { "" } else { "s" },
+        distinct.len()
+    )];
+    // A few to a line, so the whole list stays in the log without one
+    // line running to the length of the file it came from.
+    for chunk in named.chunks(6) {
+        out.push(format!(
+            "settings: unknown keys ignored: {}",
+            chunk.join(", ")
+        ));
+    }
+    out
+}
+
 pub fn load(path: PathBuf) {
     let text = match read_text(&path) {
         Ok(text) => text,
@@ -688,14 +843,16 @@ pub fn load(path: PathBuf) {
             path.display()
         );
     }
+    // Unknown keys are gathered and said together below, with a did-you-mean
+    // where one is close: a file from another build can carry dozens, and a
+    // warning each buried the start-up log. None of them is applied.
+    let mut unknown: Vec<(usize, String)> = Vec::new();
     for e in file.entries() {
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
-            tracing::warn!(
-                "settings: {} line {}: unknown key `{}`, ignored",
-                path.display(),
-                e.line,
-                e.key
-            );
+            // (an older build's option left at its default asks for nothing, as in `check`)
+            if !e.value.eq_ignore_ascii_case("default") {
+                unknown.push((e.line, e.key.to_owned()));
+            }
             continue;
         };
         match parse(o.def, e.value) {
@@ -709,6 +866,9 @@ pub fn load(path: PathBuf) {
                 file::values(o.def)
             ),
         }
+    }
+    for line in unknown_key_warnings(&path, &unknown) {
+        tracing::warn!("{line}");
     }
     for o in &mut opts {
         o.running = o.wanted;
@@ -1704,6 +1864,99 @@ mod tests {
         assert_eq!(parse_scale_env("-0.5", 0.0, 1.50), None);
         assert_eq!(parse_scale_env("NaN", 0.0, 1.50), None);
         assert_eq!(parse_scale_env("abc", 0.0, 1.50), None);
+    }
+
+    #[test]
+    fn a_suggestion_is_a_close_known_key_or_label_and_never_a_guess() {
+        let known = || SETTINGS.iter().map(|s| (s.key, s.label));
+        // Case and separators alone.
+        assert_eq!(suggest_key("Upscaler-Mode", known()), Some("upscaler_mode"));
+        assert_eq!(suggest_key("FRAME RATE", known()), Some("frame_rate"));
+        // Another build's label written as a key.
+        assert_eq!(
+            suggest_key("texture_distance_all", known()),
+            Some("tex_lod_scale_global")
+        );
+        assert_eq!(
+            suggest_key("object_detail_distance", known()),
+            Some("lod_scale")
+        );
+        assert_eq!(
+            suggest_key("people_texture_limit", known()),
+            Some("ped_max_texture_quality")
+        );
+        assert_eq!(
+            suggest_key("decoration_texture_shift", known()),
+            Some("decoration_resolution_shift")
+        );
+        assert_eq!(
+            suggest_key("texture_distance_far_1", known()),
+            Some("tex_lod_scale_slod1")
+        );
+        assert_eq!(
+            suggest_key("vehicle_texture_limit", known()),
+            Some("vehicle_max_texture_quality")
+        );
+        assert_eq!(
+            suggest_key("texture_level_bias", known()),
+            Some("manual_mip_bias")
+        );
+        // A whole trailing part of one key, and a near miss of one.
+        assert_eq!(
+            suggest_key("sharpening", known()),
+            Some("upscaler_sharpening")
+        );
+        assert_eq!(suggest_key("upscaler_mod", known()), Some("upscaler_mode"));
+        assert_eq!(
+            suggest_key("upscaler_sharpener", known()),
+            Some("upscaler_sharpening")
+        );
+        assert_eq!(suggest_key("lod_scal", known()), Some("lod_scale"));
+        // Another build's options and inventions: nothing close, no guess.
+        for unknown in [
+            "hud_scale",
+            "hdr_peak_nits",
+            "overlay_opacity",
+            "turbo_mode",
+            "pipeline_cache_dir",
+            "",
+        ] {
+            assert_eq!(suggest_key(unknown, known()), None, "{unknown}");
+        }
+        // As close to two keys as to one: no guess between them.
+        assert_eq!(suggest_key("shadow_quality", known()), None);
+        // Every known key is itself, never a suggestion of another.
+        for s in SETTINGS {
+            assert_eq!(suggest_key(s.key, known()), Some(s.key), "{}", s.key);
+        }
+    }
+
+    #[test]
+    fn unknown_keys_are_warned_about_together_once_each() {
+        let unknown: Vec<(usize, String)> = (0..34)
+            .map(|i| (i + 2, format!("other_{i}")))
+            .chain([
+                (40, "upscaler_mod".to_owned()),
+                (41, "upscaler_mod".to_owned()),
+            ])
+            .collect();
+        let lines = unknown_key_warnings(Path::new("settings.ini"), &unknown);
+        // The count, then six distinct keys to a line: 36 entries,
+        // 35 distinct, in seven lines rather than thirty-six.
+        assert_eq!(lines.len(), 1 + 35_usize.div_ceil(6));
+        assert!(
+            lines[0].contains("36 unknown keys ignored (35 distinct)"),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[0].contains("never applied"), "{}", lines[0]);
+        let all = lines.join("\n");
+        assert!(
+            all.contains("`upscaler_mod` (line 40, 41; did you mean `upscaler_mode`? not applied)"),
+            "{all}"
+        );
+        assert!(all.contains("`other_33` (line 35)"), "{all}");
+        assert!(unknown_key_warnings(Path::new("settings.ini"), &[]).is_empty());
     }
 
     #[test]
