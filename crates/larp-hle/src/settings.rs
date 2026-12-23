@@ -203,18 +203,31 @@ static LOD_WANT: AtomicU32 = AtomicU32::new(0);
 static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
 /// Corrections said so far, to the log's sixteen lines a run.
 static LOD_SAID: AtomicU8 = AtomicU8::new(0);
+/// `LARP_KEEP_GAME_TAA` as written: `Some(true/false)` for a value this
+/// option takes, `None` for one it does not (said in the log, not silently
+/// read as off -- a mistyped opt-out must not become a silent TAA 0).
+fn parse_keep_game_taa(v: &str) -> Option<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Some(true),
+        "0" | "false" | "off" | "no" => Some(false),
+        _ => None,
+    }
+}
+
 /// Opt-in (`LARP_KEEP_GAME_TAA=1`) to keep the title's own TAA pass enabled
 /// when DLSS, FSR, or DittoSR is active instead of bypassing it.
 fn keep_game_taa() -> bool {
     static KEEP: OnceLock<bool> = OnceLock::new();
-    *KEEP.get_or_init(|| {
-        std::env::var("LARP_KEEP_GAME_TAA").is_ok_and(|v| {
-            let trimmed = v.trim();
-            trimmed == "1"
-                || trimmed.eq_ignore_ascii_case("true")
-                || trimmed.eq_ignore_ascii_case("on")
-                || trimmed.eq_ignore_ascii_case("yes")
-        })
+    *KEEP.get_or_init(|| match std::env::var("LARP_KEEP_GAME_TAA") {
+        Ok(v) => parse_keep_game_taa(&v).unwrap_or_else(|| {
+            tracing::warn!(
+                "settings: LARP_KEEP_GAME_TAA={v} is not a value this option takes \
+                 (1/true/on/yes or 0/false/off/no), not used: the title's TAA is \
+                 still forced to 0 under an external upscaler unless taa is chosen"
+            );
+            false
+        }),
+        Err(_) => false,
     })
 }
 
@@ -345,7 +358,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                 .iter()
                 .find(|c| c.text.eq_ignore_ascii_case(t))
                 .map(|c| c.value)
-                .or_else(|| t.parse::<f64>().ok().filter(|v| (0.33..=1.0).contains(v)))
+                .or_else(|| parse_scale_env(t, 0.33, 1.0))
         }
         Target::Field { .. } => text
             .trim()
@@ -360,6 +373,9 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "0" if s.target == Target::Upscaler => Some(0.0),
             "1" => Some(1.0),
             "2" => Some(2.0),
+            // The numbers the layer itself uses: XeSS 4, MVFG 3.
+            "4" if s.target == Target::Upscaler => Some(4.0),
+            "3" if s.target == Target::FrameGenerator => Some(3.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -1650,6 +1666,19 @@ mod tests {
         assert_eq!(taa_restored("taa", false), Some(1.0));
         assert_eq!(taa_restored("taa", true), None);
         assert_eq!(taa_restored("motion_blur", false), None);
+    }
+
+    #[test]
+    fn keep_game_taa_values_are_taken_or_named_not_silently_off() {
+        for v in ["1", " true ", "ON", "yes"] {
+            assert_eq!(parse_keep_game_taa(v), Some(true), "{v}");
+        }
+        for v in ["0", "false", "off", "No"] {
+            assert_eq!(parse_keep_game_taa(v), Some(false), "{v}");
+        }
+        for v in ["", "2", "keep", "enabled"] {
+            assert_eq!(parse_keep_game_taa(v), None, "{v}");
+        }
     }
 
     #[test]

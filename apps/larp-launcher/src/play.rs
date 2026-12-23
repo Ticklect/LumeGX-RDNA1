@@ -1000,14 +1000,12 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         ];
         for (k, v) in file.iter().chain(menu.iter()) {
             if *k == "upscaler_mode" {
-                let scale = match v.as_str() {
-                    "native" => "1",
-                    "quality" => "0.667",
-                    "balanced" => "0.58",
-                    "performance" => "0.5",
-                    _ => continue,
-                };
-                set(&mut e, "LARP_UPSCALER_SCALE", scale.into());
+                // The mode's own name: the layer takes it exactly
+                // (quality is 2/3, not 0.667), ultra performance too.
+                if !matches!(v.as_str(), "native" | "quality" | "balanced" | "performance" | "ultra performance") {
+                    continue;
+                }
+                set(&mut e, "LARP_UPSCALER_SCALE", v.clone());
                 continue;
             }
             if v != "default"

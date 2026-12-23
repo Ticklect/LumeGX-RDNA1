@@ -150,6 +150,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Frame generation turns itself off while Windows is almost out of memory** (less than 1 GB of RAM and page file together left), and comes back by itself when there is room again (`LARP_FG_LEAST_COMMIT`). AMD's library does not check whether it got the memory it asks for, and closed the game when it had not. The F10 menu and the log say when it is off for this.
 - **Fewer crashes when the PC runs out of memory**: LumeGX's own threads now take the memory for their stack as they start. Before, Windows could refuse it in the middle of play, which ended the game with a stack overflow.
 - **Anti-aliasing comes back when the upscaler goes back to the game's own.** With DLSS, FSR or XeSS the game's TAA is held at 0; that 0 could be taken for the game's own value, and the picture then stayed without any anti-aliasing after the switch. (Found and fixed by Ticklect.)
+- `LARP_FRAME_GENERATOR=3` (MVFG) and `LARP_UPSCALER=4` (XeSS) are taken as the documents say, `LARP_UPSCALER_SCALE` also takes a percentage, and a `LARP_KEEP_GAME_TAA` that is no yes or no is named in the log. (From Ticklect.)
 
 ### Logs and reports
 
@@ -177,6 +178,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **The list of upscalers shows its names again**, with the render size of each ("FSR Quality (67%)"), in all ten languages. It showed names of the launcher's own, such as `v_fsr_quality`. (Found and fixed by Ticklect.)
 - **An upscaler counts as there only when its file is whole.** An empty, cut-off or 32-bit file, or FSR's loader without its upscaler, was offered in the list, and the game then ran without the choice; now it is named as missing before the start. (From Ticklect.)
 - **The game's async compute choice is kept** when the recording threads are changed: only opening the Advanced page with another number than 5 used to turn it off for good. (From Ticklect.)
+- **Ultra performance reaches the game when its settings file cannot be written**: the launcher now names the mode it starts the game with, and the layer takes it by name. (From Ticklect.)
 
 ### License
 
