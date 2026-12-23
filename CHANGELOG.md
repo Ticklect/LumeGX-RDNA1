@@ -11,6 +11,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **The menu takes input sooner at every start after the first.** LumeGX reads the list of some 88,500 pipelines from earlier runs on several threads and works out each one's name once instead of up to four times: 0.35 seconds instead of 3.8 on a Ryzen 7 5800X. The menu then no longer stands still for three seconds after the last pipeline is made, but for half a second once the game has stopped creating them. The same pipelines are made, in the same order of importance, and the world still waits for all it needs, so the picture is the same. A first start, which has no list, waits as before.
 - **A start looks for its saved pipelines in one go.** Each of some 54,000 files was opened to see whether it is there; their 256 folders are listed once now. For 70,000 files that is 16 ms instead of 480 or more on a Ryzen 7 5800X, with the same answer for every one.
 
+#### Fixed
+- **No white flash before the world appears.** The first picture of the world after a start was all white for one frame between the loading screen and the fade-in; the loading screen stays up for that frame.
+
 ### Launcher and `F10` menu
 
 #### Changed

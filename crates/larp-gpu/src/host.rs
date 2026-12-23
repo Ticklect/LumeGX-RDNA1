@@ -11577,6 +11577,7 @@ impl Host {
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted(list.take_hudless());
+                crate::draw::FIRST_PICTURE.submitted(list.id());
             }
             crate::timeline::links::record(|| crate::timeline::links::Row {
                 event: if lists.len() > position { "run" } else { "skip" },

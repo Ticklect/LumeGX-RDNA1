@@ -1113,7 +1113,14 @@ extern "system" fn present(
             })
             .collect();
         let reflex = crate::reflex::present_begin();
-        let shown = host.present(&texture, &over, frame);
+        let shown = if crate::draw::FIRST_PICTURE.presented() {
+            tracing::info!(frame, "present: the world's first picture, a white one, is left out; the loading screen stands");
+            // (a copy for frame generation is not left for the next present)
+            let _ = crate::hudless::presented(&texture.texture);
+            None
+        } else {
+            host.present(&texture, &over, frame)
+        };
         crate::reflex::present_end(reflex);
         #[cfg(feature = "diagnostics")]
         blinks(frame, resource, shown);

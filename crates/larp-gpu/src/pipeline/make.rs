@@ -2489,6 +2489,11 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
 /// render phases are built ([`lasting_live_wait`]).
 static PHASES_DONE: AtomicBool = AtomicBool::new(false);
 
+/// Whether the title's render phases are built and it was let go on to its world.
+pub(crate) fn phases_done() -> bool {
+    PHASES_DONE.load(Ordering::Relaxed)
+}
+
 /// Returns when no pipeline is queued or being made: called on the
 /// title's thread where the title itself waits for all its pipeline jobs,
 /// at the end of the routine that builds its render phases

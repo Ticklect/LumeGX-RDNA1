@@ -321,6 +321,28 @@ impl crate::host::Reuse for Views {
 
 #[cfg(test)]
 #[test]
+fn the_first_picture_is_left_out_once_and_only_after_its_own_list_is_submitted() {
+    let first = FirstPicture::new();
+    // Presents and other lists before it, and one recorded while an earlier frame is presented.
+    assert!(!first.presented());
+    first.submitted(6);
+    first.recorded(7);
+    assert!(!first.presented());
+    first.submitted(6);
+    assert!(!first.presented());
+    first.recorded(8); // (the next frame's: the first one stands)
+    first.submitted(8);
+    assert!(!first.presented());
+    first.submitted(7);
+    assert!(first.presented());
+    // Once in a run.
+    first.recorded(9);
+    first.submitted(9);
+    assert!(!first.presented());
+}
+
+#[cfg(test)]
+#[test]
 #[ignore = "requires D3D12; two real shader-visible heaps, no title"]
 fn every_rebound_stride_table_lives_until_the_list_is_released() {
     let list = crate::host::host().unwrap().new_list().unwrap();
@@ -3245,6 +3267,47 @@ pub(crate) fn heap_ended(heap: usize) {
 /// The frame whose lists last ran the pass.
 static PASS_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 
+/// The world's first picture after a start, which is one flash of white between the loading screen
+/// and the title's own fade from black (RX 5700 XT, every start recorded), and is not shown: the
+/// loading screen stands for that frame. From the list that first ran the pass with the render
+/// phases built, to its submission, to the present after it.
+pub(crate) struct FirstPicture {
+    /// 0 before that list, its number ([`HostList::id`]) until it is submitted, then
+    /// [`FirstPicture::SENT`] until the present and [`FirstPicture::OVER`] from there.
+    at: AtomicU64,
+}
+
+pub(crate) static FIRST_PICTURE: FirstPicture = FirstPicture::new();
+
+impl FirstPicture {
+    const SENT: u64 = u64::MAX - 1;
+    const OVER: u64 = u64::MAX;
+
+    const fn new() -> FirstPicture {
+        FirstPicture { at: AtomicU64::new(0) }
+    }
+
+    /// List `id` ran the pass.
+    fn recorded(&self, id: u64) {
+        if self.at.load(Ordering::Relaxed) == 0 {
+            let _ = self.at.compare_exchange(0, id, Ordering::Relaxed, Ordering::Relaxed);
+        }
+    }
+
+    /// List `id` is submitted.
+    pub(crate) fn submitted(&self, id: u64) {
+        if id != 0 && self.at.load(Ordering::Relaxed) == id {
+            self.at.store(Self::SENT, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether the present now is of that picture: true once.
+    pub(crate) fn presented(&self) -> bool {
+        self.at.load(Ordering::Relaxed) == Self::SENT
+            && self.at.compare_exchange(Self::SENT, Self::OVER, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    }
+}
+
 /// `LARP_HEAP_PASS_AHEAD=0`: nothing is looked at before a list asks.
 #[cfg(not(feature = "diagnostics"))]
 fn heap_pass_ahead() -> bool {
@@ -5943,6 +6006,9 @@ impl State {
         }
         if PASS_FRAME.swap(frame, Ordering::Relaxed) == frame {
             return Some(gpu);
+        }
+        if crate::pipeline::phases_done() {
+            FIRST_PICTURE.recorded(id);
         }
         let started = std::time::Instant::now();
         let pass_at = time_now();
