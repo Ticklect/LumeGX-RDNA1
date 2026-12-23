@@ -7330,13 +7330,14 @@ impl<'a> Lower<'a> {
         let el = if primitive { &self.s.prims[id] } else { &self.s.outputs[id] };
         let row = el.row.ok_or("mesh records: an output without a register")?;
         let component = super::mesh_records::MeshRecordLayout::component(row, el.col + col);
-        let (_, stride) = layout.slice(primitive);
-        if component >= stride {
-            return Err("mesh records: an output past its signature's rows");
-        }
+        // Only declared components have a plane; this layout was built from these very
+        // outputs, so one without is a signature the record cannot hold.
+        let Some(plane) = layout.plane_of(primitive, component) else {
+            return Err("mesh records: an output its signature does not declare");
+        };
         // Component-major, so neighbouring threads store side by side.
         let (first, count) = layout.plane(primitive);
-        let plane = self.s.m.i32(first + component * count);
+        let plane = self.s.m.i32(first + plane * count);
         let at = self.s.m.bin(block, Bin::Add, plane, index);
         self.record_store(block, at, &[x]);
         Ok(())

@@ -29,10 +29,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Threads no longer wait for one another's copies when the game updates its buffers**: each copies its own bytes to the card's side at the same time as the others, and a submission waits for the copies it takes alone. The gain in the game is not measured yet.
 - **A full pool of streamed data holds up the other threads less.** The game asks again and again for what does not fit, up to 36 million times a minute in our tests; those retries no longer take the lock that giving memory back needs too. The gain in the game is not measured yet.
 - **A full graphics card gets back memory that lay unused between textures** (`LARP_TEXHEAP_COMPACT`, `0` turns it off). On cards with less than 10 GB, LumeGX takes memory for the game's textures in blocks of 32 MB, and a block with one small texture left in it could not be given back: some 450 MB on a full 8 GB card. Now the textures left behind are moved together, a few each frame, and the empty blocks go back. A full card means stutter and blurry textures. Tested on the card without the game; the gain in play is not measured yet. (The approach is from larp's MrHumanRebel branch and from vodka.)
-- **Videos play with less strain on processors whose cores are all alike**, such as a six-core i5-10600K: the video player's threads all ran on one processor thread there, as the game asks it of the console. They now share the processor. (By Ticklect.) Not tried in the game yet.
-- **Less memory and less waiting while textures are read from the drive**: a packed texture is unpacked a piece at a time, where each worker took up to 32 MB for a large one, and a read wakes one worker, not all of them. (By Ticklect.) The gain in the game is not measured yet.
-- **LumeGX's lighting without ray tracing reads less for the same picture**: its light for rooms, its sky and its short histories skip what would change nothing. (By Ticklect.) The gain in the game is not measured yet.
-- **On a full graphics card, memory for uploads is no longer given up and taken again with every burst.** (By Ticklect.)
+- On cards without mesh shaders (RX 5000 and older), the records that stand in for them hold only what the game's programs declare: about a tenth less memory written and read per mesh, with the same picture. (By Ticklect.)
 
 ### Game
 

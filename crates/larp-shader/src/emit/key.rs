@@ -50,6 +50,11 @@ pub const REVISIONS: &[(&str, u32)] = &[
     ("mesh_edge_flags", 1),
     // Mesh records with an index list (`LARP_MESH_RECORDS_INDEXED=1`).
     ("mesh_index_list", 1),
+    // Mesh records' dense component planes (`emit::mesh_records`): the record's layout, so a
+    // kept compute program and a vertex shader made now must not disagree on it. Taken
+    // everywhere here: which hosts run records is the host device's fact, not this crate's,
+    // and the host signature already tells those hosts' profiles apart.
+    ("mesh_records_layout", 1),
     // Pixel programs' non-uniform heap indices read as one value for the wave
     // (`shader::ps_nonuniform_first_lane`, AMD RDNA 1 by default).
     ("nonuniform_first_lane", 1),
