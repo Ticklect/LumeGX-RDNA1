@@ -5360,17 +5360,25 @@ type Closed = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>, std::
 
 /// A submission's [`Closed`] ranges, from its lists' notes, each once.
 fn closed_ranges(runs: &[&HostList]) -> Vec<Closed> {
+    // Indexed by the pair of copies, in first-seen order as the scan
+    // this replaces left them: this runs after the send, under the
+    // submission lock, so its cost delays the next submission.
     let mut out: Vec<Closed> = Vec::new();
+    let mut at: FastMap<(usize, usize), usize> = FastMap::default();
     for list in runs {
         for (copy, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             let range = (*address, *address + *len);
-            match out.iter_mut().find(|(c, _, f)| std::sync::Arc::ptr_eq(c, copy) && std::sync::Arc::ptr_eq(f, from)) {
-                Some((_, ranges, _)) => {
-                    if !ranges.contains(&range) {
-                        ranges.push(range);
+            let key = (std::sync::Arc::as_ptr(copy) as usize, std::sync::Arc::as_ptr(from) as usize);
+            match at.get(&key) {
+                Some(&i) => {
+                    if !out[i].1.contains(&range) {
+                        out[i].1.push(range);
                     }
                 }
-                None => out.push((copy.clone(), vec![range], from.clone())),
+                None => {
+                    at.insert(key, out.len());
+                    out.push((copy.clone(), vec![range], from.clone()));
+                }
             }
         }
     }
@@ -6331,12 +6339,13 @@ fn plan_card_order(runs: &[&HostList]) {
             return;
         }
         let mut owners: Vec<(usize, Arc<crate::shadow::Shadow>)> = Vec::new();
+        let mut seen: FastSet<usize> = FastSet::default();
         for item in &line.line {
             if let Late::Run(flight) = item {
                 // (Closed ranges count as the copy's they came from.)
                 for shadow in flight.back.iter().map(|(s, _)| s).chain(flight.closed.iter().map(|(_, _, from)| from)) {
                     let key = Arc::as_ptr(shadow) as usize;
-                    if !owners.iter().any(|o| o.0 == key) {
+                    if seen.insert(key) {
                         owners.push((key, shadow.clone()));
                     }
                 }
@@ -6357,12 +6366,35 @@ fn plan_card_order(runs: &[&HostList]) {
         to: usize,
         src: usize,
         shadow: Option<Arc<crate::shadow::Shadow>>,
+        /// The flights write the bytes `[from, to)` (kinds 0 and 1, the
+        /// only ones asked), and for a copy also its source's bytes:
+        /// worked out once here, where the passes below asked
+        /// `any_written` for the same step up to three times (the fill
+        /// count, the step's own branch, and every copy's scan of the
+        /// steps over its destination).
+        written: bool,
+        src_written: bool,
     }
     let mut items: Vec<Item> = Vec::new();
+    // A step that may write title memory anywhere settles the submission
+    // whatever is planned: noted as the steps are gathered, so the
+    // indexes below are not built for a submission that cannot be
+    // planned at all.
+    let mut any_run = false;
     for (i, list) in runs.iter().enumerate() {
         for step in &list.deferred().copies {
             let at = step as *const Step as usize;
-            let item = |kind, from, len, src, shadow| Item { list: i, at, kind, from, to: from + len, src, shadow };
+            let item = |kind, from, len, src, shadow| Item {
+                list: i,
+                at,
+                kind,
+                from,
+                to: from + len,
+                src,
+                shadow,
+                written: matches!(kind, 0 | 1) && any_written(from, from + len),
+                src_written: kind == 0 && any_written(src, src + len),
+            };
             items.push(match step {
                 &Step::Copy(dst, src, len, _) => item(0, dst, len, src, None),
                 &Step::Fill(dst, src, len, _) => item(1, src, len, dst, None),
@@ -6370,10 +6402,16 @@ fn plan_card_order(runs: &[&HostList]) {
                 Step::Exact(shadow, address, len, _) => item(3, *address, *len, 0, Some(shadow.clone())),
                 &Step::HostRead(src, len, _) => item(3, src, len, 0, None),
                 Step::GpuWrite(shadow, address, len) => item(4, *address, *len, 0, Some(shadow.clone())),
-                Step::Run(_) => item(5, 0, 0, 0, None),
+                Step::Run(_) => {
+                    any_run = true;
+                    item(5, 0, 0, 0, None)
+                }
                 Step::Host(_) => continue,
             });
         }
+    }
+    if any_run {
+        return;
     }
     // The ranges each copy's shaders write in this submission (`GpuWrite`
     // steps), by copy, as (list, from, to): asked for each fill and each
@@ -6388,13 +6426,8 @@ fn plan_card_order(runs: &[&HostList]) {
     let shaders_write = |copy: usize, before_list: usize, from: usize, to: usize| {
         gpu_writes.get(&copy).is_some_and(|w| w.iter().any(|&(l, a, b)| l < before_list && a < to && from < b))
     };
-    // A step that may write title memory anywhere settles the submission
-    // whatever is planned.
-    if items.iter().any(|t| t.kind == 5) {
-        return;
-    }
     if fill_late() {
-        let met = items.iter().filter(|t| t.kind == 1 && any_written(t.from, t.to)).count();
+        let met = items.iter().filter(|t| t.kind == 1 && t.written).count();
         FILL_LATE[3].fetch_add(met as u64, Ordering::Relaxed);
     }
     let one_owner = |from: usize, to: usize| -> Option<usize> {
@@ -6425,7 +6458,7 @@ fn plan_card_order(runs: &[&HostList]) {
         match t.kind {
             1 if fill_late() => {
                 let (src, len, dst) = (t.from, t.to - t.from, t.src);
-                if !any_written(src, src + len) {
+                if !t.written {
                     continue;
                 }
                 if let Some(owner) = one_owner(src, src + len)
@@ -6446,11 +6479,11 @@ fn plan_card_order(runs: &[&HostList]) {
             }
             0 if copy_late() && card => {
                 let (dst, src, len) = (t.from, t.src, t.to - t.from);
-                if !any_written(src, src + len) && !any_written(dst, dst + len) {
+                if !t.src_written && !t.written {
                     continue;
                 }
                 let why: Result<Planned, &str> = (|| {
-                    if touches(&written, dst, dst + len) {
+                    if t.written {
                         return Err("flights write its destination");
                     }
                     let source = crate::shadow::find(src as u64, len as u64).ok_or("no host copy of its source")?;
@@ -6485,7 +6518,7 @@ fn plan_card_order(runs: &[&HostList]) {
                             (2 | 4, Some(c)) if key(c) == key(&dest) => {}
                             // (Not a fill the plan may take to the card: that
                             // reads a copy's buffer after the card copies.)
-                            (1, _) if m < n && !(fill_late() && any_written(u.from, u.to)) => {}
+                            (1, _) if m < n && !(fill_late() && u.written) => {}
                             (2 | 3, _) if m < n => {}
                             (2, Some(c)) => {
                                 if key(c) == key(&source) {
@@ -7630,16 +7663,22 @@ fn late_line(frames: f64) {
 /// The ranges the shaders of `runs` may write, per host copy, as declared.
 /// One list's lock at a time: a submission may name a list twice.
 fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
+    // Indexed by copy, in first-seen order as the scan this replaces
+    // left them (see `closed_ranges` for why the cost matters here).
     let mut back: Vec<Declared> = Vec::new();
+    let mut at: FastMap<usize, usize> = FastMap::default();
     let mut add = |shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize| {
         let range = (address, address + len);
-        match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-            Some((_, ranges)) => {
-                if !ranges.contains(&range) {
-                    ranges.push(range);
+        match at.get(&(std::sync::Arc::as_ptr(shadow) as usize)) {
+            Some(&i) => {
+                if !back[i].1.contains(&range) {
+                    back[i].1.push(range);
                 }
             }
-            None => back.push((shadow.clone(), vec![range])),
+            None => {
+                at.insert(std::sync::Arc::as_ptr(shadow) as usize, back.len());
+                back.push((shadow.clone(), vec![range]));
+            }
         }
     };
     for list in runs {
@@ -18061,5 +18100,59 @@ mod swap_buffers_tests {
     fn a_buffer_more_than_the_pictures_of_a_present() {
         assert_eq!([1, 2, 3, 4, 6].map(|pictures| buffers_for(pictures, None)), [2, 3, 4, 4, 4]);
         assert_eq!([0, 2, 3, 9].map(|asked| buffers_for(1, Some(asked))), [2, 2, 3, 4]);
+    }
+}
+
+/// [`closed_ranges`] and [`declared_writes`] give what a look through all
+/// they found so far gives, in the same order.
+#[cfg(test)]
+#[test]
+fn a_submission_s_ranges_are_what_a_plain_search_finds() {
+    use std::sync::Arc;
+    let Some(host) = host() else {
+        eprintln!("no host GPU; skipped");
+        return;
+    };
+    let buffer = host.uav_buffer(crate::hostmem::Pool::Bind, 1 << 16).unwrap();
+    let copies: Vec<_> = (0..6u64).map(|k| Arc::new(crate::shadow::Shadow::for_test(&buffer, k << 20, 1 << 16, true, true))).collect();
+    let lists = [host.new_list().unwrap(), host.new_list().unwrap()];
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    let mut closed: Vec<Closed> = Vec::new();
+    let mut declared: Vec<Declared> = Vec::new();
+    for list in &lists {
+        for _ in 0..300 {
+            let (a, b, at, len) = (next(6), next(6), next(8) * 64, 64 + next(3) * 64);
+            let range = (at, at + len);
+            list.card_closed.lock().unwrap().push((copies[a].clone(), at, len, copies[b].clone()));
+            match closed.iter_mut().find(|(c, _, f)| Arc::ptr_eq(c, &copies[a]) && Arc::ptr_eq(f, &copies[b])) {
+                Some((_, ranges, _)) if ranges.contains(&range) => {}
+                Some((_, ranges, _)) => ranges.push(range),
+                None => closed.push((copies[a].clone(), vec![range], copies[b].clone())),
+            }
+            list.card_declared.lock().unwrap().push((copies[b].clone(), at, len));
+            match declared.iter_mut().find(|(c, _)| Arc::ptr_eq(c, &copies[b])) {
+                Some((_, ranges)) if ranges.contains(&range) => {}
+                Some((_, ranges)) => ranges.push(range),
+                None => declared.push((copies[b].clone(), vec![range])),
+            }
+        }
+    }
+    let runs: Vec<&HostList> = lists.iter().collect();
+    let id = |c: &Arc<crate::shadow::Shadow>| Arc::as_ptr(c) as usize;
+    let plain = |v: &[Closed]| v.iter().map(|(c, r, f)| (id(c), r.clone(), id(f))).collect::<Vec<_>>();
+    assert_eq!(plain(&closed_ranges(&runs)), plain(&closed));
+    let plain = |v: &[Declared]| v.iter().map(|(c, r)| (id(c), r.clone())).collect::<Vec<_>>();
+    assert_eq!(plain(&declared_writes(&runs)), plain(&declared));
+    for list in &lists {
+        list.card_closed.lock().unwrap().clear();
+        list.card_declared.lock().unwrap().clear();
+        list.close();
+        list.release();
     }
 }
