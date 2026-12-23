@@ -1301,6 +1301,13 @@ static PARKED: AtomicBool = AtomicBool::new(false);
 static MADE_US: AtomicU64 = AtomicU64::new(0);
 static MADE: AtomicU64 = AtomicU64::new(0);
 static MADE_LATER: AtomicU64 = AtomicU64::new(0);
+/// The title's own pictures shown at their time: their count, and how long after it
+/// we sent them, summed and the longest.
+static OWN: AtomicU64 = AtomicU64::new(0);
+static OWN_AFTER_US: AtomicU64 = AtomicU64::new(0);
+static OWN_AFTER_MOST_US: AtomicU64 = AtomicU64::new(0);
+/// First generated pictures held, though made, for their distance from the one before.
+static SPACED: AtomicU64 = AtomicU64::new(0);
 
 /// Told when [`Presenting::line`] gains a frame.
 static WAITING: Condvar = Condvar::new();
@@ -1621,6 +1628,10 @@ impl Presenting {
         MADE_US.fetch_add(told.made_after.as_micros() as u64, Relaxed);
         MADE_LATER.fetch_add(told.made_later, Relaxed);
         LATE.fetch_add(told.late, Relaxed);
+        OWN.fetch_add(told.own, Relaxed);
+        OWN_AFTER_US.fetch_add(told.own_after.as_micros() as u64, Relaxed);
+        OWN_AFTER_MOST_US.fetch_max(told.own_after_most.as_micros() as u64, Relaxed);
+        SPACED.fetch_add(told.spaced, Relaxed);
         DROPPED[OVERDUE].fetch_add(told.overdue, Relaxed);
         DROPPED[OVERTAKEN].fetch_add(told.overtaken, Relaxed);
     }
@@ -2521,7 +2532,7 @@ fn shown_pacing(clock: &mut Clock) {
     let under = |ms: f64| times.iter().filter(|&&t| t < ms).count();
     let over = |ms: f64| times.iter().filter(|&&t| t > ms).count();
     let mean = |(sum, most, n): (f64, f64, u32)| (sum / f64::from(n.max(1)), most);
-    let (making, waited) = (mean(taken.making), mean(taken.waited));
+    let (making, waited, own_waited) = (mean(taken.making), mean(taken.waited), mean(taken.waited_later));
     let late = LATE.load(Relaxed);
     let dropped = [OVERDUE, OVERTAKEN, RESIZED].map(|why| {
         let now = DROPPED[why].load(Relaxed);
@@ -2533,7 +2544,8 @@ fn shown_pacing(clock: &mut Clock) {
          percentile {:.1}, longest {:.1} (by the card's clock); {} of {} under 8 ms, {} over 25 ms; {} of the title's \
          own shown late, {} generated let go ({} overdue, {} for the next frame, {} at a resize); the first made {:.1} ms after the title's present, {} of {} later than \
          waited for; generating {:.1} ms on the card (longest {:.1}), then {:.1} until its list ran (longest \
-         {:.1}: the swap chain's buffer free, the card come to it); Present calls {:.2} ms each (longest {:.1}), on {}; the title's queue told to wait for a picture {} times",
+         {:.1}: the swap chain's buffer free, the card come to it); Present calls {:.2} ms each (longest {:.1}), on {}; the title's queue told to wait for a picture {} times; the \
+         title's own sent {:.1} ms after their time (longest {:.1}), then {:.1} until their lists ran (longest {:.1}; above the shortest seen); {} made generated ones held for their distance",
         times.len() as f64 / since.as_secs_f64(),
         at(0.0),
         at(0.5),
@@ -2558,12 +2570,21 @@ fn shown_pacing(clock: &mut Clock) {
         CALLED_MOST_US.swap(0, Relaxed) as f64 / 1e3,
         if presentqueue::own().is_some() { "a queue of their own" } else { "the graphics queue" },
         HELD_BACK.swap(0, Relaxed),
+        OWN_AFTER_US.swap(0, Relaxed) as f64 / 1e3 / OWN.swap(0, Relaxed).max(1) as f64,
+        OWN_AFTER_MOST_US.swap(0, Relaxed) as f64 / 1e3,
+        own_waited.0,
+        own_waited.1,
+        SPACED.swap(0, Relaxed),
     );
 }
 
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
     crate::host::frame_thread();
+    // At normal it waits for a processor behind the title's job threads, which spin
+    // there, for longer than a step. It sleeps but for a list a picture. (As
+    // larp-more-better has it.)
+    crate::threadpol::highest();
     let Some(host) = crate::host::host() else { return };
     let mut presenting = held(&PRESENTING);
     loop {
@@ -2718,7 +2739,8 @@ mod queue_tests {
         assert_eq!(behind[0], 40);
         assert!(behind[1] < 4, "{behind:?}");
         // The card a frame and more behind: as the title's thread and the pacer do it.
-        const TITLE: Duration = Duration::from_millis(30);
+        // (Fewer pictures than a screen of 60 Hz takes: else they wait for that.)
+        const TITLE: Duration = Duration::from_millis(45);
         let mut steps = Vec::new();
         let mut work = 5;
         let start = Instant::now();
@@ -2768,18 +2790,28 @@ mod queue_tests {
             std::thread::sleep(time.min(Duration::from_millis(1)));
         }
         assert_eq!(p.wait(Duration::from_secs(5)), Drained::Reached);
-        steps.append(&mut p.clock.as_mut().unwrap().counts().take().steps);
+        let counts = p.clock.as_mut().unwrap().counts().take();
+        steps.extend(counts.steps);
         steps.sort_by(f64::total_cmp);
         let near = steps.iter().filter(|&&ms| ms < 5.0).count();
         println!(
             "card behind: steps {:.1} / {:.1} / {:.1} ms (5th, 50th, 95th of 100), {near} of {} under 5 ms; made {:.1} ms after \
-             the present; told to wait {} times",
+             the present; told to wait {} times; own pictures sent {:.1} ms after their time (longest {:.1}, {} late), then \
+             {:.1} ms to their lists (longest {:.1}), the first ones {:.1} (longest {:.1}); {} held",
             steps[steps.len() / 20],
             steps[steps.len() / 2],
             steps[steps.len() * 19 / 20],
             steps.len(),
             MADE_US.swap(0, Relaxed) as f64 / 1e3 / MADE.swap(0, Relaxed).max(1) as f64,
-            HELD_BACK.swap(0, Relaxed)
+            HELD_BACK.swap(0, Relaxed),
+            OWN_AFTER_US.swap(0, Relaxed) as f64 / 1e3 / OWN.swap(0, Relaxed).max(1) as f64,
+            OWN_AFTER_MOST_US.swap(0, Relaxed) as f64 / 1e3,
+            LATE.swap(0, Relaxed),
+            counts.waited_later.0 / f64::from(counts.waited_later.2.max(1)),
+            counts.waited_later.1,
+            counts.waited.0 / f64::from(counts.waited.2.max(1)),
+            counts.waited.1,
+            SPACED.swap(0, Relaxed)
         );
         assert!(near * 5 < steps.len(), "{steps:?}");
         // The title's own present between the queues.

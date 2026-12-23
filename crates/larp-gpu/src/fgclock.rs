@@ -29,9 +29,12 @@ struct Noted {
     value: u64,
     slot: u32,
     what: What,
+    /// The card's clock as the list was sent.
+    sent: Option<u64>,
 }
 
 pub(crate) struct Clock {
+    queue: ID3D12CommandQueue,
     stamps: ID3D12QueryHeap,
     back: ID3D12Resource,
     read: *const u64,
@@ -55,6 +58,11 @@ pub(crate) struct Counts {
     /// Generating, and the wait of its first picture: summed, the longest, how many.
     pub(crate) making: (f64, f64, u32),
     pub(crate) waited: (f64, f64, u32),
+    /// The same of the other pictures, from when their lists were sent: the card
+    /// was at the title's work, or the buffer was not free. Above the shortest seen:
+    /// a driver's clock for this can be off from its stamps (15 ms on an RDNA4 card).
+    pub(crate) waited_later: (f64, f64, u32),
+    shortest: Option<f64>,
 }
 
 fn add(to: &mut (f64, f64, u32), ms: f64) {
@@ -63,7 +71,7 @@ fn add(to: &mut (f64, f64, u32), ms: f64) {
 
 impl Counts {
     /// A list of ours ran from `from` to `to`, in ticks; in the order they were sent.
-    fn note(&mut self, what: What, from: u64, to: u64) {
+    fn note(&mut self, what: What, sent: Option<u64>, from: u64, to: u64) {
         let ms = |a: u64, b: u64| b.saturating_sub(a) as f64 / self.ticks_a_ms;
         match what {
             What::Made => {
@@ -76,6 +84,12 @@ impl Counts {
                     let waited = ms(made, from);
                     add(&mut self.waited, waited);
                 }
+                if let Some(sent) = sent.filter(|_| !first) {
+                    let waited = from.wrapping_sub(sent) as i64 as f64 / self.ticks_a_ms;
+                    let shortest = self.shortest.map_or(waited, |s| s.min(waited));
+                    self.shortest = Some(shortest);
+                    add(&mut self.waited_later, waited - shortest);
+                }
                 if let Some(last) = self.shown.replace(to) {
                     self.steps.push(ms(last, to));
                 }
@@ -84,7 +98,7 @@ impl Counts {
     }
 
     pub(crate) fn take(&mut self) -> Counts {
-        let next = Counts { ticks_a_ms: self.ticks_a_ms, made: self.made, shown: self.shown, ..Counts::default() };
+        let next = Counts { ticks_a_ms: self.ticks_a_ms, made: self.made, shown: self.shown, shortest: self.shortest, ..Counts::default() };
         std::mem::replace(self, next)
     }
 }
@@ -113,6 +127,7 @@ impl Clock {
             back.as_ref()?.Map(0, None, Some(&mut read)).ok()?;
             let ticks = queue.GetTimestampFrequency().ok()?;
             Some(Clock {
+                queue: queue.clone(),
                 stamps: stamps?,
                 back: back?,
                 read: read.cast(),
@@ -148,7 +163,14 @@ impl Clock {
     /// The list was sent, with `value` signalled on `fence` behind it.
     pub(crate) fn sent(&mut self, slot: Option<u32>, what: What, fence: &ID3D12Fence, value: u64) {
         let Some(slot) = slot else { return };
-        self.noted.push_back(Noted { fence: fence.clone(), value, slot, what });
+        let sent = (what == What::Shown { first: false })
+            .then(|| {
+                let (mut card, mut ours) = (0, 0);
+                // SAFETY: a live queue and places for the two values.
+                unsafe { self.queue.GetClockCalibration(&mut card, &mut ours) }.ok().map(|()| card)
+            })
+            .flatten();
+        self.noted.push_back(Noted { fence: fence.clone(), value, slot, what, sent });
     }
 
     /// What the lists run by now say.
@@ -160,7 +182,7 @@ impl Clock {
                     break;
                 }
                 let at = self.read.add(n.slot as usize * 2);
-                self.counts.note(n.what, at.read_volatile(), at.add(1).read_volatile());
+                self.counts.note(n.what, n.sent, at.read_volatile(), at.add(1).read_volatile());
             }
             self.noted.pop_front();
         }
@@ -249,16 +271,24 @@ mod tests {
     #[test]
     fn the_first_pictures_wait_is_apart_from_the_steps() {
         let mut c = Counts { ticks_a_ms: 10.0, ..Counts::default() };
-        c.note(What::Made, 0, 30);
-        c.note(What::Shown { first: true }, 190, 200);
-        c.note(What::Shown { first: false }, 360, 370);
-        c.note(What::Made, 400, 440);
-        c.note(What::Shown { first: true }, 440, 450);
+        c.note(What::Made, None, 0, 30);
+        c.note(What::Shown { first: true }, None, 190, 200);
+        c.note(What::Shown { first: false }, Some(310), 360, 370);
+        c.note(What::Made, None, 400, 440);
+        c.note(What::Shown { first: true }, None, 440, 450);
         assert_eq!(c.making, (7.0, 4.0, 2));
         assert_eq!(c.waited, (16.0, 16.0, 2));
         assert_eq!(c.steps, [17.0, 8.0]);
         assert_eq!(c.take().steps.len(), 2);
-        c.note(What::Shown { first: false }, 540, 550);
+        c.note(What::Shown { first: false }, None, 540, 550);
         assert_eq!((c.steps.as_slice(), c.waited.2), ([10.0].as_slice(), 0));
+        // The clock read as a list was sent may be off, either way.
+        for off in [-150, 150_i64] {
+            let mut c = Counts { ticks_a_ms: 10.0, ..Counts::default() };
+            for (sent, from) in [(1000, 1000), (2000, 2050), (3000, 3000)] {
+                c.note(What::Shown { first: false }, Some((sent + off) as u64), from, from + 1);
+                assert_eq!(c.take().waited_later.0, (from as i64 - sent) as f64 / 10.0);
+            }
+        }
     }
 }

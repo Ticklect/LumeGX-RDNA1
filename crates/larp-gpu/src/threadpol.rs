@@ -67,7 +67,7 @@ pub enum Role {
     TitleAudio,
     /// A layer thread of audio emulation (the XMA decoder).
     Audio,
-    /// A layer thread that decodes Opus packets.
+    /// A layer thread that decodes Opus packets and computes echoes ahead.
     Opus,
     /// A title thread with none of these roles that asked for more than normal:
     /// its job threads. Known by the title's own calls ([`title_sets`]) alone.
@@ -581,8 +581,7 @@ pub(crate) fn raise(handle: usize, up: bool) {
 }
 
 /// Puts the calling thread at highest, as the raised recording threads are:
-/// for a short piece of work the frame waits for.
-#[cfg(not(feature = "diagnostics"))]
+/// for a short piece of work the frame waits for, or short ones at their time.
 pub(crate) fn highest() {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
     // SAFETY: the calling thread's pseudo-handle.

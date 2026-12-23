@@ -14,7 +14,8 @@
 //! the steps are parts of the time between two frames made, and what bounds them
 //! is the next frame made, not the title's next present. With the card behind
 //! the processor that present comes before this frame is even made; its frame
-//! then stands in line here, and its first picture follows the last of this one.
+//! then stands in line here, and its first picture follows the last of this one,
+//! half a step after it at the least.
 //!
 //! On the title's own queue a picture sent after the title's next present stands
 //! behind that whole frame. There the first is waited for at most just under a
@@ -123,6 +124,8 @@ struct Frame<T> {
     alone: Option<(u32, Option<Instant>)>,
     /// How many of them have been shown or let go.
     past: u32,
+    /// The first is held for its distance from the picture before.
+    held: bool,
     /// When the first was made: the others' steps start here.
     from: Option<Instant>,
     of: T,
@@ -156,6 +159,13 @@ pub(crate) struct Told {
     pub(crate) made_later: u64,
     /// The title's own pictures shown before their time, for the next frame.
     pub(crate) late: u64,
+    /// The others: how long after their time they were given out, in all and at
+    /// most (this thread woke late), and how many.
+    pub(crate) own_after: Duration,
+    pub(crate) own_after_most: Duration,
+    pub(crate) own: u64,
+    /// First pictures held for their distance from the one before, though made.
+    pub(crate) spaced: u64,
     /// Generated pictures let go: another one was due by then.
     pub(crate) overdue: u64,
     /// Generated pictures let go for the next frame, which was there.
@@ -193,14 +203,14 @@ impl<T: Clone> Line<T> {
     /// A frame presented at `since` with `each` pictures generated to it. The
     /// steps start when it is made or, not `from_made`, at the present.
     pub(crate) fn push(&mut self, made_at: u64, since: Instant, each: u32, from_made: bool, of: T) {
-        self.frames.push_back(Frame { made_at, since, each, alone: None, past: 0, from: (!from_made).then_some(since), of });
+        self.frames.push_back(Frame { made_at, since, each, alone: None, past: 0, held: false, from: (!from_made).then_some(since), of });
     }
 
     /// A frame with its own picture alone (its generation failed, or began anew):
     /// shown at once, or a step after the last picture if that one is less than half
     /// a step old. A step as with `each` pictures generated.
     pub(crate) fn push_alone(&mut self, made_at: u64, since: Instant, each: u32, of: T) {
-        self.frames.push_back(Frame { made_at, since, each: 0, alone: Some((each, None)), past: 0, from: None, of });
+        self.frames.push_back(Frame { made_at, since, each: 0, alone: Some((each, None)), past: 0, held: false, from: None, of });
     }
 
     /// The next frame does not follow the last one here: no step is taken between them.
@@ -253,12 +263,14 @@ impl<T: Clone> Line<T> {
     }
 
     fn due(&mut self, now: Instant, by_card: bool, made: impl Fn(u64) -> bool) -> Next<T> {
+        // (Before the look: a next frame seen made shortens it, and what was not due
+        // yet would pass for due.)
+        let interval = self.cadence.interval();
         if by_card {
             self.look(now, &made);
         }
         // (The card has the next frame, whose first picture follows this frame's last.)
         let over = by_card && self.frames.get(1).is_some_and(|f| f.from.is_some());
-        let interval = self.cadence.interval();
         let Some(frame) = self.frames.front_mut() else { return Next::Idle };
         let due = |shown, frame: &Frame<T>| Next::Show(Due { shown, made_at: frame.made_at, of: frame.of.clone() });
         if let Some((each, at)) = &mut frame.alone {
@@ -275,7 +287,20 @@ impl<T: Clone> Line<T> {
             return own;
         }
         if frame.past == 0 {
+            // Half a step at least after the last picture: that one was sent late, or
+            // this frame came early, and the two would come together. (Most of it passes
+            // while the card is still making this one. After AURIX.)
+            if by_card
+                && !over
+                && let Some(last) = self.last
+                && let at = last + interval / (frame.each + 1) / 2
+                && at > now
+            {
+                frame.held = true;
+                return Next::In((at - now).min(LOOK));
+            }
             frame.past = 1;
+            self.told.spaced += u64::from(frame.held && frame.from.is_some());
             return due(Shown::Generated(0), frame);
         }
         let from = match frame.from {
@@ -317,7 +342,14 @@ impl<T: Clone> Line<T> {
             frame.past += 1;
             return due(Shown::Generated(frame.past as usize - 1), frame);
         }
-        self.told.late += u64::from(at(frame.each) > now);
+        if at(frame.each) > now {
+            self.told.late += 1;
+        } else {
+            let after = now - at(frame.each);
+            self.told.own += 1;
+            self.told.own_after += after;
+            self.told.own_after_most = self.told.own_after_most.max(after);
+        }
         let kept = due(Shown::Kept, frame);
         self.frames.pop_front();
         kept
@@ -393,6 +425,8 @@ mod tests {
         /// Presents and frames made come up to this much of the interval early
         /// or late, in hundredths.
         jitter: u64,
+        /// Of a hundred wakes of the thread, those that wait 3 to 16 ms for a processor.
+        stalls: u64,
         by_card: bool,
     }
 
@@ -402,6 +436,11 @@ mod tests {
         steps: Vec<f64>,
         /// The most that a frame's first picture came after it was made.
         first_after: Duration,
+        /// The mean of it.
+        first_after_mean: Duration,
+        /// The shortest from a frame's last picture to the next one's first, in
+        /// parts of an even step.
+        nearest: f64,
         /// The same of its own picture, less its steps.
         own_after: Duration,
         most_waiting: usize,
@@ -461,7 +500,10 @@ mod tests {
                 let reached = made.iter().take(n).filter(|&&at| at <= now).count() as u64;
                 match line.next(start + us(now), p.by_card, |value| value <= reached) {
                     Next::Show(due) => show(due, now, &mut screen),
-                    Next::In(d) => break now + d.as_micros() as u64 + 1 + some(1_000),
+                    Next::In(d) => {
+                        let stall = if some(99) < p.stalls { 3_000 + some(13_000) } else { 0 };
+                        break now + d.as_micros() as u64 + 1 + some(1_000) + stall;
+                    }
                     Next::Idle => break u64::MAX,
                 }
             };
@@ -483,6 +525,15 @@ mod tests {
         Seen {
             steps: screen[from..].windows(2).map(|w| (w[1].0 - w[0].0) as f64 / even).collect(),
             first_after: after(Shown::Generated(0), 0.0),
+            first_after_mean: {
+                let first = screen.iter().filter(|s| s.2 == Shown::Generated(0));
+                us(first.map(|s| s.0 - made[s.1]).sum::<u64>() / FRAMES)
+            },
+            nearest: screen[from..]
+                .windows(2)
+                .filter(|w| w[1].2 == Shown::Generated(0))
+                .map(|w| (w[1].0 - w[0].0) as f64 / even)
+                .fold(f64::MAX, f64::min),
             own_after: after(Shown::Kept, f64::from(p.each)),
             most_waiting,
             told: line.told,
@@ -491,7 +542,7 @@ mod tests {
 
     fn every_play(jitter: u64, by_card: bool) -> impl Iterator<Item = Play> {
         [16_000, 33_000, 52_000].into_iter().flat_map(move |interval| {
-            [0, 5, 7, 10, 15].into_iter().flat_map(move |behind| (1..=3).map(move |each| Play { interval, behind, each, jitter, by_card }))
+            [0, 5, 7, 10, 15].into_iter().flat_map(move |behind| (1..=3).map(move |each| Play { interval, behind, each, jitter, stalls: 0, by_card }))
         })
     }
 
@@ -502,7 +553,7 @@ mod tests {
             // The thread wakes up to 1.5 ms late, for the first and for the later one.
             let slack = 3_100.0 / (p.interval as f64 / f64::from(p.each + 1));
             assert!(s.steps.iter().all(|&step| (step - 1.0).abs() <= slack), "{p:?}: {:?}", s.steps);
-            assert!(s.first_after == Duration::ZERO, "{p:?}: {:?}", s.first_after);
+            assert!(s.first_after < us(1_600), "{p:?}: {:?}", s.first_after);
             assert!(s.own_after < us(3_100), "{p:?}: {:?}", s.own_after);
             assert!(s.most_waiting <= 3 && s.told.overdue + s.told.overtaken <= 2 && s.told.made_later == 0, "{p:?}: {:?}", s.told);
         }
@@ -518,10 +569,51 @@ mod tests {
             assert!(s.steps.iter().all(|&step| step <= most), "{p:?}: {:?}", s.steps);
             let short = s.steps.iter().filter(|&&step| step < 0.3).count();
             assert!(short * 8 <= s.steps.len(), "{p:?}: {short} of {}", s.steps.len());
-            // A frame made is not held up for the one before it by more than a look at the card.
-            assert!(s.first_after < us(1_600), "{p:?}: {:?}", s.first_after);
+            // A frame made is held up for the one before it by no more than their distance.
+            assert!(s.first_after < us(even as u64 / 2 + 1_600), "{p:?}: {:?}", s.first_after);
+            assert!(s.first_after_mean < us(even as u64 / 20 + 200), "{p:?}: {:?}", s.first_after_mean);
             assert!(s.most_waiting <= 3, "{p:?}");
         }
+    }
+
+    /// Driving through a city: 39 ms a frame, some come early, and the thread waits for
+    /// a processor now and then. The last picture of a frame and the first of the
+    /// next came within a millisecond of each other.
+    #[test]
+    fn a_late_thread_or_an_early_frame_makes_no_pair() {
+        for (jitter, stalls) in [(10, 5), (15, 0), (15, 5)] {
+            for behind in [5, 10, 15] {
+                let p = Play { interval: 39_000, behind, each: 1, jitter, stalls, by_card: true };
+                let s = play(p);
+                assert!(s.nearest > 0.25, "{p:?}: {}", s.nearest);
+                assert!(s.first_after < us(19_500 / 2 + 1_600 + 16_000 * stalls.min(1)), "{p:?}: {:?}", s.first_after);
+                assert!(s.first_after_mean < ms(2), "{p:?}: {:?}", s.first_after_mean);
+                assert!(s.most_waiting <= 3, "{p:?}");
+            }
+        }
+    }
+
+    /// The next frame made before this one's own picture was due: counted, though that
+    /// makes the pace shorter.
+    #[test]
+    fn a_picture_shown_for_the_next_frame_is_counted_late() {
+        let start = Instant::now();
+        let mut line = Line::new();
+        (0..40).for_each(|_| line.presented(ms(40)));
+        line.push(1, start, 1, true, ());
+        line.push(2, start, 1, true, ());
+        assert!(matches!(line.next(start, true, |v| v <= 1), Next::Show(Due { shown: Shown::Generated(0), .. })));
+        let mut now = start;
+        while now < start + ms(17) {
+            now += ms(1);
+            assert_eq!(line.next(now, true, |v| v <= 1), Next::In(LOOK));
+        }
+        assert!(matches!(line.next(now + ms(1), true, |_| true), Next::Show(Due { shown: Shown::Kept, .. })));
+        assert_eq!((line.told.late, line.told.own), (1, 0));
+        // The next one's first keeps half a step from it, by the pace now: 18 ms a frame.
+        assert_eq!(line.next(now + ms(4), true, |_| true), Next::In(LOOK));
+        assert!(matches!(line.next(now + ms(6), true, |_| true), Next::Show(Due { shown: Shown::Generated(0), .. })));
+        assert_eq!(line.told.spaced, 1);
     }
 
     /// The rule of the title's own queue with the pictures on theirs: the pairs
@@ -530,7 +622,7 @@ mod tests {
     fn bounded_by_the_titles_present_the_pictures_came_in_pairs() {
         for interval in [16_000, 33_000, 52_000] {
             for behind in [10, 15] {
-                let s = play(Play { interval, behind, each: 1, jitter: 0, by_card: false });
+                let s = play(Play { interval, behind, each: 1, jitter: 0, stalls: 0, by_card: false });
                 let pairs = s.steps.iter().filter(|&&step| step < 0.2).count();
                 assert!(pairs * 2 >= s.steps.len() - 1, "{interval} {behind}: {pairs} of {}", s.steps.len());
             }
@@ -682,7 +774,7 @@ mod tests {
         line.push(2, start + ms(66), 1, true, ());
         assert_eq!(line.next(start + ms(90), true, |_| false), Next::In(LOOK));
         assert!(matches!(line.next(start + ms(100), true, |_| true), Next::Show(Due { shown: Shown::Kept, made_at: 1, .. })));
-        assert!(matches!(line.next(start + ms(100), true, |_| true), Next::Show(Due { shown: Shown::Generated(0), made_at: 2, .. })));
+        assert!(matches!(line.next(start + ms(109), true, |_| true), Next::Show(Due { shown: Shown::Generated(0), made_at: 2, .. })));
         assert_eq!(line.cadence.interval(), ms(33));
     }
 }
