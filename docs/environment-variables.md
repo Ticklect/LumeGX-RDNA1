@@ -108,7 +108,8 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_PACK_UPLOADED` | `0`, `1` | `1` | Places small uploaded title copies in shared zeroed heaps instead of committing each. `0` commits each. |
 | `LARP_ROOT_DENY_UNUSED` | `0`, `1` | `1` on AMD | AMD cards only. Graphics root signatures deny the stages a pipeline lacks; `0` keeps them all visible (#5401).
 | `LARP_LANGUAGE` | `auto`, `en`, `de`, `fr`, `pl`, `tr`, `zh-CN`, `zh-TW` | `auto` (OS UI) | UI/overlay/CLI language (also switchable live in the `F10` menu or via `--lang`). |
-| `LARP_DSTORAGE_WORKERS` | `<1..64>` | one per logical processor, at most 4, on 12 logical processors or fewer; 12 below normal priority on more | Worker threads for DirectStorage reads and decompression. A count set here runs at normal priority. |
+| `LARP_DSTORAGE_WORKERS` | `<1..64>` | one per logical processor, at most 4, on 12 logical processors or fewer; 12 on more | Worker threads for DirectStorage reads and decompression. |
+| `LARP_DSTORAGE_PRIORITY` | `normal`, `below` | `normal` | The priority of those threads. `below`: below normal, as 1.0.10 to 1.0.12 had it on more than 12 logical processors, so that a burst of reads leaves the processors to the game; with every processor busy, reads then wait for one. |
 | `LARP_DSTORAGE_WORKERS_ALTERNATE` | `<n>` | off | Measuring: every `n` frame-rate windows the workers past the first `LARP_DSTORAGE_WORKERS_LOW` (default 4) stop taking reads, then all take them again; a `storage workers window:` line follows each frame-rate line. |
 | `LARP_ARCHIVE_CACHE` | `0`, `1` | `1` | The game's own reads of its archives go through Windows' file cache, for shorter load times. `0`: past it, as the game asks. Saves and what DirectStorage streams are not affected. |
 | `LARP_DSTORAGE_STAGING_MB` | `<16..512>` | `32` | DirectStorage staging buffer size in MiB for fast NVMe drives. |

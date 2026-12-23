@@ -611,7 +611,9 @@ fn scheduler() -> Option<&'static Scheduler> {
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .map(|n| n.clamp(1, 64));
-        let (workers, below_normal) = storage_workers_for(larp_gpu::threadpol::usable_processors(), asked);
+        let priority = std::env::var("LARP_DSTORAGE_PRIORITY").ok();
+        let (workers, below_normal) =
+            storage_workers_for(larp_gpu::threadpol::usable_processors(), asked, priority.as_deref());
         let started = (0..workers)
             .filter(|&i| {
                 std::thread::Builder::new()
@@ -664,47 +666,46 @@ fn depth_now() -> (usize, usize) {
 }
 
 /// How many storage workers a PC with `logical` processors gets, and whether they run below
-/// normal priority. `asked` is `LARP_DSTORAGE_WORKERS`: that many, at normal priority.
+/// normal priority. `asked` is `LARP_DSTORAGE_WORKERS`, that many; `priority` is
+/// `LARP_DSTORAGE_PRIORITY`: `below` puts them below normal, else they run at normal.
 ///
-/// On 12 processors or fewer: one each, at most 4, at normal priority. On an i3-10105 (8 threads)
-/// 4 workers served the same bytes as 8 in half the workers' time, with fewer slow frames; on 6-
-/// and 8-core processors a worker per thread took turns with the title's own threads for little more read speed
-/// (ka1qux/clancy-larp 8d36fe3; victory-bogdy's 2 + 2 workers, 43.7 to 15.9 hitches a minute on a
-/// Ryzen 5 3600X). Not below normal there: with every processor busy, reads then wait for one.
+/// On 12 processors or fewer: one each, at most 4. On an i3-10105 (8 threads) 4 workers served
+/// the same bytes as 8 in half the workers' time, with fewer slow frames; on 6- and 8-core
+/// processors a worker per thread took turns with the title's own threads for little more read
+/// speed (ka1qux/clancy-larp 8d36fe3; victory-bogdy's 2 + 2 workers, 43.7 to 15.9 hitches a
+/// minute on a Ryzen 5 3600X). On more than 12: 12 workers. One per processor took them all.
 ///
-/// On more than 12: 12 workers, below normal, so that a burst of reads leaves processors to the
-/// threads the frame waits for. One worker per processor took them all.
-fn storage_workers_for(logical: usize, asked: Option<usize>) -> (usize, bool) {
-    match (asked, logical.max(1)) {
-        (Some(asked), _) => (asked, false),
-        (None, logical @ ..=12) => (logical.min(4), false),
-        (None, _) => (12, true),
+/// At normal on every PC: with every processor busy, reads below normal wait for one. From
+/// 1.0.10 to 1.0.12 they were below normal on more than 12 processors, to leave those to the
+/// threads the frame waits for. larp had given that up (97678cb3c, #233): on 6 threads reads
+/// stood in line for up to 0.2 s and scripted lines and messages came too late.
+fn storage_workers_for(logical: usize, asked: Option<usize>, priority: Option<&str>) -> (usize, bool) {
+    let workers = asked.unwrap_or(match logical.max(1) {
+        logical @ ..=12 => logical.min(4),
+        _ => 12,
+    });
+    (workers, priority.is_some_and(|p| p.trim().eq_ignore_ascii_case("below")))
+}
+
+#[cfg(test)]
+#[test]
+fn small_processors_get_four_storage_workers_and_large_ones_twelve() {
+    for (logical, workers) in [(0, 1), (3, 3), (8, 4), (12, 4), (13, 12), (16, 12), (32, 12)] {
+        assert_eq!(storage_workers_for(logical, None, None), (workers, false), "{logical}");
     }
 }
 
 #[cfg(test)]
 #[test]
-fn small_processors_get_four_storage_workers() {
-    assert_eq!(storage_workers_for(0, None), (1, false));
-    assert_eq!(storage_workers_for(3, None), (3, false));
-    assert_eq!(storage_workers_for(8, None), (4, false));
-    assert_eq!(storage_workers_for(12, None), (4, false));
-}
-
-#[cfg(test)]
-#[test]
-fn large_processors_get_twelve_storage_workers_below_normal() {
-    assert_eq!(storage_workers_for(13, None), (12, true));
-    assert_eq!(storage_workers_for(16, None), (12, true));
-    assert_eq!(storage_workers_for(32, None), (12, true));
-}
-
-#[cfg(test)]
-#[test]
-fn asked_storage_workers_keep_their_count_and_normal_priority() {
-    assert_eq!(storage_workers_for(32, Some(32)), (32, false));
-    assert_eq!(storage_workers_for(32, Some(12)), (12, false));
-    assert_eq!(storage_workers_for(8, Some(8)), (8, false));
+fn storage_workers_run_at_normal_priority_unless_below_is_asked_for() {
+    for asked in [None, Some(12)] {
+        assert_eq!(storage_workers_for(32, asked, Some("normal")), (12, false));
+        assert_eq!(storage_workers_for(32, asked, Some("")), (12, false));
+        assert_eq!(storage_workers_for(32, asked, Some(" Below ")), (12, true));
+    }
+    assert_eq!(storage_workers_for(8, None, Some("below")), (4, true));
+    assert_eq!(storage_workers_for(32, Some(32), None), (32, false));
+    assert_eq!(storage_workers_for(8, Some(8), None), (8, false));
 }
 
 /// A worker, numbered `index` from 0: runs the next read of the most deserving queue.
