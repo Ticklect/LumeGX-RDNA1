@@ -18,6 +18,9 @@
 //! - for the title's scripts and the cutscenes they start ([`SCRIPTS`], by the
 //!   mark of who asked, which goes on to all a request pulls in) the title's own
 //!   budget;
+//! - for the interface's movies ([`SCREENS`]: the phone, menus, the parts of the HUD), from
+//!   their second try on, what a menu may take (`menu_ceiling`): a screen that is asked for
+//!   does not open without them, and the menu's own loan does not know the phone;
 //! - for all others what the card has free under its target, less [`RESERVE`];
 //! - with no room on the card at most [`GIVE_WAY`] past the lowered budget, and
 //!   only while the textures hold more than half their share ([`Bound`]).
@@ -30,8 +33,8 @@
 //!
 //! The loader holds a bounded number of loads, and the refused ones keep their
 //! places: once they fill it the title hands no new request over, a script's
-//! neither. There ([`before_issue`]) the script's requests alone are let past
-//! the bound, a few at a time.
+//! neither. There ([`before_issue`]) the requests of scripts and of the interface
+//! alone are let past the bound, a few at a time.
 //!
 //! A refused load is tried again only once something it depends on has changed
 //! ([`stamp`]), and a pass of the loader with nothing but such loads ends with a
@@ -48,6 +51,8 @@ use std::time::{Duration, Instant};
 /// The sources the title gives requests of its scripts and of cutscenes: the
 /// ones its issue of requests keeps in one lane of their own.
 const SCRIPTS: std::ops::RangeInclusive<u16> = 40..=43;
+/// The store of the interface's movies, by the title's name for it.
+const SCREENS: &str = "ScaleformStore";
 /// The sources the title knows, and one more for any other.
 const SOURCES: usize = 48;
 /// How many loads' numbers are remembered as needed: the loader makes further
@@ -83,6 +88,8 @@ const NAP: Duration = Duration::from_millis(1);
 pub(super) enum Who {
     /// A script's or a cutscene's.
     Script,
+    /// A movie of the interface ([`SCREENS`]).
+    Screen,
     /// Anyone else's.
     Other,
 }
@@ -287,7 +294,7 @@ fn needed(k: &mut Known, id: u32, source: u16) -> Option<u16> {
 /// refused again.
 fn stamp(who: Option<Who>) -> [u64; 4] {
     let t = title();
-    let how = u64::from(t.streaming_pause()) | u64::from(in_menu()) << 1 | u64::from(who == Some(Who::Script)) << 2;
+    let how = u64::from(t.streaming_pause()) | u64::from(in_menu()) << 1 | who.map_or(0, |w| w as u64 + 1) << 2;
     [t.used(), t.budget(), crate::cardmem::room().0, how]
 }
 
@@ -315,6 +322,8 @@ pub unsafe fn load(id: u32, source: u16, map: *mut u8, run: impl FnOnce() -> u8)
         let who = match (mode, script) {
             (Lent::Nobody, _) | (Lent::Scripts, None) => None,
             (_, Some(_)) => Some(Who::Script),
+            // (By the wait: its store is looked up once, as the first try is refused.)
+            (Lent::All, None) if k.waits.get(&id).is_some_and(|w| is_screen(w.store)) => Some(Who::Screen),
             (Lent::All, None) => Some(Who::Other),
         };
         (script, who, k.waits.get(&id).and_then(|w| w.stamp))
@@ -436,6 +445,19 @@ fn store_of(id: u32) -> u8 {
     table.iter().take_while(|&&(_, first, _)| first <= id).last().map_or(NO_STORE, |&(.., index)| index)
 }
 
+/// Whether the store of index `store` is [`SCREENS`].
+fn is_screen(store: u8) -> bool {
+    static INDEX: OnceLock<u8> = OnceLock::new();
+    if store == NO_STORE {
+        return false;
+    }
+    let index = INDEX.get().copied().or_else(|| {
+        let at = ranges().into_iter().find(|r| name_at(r.0).as_deref() == Some(SCREENS))?;
+        Some(*INDEX.get_or_init(|| at.2))
+    });
+    index == Some(store)
+}
+
 /// The name of the store at `at`: a string of the title's at +24, in place where its last byte
 /// says so.
 fn name_at(at: u64) -> Option<String> {
@@ -537,6 +559,7 @@ pub(super) fn hold_look(used: u64) {
 pub(super) fn cap(used: u64) -> Option<u64> {
     Some(match LOADING.get()? {
         Who::Script => OWN.load(Relaxed),
+        Who::Screen => bound(used).ceiling.max(menu_ceiling(LOWERED.load(Relaxed))),
         Who::Other => bound(used).ceiling,
     })
 }
@@ -677,12 +700,13 @@ pub unsafe fn after_issue(manager: *mut u8, was: Option<(u32, u32)>) {
     }
 }
 
-/// Cuts the threads' lists to the needed requests, in their order; how many are left.
+/// Cuts the threads' lists to the requests of scripts and of the interface, in their order; how many are left.
 ///
 /// # Safety
 /// As [`before_issue`].
 unsafe fn keep_needed(manager: *mut u8) -> u32 {
     let mut kept = 0;
+    let screens = mode() == Lent::All;
     // SAFETY: the lists and their requests, by the contract, as the title's issue walks them.
     unsafe {
         let lists = manager.add(LISTS).cast::<u32>().read_unaligned() as usize;
@@ -698,7 +722,9 @@ unsafe fn keep_needed(manager: *mut u8) -> u32 {
             let mut to = 0;
             for r in 0..n {
                 let from = requests.add(r * REQUEST);
-                if SCRIPTS.contains(&from.add(REQUEST_SOURCE).cast::<u16>().read_unaligned()) {
+                if SCRIPTS.contains(&from.add(REQUEST_SOURCE).cast::<u16>().read_unaligned())
+                    || screens && is_screen(store_of(from.cast::<u32>().read_unaligned()))
+                {
                     if to != r {
                         std::ptr::copy_nonoverlapping(from, requests.add(to * REQUEST), REQUEST);
                     }
@@ -747,13 +773,18 @@ pub(super) mod tests {
     pub(in super::super) fn set_detail(bytes: u64) {
         let table = T_TABLE.get_or_init(|| {
             let mut e = Vec::new();
-            for (name, first, index) in [("TxdStore", 0u32, 3u32), ("ExternalAllocationsStore", 100, 1), ("ClipStore", 1000, 7)] {
+            for (name, first, index) in [
+                ("TxdStore", 0u32, 3u32),
+                ("ExternalAllocationsStore", 100, 1),
+                ("ClipStore", 1000, 7),
+                (SCREENS, 5000, 9),
+            ] {
                 e.extend_from_slice(&store(name).to_le_bytes());
                 e.extend_from_slice(&first.to_le_bytes());
                 e.extend_from_slice(&index.to_le_bytes());
             }
             let at = e.as_ptr() as usize;
-            (e, at, 3)
+            (e, at, 4)
         });
         install(Stores {
             ranges: std::ptr::from_ref(&table.1) as usize,
@@ -899,6 +930,23 @@ pub(super) mod tests {
         LOWERED.store(0, Relaxed);
         assert!(!try_load(1, 40, MIB));
         assert_eq!(title().budget(), LOWER);
+    }
+
+    /// The interface's movies, whoever asks for them, may take what a menu may, from the second
+    /// try on; nothing else does.
+    #[test]
+    fn a_screens_load_is_lent_for_as_in_a_menu() {
+        let _serial = full();
+        assert!(!try_load(5001, 6, 4 * MIB), "the first try finds its store");
+        assert!(try_load(5001, 6, 4 * MIB));
+        assert_eq!((title().budget(), title().used()), (LOWER + 4 * MIB, LOWER + 4 * MIB), "nothing for textures");
+        assert!(!try_load(1001, 6, MIB) && !try_load(1001, 6, MIB));
+        assert!(!try_load(5002, 6, 381 * MIB) && !try_load(5002, 6, 381 * MIB), "past a menu's bound");
+        assert!(!try_load(5003, 6, 380 * MIB) && try_load(5003, 6, 380 * MIB));
+        give_back(384 * MIB);
+        assert_eq!(title().budget(), LOWER);
+        WHOSE.set(Lent::Scripts);
+        assert!(!try_load(5004, 6, MIB) && !try_load(5004, 6, MIB));
     }
 
     #[test]
