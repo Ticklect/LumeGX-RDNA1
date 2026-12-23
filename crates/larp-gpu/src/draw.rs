@@ -3856,6 +3856,31 @@ fn root_srv_at(sent: &mut Sent, list: &HostList, gpu: Option<u64>, param: u32, c
     true
 }
 
+/// Binds host address `gpu` as the root constant buffer view at `param`,
+/// or with none the buffer of zeros (`crate::shadow::zeros`), what an unset
+/// root view reads: a parameter left as it was would have the shader read
+/// the constants of the draw before. False if there is nothing to bind.
+fn root_cbv_at(sent: &mut Sent, list: &HostList, gpu: Option<u64>, param: u32, compute: bool) -> bool {
+    let Some(gpu) = gpu.or_else(crate::shadow::zeros) else {
+        return false;
+    };
+    // SAFETY: an open list; the address is in a buffer the list holds, or
+    // in the buffer of zeros, which lives as long as the process.
+    unsafe { sent.set(list, compute, param, Arg::Cbv, gpu) };
+    true
+}
+
+/// Since the start: root constant buffer views bound to zeros because the
+/// title set none, because their bytes have no host copy, and draws and
+/// dispatches left out because there were no zeros either.
+static ROOT_ZEROS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// For the frame-rate line: [`ROOT_ZEROS`].
+pub(crate) fn root_zeros_line() -> String {
+    let [unset, no_copy, left_out] = ROOT_ZEROS.each_ref().map(|n| n.load(Ordering::Relaxed));
+    format!("; root constants read as zeros since the start: {unset} not set, {no_copy} without a copy, {left_out} draws left out")
+}
+
 /// A kind of root argument a bind sends a host list ([`Sent`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -4219,6 +4244,30 @@ impl State {
             UPLOAD_VIEWS[1].fetch_add(block.len - into, Ordering::Relaxed);
         }
         Some((buffer.clone(), offset + into, gpu + into, block.len - into))
+    }
+
+    /// Binds the root constant buffer view at `param`: `view`, the title's
+    /// address and the size its setter stored, or none where the title set
+    /// none. False if the draw or dispatch cannot be made.
+    fn root_constants(&mut self, list: &HostList, view: Option<(u64, u64)>, param: u32, compute: bool) -> bool {
+        // Inside a block the list handed out: the block's bytes (on 256
+        // bytes of it only).
+        let gpu = view.and_then(|(address, size)| {
+            self.upload_view(list, address)
+                .map(|(_, _, gpu, _)| gpu)
+                .filter(|gpu| gpu % 256 == 0)
+                .or_else(|| root_view(list, &mut self.memo, address, size))
+        });
+        // The zeros' own bind is counted by why: not set, or no host copy.
+        if gpu.is_none() {
+            ROOT_ZEROS[usize::from(view.is_some())].fetch_add(1, Ordering::Relaxed);
+        }
+        let bound = root_cbv_at(&mut self.sent, list, gpu, param, compute);
+        if !bound {
+            ROOT_ZEROS[2].fetch_add(1, Ordering::Relaxed);
+            once!("draw: left out, a root constant buffer view has no copy and there is no buffer of zeros");
+        }
+        bound
     }
 
     /// The title's topology; console-only ones become host lists (see
@@ -5381,7 +5430,12 @@ impl State {
                     else {
                         once!(slot, "root view: a shader reads one the title did not set");
                         // A root view left unset is undefined: zeros.
-                        if srv && !root_srv_at(&mut self.sent, list, None, param, compute) {
+                        let bound = if srv {
+                            root_srv_at(&mut self.sent, list, None, param, compute)
+                        } else {
+                            self.root_constants(list, None, param, compute)
+                        };
+                        if !bound {
                             return false;
                         }
                         took(crate::list::SITE_ROOT_UNSET, view_at);
@@ -5402,18 +5456,10 @@ impl State {
                         crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
                         continue;
                     }
-                    // A constant buffer view inside a block the list handed
-                    // out: the block's bytes (on 256 bytes of it only).
                     let view_timer = crate::drawcalls::start();
-                    let block = self
-                        .upload_view(list, address)
-                        .map(|(_, _, gpu, _)| gpu)
-                        .filter(|gpu| gpu % 256 == 0);
-                    let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
-                        continue;
-                    };
-                    // SAFETY: an open list; the address is in live memory.
-                    unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
+                    if !self.root_constants(list, Some((address, size)), param, compute) {
+                        return false;
+                    }
                     crate::drawcalls::piece(crate::drawcalls::Piece::Views, self.sent.same, view_timer);
                     took(crate::list::SITE_ROOT_CBV, view_at);
                 }
@@ -11704,4 +11750,49 @@ fn the_batched_heap_pass_asks_what_the_old_one_asks() {
         took.sort_unstable();
         println!("{name}: median {} us, p90 {} us", took[took.len() / 2], took[took.len() * 9 / 10]);
     }
+}
+
+/// A root constant buffer view the title did not set, or whose memory has no
+/// host copy, reads zeros, never what the draw before had there.
+#[cfg(test)]
+#[test]
+fn root_constants_with_no_bytes_are_zeros_not_the_draw_before_s() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let Some(host) = crate::host::host() else {
+        eprintln!("no host GPU; skipped");
+        return;
+    };
+    // One root constant buffer view.
+    let parameter = D3D12_ROOT_PARAMETER {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        ..Default::default()
+    };
+    let desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 1, pParameters: &parameter, ..Default::default() };
+    let mut blob = None;
+    // SAFETY: a valid description; the blob's bytes are read while it lives.
+    let root: ID3D12RootSignature = unsafe {
+        D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).unwrap();
+        let blob = blob.unwrap();
+        let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        host.device.CreateRootSignature(0, bytes).unwrap()
+    };
+    let list = host.new_list().unwrap();
+    let zeros = crate::shadow::zeros().expect("the buffer of zeros");
+    let before = host.uav_buffer(crate::hostmem::Pool::Bind, 1 << 16).unwrap();
+    // SAFETY: a live buffer; an open list, never executed, with the root signature set.
+    let before_gpu = unsafe {
+        list.list().SetComputeRootSignature(&root);
+        before.GetGPUVirtualAddress()
+    };
+    let mut state = State::default();
+    // Not set; set to an address no copy can be made of.
+    for view in [None, Some((u64::MAX, 256))] {
+        // SAFETY: as above; the buffer outlives the list.
+        unsafe { state.sent.set(&list, true, 0, Arg::Cbv, before_gpu) };
+        assert!(state.root_constants(&list, view, 0, true));
+        assert_eq!(state.sent.at(true, 0).value, zeros, "{view:?}");
+    }
+    list.close();
+    list.release();
 }

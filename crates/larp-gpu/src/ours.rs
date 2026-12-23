@@ -211,9 +211,6 @@ pub(crate) fn many(
 /// Makes the passes this run will use, once, on a thread of its own
 /// (`crate::host::host`, once the host exists).
 pub(crate) fn warm() {
-    if !warm_on() {
-        return;
-    }
     let spawned = std::thread::Builder::new().name("larp-our-passes".into()).spawn(|| {
         // Below the title's threads: the menu's own pipelines come first.
         // SAFETY: a plain call on our own thread.
@@ -222,6 +219,11 @@ pub(crate) fn warm() {
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         }
         let Some(host) = crate::host::host() else { return };
+        // What a root view with no bytes reads: there before a full card could refuse it.
+        crate::shadow::zeros();
+        if !warm_on() {
+            return;
+        }
         let began = Instant::now();
         let made = [("screen probes", crate::screenprobes::warm(&host.device)), ("ambient fill", crate::ambient::warm(&host.device))];
         let made: Vec<&str> = made.iter().filter(|(_, m)| *m).map(|(w, _)| *w).collect();
