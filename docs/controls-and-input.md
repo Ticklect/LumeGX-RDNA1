@@ -75,6 +75,7 @@ With `LARP_PROMPTS=auto` (the default) key caps are chosen at start when `LARP_C
 ```powershell
 $env:LARP_PROMPTS = 'keys'
 ```
+The key caps follow the built-in keyboard's bindings: a key changed in `F10` → Controls works at once, and the prompts show it from the next start. A control with several keys shows the one you chose.
 
 ---
 
