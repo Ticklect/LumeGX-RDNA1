@@ -719,6 +719,7 @@ fn work(scheduler: &'static Scheduler, index: usize, below_normal: bool) {
     // (After its own priority: that is the base `LARP_FRAME_THREADS` goes back to.)
     larp_gpu::threadpol::tag(larp_gpu::threadpol::Role::Background);
     let counting = larp_gpu::storageworkers::counting();
+    stats::worker();
     let mut lanes = scheduler.lock();
     loop {
         // The storage workers' experiment (`LARP_DSTORAGE_WORKERS_ALTERNATE`) may have this
@@ -736,10 +737,10 @@ fn work(scheduler: &'static Scheduler, index: usize, below_normal: bool) {
         };
         drop(lanes);
         let waited = job.queued.elapsed();
-        let began = counting.then(std::time::Instant::now);
+        let began = std::time::Instant::now();
         stats::started(job.queued);
         let mut result = guarded(&job.request, "running the request", || execute(&job.request, job.into.as_ref()));
-        if let Some(began) = began {
+        if counting {
             larp_gpu::storageworkers::served(u64::from(job.request.destination_size), waited, began.elapsed());
         }
         // A read into a mip handle's transient buffer: its bytes are in
@@ -758,7 +759,9 @@ fn work(scheduler: &'static Scheduler, index: usize, below_normal: bool) {
                 result = Err(WORKER_PANICKED);
             }
         }
-        stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+        let how = *result.as_ref().unwrap_or(&Served::Failed);
+        stats::finished(&job.request, how);
+        stats::served(&job.request, how, waited, began.elapsed());
         // Before the title can see the read complete, and outside the
         // scheduler's lock: a file it has let go of closes here.
         job.request.let_go();
@@ -926,6 +929,11 @@ impl Lane {
             stats::status_written(status.submitted);
         }
     }
+}
+
+/// Whether a request's data is BCPack.
+fn is_packed(request: &Request) -> bool {
+    request.options & BCPACK != 0
 }
 
 /// Staging bytes a request holds while it runs: what it buffers between
@@ -1363,7 +1371,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
     let wanted = store::wanted(request, file_id(request));
-    let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
+    let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || stats::drive(stats::Drive::Store, || w.get())));
     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
         let bytes = stored.bytes();
         if store::check() {
@@ -1677,13 +1685,15 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let reader = state.reader();
     let file = reader.as_ref().unwrap_or(&state.file);
-    let read = read_whole(
-        out,
-        request.offset,
-        |buf, at| file.seek_read(buf, at),
-        std::thread::sleep,
-        std::time::Instant::now,
-    );
+    let read = stats::drive(stats::Drive::Game, || {
+        read_whole(
+            out,
+            request.offset,
+            |buf, at| file.seek_read(buf, at),
+            std::thread::sleep,
+            std::time::Instant::now,
+        )
+    });
     if let Some(reader) = reader {
         state.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
     }

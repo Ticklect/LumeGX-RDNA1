@@ -8,6 +8,12 @@
 //! Submit to the status entry it polls), the queue's depth, the staging
 //! refusals and the decoded-result store's counts. A release build keeps
 //! the same calls, which do nothing.
+//!
+//! Every build says one line a minute while requests run ([`minute`]): how
+//! long they waited for a worker, how long they ran, and how much of that the
+//! workers had a processor or waited for a drive.
+
+use std::time::{Duration, Instant};
 
 /// Where a worker's time goes while it runs a request.
 #[derive(Clone, Copy)]
@@ -37,6 +43,191 @@ pub(super) enum Served {
     Failed,
 }
 
+/// When a request or status entry was submitted.
+#[derive(Clone, Copy)]
+pub(super) struct Stamp(Instant);
+
+impl Stamp {
+    pub(super) fn now() -> Stamp {
+        Stamp(Instant::now())
+    }
+
+    /// The time since the stamp.
+    pub(super) fn elapsed(self) -> Duration {
+        self.0.elapsed()
+    }
+}
+
+pub(super) use minute::{Drive, drive, served, worker};
+
+/// The line every build says.
+mod minute {
+    use super::super::{Request, is_packed};
+    use super::{Duration, Instant, Served};
+    use std::cell::Cell;
+    use std::sync::Mutex;
+
+    /// From a line's first request to the line.
+    const EVERY: Duration = Duration::from_secs(60);
+    /// A wait for a worker this long is counted apart.
+    const LONG: Duration = Duration::from_millis(100);
+
+    /// What a request may wait for a drive for.
+    #[derive(Clone, Copy)]
+    pub(crate) enum Drive {
+        Game,
+        Store,
+    }
+
+    #[derive(Default)]
+    struct Sums {
+        since: Option<Instant>,
+        reads: u64,
+        bytes: u64,
+        /// For a worker, and those over [`LONG`].
+        waited: Duration,
+        waited_most: Duration,
+        long: u64,
+        ran: Duration,
+        ran_most: Duration,
+        /// By [`Drive`].
+        drive: [Duration; 2],
+        /// BCPack requests the store did not have.
+        unpacked: u64,
+        unpacked_bytes: u64,
+        /// The workers' processor time when the line began.
+        processor: Duration,
+    }
+
+    static SUMS: Mutex<Option<Sums>> = Mutex::new(None);
+    /// The workers' handles.
+    static WORKERS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+    thread_local! {
+        /// This worker's waits for a drive in the request it runs, in nanoseconds.
+        static DRIVE: Cell<[u64; 2]> = const { Cell::new([0; 2]) };
+    }
+
+    /// The calling thread is a worker.
+    pub(crate) fn worker() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+        // SAFETY: a handle of the calling thread's own, kept for the process's life.
+        let handle = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, GetCurrentThreadId()) };
+        if !handle.is_null() {
+            WORKERS.lock().unwrap_or_else(|e| e.into_inner()).push(handle as usize);
+        }
+    }
+
+    /// The processor time all workers have had.
+    fn processor() -> Duration {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::GetThreadTimes;
+        let mut sum = 0u64;
+        for &worker in WORKERS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            let mut t = [FILETIME::default(); 4];
+            let [made, ended, kernel, user] = &mut t;
+            // SAFETY: a thread's handle of ours ([`worker`]) and four locals.
+            if unsafe { GetThreadTimes(worker as _, made, ended, kernel, user) } != 0 {
+                sum += [t[2], t[3]].iter().map(|t| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)).sum::<u64>();
+            }
+        }
+        Duration::from_nanos(sum * 100)
+    }
+
+    /// Runs `f`, which reads from a drive for the request this worker runs.
+    pub(crate) fn drive<T>(what: Drive, f: impl FnOnce() -> T) -> T {
+        let began = Instant::now();
+        let result = f();
+        let mut spent = DRIVE.get();
+        spent[what as usize] += began.elapsed().as_nanos() as u64;
+        DRIVE.set(spent);
+        result
+    }
+
+    /// The calling worker has run `request`, which waited `waited` for it and took it `ran`.
+    /// Says the line when it is time.
+    pub(crate) fn served(request: &Request, how: Served, waited: Duration, ran: Duration) {
+        let drive = DRIVE.replace([0; 2]);
+        let mut held = SUMS.lock().unwrap_or_else(|e| e.into_inner());
+        let sums = held.get_or_insert_default();
+        let since = *sums.since.get_or_insert_with(|| Instant::now() - ran);
+        let bytes = u64::from(request.destination_size);
+        sums.reads += 1;
+        sums.bytes += bytes;
+        sums.waited += waited;
+        sums.waited_most = sums.waited_most.max(waited);
+        sums.long += u64::from(waited >= LONG);
+        sums.ran += ran;
+        sums.ran_most = sums.ran_most.max(ran);
+        for (sum, ns) in sums.drive.iter_mut().zip(drive) {
+            *sum += Duration::from_nanos(ns);
+        }
+        if is_packed(request) && matches!(how, Served::Decoded) {
+            sums.unpacked += 1;
+            sums.unpacked_bytes += bytes;
+        }
+        let seconds = since.elapsed();
+        if seconds < EVERY {
+            return;
+        }
+        let had = processor();
+        let sums = std::mem::replace(sums, Sums { processor: had, ..Sums::default() });
+        drop(held);
+        tracing::info!("dstorage: {}", line(&sums, seconds, had));
+    }
+
+    fn line(s: &Sums, seconds: Duration, processor: Duration) -> String {
+        let ms = |d: Duration| d.as_secs_f64() * 1e3;
+        let mb = |bytes: u64| bytes as f64 / 1e6;
+        let each = |d: Duration| ms(d) / s.reads.max(1) as f64;
+        format!(
+            "{} reads ({:.0} MB) in {:.0} s; waited for a worker {:.2} ms each, {:.0} at most, {} over {} ms; ran {:.2} ms each, \
+             {:.0} at most; of the workers' {:.1} s: {:.1} on a processor, {:.1} reading the game's files, {:.1} reading unpacked \
+             textures; textures unpacked: {} ({:.0} MB)",
+            s.reads,
+            mb(s.bytes),
+            seconds.as_secs_f64(),
+            each(s.waited),
+            ms(s.waited_most),
+            s.long,
+            LONG.as_millis(),
+            each(s.ran),
+            ms(s.ran_most),
+            s.ran.as_secs_f64(),
+            processor.saturating_sub(s.processor).as_secs_f64(),
+            s.drive[Drive::Game as usize].as_secs_f64(),
+            s.drive[Drive::Store as usize].as_secs_f64(),
+            s.unpacked,
+            mb(s.unpacked_bytes),
+        )
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn the_line_says_waits_runs_and_what_the_runs_were() {
+        let of = |ms| Duration::from_millis(ms);
+        let sums = Sums {
+            reads: 4,
+            bytes: 8_000_000,
+            waited: of(100),
+            waited_most: of(90),
+            ran: of(2000),
+            ran_most: of(900),
+            drive: [of(300), of(200)],
+            unpacked: 1,
+            unpacked_bytes: 2_000_000,
+            processor: of(5000),
+            ..Sums::default()
+        };
+        assert_eq!(
+            line(&sums, of(60_000), of(6200)),
+            "4 reads (8 MB) in 60 s; waited for a worker 25.00 ms each, 90 at most, 0 over 100 ms; ran 500.00 ms each, 900 at \
+             most; of the workers' 2.0 s: 1.2 on a processor, 0.3 reading the game's files, 0.2 reading unpacked textures; \
+             textures unpacked: 1 (2 MB)"
+        );
+    }
+}
+
 #[cfg(feature = "diagnostics")]
 pub(super) use on::*;
 
@@ -45,23 +236,7 @@ pub(super) use off::*;
 
 #[cfg(not(feature = "diagnostics"))]
 mod off {
-    use super::{Phase, Served};
-
-    /// When a request or status entry was submitted: kept only while the storage workers'
-    /// experiment counts (`larp_gpu::storageworkers`).
-    #[derive(Clone, Copy)]
-    pub(crate) struct Stamp(Option<std::time::Instant>);
-
-    impl Stamp {
-        pub(crate) fn now() -> Stamp {
-            Stamp(larp_gpu::storageworkers::counting().then(std::time::Instant::now))
-        }
-
-        /// The time since the stamp (zero when none was kept).
-        pub(crate) fn elapsed(self) -> std::time::Duration {
-            self.0.map_or(std::time::Duration::ZERO, |at| at.elapsed())
-        }
-    }
+    use super::{Phase, Served, Stamp};
 
     pub(crate) fn timed<T>(_: Phase, f: impl FnOnce() -> T) -> T {
         f()
@@ -81,22 +256,7 @@ mod on {
     use std::time::Instant;
 
     use super::super::{BCPACK, MEMORY_SOURCE, Request, ZLIB, store};
-    use super::{Phase, Served};
-
-    /// When a request or status entry was submitted.
-    #[derive(Clone, Copy)]
-    pub(crate) struct Stamp(Instant);
-
-    impl Stamp {
-        pub(crate) fn now() -> Stamp {
-            Stamp(Instant::now())
-        }
-
-        /// The time since the stamp.
-        pub(crate) fn elapsed(self) -> std::time::Duration {
-            self.0.elapsed()
-        }
-    }
+    use super::{Phase, Served, Stamp};
 
     const PHASES: usize = 5;
     /// Plain, decoded, stored (failed requests are counted, not timed).
