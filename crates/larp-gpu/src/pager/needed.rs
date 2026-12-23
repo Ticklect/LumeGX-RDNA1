@@ -396,6 +396,9 @@ pub unsafe fn load(id: u32, source: u16, map: *mut u8, run: impl FnOnce() -> u8)
     if done == 0 {
         TRIES.fetch_add(1, Relaxed);
         REFUSED[usize::from(source).min(SOURCES - 1)].fetch_add(1, Relaxed);
+        if matches!(who, Some(Who::Script | Who::Screen | Who::Late)) && (same || REFUSED_HERE.get()) {
+            limit::long_refused();
+        }
     }
     let by = if same { was } else { (done == 0 && REFUSED_HERE.get()).then(|| stamp(who, heaps)) };
     // SAFETY: by the contract.
@@ -873,16 +876,19 @@ pub(super) mod tests {
         T_DETAIL[7].store(-1, Relaxed);
     }
 
+    /// Nothing known of the loads of another test.
+    pub(in super::super) fn forget() {
+        let mut k = known();
+        k.ids.clear();
+        k.waits.clear();
+        k.kinds.clear();
+        (k.loans, k.most, k.said) = (0, 0, None);
+    }
+
     /// The pool full at its lowered budget, nothing known from another test.
     fn full() -> std::sync::MutexGuard<'static, ()> {
         let serial = title_of_statics(LOWER, LOWER);
-        {
-            let mut k = known();
-            k.ids.clear();
-            k.waits.clear();
-            k.kinds.clear();
-            (k.loans, k.most, k.said) = (0, 0, None);
-        }
+        forget();
         // No room on the card and no texture detail: nothing but a script's load is lent for.
         crate::cardmem::set_room(Some(0));
         set_detail(0);
@@ -900,14 +906,15 @@ pub(super) mod tests {
     }
 
     /// One load of `size` bytes, its chunk asked for under the title's lock and counted as in use.
-    fn try_load(id: u32, source: u16, size: u64) -> bool {
+    pub(in super::super) fn try_load(id: u32, source: u16, size: u64) -> bool {
         let mut map = map_of(&[size]);
         // SAFETY: a map of the title's shape, the test's own for the call.
         let done = unsafe {
             load(id, source, map.as_mut_ptr(), || {
                 let t = Locked::take();
                 t.settle();
-                let fits = t.used() + size <= t.budget() || t.lend(size);
+                let free = limit::active(&t).is_none() && t.used() + size <= t.budget();
+                let fits = free || t.lend(size);
                 if fits {
                     t.set_used(t.used() + size);
                 } else {
@@ -1029,7 +1036,7 @@ pub(super) mod tests {
     }
 
     /// The load `id`, refused before, was first refused this much earlier.
-    fn age(id: u32, by: Duration) {
+    pub(in super::super) fn age(id: u32, by: Duration) {
         let mut k = known();
         let w = k.waits.get_mut(&id).expect("it waits");
         w.since = w.since.checked_sub(by).expect("the PC runs for that long");

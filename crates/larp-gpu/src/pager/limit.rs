@@ -32,6 +32,13 @@
 //! the use only frames later: the budget is settled at every pass ([`after_reserve`]), or each one
 //! would take the same amount again.
 //!
+//! **Loads go first.** What is free under the limit is the textures' even with the pool past what a
+//! load may fill it to: with a limit over their share of a lowered budget they would take levels
+//! while every load is refused, for minutes. So while loads are refused the limit counts as the
+//! share at the most, and once one is that waited long ([`needed::Who::Late`]), as what leaves the
+//! textures half of it ([`yields`]). It is back at what was asked for as it rises by itself:
+//! after some seconds with no load refused, a step a second ([`ease`]).
+//!
 //! In the title's streaming pause the limit rests: the title is held until what is around a point
 //! is streamed, and it is not known to do without its textures there.
 //!
@@ -178,10 +185,51 @@ fn reserve(titles: Option<u64>, room: u64, short: bool, detail: u64, limit: u64)
     ours.max(titles.map_or(0, |t| t.min(detail.saturating_sub(limit) + FOR_LOADS)))
 }
 
+/// What the limit counts as at the most for refused loads (module comment); 0: as it is.
+static YIELD: AtomicU64 = AtomicU64::new(0);
+/// Loads were refused since the last [`ease`], and the seconds in a row none was.
+static YIELDING: AtomicU8 = AtomicU8::new(0);
+static YIELD_CALM: AtomicU64 = AtomicU64::new(0);
+/// A load that may go past the others' bound was refused since the last [`before`].
+static LONG_REFUSED: AtomicU8 = AtomicU8::new(0);
+
 /// The limit, where there is one and it does not rest (module comment).
 pub(super) fn active(t: &Title) -> Option<u64> {
     let limit = LIMIT.load(Relaxed);
-    (limit != 0 && !t.streaming_pause()).then_some(limit)
+    let most = match YIELD.load(Relaxed) {
+        0 => limit,
+        most => limit.min(most),
+    };
+    (limit != 0 && !t.streaming_pause()).then_some(most)
+}
+
+/// What the limit counts as at the most with loads refused, `long` where one of them waited long,
+/// the textures' share being `share`. The fit frees [`FOR_LOADS`] under it.
+fn yields(share: u64, long: bool) -> u64 {
+    if long { (share / 2 + FOR_LOADS).min(share) } else { share }
+}
+
+/// Loads were refused in this frame: only down, as what comes in now and then must not have the
+/// textures go up and down.
+fn yield_to_loads(long: bool) {
+    let share = needed::SHARE.load(Relaxed);
+    if LOWERED.load(Relaxed) == 0 || share == 0 {
+        return;
+    }
+    let to = yields(share, long);
+    let _ = YIELD.fetch_update(Relaxed, Relaxed, |now| (now == 0 || now > to).then_some(to));
+    YIELDING.store(1, Relaxed);
+}
+
+/// Once a second: with no load refused for [`RISE_SECONDS`] a step back to the limit asked for.
+fn ease() {
+    if YIELDING.swap(0, Relaxed) != 0 {
+        YIELD_CALM.store(0, Relaxed);
+    } else if YIELD_CALM.fetch_add(1, Relaxed) + 1 >= u64::from(RISE_SECONDS) {
+        let limit = LIMIT.load(Relaxed);
+        let step = |now: u64| (now != 0).then(|| if now + RISE < limit { now + RISE } else { 0 });
+        let _ = YIELD.fetch_update(Relaxed, Relaxed, step);
+    }
 }
 
 /// The budget the title reads is the limit's.
@@ -221,6 +269,7 @@ fn take() {
     };
     *AUTO.lock().unwrap_or_else(|e| e.into_inner()) = auto;
     LIMIT.store(limit, Relaxed);
+    YIELD.store(0, Relaxed);
     tracing::info!(
         limit_mb = limit >> 20,
         asked = ?asked,
@@ -290,6 +339,13 @@ pub(super) fn loads_refused() {
     }
 }
 
+/// A load that waited long, or is a script's or the interface's, was refused.
+pub(super) fn long_refused() {
+    if LIMIT.load(Relaxed) != 0 {
+        LONG_REFUSED.store(1, Relaxed);
+    }
+}
+
 /// Before the title's check of a refused pool, once a frame on its thread. Where only texture
 /// levels did not fit under the limit the title is not told: that is what the limit is for, and
 /// it would throw out objects of the world for it. True: the title finds its pool refused.
@@ -311,6 +367,9 @@ pub fn before() -> bool {
         t.unstarve();
         SHORT.store(SHORT_FRAMES, Relaxed);
         return false;
+    }
+    if limited {
+        yield_to_loads(LONG_REFUSED.swap(0, Relaxed) != 0);
     }
     true
 }
@@ -470,6 +529,9 @@ static SINCE: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn second(card: Option<(u64, u64)>) {
     let Some(t) = TITLE.get().filter(|_| ARENA[1].load(Relaxed) != 0) else { return };
     take();
+    if !t.streaming_pause() {
+        ease();
+    }
     let detail = needed::detail();
     if let (Some((used, target)), Some(auto)) = (card, AUTO.lock().unwrap_or_else(|e| e.into_inner()).as_mut()) {
         // Neither while it rests: the card fills for the place the title waits for.
@@ -498,6 +560,7 @@ pub(crate) fn second(card: Option<(u64, u64)>) {
     let (card_mb, target_mb) = card.map_or((0, 0), |(used, target)| (used >> 20, target >> 20));
     tracing::info!(
         limit_mb = limit >> 20,
+        for_loads_mb = YIELD.load(Relaxed) >> 20,
         detail_mb = detail >> 20,
         least_mb = least >> 20,
         most_mb = most >> 20,
@@ -506,7 +569,7 @@ pub(crate) fn second(card: Option<(u64, u64)>) {
         budget_mb = t.budget() >> 20,
         card_mb,
         target_mb,
-        "streamed textures: detail in the pool (limit 0: none; the least and the most since the last such line)"
+        "streamed textures: detail in the pool (limit 0: none; for_loads: what it counts as at the most as loads were refused, 0: as it is; the least and the most since the last such line)"
     );
 }
 
@@ -520,10 +583,10 @@ pub(super) mod tests {
 
     /// No limit, as every other test has it.
     pub(in super::super) fn clear() {
-        for a in [&LIMIT, &BEGUN] {
+        for a in [&LIMIT, &BEGUN, &YIELD, &YIELD_CALM] {
             a.store(0, Relaxed);
         }
-        for a in [&THINNING, &SHORT, &LOADS_REFUSED, &SET, &T_FLAG] {
+        for a in [&THINNING, &SHORT, &LOADS_REFUSED, &LONG_REFUSED, &YIELDING, &SET, &T_FLAG] {
             a.store(0, Relaxed);
         }
         NATIVE.store(3977 * MIB, Relaxed);
@@ -971,6 +1034,113 @@ pub(super) mod tests {
         let seen = play(false, true, 12, 900, |_| 800 * MIB);
         let (least, most, _) = sum(&seen[120..]);
         assert!(least >= 800 - FOR_LOADS / MIB - 40 && most <= 800, "{least} to {most} MB");
+    }
+
+    /// The title's fit with a limit of `limit`, a frame at a time, by the rules here: `used` in the
+    /// pool of 2000 MB, `detail` of it texture detail, of which 1400 MB are wanted.
+    struct Fitted {
+        detail: u64,
+    }
+
+    impl Fitted {
+        fn new(detail: u64) -> Fitted {
+            needed::SHARE.store(747 * MIB, Relaxed);
+            needed::tests::forget();
+            crate::cardmem::set_room(Some(0));
+            Locked::take().settle();
+            Fitted { detail }
+        }
+        /// One frame, the load `id` of 4 MB tried in it; whether that came in.
+        fn frame(&mut self, id: Option<u32>) -> bool {
+            let came = id.is_some_and(|id| needed::tests::try_load(id, 6, 4 * MIB));
+            let told = before();
+            Locked::take().unstarve();
+            if told {
+                // The title's own: its flag, and in the end its whole budget to be left free.
+                T_FLAG.store(1, Relaxed);
+                T_RESERVE.store(3977 * MIB, Relaxed);
+            } else if THINNING.load(Relaxed) == 0 {
+                T_FLAG.store(0, Relaxed);
+            }
+            after(told);
+            after_reserve();
+            let t = Locked::take();
+            let by = (t.budget() - t.used()) as i64 - T_RESERVE.load(Relaxed) as i64;
+            let to = (self.detail as i64 + by).clamp(0, WANTED as i64) as u64;
+            t.set_used(t.used() - self.detail + to);
+            self.detail = to;
+            needed::tests::set_detail(to);
+            t.settle();
+            came
+        }
+    }
+
+    /// A limit set by hand over the textures' share, with the pool past what any load but a
+    /// script's may fill it to: a load that waits gets in, the textures giving way for it.
+    #[test]
+    fn a_load_gets_in_whatever_limit_was_set_by_hand() {
+        for (limit, used, detail) in
+            [(1500, 2342, 986), (1000, 2342, 986), (1500, 2153, 826), (1500, 2342, 700), (800, 2342, 700)]
+        {
+            let _serial = limited(limit * MIB, used * MIB, 2000 * MIB, detail * MIB);
+            let mut f = Fitted::new(detail * MIB);
+            assert!(!f.frame(Some(1001)));
+            needed::tests::age(1001, std::time::Duration::from_secs(1));
+            let came = (0..60).position(|_| f.frame(Some(1001)));
+            assert!(came.is_some(), "{limit} {used} {detail}: detail {} used {}", f.detail / MIB, title().used() / MIB);
+            assert!(f.detail >= (747 / 2 - 1) * MIB, "half their share is left: {}", f.detail / MIB);
+        }
+    }
+
+    /// While loads wait the detail goes down once and stays; with none refused the limit set by
+    /// hand is back, in steps; and with the title's own budget it is never touched.
+    #[test]
+    fn a_limit_set_by_hand_yields_once_and_comes_back() {
+        let _serial = limited(1500 * MIB, 2342 * MIB, 2000 * MIB, 986 * MIB);
+        let mut f = Fitted::new(986 * MIB);
+        // More than ever fits: refused all along.
+        let (mut last, mut ups) = (f.detail, 0);
+        for n in 0..600u32 {
+            f.frame(Some(1001 + n % 200));
+            if n % 200 == 0 {
+                needed::tests::age(1001, std::time::Duration::from_secs(1));
+            }
+            if n % 30 == 29 {
+                ease();
+            }
+            ups += usize::from(f.detail > last);
+            last = f.detail;
+            let t = Locked::take();
+            // The world takes what the textures give.
+            let rest = t.used() - f.detail;
+            t.set_used(rest.max(2342 * MIB - f.detail) + f.detail);
+            t.settle();
+        }
+        assert_eq!(ups, 0);
+        assert!(f.detail <= (747 / 2 + 1) * MIB, "{}", f.detail / MIB);
+        // The loads are in or gone.
+        needed::tests::forget();
+        let limits: Vec<_> = (0..60)
+            .map(|_| {
+                for _ in 0..30 {
+                    f.frame(None);
+                }
+                ease();
+                active(title()).unwrap()
+            })
+            .collect();
+        assert!(limits[..RISE_SECONDS as usize - 1].iter().all(|&l| l == limits[0] && l < 747 * MIB));
+        assert!(limits.windows(2).all(|w| w[1] >= w[0] && (w[1] - w[0] <= RISE)));
+        assert_eq!(limits[59], 1500 * MIB);
+        // A limit under the share is no other for it, and a pool that was not lowered has no share.
+        LIMIT.store(300 * MIB, Relaxed);
+        yield_to_loads(true);
+        assert_eq!(active(title()), Some(300 * MIB));
+        LIMIT.store(1500 * MIB, Relaxed);
+        YIELD.store(0, Relaxed);
+        LOWERED.store(0, Relaxed);
+        yield_to_loads(true);
+        assert_eq!(active(title()), Some(1500 * MIB));
     }
 
     /// What a card of 6 GB with its automatic budget does while the title loads without end.
