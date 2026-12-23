@@ -94,7 +94,7 @@ const PAGES: u32 = 2048;
 struct Arena {
     spans: Spans,
     buffer: ID3D12Resource,
-    /// The buffer's raw view in each host view heap, by the heap: its slot (taken for the run).
+    /// The buffer's raw view in each host view heap, by the heap: its slot (taken while the heap stands).
     views: Mutex<Vec<(usize, u32)>>,
 }
 
@@ -138,11 +138,25 @@ pub(crate) fn view_in(host: &crate::descriptor::host::HostHeap) -> Option<u32> {
     if let Some(&(_, slot)) = views.iter().find(|v| v.0 == key) {
         return Some(slot);
     }
-    // (Never given back: the view stands for the run.)
+    // (Never given back: the view stands while the heap does, [`heap_ended`].)
     let slot = host.dynamic(1)?;
     host.raw_at(slot, &a.buffer, 0, u64::from(PAGES) * u64::from(PAGE_WORDS) * 4);
     views.push((key, slot));
     Some(slot)
+}
+
+/// The host heap at address `heap` ends, its views with it: the next heap may
+/// lie at the same address, and would have been given a slot with no such view.
+pub(crate) fn heap_ended(heap: usize) {
+    if let Some(Some(a)) = ARENA.get() {
+        a.views.lock().unwrap_or_else(|e| e.into_inner()).retain(|v| v.0 != heap);
+    }
+}
+
+/// Whether a view in the host heap at address `heap` is noted.
+#[cfg(test)]
+pub(crate) fn has_view_in(heap: usize) -> bool {
+    arena().is_some_and(|a| a.views.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|v| v.0 == heap))
 }
 
 /// The `len` words at `offset` of a span held now (a slow read: for what is rare).

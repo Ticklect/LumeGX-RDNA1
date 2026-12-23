@@ -3157,6 +3157,21 @@ pub(crate) fn heap_pass_let_go(stale: &std::collections::HashSet<usize>) -> usiz
     n
 }
 
+/// Host heaps that ended with a pass kept of them, since the start.
+static PASSES_ENDED: AtomicU64 = AtomicU64::new(0);
+
+/// The host heap at address `heap` ends: what its passes kept goes with it.
+/// The next heap may lie at the same address, and would have taken the looks
+/// and copies of this one for its own.
+pub(crate) fn heap_ended(heap: usize) {
+    let ended = KEPT.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|kept| kept.remove(&heap));
+    let Some(picks) = ended else { return };
+    PASSES_ENDED.fetch_add(1, Ordering::Relaxed);
+    // (A submission running now may read them through the slots.)
+    let shown = picks.slots.into_values().filter_map(|p| p.copy).map(|(copy, ..)| copy);
+    shown.chain(picks.parked.into_values()).for_each(crate::host::retire);
+}
+
 /// The frame whose lists last ran the pass.
 static PASS_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 
@@ -3875,10 +3890,14 @@ fn root_cbv_at(sent: &mut Sent, list: &HostList, gpu: Option<u64>, param: u32, c
 /// dispatches left out because there were no zeros either.
 static ROOT_ZEROS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// For the frame-rate line: [`ROOT_ZEROS`].
+/// For the frame-rate line: [`ROOT_ZEROS`] and [`PASSES_ENDED`].
 pub(crate) fn root_zeros_line() -> String {
     let [unset, no_copy, left_out] = ROOT_ZEROS.each_ref().map(|n| n.load(Ordering::Relaxed));
-    format!("; root constants read as zeros since the start: {unset} not set, {no_copy} without a copy, {left_out} draws left out")
+    let ended = PASSES_ENDED.load(Ordering::Relaxed);
+    format!(
+        "; root constants read as zeros since the start: {unset} not set, {no_copy} without a copy, {left_out} draws left out; \
+         view heaps ended {ended}"
+    )
 }
 
 /// A kind of root argument a bind sends a host list ([`Sent`]).
@@ -11795,4 +11814,23 @@ fn root_constants_with_no_bytes_are_zeros_not_the_draw_before_s() {
     }
     list.close();
     list.release();
+}
+
+/// A host heap that ends takes with it what is kept of it by its address:
+/// the next heap may be made at the same address.
+#[cfg(test)]
+#[test]
+fn nothing_is_kept_of_a_host_heap_that_ended() {
+    if crate::host::host().is_none() {
+        eprintln!("no host GPU; skipped");
+        return;
+    }
+    let heap = Box::new(crate::descriptor::host::HostHeap::new(false, 128).expect("a host view heap"));
+    let at = std::ptr::from_ref(&*heap) as usize;
+    KEPT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(at, Picks::default());
+    assert!(crate::tabledirect::view_in(&heap).is_some());
+    assert!(crate::tabledirect::has_view_in(at));
+    drop(heap);
+    assert!(!KEPT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().unwrap().contains_key(&at), "its heap pass");
+    assert!(!crate::tabledirect::has_view_in(at), "its view of the published lists");
 }

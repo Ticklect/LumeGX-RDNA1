@@ -1060,6 +1060,14 @@ pub(crate) mod drawstat {
     }
 }
 
+impl Drop for HostHeap {
+    fn drop(&mut self) {
+        let at = std::ptr::from_ref::<HostHeap>(self) as usize;
+        crate::draw::heap_ended(at);
+        crate::tabledirect::heap_ended(at);
+    }
+}
+
 impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
