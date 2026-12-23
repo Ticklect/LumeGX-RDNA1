@@ -115,7 +115,7 @@
     "look.start.prompts.label": "Düğme simgeleri",
     "look.start.sensitivity.about": "Fare hareketine göre kameranın dönme miktarı (varsayılan 1).",
     "look.start.sensitivity.label": "Fare hassasiyeti",
-    "look.start.stream_budget.about": "Oyunun doku ve geometri akıttığı bellek, konsolunki yerine: daha az belleği olan kartlarda düşürün.",
+    "look.start.stream_budget.about": "Dokuların ve geometrinin akıtıldığı bellek; varsayılan değer karta göredir. 2500 MB altında, 5 GB ve üzeri kartlarda modeller ve menüler eksik kalır. Kart belleği dolarsa dokuları bir seviye düşürmek, daha hafif bir ölçekleyici modu veya kare üretimini kapatmak yardımcı olur.",
     "look.start.stream_budget.label": "Akış bütçesi",
     "look.start.stretch.about": "Oranını şeritlerle korumak yerine tüm pencereyi görüntüyle doldurur.",
     "look.start.stretch.label": "Pencereye uzat",

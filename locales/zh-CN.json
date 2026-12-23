@@ -115,7 +115,7 @@
     "look.start.prompts.label": "按钮图标",
     "look.start.sensitivity.about": "鼠标移动时镜头转动的幅度（默认 1）。",
     "look.start.sensitivity.label": "鼠标灵敏度",
-    "look.start.stream_budget.about": "游戏流式加载纹理和几何体所用的内存（替代主机的）：显存较小的显卡可调低。",
+    "look.start.stream_budget.about": "游戏流式加载纹理和几何体所用的内存；默认值按显卡而定。在 5 GB 及以上的显卡上，低于 2500 MB 会缺少模型和菜单。显存占满时，有用的做法是：纹理降低一级、选择更轻的超分模式或关闭帧生成。",
     "look.start.stream_budget.label": "流式加载预算",
     "look.start.stretch.about": "用画面填满整个窗口，而不是加黑边保持比例。",
     "look.start.stretch.label": "拉伸至窗口",

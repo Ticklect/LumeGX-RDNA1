@@ -343,7 +343,10 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
             let now = super::extra::asked().or(super::extra::heap().flatten());
             Some((super::extra::HEAPS.len(), super::extra::HEAPS.iter().position(|&mb| Some(mb) == now).unwrap_or(0)))
         }
-        Item::Start(i) if !super::extra::fixed(i) => Some((super::extra::STARTS[i].values.len(), super::extra::current(s, i))),
+        Item::Start(i) if !super::extra::fixed(i) => {
+            let (listed, now) = (super::extra::listed(s, i), super::extra::current(s, i));
+            Some((listed.len(), listed.iter().position(|&j| j == now).unwrap_or(0)))
+        }
         Item::See => Some((menu::SEES.len(), menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(0))),
         Item::Console if !menu::console_fixed() => Some((2, usize::from(menu::series_s(s)))),
         Item::KeyboardDriving => Some((2, usize::from(mouse::keyboard_driving_wanted()))),
@@ -375,7 +378,9 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::Start(i) => {
-            if super::extra::current(s, i) != to {
+            if let Some(&to) = super::extra::listed(s, i).get(to)
+                && super::extra::current(s, i) != to
+            {
                 super::extra::set(s, i, to);
             }
         }
@@ -708,10 +713,11 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 s.menu.note = Some(t("look.start.fixed").to_owned());
             }
             Some(&Item::Start(i)) => {
-                let n = super::extra::STARTS[i].values.len();
-                let now = super::extra::current(s, i);
+                let listed = super::extra::listed(s, i);
+                let (n, now) = (listed.len(), super::extra::current(s, i));
+                let now = listed.iter().position(|&j| j == now).unwrap_or(0);
                 let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
-                super::extra::set(s, i, to);
+                super::extra::set(s, i, listed[to]);
             }
             Some(Item::See) => {
                 let now = menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(2);
@@ -999,14 +1005,14 @@ fn view(s: &State) -> View {
                     let o = &super::extra::STARTS[i];
                     let at = super::extra::current(s, i);
                     let fixed = super::extra::fixed(i);
-                    let values: Vec<String> = o.values.iter().map(|v| super::extra::name(v.1).to_owned()).collect();
+                    let values: Vec<String> = super::extra::listed(s, i).iter().map(|&j| super::extra::name(o.values[j].1).to_owned()).collect();
                     let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
                     // Kept for the next start: differs from what this run started with.
                     let pending = o.store == super::extra::Store::Menu && s.launch.starts.get(i).is_some_and(|&was| was != at);
                     pending_any |= pending;
                     Line::Row {
                         label: t(&format!("look.start.{}.label", o.key)).to_owned(),
-                        value: values[at].clone(),
+                        value: super::extra::name(o.values[at].1).to_owned(),
                         control: if off_on { Control::Switch(o.values[at].0 == "1") } else { Control::Choice },
                         values,
                         dim: fixed,
@@ -1155,7 +1161,7 @@ fn view(s: &State) -> View {
             (
                 t(&format!("look.start.{}.label", o.key)).to_owned(),
                 t(&format!("look.start.{}.about", o.key)).to_owned(),
-                o.values.iter().enumerate().map(|(j, v)| (super::extra::name(v.1).to_owned(), j == at)).collect(),
+                super::extra::listed(s, i).iter().map(|&j| (super::extra::name(o.values[j].1).to_owned(), j == at)).collect(),
                 notes,
             )
         }

@@ -46,7 +46,7 @@ mod texheap;
 mod barriers;
 mod byteviews;
 mod caps;
-pub use caps::{card_vendor, on_card};
+pub use caps::{card_memory_mb, card_vendor, on_card};
 mod pix;
 mod made;
 mod heaps;

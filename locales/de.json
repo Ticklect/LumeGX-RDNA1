@@ -115,7 +115,7 @@
     "look.start.prompts.label": "Tastensymbole",
     "look.start.sensitivity.about": "Wie weit sich die Kamera pro Mausbewegung dreht (1 ist Standard).",
     "look.start.sensitivity.label": "Mausempfindlichkeit",
-    "look.start.stream_budget.about": "Speicher für gestreamte Texturen und Geometrie statt dem der Konsole: für Karten mit weniger Speicher senken.",
+    "look.start.stream_budget.about": "Speicher für gestreamte Texturen und Geometrie; der Standard richtet sich nach der Karte. Unter 2500 MB fehlen auf Karten ab 5 GB Modelle und Menüs. Ist der Kartenspeicher voll, helfen Texturen eine Stufe niedriger, ein leichterer Upscaler-Modus oder keine Frame-Generierung.",
     "look.start.stream_budget.label": "Streaming-Budget",
     "look.start.stretch.about": "Füllt das ganze Fenster mit dem Bild, statt das Seitenverhältnis mit Balken zu halten.",
     "look.start.stretch.label": "An Fenster strecken",

@@ -115,7 +115,7 @@
     "look.start.prompts.label": "Icônes des boutons",
     "look.start.sensitivity.about": "Rotation de la caméra par mouvement de souris (1 par défaut).",
     "look.start.sensitivity.label": "Sensibilité de la souris",
-    "look.start.stream_budget.about": "Mémoire où le jeu charge textures et géométrie, au lieu de celle de la console : à baisser pour une carte avec moins de mémoire.",
+    "look.start.stream_budget.about": "Mémoire où le jeu charge textures et géométrie ; la valeur par défaut dépend de la carte. Sous 2500 Mo, des modèles et des menus manquent sur les cartes de 5 Go et plus. Si la mémoire de la carte est pleine, ce qui aide : textures un niveau plus bas, un mode d'upscaler plus léger ou la génération d'images désactivée.",
     "look.start.stream_budget.label": "Budget de streaming",
     "look.start.stretch.about": "Remplit toute la fenêtre au lieu de garder les proportions avec des bandes.",
     "look.start.stretch.label": "Étirer à la fenêtre",

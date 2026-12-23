@@ -115,7 +115,7 @@
     "look.start.prompts.label": "Ikony przycisków",
     "look.start.sensitivity.about": "Jak bardzo kamera obraca się przy ruchu myszy (1 to domyślnie).",
     "look.start.sensitivity.label": "Czułość myszy",
-    "look.start.stream_budget.about": "Pamięć na strumieniowane tekstury i geometrię zamiast konsolowej: obniż dla kart z mniejszą pamięcią.",
+    "look.start.stream_budget.about": "Pamięć na strumieniowane tekstury i geometrię; wartość domyślna zależy od karty. Poniżej 2500 MB na kartach od 5 GB brakuje modeli i menu. Gdy pamięć karty się zapełnia, pomagają tekstury o poziom niżej, lżejszy tryb skalera lub wyłączone generowanie klatek.",
     "look.start.stream_budget.label": "Budżet streamingu",
     "look.start.stretch.about": "Wypełnia całe okno obrazem zamiast zachować proporcje z pasami.",
     "look.start.stretch.label": "Rozciągnij do okna",

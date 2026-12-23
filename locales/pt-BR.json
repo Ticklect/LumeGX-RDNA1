@@ -215,7 +215,7 @@
     "look.start.prompts.label": "Ícones de botões",
     "look.start.sensitivity.about": "Quanto a câmera gira com o movimento do mouse (1 é o padrão da camada).",
     "look.start.sensitivity.label": "Sensibilidade do mouse",
-    "look.start.stream_budget.about": "Memória onde o jogo carrega texturas e geometria por streaming, no lugar da do console: reduza para uma placa com menos memória.",
+    "look.start.stream_budget.about": "Memória onde o jogo carrega texturas e geometria; o padrão depende da placa. Abaixo de 2500 MB faltam modelos e menus em placas de 5 GB ou mais. Se a memória da placa encher, ajuda baixar as texturas um nível, usar um modo mais leve do upscaler ou desligar a geração de quadros.",
     "look.start.stream_budget.label": "Limite de streaming",
     "look.start.stretch.about": "Preenche toda a janela com a imagem em vez de manter a proporção com barras.",
     "look.start.stretch.label": "Esticar para a janela",

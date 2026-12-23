@@ -35,6 +35,21 @@ pub(super) struct Start {
 const OFF_ON: &[(&str, &str)] = &[("0", "menu.choice.off"), ("1", "menu.choice.on")];
 const ON_OFF: &[(&str, &str)] = &[("1", "menu.choice.on"), ("0", "menu.choice.off")];
 
+/// Whether the menu offers `value` of the option `key` on a card of `dedicated_mb` MB of its own
+/// memory (0: not known). A streaming budget under 2500 MB only on one of less than 5 GB: on
+/// others the game's loads are refused for so long with it that models and menus are missing.
+/// (The launcher offers no less either.)
+fn offers(key: &str, value: &str, dedicated_mb: u64) -> bool {
+    key != "stream_budget" || (1..5 * 1024).contains(&dedicated_mb) || value.parse::<u64>().map_or(true, |mb| mb >= 2500)
+}
+
+/// The values the menu lists for a start option on this card, as indices into its `values`: those
+/// it [`offers`], and the one kept now.
+pub(super) fn listed(s: &State, i: usize) -> Vec<usize> {
+    let (o, now, card) = (&STARTS[i], current(s, i), larp_gpu::card_memory_mb());
+    (0..o.values.len()).filter(|&j| j == now || offers(o.key, o.values[j].0, card)).collect()
+}
+
 /// Every start option, by its key in `LAYOUT` (`+key`).
 pub(super) const STARTS: &[Start] = &[
     Start {
@@ -81,7 +96,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "stream_budget",
         store: Store::Menu,
-        values: &[("", "menu.value.default"), ("2000", "2000 MB"), ("3000", "3000 MB"), ("4000", "4000 MB"), ("5000", "5000 MB"), ("6000", "6000 MB")],
+        values: &[("", "menu.value.default"), ("2000", "2000 MB"), ("2500", "2500 MB"), ("3000", "3000 MB"), ("4000", "4000 MB"), ("5000", "5000 MB"), ("6000", "6000 MB")],
         first: Some("--stream-budget"),
     },
     Start {
@@ -483,6 +498,26 @@ mod tests {
                 ("card_budget", ""),
             ]
         );
+    }
+
+    /// Under 2500 MB only on a card known to have less than 5 GB; one kept before is shown until
+    /// another is chosen.
+    #[test]
+    fn the_streaming_budgets_go_by_the_cards_memory() {
+        for (mb, low) in [(4096, true), (5119, true), (5120, false), (6128, false), (8150, false), (16_384, false), (0, false)] {
+            assert_eq!(offers("stream_budget", "2000", mb), low, "{mb} MB");
+            assert!(["", "2500", "3000", "6000"].iter().all(|v| offers("stream_budget", v, mb)), "{mb} MB");
+            assert!(offers("card_budget", "2000", mb));
+        }
+        // (No card in the tests: not known.)
+        let mut s = crate::settings::test_state();
+        s.menu.values = Some(Default::default());
+        let i = start("stream_budget").unwrap();
+        let shown = |s: &State| listed(s, i).iter().map(|&j| STARTS[i].values[j].0).collect::<Vec<_>>();
+        assert_eq!(shown(&s), ["", "2500", "3000", "4000", "5000", "6000"]);
+        s.menu.values = Some([("stream_budget".to_owned(), "2000".to_owned())].into());
+        assert_eq!(shown(&s), ["", "2000", "2500", "3000", "4000", "5000", "6000"]);
+        assert_eq!(listed(&s, start("card_budget").unwrap()).len(), 6);
     }
 
     #[test]

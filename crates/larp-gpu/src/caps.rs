@@ -65,10 +65,18 @@ pub(crate) struct Caps {
 
 /// The maker of the card the title draws with (its PCI `VendorId`), 0 until the device is made.
 static VENDOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Its own memory in MB, 0 until the device is made.
+static MEMORY_MB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The PCI `VendorId` of the card the title draws with; none before the device is made.
 pub fn card_vendor() -> Option<u32> {
     Some(VENDOR.load(std::sync::atomic::Ordering::Acquire)).filter(|&v| v != 0)
+}
+
+/// The own memory of the card the title draws with, in MB; 0 before the device is made or where
+/// it is not known.
+pub fn card_memory_mb() -> u64 {
+    MEMORY_MB.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// What is told the card's name and driver once it is opened ([`on_card`]).
@@ -228,6 +236,7 @@ impl Caps {
     /// Says [`Caps::lines`], one `host can:` line each.
     pub(crate) fn say(&self) {
         VENDOR.store(self.ids.map_or(0, |(vendor, _)| vendor), std::sync::atomic::Ordering::Release);
+        MEMORY_MB.store(self.dedicated_memory >> 20, std::sync::atomic::Ordering::Release);
         for (name, value) in self.lines() {
             tracing::info!("host can: {name}: {value}");
         }
