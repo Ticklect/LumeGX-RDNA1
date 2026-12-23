@@ -263,9 +263,10 @@ fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprin
     let mut total = 0u64;
     for (start, count) in ranges {
         // (A next range starts on the placement alignment; the first at 0.)
-        total = total.next_multiple_of(PLACEMENT);
+        total = total.checked_next_multiple_of(PLACEMENT)?;
         let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
         let mut rows = vec![0u32; count as usize];
+        let mut row_bytes = vec![0u64; count as usize];
         let mut bytes = 0;
         // SAFETY: outputs for `count` subresources.
         unsafe {
@@ -276,18 +277,21 @@ fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprin
                 0,
                 Some(footprints.as_mut_ptr()),
                 Some(rows.as_mut_ptr()),
-                None,
+                Some(row_bytes.as_mut_ptr()),
                 Some(&mut bytes),
             );
         }
-        for (i, (mut footprint, rows)) in footprints.into_iter().zip(rows).enumerate() {
-            footprint.Offset += total;
+        if bytes == u64::MAX || bytes == 0 {
+            return None;
+        }
+        for (i, ((mut footprint, rows), row_bytes)) in footprints.into_iter().zip(rows).zip(row_bytes).enumerate() {
+            footprint.Offset = footprint.Offset.checked_add(total)?;
             let sub = start + i as u32;
             let (mip, slice) = if three_d { (sub, 0) } else { (sub % mips, sub / mips) };
-            parts.push(crate::texture::Part { mip: base + mip, slice, footprint, rows });
+            parts.push(crate::texture::Part { mip: base + mip, slice, footprint, rows, row_bytes });
             subs.push(sub);
         }
-        total += bytes;
+        total = total.checked_add(bytes)?;
     }
     Some(Footprints { parts, subresources: subs, total })
 }
@@ -1035,7 +1039,7 @@ fn read_late(late: &Late, by_drain: bool) {
         if check_on() {
             hash = Some(hash_runs(tiled, &late.shape.runs));
         }
-        crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
+        crate::texture::detile_into(&late.shape.layout, tiled, at, f.total, &f.parts)
     });
     let counted = if by_drain { 0 } else { f.total };
     if !settle(Bytes::Read(detiled.then_some((buffer, offset)), counted)) {
@@ -3598,7 +3602,7 @@ fn feed_made(
                 add(if host.fed() { EVENT_LOST } else { counts.left + kind }, 1);
                 continue;
             };
-            if !crate::texture::detile_into(&layout, &tiled[..layout.size as usize], data, &f.parts) {
+            if !crate::texture::detile_into(&layout, &tiled[..layout.size as usize], data, f.total, &f.parts) {
                 add(NOT_DETILED, 1);
                 if host.fed() {
                     add(EVENT_LOST, 1);
