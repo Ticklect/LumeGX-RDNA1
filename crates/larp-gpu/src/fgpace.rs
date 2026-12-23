@@ -118,6 +118,9 @@ struct Frame<T> {
     since: Instant,
     /// The generated ones; the title's own is shown after them.
     each: u32,
+    /// The title's own picture alone, with none generated to it: what a step
+    /// after the last picture is reckoned for, and when it is due, once known.
+    alone: Option<(u32, Option<Instant>)>,
     /// How many of them have been shown or let go.
     past: u32,
     /// When the first was made: the others' steps start here.
@@ -153,8 +156,10 @@ pub(crate) struct Told {
     pub(crate) made_later: u64,
     /// The title's own pictures shown before their time, for the next frame.
     pub(crate) late: u64,
-    /// Generated pictures let go.
-    pub(crate) let_go: u64,
+    /// Generated pictures let go: another one was due by then.
+    pub(crate) overdue: u64,
+    /// Generated pictures let go for the next frame, which was there.
+    pub(crate) overtaken: u64,
 }
 
 /// The frames whose pictures are still to show, in the order of their presents.
@@ -165,12 +170,14 @@ pub(crate) struct Line<T> {
     before: Option<Instant>,
     /// The last look at what the card has made.
     looked: Option<Instant>,
+    /// When the last picture was given out to be shown.
+    last: Option<Instant>,
     pub(crate) told: Told,
 }
 
 impl<T: Clone> Line<T> {
     pub(crate) fn new() -> Line<T> {
-        Line { frames: VecDeque::new(), cadence: Cadence::new(), before: None, looked: None, told: Told::default() }
+        Line { frames: VecDeque::new(), cadence: Cadence::new(), before: None, looked: None, last: None, told: Told::default() }
     }
 
     /// Whether one frame more needs the oldest shown out first ([`Line::out`]).
@@ -186,7 +193,14 @@ impl<T: Clone> Line<T> {
     /// A frame presented at `since` with `each` pictures generated to it. The
     /// steps start when it is made or, not `from_made`, at the present.
     pub(crate) fn push(&mut self, made_at: u64, since: Instant, each: u32, from_made: bool, of: T) {
-        self.frames.push_back(Frame { made_at, since, each, past: 0, from: (!from_made).then_some(since), of });
+        self.frames.push_back(Frame { made_at, since, each, alone: None, past: 0, from: (!from_made).then_some(since), of });
+    }
+
+    /// A frame with its own picture alone (its generation failed, or began anew):
+    /// shown at once, or a step after the last picture if that one is less than half
+    /// a step old. A step as with `each` pictures generated.
+    pub(crate) fn push_alone(&mut self, made_at: u64, since: Instant, each: u32, of: T) {
+        self.frames.push_back(Frame { made_at, since, each: 0, alone: Some((each, None)), past: 0, from: None, of });
     }
 
     /// The next frame does not follow the last one here: no step is taken between them.
@@ -196,13 +210,14 @@ impl<T: Clone> Line<T> {
 
     /// The oldest frame leaves the line: its own picture, to be shown at once.
     /// Its generated ones are let go.
-    pub(crate) fn out(&mut self) -> Option<Due<T>> {
+    pub(crate) fn out(&mut self, now: Instant) -> Option<Due<T>> {
         let frame = self.frames.pop_front()?;
         if frame.from.is_none() {
             self.broken();
         }
         self.told.late += 1;
-        self.told.let_go += u64::from(frame.each - frame.past);
+        self.told.overtaken += u64::from(frame.each - frame.past);
+        self.last = Some(now);
         Some(Due { shown: Shown::Kept, made_at: frame.made_at, of: frame.of })
     }
 
@@ -230,6 +245,14 @@ impl<T: Clone> Line<T> {
     /// What to do `now`; `made` says whether our fence has reached a value. A
     /// picture returned is out of the line.
     pub(crate) fn next(&mut self, now: Instant, by_card: bool, made: impl Fn(u64) -> bool) -> Next<T> {
+        let next = self.due(now, by_card, made);
+        if matches!(next, Next::Show(_)) {
+            self.last = Some(now);
+        }
+        next
+    }
+
+    fn due(&mut self, now: Instant, by_card: bool, made: impl Fn(u64) -> bool) -> Next<T> {
         if by_card {
             self.look(now, &made);
         }
@@ -238,6 +261,19 @@ impl<T: Clone> Line<T> {
         let interval = self.cadence.interval();
         let Some(frame) = self.frames.front_mut() else { return Next::Idle };
         let due = |shown, frame: &Frame<T>| Next::Show(Due { shown, made_at: frame.made_at, of: frame.of.clone() });
+        if let Some((each, at)) = &mut frame.alone {
+            let step = interval / (*each + 1);
+            let at = *at.get_or_insert_with(|| match self.last {
+                Some(last) if now < last + step / 2 => last + step,
+                _ => now,
+            });
+            if at > now && !over {
+                return Next::In(if by_card { (at - now).min(LOOK) } else { at - now });
+            }
+            let own = due(Shown::Kept, frame);
+            self.frames.pop_front();
+            return own;
+        }
         if frame.past == 0 {
             frame.past = 1;
             return due(Shown::Generated(0), frame);
@@ -270,8 +306,12 @@ impl<T: Clone> Line<T> {
             return Next::In(if by_card && self.frames.len() > 1 { left.min(LOOK) } else { left });
         }
         while frame.past < frame.each && (over || at(frame.past + 1) <= now) {
+            if at(frame.past + 1) <= now {
+                self.told.overdue += 1;
+            } else {
+                self.told.overtaken += 1;
+            }
             frame.past += 1;
-            self.told.let_go += 1;
         }
         if frame.past < frame.each {
             frame.past += 1;
@@ -405,7 +445,7 @@ mod tests {
             }
             if present <= wake {
                 if !p.by_card {
-                    while let Some(due) = line.out() {
+                    while let Some(due) = line.out(start + us(now)) {
                         show(due, now, &mut screen);
                     }
                     if n > 0 {
@@ -464,7 +504,7 @@ mod tests {
             assert!(s.steps.iter().all(|&step| (step - 1.0).abs() <= slack), "{p:?}: {:?}", s.steps);
             assert!(s.first_after == Duration::ZERO, "{p:?}: {:?}", s.first_after);
             assert!(s.own_after < us(3_100), "{p:?}: {:?}", s.own_after);
-            assert!(s.most_waiting <= 3 && s.told.let_go <= 2 && s.told.made_later == 0, "{p:?}: {:?}", s.told);
+            assert!(s.most_waiting <= 3 && s.told.overdue + s.told.overtaken <= 2 && s.told.made_later == 0, "{p:?}: {:?}", s.told);
         }
     }
 
@@ -583,19 +623,51 @@ mod tests {
         assert_eq!(shown(&mut l, 7), None);
         assert_eq!(shown(&mut l, 9), Some(Shown::Generated(1)));
         assert_eq!(shown(&mut l, 10), None);
-        assert_eq!((l.told.let_go, l.frames.len()), (0, 1));
+        assert_eq!((l.told.overdue, l.frames.len()), (0, 1));
         let mut l = line();
         assert_eq!(shown(&mut l, 17), Some(Shown::Generated(2)));
         assert_eq!(shown(&mut l, 60), Some(Shown::Kept));
-        assert_eq!((l.told.let_go, l.told.late), (1, 0));
+        assert_eq!((l.told.overdue, l.told.late), (1, 0));
         let mut l = line();
         assert_eq!(shown(&mut l, 60), Some(Shown::Kept));
         assert_eq!(shown(&mut l, 60), None);
-        assert_eq!(l.told.let_go, 2);
+        assert_eq!((l.told.overdue, l.told.overtaken), (2, 0));
         // Shown out: the title's own at once.
         let mut l = line();
-        assert_eq!(l.out().map(|due| due.shown), Some(Shown::Kept));
-        assert_eq!((l.told.let_go, l.told.late, l.frames.len()), (2, 1, 0));
+        assert_eq!(l.out(start).map(|due| due.shown), Some(Shown::Kept));
+        assert_eq!((l.told.overdue, l.told.overtaken, l.told.late, l.frames.len()), (0, 2, 1, 0));
+    }
+
+    #[test]
+    fn a_picture_alone_keeps_its_distance_from_the_last_one() {
+        let start = Instant::now();
+        // The last picture was shown at 0; steps of 16 ms.
+        let after = |came: u64, next_made: bool| {
+            let mut line = Line::new();
+            (0..40).for_each(|_| line.presented(ms(32)));
+            line.last = Some(start);
+            line.push_alone(1, start + ms(came), 1, ());
+            if next_made {
+                line.push(2, start + ms(came), 1, true, ());
+            }
+            let mut now = start + ms(came);
+            loop {
+                match line.next(now, true, |_| true) {
+                    Next::Show(due) => {
+                        assert_eq!((due.shown, line.told.late), (Shown::Kept, 0));
+                        return (now - start).as_millis() as u64;
+                    }
+                    Next::In(d) => now += d,
+                    Next::Idle => unreachable!(),
+                }
+            }
+        };
+        assert_eq!(after(1, false), 16);
+        assert_eq!(after(7, false), 16);
+        assert_eq!(after(9, false), 9);
+        assert_eq!(after(40, false), 40);
+        // The card has the next frame already: it is not held up.
+        assert_eq!(after(1, true), 1);
     }
 
     /// The card stands still for two frames and then has both: no pace is taken from it.

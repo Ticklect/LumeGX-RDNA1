@@ -149,6 +149,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Anti-aliasing comes back when the upscaler goes back to the game's own.** With DLSS, FSR or XeSS the game's TAA is held at 0; that 0 could be taken for the game's own value, and the picture then stayed without any anti-aliasing after the switch. (Found and fixed by Ticklect.)
 - `LARP_FRAME_GENERATOR=3` (MVFG) and `LARP_UPSCALER=4` (XeSS) are taken as the documents say, `LARP_UPSCALER_SCALE` also takes a percentage, and a `LARP_KEEP_GAME_TAA` that is no yes or no is named in the log. (From Ticklect.)
 - XeSS: a refusal of its settings is noticed and said, and a context that cannot be started is not tried again at every frame. (From Ticklect.)
+- - **Frame generation: a frame whose generated picture failed, or that starts after a cut or a new window size, no longer comes right behind the picture before it**, and the pictures that waited keep their times. The log now says why generated pictures were let go. (After ideas of Ticklect's.)
 
 ### Logs and reports
 

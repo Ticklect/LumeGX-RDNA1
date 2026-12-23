@@ -601,7 +601,12 @@ static NO_CAMERA: AtomicU64 = AtomicU64::new(0);
 static STEPPED_ASIDE: AtomicU64 = AtomicU64::new(0);
 static RESETS: AtomicU64 = AtomicU64::new(0);
 static LATE: AtomicU64 = AtomicU64::new(0);
-static DROPPED: AtomicU64 = AtomicU64::new(0);
+static DROPPED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Why they were let go: another one was due, the next frame was there, the
+/// swap chain's buffers were made again.
+const OVERDUE: usize = 0;
+const OVERTAKEN: usize = 1;
+const RESIZED: usize = 2;
 static COPIED: AtomicU64 = AtomicU64::new(0);
 static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
 /// FSR generations the car fix ([`crate::fgcar`]) was on for, without its mask.
@@ -1217,6 +1222,16 @@ impl Presenting {
         }
     }
 
+    /// The title's own picture of its last frame with nothing before it, behind those
+    /// that wait, and not right behind the last one shown ([`fgpace::Line::push_alone`]).
+    fn queue_kept(&mut self, host: &Host, now: Instant, each: u32) {
+        let made_at = self.makes.sent;
+        if let Some(of) = self.source() {
+            self.line.push_alone(made_at, now, each, of);
+            self.show_due(host);
+        }
+    }
+
     /// Puts one of our pictures into the swap chain's buffer on a list of ours,
     /// with the planes over it, then presents it.
     fn put(&mut self, host: &Host, &Due { shown, made_at, of: Source { ref pictures, .. } }: &Due<Source>) {
@@ -1336,7 +1351,7 @@ impl Presenting {
     /// The oldest frame that waits is shown out: its generated pictures are let go
     /// and the title's own is shown now. False: none waits.
     fn show_out(&mut self, host: &Host) -> bool {
-        let Some(due) = self.line.out() else { return false };
+        let Some(due) = self.line.out(Instant::now()) else { return false };
         self.show(host, &due);
         self.tally();
         true
@@ -1355,7 +1370,8 @@ impl Presenting {
         MADE_US.fetch_add(told.made_after.as_micros() as u64, Relaxed);
         MADE_LATER.fetch_add(told.made_later, Relaxed);
         LATE.fetch_add(told.late, Relaxed);
-        DROPPED.fetch_add(told.let_go, Relaxed);
+        DROPPED[OVERDUE].fetch_add(told.overdue, Relaxed);
+        DROPPED[OVERTAKEN].fetch_add(told.overtaken, Relaxed);
     }
 
     /// Shows what is due; how long nothing more is (`None`: until a frame comes).
@@ -2151,11 +2167,12 @@ pub(crate) fn present(
                 give_up(generator, format_args!("{FAILURES_TO_GIVE_UP} generations failed in a row, the last: {why}"));
             }
         }
-        // The title's picture is in ours: shown from there, once.
+        // The title's picture is in ours: shown from there, once, in its turn.
         p.anew = true;
         p.earlier = None;
-        p.catch_up(host);
-        p.show_kept(host);
+        p.queue_kept(host, now, each);
+        drop(presenting);
+        WAITING.notify_one();
         return true;
     }
     p.failures = 0;
@@ -2174,8 +2191,9 @@ pub(crate) fn present(
     // Started anew, the generator had no frame before this one: what it made is at
     // best this picture again, at worst a flash of nothing. (From clancy-larp.)
     if reset {
-        p.catch_up(host);
-        p.show_kept(host);
+        p.queue_kept(host, now, each);
+        drop(presenting);
+        WAITING.notify_one();
         return true;
     }
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
@@ -2198,14 +2216,15 @@ pub(crate) fn before_resize() -> bool {
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return true };
     // (Let go. The graphics queue may wait for them to be given back.)
-    while let Some(due) = p.line.out() {
-        DROPPED.fetch_add(1, Relaxed);
+    p.tally();
+    while let Some(due) = p.line.out(Instant::now()) {
         if let Some(own) = presentqueue::own() {
             own.give_back(due.of.free_at);
         }
     }
     p.line.broken();
     p.line.told.late = 0;
+    DROPPED[RESIZED].fetch_add(std::mem::take(&mut p.line.told.overtaken), Relaxed);
     p.tally();
     p.anew = true;
     p.earlier = None;
@@ -2228,7 +2247,7 @@ pub(crate) fn before_resize() -> bool {
 fn shown_pacing(clock: &mut Clock) {
     static LOGGED: Mutex<Option<Instant>> = Mutex::new(None);
     static LATE_LOGGED: AtomicU64 = AtomicU64::new(0);
-    static DROPPED_LOGGED: AtomicU64 = AtomicU64::new(0);
+    static DROPPED_LOGGED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
     let counts = clock.counts();
     let now = Instant::now();
     let mut logged = held(&LOGGED);
@@ -2252,12 +2271,15 @@ fn shown_pacing(clock: &mut Clock) {
     let mean = |(sum, most, n): (f64, f64, u32)| (sum / f64::from(n.max(1)), most);
     let (making, waited) = (mean(taken.making), mean(taken.waited));
     let late = LATE.load(Relaxed);
-    let dropped = DROPPED.load(Relaxed);
+    let dropped = [OVERDUE, OVERTAKEN, RESIZED].map(|why| {
+        let now = DROPPED[why].load(Relaxed);
+        now.wrapping_sub(DROPPED_LOGGED[why].swap(now, Relaxed))
+    });
     let made = MADE.swap(0, Relaxed);
     tracing::info!(
         "frame generation: pictures shown {:.1} a second; between them shortest {:.1} ms, median {:.1}, 95th \
          percentile {:.1}, longest {:.1} (by the card's clock); {} of {} under 8 ms, {} over 25 ms; {} of the title's \
-         own shown late, {} generated let go; the first made {:.1} ms after the title's present, {} of {} later than \
+         own shown late, {} generated let go ({} overdue, {} for the next frame, {} at a resize); the first made {:.1} ms after the title's present, {} of {} later than \
          waited for; generating {:.1} ms on the card (longest {:.1}), then {:.1} until its list ran (longest \
          {:.1}: the swap chain's buffer free, the card come to it); Present calls {:.2} ms each (longest {:.1}), on {}; the title's queue told to wait for a picture {} times",
         times.len() as f64 / since.as_secs_f64(),
@@ -2269,7 +2291,10 @@ fn shown_pacing(clock: &mut Clock) {
         times.len(),
         over(25.0),
         late.wrapping_sub(LATE_LOGGED.swap(late, Relaxed)),
-        dropped.wrapping_sub(DROPPED_LOGGED.swap(dropped, Relaxed)),
+        dropped.iter().sum::<u64>(),
+        dropped[OVERDUE],
+        dropped[OVERTAKEN],
+        dropped[RESIZED],
         MADE_US.swap(0, Relaxed) as f64 / 1e3 / made.max(1) as f64,
         MADE_LATER.swap(0, Relaxed),
         made,
@@ -2334,7 +2359,7 @@ pub(crate) fn report(frames: f64) {
         take(&NO_CAR_MASK) / frames,
         take(&RESETS) / frames,
         take(&LATE) / frames,
-        take(&DROPPED) / frames,
+        DROPPED.iter().map(take).sum::<f64>() / frames,
         UNSUBMITTED.swap(0, Relaxed),
         FEATURES[dlss].load(Relaxed),
         FEATURES[fsr].load(Relaxed),
