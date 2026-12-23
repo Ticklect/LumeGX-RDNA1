@@ -122,7 +122,7 @@ fn barrier(this: This, target: This, from: u32, to: u32) {
     there.layout = [from, to];
     let there: [Texture; 1] = [there];
     barriers::record_textures(list.list(), &there);
-    list.stated(&copy, WHOLE, to, to == LAYOUT_RENDER_TARGET, false);
+    list.stated(&copy, WHOLE, [from, to], [false; 2], to == LAYOUT_RENDER_TARGET, false);
 }
 
 /// The texels that differ from the picture, by half (smooth, noise).

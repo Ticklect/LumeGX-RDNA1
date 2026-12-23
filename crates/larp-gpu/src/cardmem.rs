@@ -117,6 +117,55 @@ pub(crate) fn layer_budget(system: u64) -> u64 {
     budget_of(system, ASKED.load(Relaxed))
 }
 
+/// Bytes of the card held for a test ([`hold_for_test`]).
+static HELD_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// The system's budget and use without what a test holds of the card.
+pub(crate) fn without_held([budget, used]: [u64; 2]) -> [u64; 2] {
+    let held = HELD_BYTES.load(Relaxed);
+    [budget.saturating_sub(held), used.saturating_sub(held)]
+}
+
+/// `LARP_TEST_CARD_HELD` (MB), for tests of a smaller card, or of one other
+/// programs use: that much of the card's memory held for the run at the
+/// highest residency priority, and taken off the budget and the use the
+/// layer goes by. Once, with the host's device made. What it holds counts
+/// against the PC's commit limit too.
+pub(crate) fn hold_for_test(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::core::Interface;
+    let Some(mb) = std::env::var("LARP_TEST_CARD_HELD").ok().and_then(|v| v.trim().parse::<u64>().ok()) else {
+        return;
+    };
+    const PART: u64 = 256;
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: PART << 20,
+        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    };
+    let mut parts = 0;
+    for _ in 0..mb.div_ceil(PART) {
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation on a live device; one live pageable and one
+        // priority for it.
+        unsafe {
+            if device.CreateHeap(&desc, &mut heap).is_err() {
+                break;
+            }
+            let Some(heap) = heap else { break };
+            if let (Ok(device), Ok(pageable)) = (device.cast::<ID3D12Device1>(), heap.cast::<ID3D12Pageable>()) {
+                let _ = device.SetResidencyPriority(1, [Some(pageable)].as_ptr(), [D3D12_RESIDENCY_PRIORITY_MAXIMUM].as_ptr());
+            }
+            // For the run.
+            std::mem::forget(heap);
+        }
+        parts += 1;
+    }
+    HELD_BYTES.store((parts * PART) << 20, Relaxed);
+    tracing::warn!("test: {} MB of the card's memory held", parts * PART);
+}
+
 /// The lower of the system's budget `system` and the launch's `asked`, 0 being neither.
 fn budget_of(system: u64, asked: u64) -> u64 {
     if asked != 0 && (system == 0 || asked < system) { asked } else { system }
@@ -134,6 +183,48 @@ fn reserve_for(switch: crate::caps::Switch, uma: bool, budget: u64) -> bool {
         Switch::On => true,
         Switch::Auto => budget != 0 && budget < SMALL_CARD,
     }
+}
+
+/// Whether the streamed textures' heaps are compacted while the card is short of memory
+/// (`crate::mips::compact`) with `LARP_TEXHEAP_COMPACT` `switch`: `auto` on a small card
+/// ([`SMALL_CARD`]; `budget`: the layer's at the start, 0 not known), `1` on any card of its own
+/// memory, `0` never. Not where the card's memory is the PC's (`uma`), as for the reservation.
+fn compact_for(switch: crate::caps::Switch, uma: bool, budget: u64) -> bool {
+    reserve_for(switch, uma, budget)
+}
+
+/// [`compact_for`] on this host, said once by its caller's one ask.
+pub(crate) fn compacts(host: &crate::host::Host) -> bool {
+    let budget = layer_budget(host.caps.local_budget);
+    let switch = crate::caps::Switch::from_env_or("LARP_TEXHEAP_COMPACT", crate::caps::Switch::Auto);
+    let on = compact_for(switch, host.caps.uma, budget);
+    crate::caps::said(
+        "the streamed textures' heaps compacted while the card is short of memory (LARP_TEXHEAP_COMPACT)",
+        "LARP_TEXHEAP_COMPACT",
+        on,
+        &if host.caps.uma {
+            "the card's memory is the PC's".to_owned()
+        } else {
+            format!(
+                "a budget of {} MB, {} {} MB",
+                budget >> 20,
+                if budget != 0 && budget < SMALL_CARD { "under" } else { "not under" },
+                SMALL_CARD >> 20
+            )
+        },
+    );
+    on
+}
+
+/// Whether the card is short of memory now: its use with the free space the streamed textures'
+/// heaps are to have ([`Figures::reserve`]) is past the target, where `crate::mips` drops kept
+/// textures too. No with no figures.
+pub(crate) fn short() -> bool {
+    figures().is_some_and(|f| short_by(&f))
+}
+
+fn short_by(f: &Figures) -> bool {
+    f.used.saturating_add(f.reserve()) > f.target()
 }
 
 /// What to reserve: the layer's `budget`, at most what the system says can still be reserved
@@ -1180,6 +1271,28 @@ mod placement_budget_tests {
         let mut l = Look::NONE;
         l.sample(figures, 0);
         l
+    }
+
+    #[test]
+    fn heaps_are_compacted_on_small_cards_only_unless_asked() {
+        use crate::caps::Switch::{Auto, Off, On};
+        for (gb, small) in [(4, true), (6, true), (8, true), (9, true), (10, false), (12, false), (32, false)] {
+            assert_eq!(compact_for(Auto, false, gb << 30), small, "{gb} GB");
+            assert!(compact_for(On, false, gb << 30));
+            assert!(!compact_for(Off, false, gb << 30));
+            assert!(!compact_for(On, true, gb << 30));
+        }
+        assert!(!compact_for(Auto, false, 0));
+    }
+
+    #[test]
+    fn a_card_is_short_where_the_target_leaves_no_reserve() {
+        // A budget of 7,168 MB: the target 6,720, the reserve 448.
+        let budget = 7 << 30;
+        assert!(!short_by(&figures(6272 << 20, budget)));
+        assert!(short_by(&figures(6273 << 20, budget)));
+        assert!(short_by(&figures(9 << 30, budget)));
+        assert!(!short_by(&figures(6 << 30, 32 << 30)));
     }
 
     #[test]

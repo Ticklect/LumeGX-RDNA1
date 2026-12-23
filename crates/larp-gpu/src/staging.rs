@@ -32,7 +32,9 @@
 //!
 //! What the users keep for it: a piece's bytes are read and its copy queued
 //! in one section of the user's lock, the cut included, so that a later
-//! copy holds later bytes whichever threads make them.
+//! copy holds later bytes whichever threads make them. (The buffer objects'
+//! closes read theirs with the lock let go, and keep that order for each
+//! object themselves: `crate::shadow`'s `close_upload`.)
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 

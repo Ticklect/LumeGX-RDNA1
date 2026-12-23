@@ -503,6 +503,11 @@ pub(crate) struct Hosted {
     /// it: the shader-read state ([`SHADER_READ`]); with a copy source too
     /// for a loaded handle's texture ([`Hosted::for_loaded`]).
     rest: D3D12_RESOURCE_STATES,
+    /// The heap it lies in, asked for once ([`Hosted::heap`]; 0: not yet).
+    heap: AtomicU64,
+    /// The frame it was made in as another texture's new place
+    /// ([`Hosted::moved_to`]); [`NEVER_MOVED`] for any other.
+    moved: u64,
     /// Diagnostics: the first title level from which every level's bytes
     /// were there at its last read that went into a copy
     /// (`crate::texlevels::NEVER_READ`, `NONE_THERE`), for `crate::texlevels`.
@@ -513,6 +518,11 @@ pub(crate) struct Hosted {
 unsafe impl Send for Hosted {}
 // SAFETY: as above.
 unsafe impl Sync for Hosted {}
+
+/// [`Hosted`]'s `moved` of a texture that is no other's new place.
+const NEVER_MOVED: u64 = u64::MAX;
+/// [`Hosted`]'s `heap` of a texture in no heap of the pools'.
+const NO_HEAP: u64 = u64::MAX;
 
 /// Host textures of the registry alive, and their bytes; made and retired
 /// by event kind (and those of mip handles), since the start.
@@ -530,6 +540,11 @@ fn size_class(bytes: u64) -> usize {
 }
 static MADE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Pool `pool`'s heap `id` (`crate::texheap::HeapFill`) as one number.
+pub(crate) fn heap_key(pool: u32, id: u64) -> u64 {
+    u64::from(pool) << 48 | id
+}
+
 /// Host textures of the registry made, by who needed them first
 /// ([`Maker`]), and those the host had no memory for; those made with
 /// another description than the one their footprints were worked out from
@@ -567,9 +582,68 @@ impl Hosted {
             left: AtomicBool::new(false),
             entries: Default::default(),
             rest: SHADER_READ,
+            heap: AtomicU64::new(0),
+            moved: NEVER_MOVED,
             #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
         })
+    }
+
+    /// This texture at another place (`crate::mips::compact`): `texture`, made
+    /// like it in the copy destination state and of `bytes` on the card, in
+    /// frame `frame`. It holds nothing yet: a copy of every subresource of
+    /// this one is to be queued into it, and it has had no drain.
+    pub(crate) fn moved_to(&self, texture: ID3D12Resource, bytes: u64, frame: u64) -> Arc<Hosted> {
+        ALIVE[0].fetch_add(1, Relaxed);
+        ALIVE[1].fetch_add(bytes, Relaxed);
+        let sized = &ALIVE_BY[size_class(bytes)];
+        sized[0].fetch_add(1, Relaxed);
+        sized[1].fetch_add(bytes, Relaxed);
+        MADE[self.kind].fetch_add(1, Relaxed);
+        Arc::new(Hosted {
+            desc: self.desc,
+            title: self.title,
+            made: OnceLock::from(Some((texture, bytes))),
+            kind: self.kind,
+            ready: AtomicBool::new(false),
+            sent: AtomicU64::new(0),
+            queued: Default::default(),
+            left: AtomicBool::new(false),
+            entries: Default::default(),
+            rest: self.rest,
+            heap: AtomicU64::new(0),
+            moved: frame,
+            #[cfg(feature = "diagnostics")]
+            present: std::sync::atomic::AtomicU32::new(self.present.load(Relaxed)),
+        })
+    }
+
+    /// The heap it lies in as one number (pool and heap,
+    /// `crate::texheap::heap_of`), `None` where it has none or was not made.
+    /// The first ask reads the texture's piece.
+    pub(crate) fn heap(&self) -> Option<u64> {
+        let known = self.heap.load(Relaxed);
+        if known != 0 {
+            return (known != NO_HEAP).then_some(known);
+        }
+        let heap = crate::texheap::heap_of(self.made()?).map(|(pool, id)| heap_key(pool, id));
+        self.heap.store(heap.unwrap_or(NO_HEAP), Relaxed);
+        heap
+    }
+
+    /// [`Hosted::heap`] as far as it was asked for: `None`: not yet.
+    pub(crate) fn heap_known(&self) -> Option<Option<u64>> {
+        match self.heap.load(Relaxed) {
+            0 => None,
+            NO_HEAP => Some(None),
+            heap => Some(Some(heap)),
+        }
+    }
+
+    /// The frame it was moved to its place in, if it was
+    /// ([`Hosted::moved_to`]).
+    pub(crate) fn moved(&self) -> Option<u64> {
+        (self.moved != NEVER_MOVED).then_some(self.moved)
     }
 
     /// For the levels of a mip handle's `shape` (`crate::mips`): described,
@@ -699,7 +773,7 @@ impl Hosted {
     /// after its first copy: the copy is on the queue, and every submission
     /// sent before it has finished (the host's one queue runs them in
     /// order).
-    fn copied_before_any_reader(&self) -> bool {
+    pub(crate) fn copied_before_any_reader(&self) -> bool {
         let sent = self.sent.load(Relaxed);
         sent != 0 && crate::host::finished() + 1 >= sent
     }
@@ -715,6 +789,7 @@ impl Drop for Hosted {
         by[0].fetch_sub(1, Relaxed);
         by[1].fetch_sub(bytes, Relaxed);
         RETIRED[self.kind].fetch_add(1, Relaxed);
+        crate::freedtex::owner_let_go(&texture);
         // A running submission may still read it.
         crate::host::retire(texture);
     }
@@ -2803,6 +2878,11 @@ pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) -> bool {
 /// `address` (a mip handle's, `crate::mips`).
 pub(crate) fn slots_showing(address: u64) -> Vec<u64> {
     with_registry(|r| r.by_address.get(&address).map(|v| v.iter().map(|(h, _)| *h).collect()).unwrap_or_default())
+}
+
+/// How many [`slots_showing`] has.
+pub(crate) fn slots_shown(address: u64) -> usize {
+    with_registry(|r| r.by_address.get(&address).map_or(0, |v| v.len()))
 }
 
 /// `len` bytes of the upload memory the registry's copies are cut from: the

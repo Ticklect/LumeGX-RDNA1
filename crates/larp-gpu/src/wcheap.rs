@@ -756,12 +756,16 @@ pub fn unlocking(lock: Lock) {
         crate::copyback::readbacks::closing(&rb);
         return;
     }
+    // A read lock's opening is not counted ([`locked`]), so its close counts
+    // nothing down: a write lock open at the same pointer stays open. (Found
+    // by larp, 323edde0e.)
+    if lock.mode == 1 {
+        return;
+    }
     // A buffer object of `crate::bufobj`: the whole object goes up from
     // title memory, whether the lock's opening was seen or not; before its
     // first use nothing does.
-    if lock.mode != 1
-        && let Some(object) = lock_object(&lock)
-    {
+    if let Some(object) = lock_object(&lock) {
         crate::bufobj::lock_closing(&object);
         let how = crate::shadow::object_written(&object);
         crate::bufobj::closed(&object, how);
@@ -787,7 +791,7 @@ pub fn unlocking(lock: Lock) {
     };
     // A taken buffer: no final range; the whole buffer goes up from title
     // memory to its copy ahead of the next submission.
-    if seen.is_some() && lock.mode != 1 && is_taken(&resource) {
+    if seen.is_some() && is_taken(&resource) {
         let now = crate::shadow::taken_written(resource.memory as u64);
         if registry_on()
             && let Some(b) = registry().get_mut(&resource.memory)
@@ -1561,5 +1565,32 @@ pub(crate) mod check {
             CHANGED.load(Relaxed),
             UNREADABLE.load(Relaxed),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closing_a_read_lock_leaves_a_write_lock_open() {
+        const AT: usize = 0x7100_2000_0000;
+        const LEN: usize = 0x1000;
+        crate::regions::reserved(AT, LEN, 0x2000_3000, 0x283, 0x2404, false);
+        assert!(crate::regions::in_wc_heap(AT, LEN));
+        let resource = Resource { mem_flags: 4, bind: 0, memory: AT, len: LEN };
+        let lock = |mode| Lock { ptr: AT, size: 256, mode, resource: Some(resource) };
+        let openers = || open().get(&AT).map(|o| o.openers);
+
+        locked(lock(2));
+        locked(lock(1));
+        unlocking(lock(1));
+        assert_eq!(openers(), Some(1));
+        assert!(!crate::finals::touches(AT, AT + 256), "still being written");
+        unlocking(lock(2));
+        assert_eq!(openers(), None);
+        assert!(crate::finals::touches(AT, AT + 256));
+
+        crate::finals::end(AT, AT + LEN, Ended::BufferReleased);
     }
 }

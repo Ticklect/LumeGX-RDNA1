@@ -49,6 +49,7 @@ use std::sync::Mutex;
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::host::{Host, HostList};
+use crate::resource::HostTexture;
 
 pub mod buffers;
 pub(crate) mod readbacks;
@@ -69,9 +70,13 @@ pub(crate) fn writes(state: u32) -> bool {
     state & WRITE_STATES != 0
 }
 
-/// A copy into a texture's readback buffer recorded behind a submission,
-/// sent in that frame: counted once the submission has run ([`ran`]).
-pub(crate) struct Back(Arc<buffers::Kept>, u64);
+/// A copy into a texture's readback buffer recorded behind a submission:
+/// the buffer, the host texture the copy reads, the frame it was sent in.
+/// Counted once the submission has run ([`ran`]), and it holds the texture
+/// until then: of a texture the title released while its first copy waited,
+/// that wait was the last hold, gone as the copy was recorded and before the
+/// card ran it (found by ka1qux, clancy-larp b8290b4).
+pub(crate) struct Back(Arc<buffers::Kept>, Arc<HostTexture>, u64);
 
 /// Whether an `Arc` in `items[index]` is the first occurrence of that allocation.
 fn first_pointer<T>(items: &[T], index: usize, pointer: impl Fn(&T) -> usize) -> bool {
@@ -225,12 +230,15 @@ pub(crate) fn mapped(
 /// (`crate::host` `HostList::layouts_submitted`), so each host texture's
 /// layouts are those the runs leave it in. The textures it takes to the
 /// copy layout and back go into `moved` (by host copy), for the order
-/// between the host queues.
+/// between the host queues. `alone` is set if the list has to go in an
+/// `ExecuteCommandLists` call of its own: a barrier of it begins a texture
+/// the runs ended (`crate::scopes`).
 pub(crate) fn behind(
     host: &Host,
     runs: &[&HostList],
     number: u64,
     moved: &mut Vec<usize>,
+    alone: &mut bool,
 ) -> Option<ID3D12CommandList> {
     let last = runs.last()?;
     // The textures read through a buffer that the runs' lists wrote.
@@ -255,6 +263,7 @@ pub(crate) fn behind(
         if !there.is_empty() {
             moved.push(Arc::as_ptr(copy) as usize);
         }
+        *alone |= there.iter().any(|b| b.sync[0] == crate::barriers::SYNC_NONE);
         to.extend(there);
         from.extend(back);
     }
@@ -273,15 +282,15 @@ pub(crate) fn behind(
     readbacks::recorded(last, buffer_copies, frame);
     buffers::sent(&kept, frame);
     if !kept.is_empty() {
-        last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
+        last.defer_texture_backs(kept.into_iter().map(|(k, copy)| Back(k, copy, frame)).collect());
     }
     Some(list)
 }
 
 /// The copies into textures' readback buffers of a submission that has
-/// run: counted (`buffers::ran`); nothing else is done with them.
+/// run: counted (`buffers::ran`), and the textures they read let go.
 pub(crate) fn ran(backs: Vec<Back>) {
-    for Back(k, sent) in backs {
+    for Back(k, _read, sent) in backs {
         buffers::ran(&k, sent);
     }
 }

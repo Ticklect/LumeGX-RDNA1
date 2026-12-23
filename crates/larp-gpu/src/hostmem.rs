@@ -172,6 +172,21 @@ static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 static ROUNDED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// [`ROUNDED`]'s bytes by pool.
 static ROUNDED_BY: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+/// Of [`ROUNDED`], what are render targets and depth textures: their count
+/// and the bytes added. (Such a texture needs a clear or a discard first
+/// where it is a piece of a heap; the others do not.)
+static ROUNDED_TARGETS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Shader-visible view heaps made since the start, and their views.
+static VIEW_HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A shader-visible heap of `views` views was made (`made`; else refused).
+/// Its memory, which no call reports, is in no pool.
+pub(crate) fn view_heap_made(views: u32, made: bool) {
+    if made {
+        VIEW_HEAPS[0].fetch_add(1, Ordering::Relaxed);
+        VIEW_HEAPS[1].fetch_add(u64::from(views), Ordering::Relaxed);
+    }
+}
 
 fn add(pool: Pool, place: Place, bytes: u64) {
     BYTES[pool as usize][place as usize].fetch_add(bytes, Ordering::Relaxed);
@@ -195,7 +210,8 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
     };
     let place = place_of(heap);
     let round = if place == Place::Card && bytes >= 64 << 10 { bytes.next_multiple_of(256 << 10) - bytes } else { 0 };
-    tag_rounded(resource, pool, place, bytes, round);
+    let target = desc.Flags.0 & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0) != 0;
+    tag_rounded(resource, pool, place, bytes, round, target);
 }
 
 /// `heap`, made for `pool` and used whole by it, is counted into it until
@@ -232,15 +248,19 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
 fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
-    tag_rounded(object, pool, place, bytes, 0);
+    tag_rounded(object, pool, place, bytes, 0, false);
 }
 
-fn tag_rounded(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64, round: u64) {
-    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes, round }));
+fn tag_rounded(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64, round: u64, target: bool) {
+    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes, round, target }));
     if round > 0 {
         ROUNDED[0].fetch_add(1, Ordering::Relaxed);
         ROUNDED[1].fetch_add(round, Ordering::Relaxed);
         ROUNDED_BY[pool as usize].fetch_add(round, Ordering::Relaxed);
+        if target {
+            ROUNDED_TARGETS[0].fetch_add(1, Ordering::Relaxed);
+            ROUNDED_TARGETS[1].fetch_add(round, Ordering::Relaxed);
+        }
     }
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
@@ -269,6 +289,8 @@ struct Tag {
     bytes: u64,
     /// [`ROUNDED`]'s bytes for it.
     round: u64,
+    /// A render target or depth texture ([`ROUNDED_TARGETS`]).
+    target: bool,
 }
 
 #[repr(C)]
@@ -316,6 +338,10 @@ impl Tag {
                 ROUNDED[0].fetch_sub(1, Ordering::Relaxed);
                 ROUNDED[1].fetch_sub(tag.round, Ordering::Relaxed);
                 ROUNDED_BY[tag.pool as usize].fetch_sub(tag.round, Ordering::Relaxed);
+                if tag.target {
+                    ROUNDED_TARGETS[0].fetch_sub(1, Ordering::Relaxed);
+                    ROUNDED_TARGETS[1].fetch_sub(tag.round, Ordering::Relaxed);
+                }
             }
         }
         left
@@ -442,7 +468,8 @@ pub(crate) fn second() {
 /// the layer's account on the card and its five largest pools there. A use
 /// that climbs at the title's frame reset and does not come back down is
 /// memory the former pool's host copies still hold. With packed uploaded
-/// copies (`crate::uppack`) their counts end it. A second line follows: how
+/// copies (`crate::uppack`) their counts end it. A second line has what is
+/// in no pool and the counts of what may hold it, a third how
 /// full each heap of the streamed textures' pools is (`crate::texheap::fill`).
 fn card_line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
     let Some([own, shared]) = groups else {
@@ -483,6 +510,23 @@ fn card_line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             mb(backing)
         )),
     );
+    let [allocators, copies, reset] = crate::allocators::alive();
+    let [heaps, views] = [0, 1].map(|i| VIEW_HEAPS[i].load(Ordering::Relaxed));
+    let pipelines = crate::pipeline::made_since_start();
+    let rounding = ROUNDED[1].load(Ordering::Relaxed);
+    tracing::info!(
+        "card memory in no pool: {} MB past the account and its rounding (the host's own: allocators, pipelines, view \
+         heaps, swap chain, upscaler). Alive: command allocators {allocators} ({copies} of the copy queue; {reset} reset \
+         and free), host lists {} ({} kept idle); made since the start: pipelines {} ({} from the cache), view heaps \
+         {heaps} with {views} views. Of the rounding, targets and depth {} MB in {} objects",
+        (own[1] as i64 - a.total(Place::Card) as i64 - rounding as i64) / (1 << 20),
+        crate::host::ALIVE[0].load(Ordering::Relaxed),
+        crate::list::idle_lists(),
+        pipelines[0] + pipelines[1],
+        pipelines[0],
+        mb(ROUNDED_TARGETS[1].load(Ordering::Relaxed)),
+        ROUNDED_TARGETS[0].load(Ordering::Relaxed),
+    );
     if let Some(fill) = crate::texheap::fill() {
         tracing::info!("card memory, streamed textures' heaps: {}", crate::texheap::fill_line(&fill));
     }
@@ -509,6 +553,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             .join(", ")
     };
     let card = a.total(Place::Card);
+    let [commit_left, commit_limit] = crate::commitmem::left_of();
     let system = groups.map_or_else(
         || "the system reports no figures".to_owned(),
         |[own, shared]| {
@@ -526,7 +571,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
     );
     tracing::debug!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
-         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
+         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}; commit left {} of a limit of {}",
         if passed { ", as the card's use passes its budget" } else { "" },
         mb(card),
         list(Place::Card),
@@ -544,11 +589,12 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
                 mb(largest),
                 match crate::wcdemand::figures() {
                     Some(([now, most, outside, refused], [commits, commit_ms, decommits, decommit_ms])) => format!(
-                        ", committed for it {} (at most {}), {outside} pages committed for an access outside an \
+                        ", committed for it {} (at most {}), not touched and not committed {}, {outside} pages committed for an access outside an \
                          allocation, {refused} commits refused, {commits:.1} commits ({commit_ms:.3} ms) and \
                          {decommits:.1} decommits ({decommit_ms:.3} ms) a frame",
                         mb(now),
-                        mb(most)
+                        mb(most),
+                        mb(crate::wcdemand::untouched())
                     ),
                     None => ", committed whole".to_owned(),
                 }
@@ -559,6 +605,8 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             0 => String::new(),
             n => format!("; {n} objects not counted (they took no private data)"),
         },
-        crate::cardmem::line(&a, kept)
+        crate::cardmem::line(&a, kept),
+        mb(commit_left),
+        mb(commit_limit)
     );
 }

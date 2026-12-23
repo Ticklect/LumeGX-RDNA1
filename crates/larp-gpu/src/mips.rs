@@ -235,6 +235,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use crate::descriptor::View;
 use crate::texevents::{Hosted, Shape};
 
+pub(crate) mod compact;
+
 /// The bit every handle has set and no address has.
 pub const HANDLE: u64 = 1 << 62;
 
@@ -1438,6 +1440,15 @@ fn cpu_image_of(r: &mut Record, shape: &Shape) -> Option<CpuImage> {
     })
 }
 
+/// Whether the texture shown stays, for a change to title level `first`
+/// whose own texture lacks pieces (not `whole`): the one shown is whole
+/// (`shown`: its first level then) and the change is to finer levels. A
+/// finer texture with a hole in it shows whatever was in that memory;
+/// a coarser whole one is only less sharp (larp 28141822d).
+fn keeps_shown(shown: Option<u32>, first: u32, whole: bool) -> bool {
+    !whole && shown.is_some_and(|coarser| first < coarser)
+}
+
 /// Completes `r`'s changes that are complete, oldest first: each only once
 /// the one before it is.
 fn advance(store: &mut Store, handle: u64, r: &mut Record) {
@@ -1536,6 +1547,22 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                 });
             }
         }
+    }
+    // (The title's target stays: a later change may bring what is missing,
+    // or drop the fine levels again. The change's texture goes with `hosted`:
+    // the uploads queued for it hold it until they have run.)
+    let shown = r.shown.as_ref().filter(|_| r.shown_whole).map(|(first, ..)| *first);
+    if keeps_shown(shown, c.first, whole) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                handle = format_args!("{handle:#x}"),
+                shown,
+                first = c.first,
+                "mip levels came with pieces missing: the whole texture shown stays (said once)"
+            );
+        });
+        return;
     }
     exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));
@@ -1756,7 +1783,14 @@ impl Store {
     /// The least recently kept texture leaves the store (counted): its
     /// bytes, none with nothing kept.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
-        let (_, name) = self.kept.pop_first()?;
+        let (&since, _) = self.kept.first_key_value()?;
+        self.drop_kept(since, frame)
+    }
+
+    /// The texture kept at `since` leaves the store (counted): its bytes,
+    /// none where none is kept from then (it was taken or dropped).
+    fn drop_kept(&mut self, since: u64, frame: u64) -> Option<u64> {
+        let name = self.kept.remove(&since)?;
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
@@ -1809,6 +1843,22 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 }
 
 #[cfg(test)]
+mod keeps_shown_tests {
+    use super::keeps_shown;
+
+    #[test]
+    fn only_a_finer_texture_with_a_hole_leaves_the_whole_one_shown() {
+        assert!(keeps_shown(Some(2), 0, false));
+        // Complete, nothing whole shown, the same levels, or a drop to
+        // coarser ones: the change's texture is shown.
+        assert!(!keeps_shown(Some(2), 0, true));
+        assert!(!keeps_shown(None, 0, false));
+        assert!(!keeps_shown(Some(2), 2, false));
+        assert!(!keeps_shown(Some(2), 3, false));
+    }
+}
+
+#[cfg(test)]
 mod kept_cap_tests {
     use super::{parse_kept_cap, small_card_kept_cap};
 
@@ -1839,10 +1889,25 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
+/// Every kept texture leaves the store: how many and their bytes. The host
+/// refused memory (`crate::shortmem`).
+pub(crate) fn let_go_kept() -> [u64; 2] {
+    let frame = crate::frame::current();
+    with_mips(|m| {
+        let mut gone = [0; 2];
+        while let Some(bytes) = m.store.drop_oldest(frame) {
+            gone[0] += 1;
+            gone[1] += bytes;
+        }
+        gone
+    })
+}
+
 /// The store's look at the card's memory once a submission
 /// (`Host::mips_send`).
 pub(crate) fn submission() {
     with_mips(|m| m.store.trim());
+    compact::submission();
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
@@ -1926,6 +1991,10 @@ struct Loading {
     /// upload and exchange (its texture is in its resting state from then).
     unsent: Option<Unsent>,
     sent: bool,
+    /// A resource object was at the handle once ([`object_asked`]): the
+    /// texture itself is in the title's hands, and stays at its place
+    /// ([`compact`]).
+    had_object: bool,
 }
 
 /// A loaded handle's upload memory, kept until its upload is on the queue.
@@ -1985,7 +2054,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         next_change: 0,
         cpu_slices: BTreeMap::new(),
         cpu_image: None,
-        loaded: Some(Box::new(Loading { field: false, told: false, objects: 0, unsent: None, sent: false })),
+        loaded: Some(Box::new(Loading { field: false, told: false, objects: 0, unsent: None, sent: false, had_object: false })),
     };
     let mut ops = Vec::new();
     match (&shape, &hosted) {
@@ -2149,6 +2218,7 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
         };
         if let Some(l) = r.loaded.as_mut() {
             l.objects += 1;
+            l.had_object = true;
         }
         Ok(hosted)
     });

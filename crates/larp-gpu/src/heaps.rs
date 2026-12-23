@@ -75,10 +75,27 @@ const SMALL_HEAP: u64 = 32 << 20;
 const _: () = assert!(SMALL_HEAP >= MOST && SMALL_HEAP.is_multiple_of(STEP) && HEAP.is_multiple_of(STEP));
 
 /// The size of the card's heaps made from now on ([`settle`]): [`HEAP`]
-/// until the host's budget is known. The heaps in the PC's memory stay at
-/// [`HEAP`]: the card's budget does not bound them, and upload memory is
-/// taken by the frame in large runs.
+/// until the host's budget is known.
 static CARD_HEAP: AtomicU64 = AtomicU64::new(HEAP);
+
+/// The size of the heaps in the PC's memory made from now on ([`settle`]):
+/// [`HEAP`], as upload memory is taken by the frame in large runs, or
+/// [`SMALL_HEAP`] on a PC whose commit limit is small, where what is free in
+/// them (250 to 350 MB of a heap's three kinds) is missed elsewhere.
+static PC_HEAP: AtomicU64 = AtomicU64::new(HEAP);
+/// The commit limit (memory and page file) under which it is.
+const SMALL_LIMIT: u64 = 40 << 30;
+
+/// [`PC_HEAP`] for `LARP_SMALL_HEAPS` `switch` and the commit limit `limit`
+/// (0: not known).
+fn pc_heap_for(switch: crate::caps::Switch, limit: u64) -> u64 {
+    use crate::caps::Switch;
+    match switch {
+        Switch::On => SMALL_HEAP,
+        Switch::Auto if limit != 0 && limit < SMALL_LIMIT => SMALL_HEAP,
+        _ => HEAP,
+    }
+}
 
 /// The card's heaps' size for `LARP_SMALL_HEAPS` `switch` and the layer's
 /// budget of the card's memory at the start, `budget` bytes (0: not known):
@@ -101,9 +118,9 @@ fn placed(len: u64) -> bool {
 }
 
 /// The size of a heap of `kind` made for a piece of `len` bytes, the card's
-/// heaps being `card` bytes: never smaller than the piece.
-fn heap_for(kind: Kind, len: u64, card: u64) -> u64 {
-    if kind == Kind::Card { card } else { HEAP }.max(len)
+/// heaps being `card` bytes and the PC's `pc`: never smaller than the piece.
+fn heap_for(kind: Kind, len: u64, card: u64, pc: u64) -> u64 {
+    if kind == Kind::Card { card } else { pc }.max(len)
 }
 
 /// Settles the card's heaps' size by the layer's budget of the card's
@@ -113,6 +130,15 @@ pub(crate) fn settle(budget: u64) {
     let switch = crate::caps::Switch::from_env_or("LARP_SMALL_HEAPS", crate::caps::Switch::Auto);
     let size = card_heap_for(switch, budget);
     CARD_HEAP.store(size, Ordering::Relaxed);
+    let limit = crate::commitmem::left_of()[1];
+    let pc = pc_heap_for(switch, limit);
+    PC_HEAP.store(pc, Ordering::Relaxed);
+    crate::caps::said(
+        "heaps of placed buffers in the PC's memory of 32 MB, not 128 (LARP_SMALL_HEAPS)",
+        "LARP_SMALL_HEAPS",
+        pc == SMALL_HEAP,
+        &format!("a commit limit of {} MB, small under {} MB", limit >> 20, SMALL_LIMIT >> 20),
+    );
     crate::caps::said(
         "card heaps of placed buffers of 32 MB, not 128 (LARP_SMALL_HEAPS)",
         "LARP_SMALL_HEAPS",
@@ -174,27 +200,20 @@ impl Heap {
 struct Pool {
     /// By number; `None`: released, the number free for the next heap made.
     heaps: Vec<Option<Heap>>,
-    /// Said once: no more heaps of this kind can be made.
+    /// Said once: no more heaps of this kind can be made. (Not after one
+    /// refused for want of memory: another is asked for by the rule of
+    /// `crate::shortmem`, and buffers are committed meanwhile; from Larp-Navi
+    /// 5174005.)
     refused: bool,
-    /// After a heap refused for want of memory: none is asked for again
-    /// before then ([`OOM_RETRY`]); buffers are committed meanwhile.
-    retry_at: Option<std::time::Instant>,
-    /// Whether a refusal for want of memory was said.
-    oom_said: bool,
 }
-
-/// How long after a heap refused for want of memory (`E_OUTOFMEMORY`, a card
-/// full for a moment) another is asked for. Any other failure stops heaps of
-/// that kind for the run, as before (from Larp-Navi 5174005).
-const OOM_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
 static POOLS: Mutex<[Pool; 4]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false, retry_at: None, oom_said: false },
-    Pool { heaps: Vec::new(), refused: false, retry_at: None, oom_said: false },
-    Pool { heaps: Vec::new(), refused: false, retry_at: None, oom_said: false },
-    Pool { heaps: Vec::new(), refused: false, retry_at: None, oom_said: false },
+    Pool { heaps: Vec::new(), refused: false },
+    Pool { heaps: Vec::new(), refused: false },
+    Pool { heaps: Vec::new(), refused: false },
+    Pool { heaps: Vec::new(), refused: false },
 ]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
@@ -246,14 +265,12 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         if pool.refused {
             return None;
         }
-        if let Some(at) = pool.retry_at {
-            if std::time::Instant::now() < at {
-                return None;
-            }
-            pool.retry_at = None;
-        }
     }
-    let size = heap_for(kind, len, CARD_HEAP.load(Ordering::Relaxed));
+    let size = heap_for(kind, len, CARD_HEAP.load(Ordering::Relaxed), PC_HEAP.load(Ordering::Relaxed));
+    let of = if kind == Kind::Card { crate::shortmem::Of::Card } else { crate::shortmem::Of::Pc };
+    if !crate::shortmem::may_ask(of, size) {
+        return None;
+    }
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: size,
         Properties: match kind {
@@ -274,19 +291,13 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
     let Some(heap) = made.as_ref().ok().and(heap) else {
-        let out_of_memory = made.as_ref().err().is_some_and(|e| e.code() == windows::Win32::Foundation::E_OUTOFMEMORY);
+        if let Some(e) = made.as_ref().err().filter(|e| crate::shortmem::for_want_of_memory(e)) {
+            crate::shortmem::refused(of, size, e);
+            return None;
+        }
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
-        if out_of_memory {
-            pool.retry_at = Some(std::time::Instant::now() + OOM_RETRY);
-            if !std::mem::replace(&mut pool.oom_said, true) {
-                tracing::warn!(
-                    kind = kind as usize,
-                    "no heap for placed buffers for want of memory: buffers of this kind are committed for a second, \
-                     then a heap is asked for again (said once)"
-                );
-            }
-        } else if !pool.refused {
+        if !pool.refused {
             pool.refused = true;
             tracing::warn!(
                 kind = kind as usize,
@@ -296,6 +307,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
+    crate::shortmem::granted(of, size);
     crate::made::at("heap of placed buffers", size);
     crate::hostmem::heap_of_pieces(kind.place(), size);
     COUNT[4].fetch_add(1, Ordering::Relaxed);
@@ -644,21 +656,34 @@ mod size_tests {
     }
 
     #[test]
-    fn only_the_cards_heaps_are_smaller() {
+    fn a_pc_with_a_small_commit_limit_gets_small_heaps_in_its_memory() {
+        // 16 GB with a page file of 3, 32 GB with one of 2.7; 32 GB with 16; not known.
+        assert_eq!(pc_heap_for(Switch::Auto, 19 << 30), SMALL_HEAP);
+        assert_eq!(pc_heap_for(Switch::Auto, 34_700 * MB), SMALL_HEAP);
+        assert_eq!(pc_heap_for(Switch::Auto, 48 << 30), HEAP);
+        assert_eq!(pc_heap_for(Switch::Auto, 0), HEAP);
+        assert_eq!(pc_heap_for(Switch::Off, 19 << 30), HEAP);
+        assert_eq!(pc_heap_for(Switch::On, 64 << 30), SMALL_HEAP);
+        assert_eq!(heap_for(Kind::Upload, STEP, HEAP, SMALL_HEAP), SMALL_HEAP);
+        assert_eq!(heap_for(Kind::Upload, MOST, HEAP, SMALL_HEAP), SMALL_HEAP);
+    }
+
+    #[test]
+    fn a_small_card_alone_leaves_the_pcs_heaps() {
         for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
-            assert_eq!(heap_for(kind, STEP, SMALL_HEAP), HEAP);
+            assert_eq!(heap_for(kind, STEP, SMALL_HEAP, HEAP), HEAP);
         }
-        assert_eq!(heap_for(Kind::Card, STEP, SMALL_HEAP), SMALL_HEAP);
-        assert_eq!(heap_for(Kind::Card, STEP, HEAP), HEAP);
+        assert_eq!(heap_for(Kind::Card, STEP, SMALL_HEAP, HEAP), SMALL_HEAP);
+        assert_eq!(heap_for(Kind::Card, STEP, HEAP, HEAP), HEAP);
     }
 
     #[test]
     fn the_largest_piece_still_gets_a_heap_and_larger_ones_are_committed() {
         // The largest piece fills a small heap whole.
-        assert_eq!(heap_for(Kind::Card, MOST, SMALL_HEAP), SMALL_HEAP);
+        assert_eq!(heap_for(Kind::Card, MOST, SMALL_HEAP, HEAP), SMALL_HEAP);
         assert!(placed(MOST));
         // A heap is never smaller than the piece it is made for.
-        assert_eq!(heap_for(Kind::Card, 64 * MB, SMALL_HEAP), 64 * MB);
+        assert_eq!(heap_for(Kind::Card, 64 * MB, SMALL_HEAP, HEAP), 64 * MB);
         // Past the largest piece nothing is cut from a heap, whatever its size: the caller
         // commits the buffer, as before (`buffer`, `tiles` refuse it before any heap is asked).
         assert!(!placed(MOST + STEP));

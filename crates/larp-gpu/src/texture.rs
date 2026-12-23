@@ -155,15 +155,18 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             }
         }
     };
+    let (Some(view), Some((texture, _))) = (crate::resource::host_copy(placed), crate::resource::host_side(source)) else {
+        return false;
+    };
+    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let first = list.first_use(placed as usize);
     // Copied at the list's first use of the view and again after a write
-    // of the source in the list (its last use is then another than this
-    // read). The copy stands where the title reads the view: the source in
+    // of the source in the list (`HostList::alias_due`). The copy stands where the title reads the view: the source in
     // a layout shaders read it in, which holds a copy's read
     // (`crate::barriers`); the view's own texture is one the title does
     // not track, in the common layout, which holds the copy's write.
-    let written = crate::resource::host_side(source).is_some_and(|(copy, _)| list.uses(source, &copy, COPY_SOURCE));
-    if !first && !written {
+    list.uses(source, &texture, COPY_SOURCE);
+    if !list.alias_due(&view, &texture) {
         return true;
     }
     crate::list::uses(list, placed, COPY_DEST);
@@ -220,7 +223,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 crate::host::heap_kind(&through.buffer),
                 side(to),
                 through.parts.len(),
-                if first { "the list's first read of the view" } else { "the source was used another way since the last copy" }
+                if first { "the list's first read of the view" } else { "the source was written since the last copy" }
             ),
         );
     }

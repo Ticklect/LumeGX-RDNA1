@@ -55,7 +55,9 @@
 //!   ([`MOST`]): a making past the bound waits for a submission to take
 //!   them, at most a second. The table's lock protects the table: upload
 //!   memory is made with no lock held and installed under the lock
-//!   afterwards ([`upload`]).
+//!   afterwards ([`upload`]). Bytes whose upload memory the host refuses are
+//!   owed: sent ahead of a later submission, by the rule for asking again
+//!   (`crate::shortmem`), as they are in the system copy then ([`pay_owed`]).
 //! - **A piece lives as long as its buffer object.** It is made where the
 //!   title makes the object's resource (`gbuf_create_resource`) and
 //!   released where the title ends it: `gbuf_release`, which every buffer
@@ -311,6 +313,10 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// `State::resting` submission number so [`take`] skips `STATE` when idle.
 static HAS_COPIES: AtomicBool = AtomicBool::new(false);
 static NEXT_REST: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Bytes whose upload memory was refused ([`go_up`]), and whether there are
+/// any. Not under the table's lock.
+static OWED: Mutex<Vec<Owed>> = Mutex::new(Vec::new());
+static HAS_OWED: AtomicBool = AtomicBool::new(false);
 /// Signalled when a submission took what waited.
 static DRAINED: Condvar = Condvar::new();
 
@@ -587,6 +593,11 @@ type Cut = (ID3D12Resource, u64, *mut u8);
 /// is a driver call.
 fn make_upload(want: Want) -> Option<Made> {
     let host = crate::host::host()?;
+    // (Refused, the bytes are owed and asked for again: by the rule.)
+    let size = if let Want::Own(len) = want { len } else { UPLOAD };
+    if !crate::shortmem::may_ask(crate::shortmem::Of::Pc, size) {
+        return None;
+    }
     Some(match want {
         Want::Own(len) => {
             let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, len)?;
@@ -616,7 +627,17 @@ fn upload(len: u64) -> Option<Cut> {
             Err(want) => want,
         }
     };
-    let made = make_upload(want)?;
+    // An upload buffer refused: one of this cut's bytes alone may be had.
+    let made = match want {
+        Want::Own(len) => make_upload(Want::Own(len))?,
+        Want::Upload => match make_upload(Want::Upload) {
+            Some(made) => made,
+            None => match make_upload(Want::Own(len))? {
+                Made::Own(buffer, data) => return Some((buffer, 0, data)),
+                made => made,
+            },
+        },
+    };
     let mut g = state();
     let (cut, spare) = g.get_or_insert_with(State::default).cut(len, Some(made)).ok()?;
     drop(g);
@@ -787,20 +808,45 @@ pub fn ended(object: usize, system: usize) {
     }
 }
 
+/// Bytes that go up: `len` of the system copy at `system`, to `at` bytes into
+/// the piece `id` at `address`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Owed {
+    address: u64,
+    id: u64,
+    system: usize,
+    len: usize,
+    at: u64,
+}
+
 /// `len` bytes of the system copy at `system` go up to `at` bytes into the
 /// piece `id` at `address`, queued for the next submission; dropped if the
-/// piece is gone by then.
+/// piece is gone by then. With no upload memory to be had they are owed.
 fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     if len == 0 {
         return;
     }
     wait_for_room(len as u64);
-    let upload = upload(len as u64);
-    let Some((buffer, offset, data)) = upload else {
+    let bytes = Owed { address, id, system, len, at };
+    if !send(&bytes) {
         add(NO_UPLOAD, 1);
-        said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
+        said_once(&SAID_UPLOAD, "pieces: no upload memory for a piece's bytes; they go up with a later submission (said once; counted)");
+        let mut owed = OWED.lock().unwrap_or_else(|e| e.into_inner());
+        if !owed.contains(&bytes) {
+            owed.push(bytes);
+        }
+        HAS_OWED.store(true, Ordering::Release);
+    }
+}
+
+/// Queues `bytes`, counted by the caller already ([`State::bytes`]), for the
+/// next submission; given up if their piece is gone. False with no upload
+/// memory: no longer counted then.
+fn send(bytes: &Owed) -> bool {
+    let &Owed { address, id, system, len, at } = bytes;
+    let Some((buffer, offset, data)) = upload(len as u64) else {
         release_room(state(), len as u64);
-        return;
+        return false;
     };
     // SAFETY: the upload memory cut for these `len` bytes.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
@@ -812,7 +858,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
     else {
         release_room(g, len as u64);
-        return;
+        return true;
     };
     let (to, offset_in) = to;
     s.copies.push(crate::host::CopyUp {
@@ -824,6 +870,46 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         len: len as u64,
     });
     HAS_COPIES.store(true, Ordering::Release);
+    true
+}
+
+/// Of `owed`, what is still owed: those `wants` says no to are given up, the
+/// others sent in their order until `send` finds no memory.
+fn pay(owed: Vec<Owed>, wants: impl Fn(&Owed) -> bool, mut send: impl FnMut(&Owed) -> bool) -> Vec<Owed> {
+    let mut left = owed.into_iter().filter(|o| wants(o));
+    let mut still = Vec::new();
+    for bytes in left.by_ref() {
+        if !send(&bytes) {
+            still.push(bytes);
+            break;
+        }
+    }
+    still.extend(left);
+    still
+}
+
+/// Sends what is owed, ahead of the submission about to start, as far as
+/// upload memory may be asked for and is had. Not what a program was declared
+/// to write since: that is the card's.
+fn pay_owed() {
+    let owed = std::mem::take(&mut *OWED.lock().unwrap_or_else(|e| e.into_inner()));
+    let n = owed.len();
+    let still = pay(
+        owed,
+        |o| state().as_ref().is_some_and(|s| s.pieces.get(&o.address).is_some_and(|p| p.id == o.id && !p.written)),
+        |o| {
+            // (Counted with no wait for room: the submission that makes room is this one.)
+            state().get_or_insert_with(State::default).bytes += o.len as u64;
+            send(o)
+        },
+    );
+    if still.len() < n {
+        tracing::info!("pieces: bytes that had no upload memory went up with a later submission: {}, {} still owed", n - still.len(), still.len());
+    }
+    let mut owed = OWED.lock().unwrap_or_else(|e| e.into_inner());
+    // (Those owed since come after.)
+    owed.splice(0..0, still);
+    HAS_OWED.store(!owed.is_empty(), Ordering::Release);
 }
 
 /// Waits, if upload bytes over the bound wait for a submission, until one
@@ -861,6 +947,9 @@ fn release_room(mut g: std::sync::MutexGuard<'_, Option<State>>, len: u64) {
 /// The copies waiting for the submission about to start (`Host::pieces_send`,
 /// ahead of its lists).
 pub(crate) fn take() -> Vec<crate::host::CopyUp> {
+    if HAS_OWED.load(Ordering::Acquire) {
+        pay_owed();
+    }
     if !HAS_COPIES.load(Ordering::Acquire)
         && NEXT_REST.load(Ordering::Acquire) > crate::host::submissions().1
     {
@@ -1556,5 +1645,40 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod owed_tests {
+    use super::{Owed, pay};
+
+    fn owed(id: u64) -> Owed {
+        Owed { address: id << 20, id, system: 0, len: 256, at: 0 }
+    }
+
+    #[test]
+    fn what_had_no_upload_memory_is_sent_once_there_is_some() {
+        let all: Vec<Owed> = (1..=4).map(owed).collect();
+        // None to be had: one ask, all still owed, in their order.
+        let mut asks = 0;
+        let still = pay(all.clone(), |_| true, |_| {
+            asks += 1;
+            false
+        });
+        assert_eq!((asks, still), (1, all.clone()));
+        // Memory for two, and one piece gone meanwhile.
+        let mut sent = Vec::new();
+        let still = pay(all.clone(), |o| o.id != 2, |o| {
+            let had = sent.len() < 2;
+            if had {
+                sent.push(o.id);
+            }
+            had
+        });
+        assert_eq!(sent, [1, 3]);
+        assert_eq!(still, [owed(4)]);
+        // Enough for the rest: nothing is owed.
+        assert!(pay(still, |_| true, |_| true).is_empty());
+        assert!(pay(all, |_| false, |_| unreachable!()).is_empty());
     }
 }

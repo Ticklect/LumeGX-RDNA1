@@ -771,14 +771,16 @@ pub(crate) fn log_pool(textures: &[(usize, usize, u64)], all: &[(usize, usize, u
 /// len)`: added if it is the pool's, else, where we chose the address (not
 /// a part of a reservation the title placed itself), cut out of the pool's
 /// ranges: the pool that held those addresses was given back. Taken buffers
-/// lie in the write-combined heap, which is never given back.
-fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_placed: bool) {
-    if title_placed && (kind, flags, protect) != POOL {
-        return;
+/// lie in the write-combined heap, which is never given back. Whether it is
+/// the pool's.
+fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_placed: bool) -> bool {
+    let pool = (kind, flags, protect) == POOL;
+    if title_placed && !pool {
+        return false;
     }
     let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
     let end = base + len;
-    if (kind, flags, protect) == POOL {
+    if pool {
         POOL_PLACEMENTS.fetch_add(1, Relaxed);
         let held = owned.range(..=base).next_back().is_some_and(|(_, v)| end <= v.0);
         if !held {
@@ -822,6 +824,7 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
         }
     }
     ANY_OWNED.store(!owned.is_empty(), Relaxed);
+    pool
 }
 
 /// The title reserved `[base, base + len)` with these arguments of
@@ -835,7 +838,9 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
         return;
     }
     RESERVED.fetch_add(1, Relaxed);
-    own(base, len, kind, flags, protect, title_placed);
+    if own(base, len, kind, flags, protect, title_placed) {
+        crate::poolheap::pool_reserved();
+    }
     wc_heap(base, len, kind, flags, protect);
     coherent(base, len, protect);
     committed_heap(base, len, kind, flags, protect);

@@ -67,10 +67,13 @@ static LOW4G_CUSHION: Mutex<Option<usize>> = Mutex::new(None);
 /// 4 GiB before the host D3D12 device is created. Released automatically if a
 /// 32-bit `XMemVirtualAlloc` needs the space.
 pub fn reserve_low4g_cushion() {
+    // (Asked by `main` first of all, and again by a run that did not start there.)
+    static ASKED: std::sync::Once = std::sync::Once::new();
+    ASKED.call_once(reserve_low4g);
+}
+
+fn reserve_low4g() {
     let mut slot = LOW4G_CUSHION.lock().unwrap_or_else(|e| e.into_inner());
-    if slot.is_some() {
-        return;
-    }
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: std::ptr::null_mut(),
         HighestEndingAddress: u32::MAX as usize as *mut c_void,
@@ -79,7 +82,8 @@ pub fn reserve_low4g_cushion() {
     let mut parameter = MEM_EXTENDED_PARAMETER::default();
     parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
     parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
-    for mb in [512usize, 384, 256] {
+    // (The last is what the title's one large block needs, and a little more.)
+    for mb in [512usize, 384, 256, 192] {
         // SAFETY: reserves virtual address space only (no commit).
         let at = unsafe {
             VirtualAlloc2(
@@ -102,6 +106,33 @@ pub fn reserve_low4g_cushion() {
             return;
         }
     }
+    let largest = largest_free_low4g();
+    println!(
+        "memory         no 192 MB in one piece are free below 4 GB (the largest is {} MB): the game asks for 185 MB there as it starts, \
+         and ends without them. A program that loads itself into the game takes that space (OptiScaler's dxgi.dll in bin, for one): \
+         start once without it",
+        largest / MIB
+    );
+    tracing::warn!(largest_free_mb = largest / MIB, "xmem: no low-4GiB cushion: the space is taken before the device is made");
+}
+
+/// The largest free block of addresses below 4 GiB.
+fn largest_free_low4g() -> usize {
+    use windows_sys::Win32::System::Memory::{MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let (mut at, mut largest) = (0usize, 0usize);
+    while at < 4 << 30 {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: a plain query of an address.
+        if unsafe { VirtualQuery(at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            break;
+        }
+        let end = (info.BaseAddress as usize).saturating_add(info.RegionSize.max(1));
+        if info.State == MEM_FREE {
+            largest = largest.max(end.min(4 << 30) - at);
+        }
+        at = end;
+    }
+    largest
 }
 
 fn release_low4g_cushion() -> bool {
@@ -1439,6 +1470,7 @@ fn commit_again(mut once: impl FnMut() -> *mut c_void) -> *mut c_void {
     {
         return std::ptr::null_mut();
     }
+    larp_gpu::commit_refused(0);
     let start = std::time::Instant::now();
     let mut pause = std::time::Duration::from_millis(20);
     for ask in 2..=ASKS {

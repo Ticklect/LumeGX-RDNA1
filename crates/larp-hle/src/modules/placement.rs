@@ -541,6 +541,12 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
 }
 
+/// The title's priority for a thread: the layer's one rule for all threads says
+/// what becomes of it (`larp_gpu::threadpol`, `LARP_FRAME_THREADS`).
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    larp_gpu::threadpol::title_sets(thread, priority)
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "placement",
@@ -550,7 +556,12 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processtopology-*",
             "api-ms-win-core-processthreads-*",
         ],
-        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+        exports: vec![
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(SetThreadAffinityMask),
+            hle_export!(SetThreadPriority),
+            hle_export!(CreateThread),
+        ],
     }
 }
 

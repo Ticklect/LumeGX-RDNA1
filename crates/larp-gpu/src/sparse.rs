@@ -79,6 +79,19 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
 
+/// [`IDLE_US`], or what `LARP_STRESS_TILES_IDLE_MS` says: a test's switch. At 0 every chunk goes at the first submission
+/// after its last user, so memory taken from under work of the card's is found in minutes, not hours.
+fn idle_us() -> u64 {
+    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *US.get_or_init(|| {
+        let ms: Option<u64> = std::env::var("LARP_STRESS_TILES_IDLE_MS").ok().and_then(|v| v.trim().parse().ok());
+        if let Some(ms) = ms {
+            tracing::warn!(ms, "LARP_STRESS_TILES_IDLE_MS: a test's switch, chunks with no user are unmapped after this long");
+        }
+        ms.map_or(IDLE_US, |ms| ms.saturating_mul(1000))
+    })
+}
+
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
@@ -461,7 +474,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if at + idle_us() > now {
                 break;
             }
             idle.pop_front();

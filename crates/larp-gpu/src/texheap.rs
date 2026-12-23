@@ -36,6 +36,10 @@
 //! it. A piece holds what the texture before it held: the levels a
 //! placement shows are uploaded before they are read
 //! (`crate::texevents`).
+//!
+//! On a card short of memory the textures left in nearly empty heaps are
+//! moved into the free space of fuller ones, so that those heaps go back
+//! (`crate::mips::compact`; [`heaps`], [`relocate`]).
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -60,7 +64,45 @@ unsafe extern "C" {
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
     fn larp_d3d12ma_fill(heaps: *mut c_void, out: *mut Fill);
+    fn larp_d3d12ma_heaps(heaps: *mut c_void, pool: u32, out: *mut HeapFill, most: u64) -> u64;
+    fn larp_d3d12ma_sort(heaps: *mut c_void, pool: u32);
+    fn larp_d3d12ma_heap_of(heaps: *mut c_void, texture: *mut c_void, pool: *mut u32) -> u64;
+    fn larp_d3d12ma_relocate(
+        heaps: *mut c_void,
+        device: *mut c_void,
+        old: *mut c_void,
+        state: i32,
+        avoid: *const u64,
+        avoided: u64,
+        texture: *mut *mut c_void,
+        bytes: *mut u64,
+    ) -> HRESULT;
 }
+
+/// One heap of a pool (`d3d12ma/inside.cpp`'s `LarpHeapFill`): its number,
+/// size and free bytes, and the pieces taken in it.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct HeapFill {
+    pub(crate) id: u64,
+    pub(crate) size: u64,
+    pub(crate) free: u64,
+    pub(crate) pieces: u64,
+}
+
+impl HeapFill {
+    pub(crate) fn taken(&self) -> u64 {
+        self.size.saturating_sub(self.free)
+    }
+}
+
+/// The pools whose textures can be moved to another place
+/// (`crate::mips::compact`): those of textures that are no targets.
+pub(crate) const MOVABLE: [u32; 2] = [0, 2];
+
+/// The heaps of pool `pool`, looked at for a plan (a pool of the title's
+/// has some fifty): a few loads each under the pool's read lock.
+const MOST_HEAPS: usize = 1024;
 
 /// How full the heaps of one pool are (`d3d12ma/inside.cpp`'s
 /// `LarpPoolFill`): heaps and their bytes and free bytes; heaps empty, up
@@ -260,6 +302,91 @@ pub(crate) fn fill_line(pools: &[Fill; 3]) -> String {
     };
     let [a, b, c] = pools;
     format!("{}; {}; {}", one("textures", a), one("targets", b), one("small", c))
+}
+
+impl Allocator {
+    fn heaps(&self, pool: u32) -> Vec<HeapFill> {
+        let mut out = vec![HeapFill::default(); MOST_HEAPS];
+        // SAFETY: the allocator is live for the run; `out` holds that many.
+        let n = unsafe { larp_d3d12ma_heaps(self.0, pool, out.as_mut_ptr(), MOST_HEAPS as u64) };
+        out.truncate(n as usize);
+        out
+    }
+
+    fn sort(&self, pool: u32) {
+        // SAFETY: the allocator is live for the run.
+        unsafe { larp_d3d12ma_sort(self.0, pool) }
+    }
+
+    fn heap_of(&self, texture: &ID3D12Resource) -> Option<(u32, u64)> {
+        let mut pool = 0;
+        // SAFETY: the allocator and the texture are live; the out pointer is ours.
+        let id = unsafe { larp_d3d12ma_heap_of(self.0, texture.as_raw(), &mut pool) };
+        (id != 0).then_some((pool, id))
+    }
+
+    fn relocate(
+        &self,
+        host: &crate::host::Host,
+        old: &ID3D12Resource,
+        state: D3D12_RESOURCE_STATES,
+        avoid: &[u64],
+    ) -> Option<(ID3D12Resource, u64)> {
+        let mut texture = std::ptr::null_mut();
+        let mut bytes = 0;
+        // SAFETY: the allocator, the device and the texture are live; `avoid`
+        // is that many numbers; the out pointers are ours.
+        let made = unsafe {
+            larp_d3d12ma_relocate(
+                self.0,
+                host.device.as_raw(),
+                old.as_raw(),
+                state.0,
+                avoid.as_ptr(),
+                avoid.len() as u64,
+                &mut texture,
+                &mut bytes,
+            )
+        };
+        if made.is_err() || texture.is_null() {
+            return None;
+        }
+        // SAFETY: a reference the call gave us.
+        Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
+    }
+}
+
+/// The heaps of pool `pool` one by one; none before the first texture.
+pub(crate) fn heaps(pool: u32) -> Vec<HeapFill> {
+    ALLOCATOR.get().and_then(|a| a.as_ref()).map(|a| a.heaps(pool)).unwrap_or_default()
+}
+
+/// Has pool `pool` look for room in its fullest heaps first from here on
+/// (the allocator keeps that order only roughly), so that new textures fill
+/// the heaps with least room and not one being emptied.
+pub(crate) fn sort(pool: u32) {
+    if let Some(a) = ALLOCATOR.get().and_then(|a| a.as_ref()) {
+        a.sort(pool);
+    }
+}
+
+/// The pool and the number of the heap `texture` lies in (for its life);
+/// `None`: a heap of its own, or not placed here.
+pub(crate) fn heap_of(texture: &ID3D12Resource) -> Option<(u32, u64)> {
+    ALLOCATOR.get()?.as_ref()?.heap_of(texture)
+}
+
+/// A texture like `old` (no target) in `state`, placed in the free space of
+/// a heap of the same pool that holds more than `old`'s and is not in
+/// `avoid`, the fullest that has room, and the bytes it takes. `None`: none
+/// has room. Never makes a heap; `old` stays as it is.
+pub(crate) fn relocate(
+    host: &crate::host::Host,
+    old: &ID3D12Resource,
+    state: D3D12_RESOURCE_STATES,
+    avoid: &[u64],
+) -> Option<(ID3D12Resource, u64)> {
+    ALLOCATOR.get()?.as_ref()?.relocate(host, old, state, avoid)
 }
 
 #[cfg(test)]
