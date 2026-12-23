@@ -285,8 +285,10 @@ impl Pending {
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
         // One a draw of an earlier run asked for is made and kept, as if
-        // asked for already ([`drawn_before`]).
-        let drawn = !self.computes() && drawn_before(&self.key);
+        // asked for already ([`drawn_before`]); on a small card the most
+        // recently drawn of them, the others as those nothing asked for
+        // ([`kept_from_the_start`]).
+        let drawn = !self.computes() && kept_from_the_start(&self.key);
         let warming = !self.computes() && !drawn && self.asked.load(Ordering::Relaxed) == u64::MAX;
         // (while the driver has the code those blobs are for, `super::lost`)
         let (mut made, passed) = super::blobs::unless_on_disk(warming && super::lost::passes_over(), host);
@@ -821,6 +823,67 @@ fn drawn_list() -> &'static HashSet<String> {
         );
         with_shipped(drawn, super::shipped::list())
     })
+}
+
+/// The most drawn pipelines kept from the start on a 6 GB card and on a 4 GB one. Each kept one
+/// holds its driver code in the card's memory for the run, some 70 KB (`super::created`), and
+/// players' 6 GB cards kept 3,200 to 5,900, median 3,800. A session draws some 1,300 to 1,700,
+/// most of them at the world's entry.
+const KEPT_6GB: usize = 2048;
+const KEPT_4GB: usize = 1536;
+
+/// How many drawn pipelines are kept from the start, for `LARP_DRAWN_CAP` `set` (a number; 0: all) and
+/// the card's `size`; none: all.
+fn kept_cap(set: Option<&str>, size: crate::cardmem::CardSize) -> Option<usize> {
+    use crate::cardmem::CardSize;
+    match set.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(0) => None,
+        Some(n) => Some(n),
+        None => match size {
+            CardSize::Gb4 => Some(KEPT_4GB),
+            CardSize::Gb6 => Some(KEPT_6GB),
+            CardSize::Gb8 | CardSize::Larger => None,
+        },
+    }
+}
+
+/// The `cap` pipelines to keep of this PC's `own` (the most recently drawn first) and the shipped
+/// ones, which fill what the own leave: those with variants first, then the slowest to compile.
+fn kept_of(own: &[(String, u32)], shipped: &super::shipped::Shipped, cap: usize) -> HashSet<String> {
+    let mut kept: HashSet<String> = own.iter().take(cap).map(|(key, _)| key.clone()).collect();
+    let mut rest: Vec<&String> = shipped.drawn.union(&shipped.quads).filter(|key| !kept.contains(*key)).collect();
+    rest.sort_unstable_by_key(|key| {
+        let ms = shipped.ms.get(*key).copied().unwrap_or(0);
+        (!shipped.quads.contains(*key), std::cmp::Reverse(ms), *key)
+    });
+    kept.extend(rest.into_iter().take(cap.saturating_sub(own.len())).cloned());
+    kept
+}
+
+/// Whether the graphics pipeline with `key` is kept once made though nothing has asked for it: one
+/// of [`drawn_before`], within the card's cap ([`kept_cap`]). One past the cap is made in the hold
+/// all the same where its blob is not on disk, let go, and made from its blob at its first draw (1.6 to
+/// 2 ms, once: from then on it is asked for, and stays).
+fn kept_from_the_start(key: &str) -> bool {
+    static KEPT: OnceLock<Option<HashSet<String>>> = OnceLock::new();
+    let kept = KEPT.get_or_init(|| {
+        let all = drawn_list().len();
+        let cap = kept_cap(std::env::var("LARP_DRAWN_CAP").ok().as_deref(), crate::cardmem::card_size())?;
+        if all <= cap {
+            return None;
+        }
+        tracing::info!(
+            cap,
+            drawn = all,
+            "pipelines: only the most recently drawn are kept from the start on this card, the others made again at \
+             their first draw (LARP_DRAWN_CAP, 0 keeps all)"
+        );
+        Some(kept_of(super::created::drawn_by_age(), super::shipped::list(), cap))
+    });
+    match kept {
+        Some(kept) => kept.contains(key),
+        None => drawn_before(key),
+    }
 }
 
 /// The keys of the compute pipelines dispatches of earlier runs asked for
@@ -4701,6 +4764,41 @@ mod tests {
         // A title thread claimed `a` meanwhile: passed over.
         a.queue_state.store(MAKING, Ordering::Relaxed);
         assert_eq!(drained(&mut queue, true), named(&[("c", false), ("b", true)]));
+    }
+}
+
+#[cfg(test)]
+mod kept_cap_tests {
+    use super::{KEPT_4GB, KEPT_6GB, kept_cap, kept_of};
+    use crate::cardmem::CardSize::{Gb4, Gb6, Gb8, Larger};
+    use std::collections::HashSet;
+
+    #[test]
+    fn small_cards_keep_fewer_unless_asked() {
+        assert_eq!([Gb4, Gb6, Gb8, Larger].map(|s| kept_cap(None, s)), [Some(KEPT_4GB), Some(KEPT_6GB), None, None]);
+        for size in [Gb4, Gb6, Gb8, Larger] {
+            assert_eq!(kept_cap(Some("0"), size), None);
+            assert_eq!(kept_cap(Some(" 900 "), size), Some(900));
+            assert_eq!(kept_cap(Some("many"), size), kept_cap(None, size));
+        }
+    }
+
+    #[test]
+    fn the_latest_of_this_pc_come_first_then_the_shipped() {
+        let set = |keys: &[&str]| keys.iter().map(|&k| k.to_owned()).collect::<HashSet<String>>();
+        let own = [("new", 9), ("shared", 9), ("old", 3)].map(|(k, n)| (k.to_owned(), n));
+        let shipped = crate::pipeline::shipped::Shipped {
+            drawn: set(&["shared", "slow", "quick", "unknown"]),
+            quads: set(&["fades"]),
+            ms: [("slow".to_owned(), 900), ("quick".to_owned(), 5)].into(),
+            ..Default::default()
+        };
+        assert_eq!(kept_of(&own, &shipped, 2), set(&["new", "shared"]));
+        assert_eq!(kept_of(&own, &shipped, 3), set(&["new", "shared", "old"]));
+        assert_eq!(kept_of(&own, &shipped, 5), set(&["new", "shared", "old", "fades", "slow"]));
+        assert_eq!(kept_of(&own, &shipped, 100).len(), 7);
+        // A first start, with nothing of its own.
+        assert_eq!(kept_of(&[], &shipped, 2), set(&["fades", "slow"]));
     }
 }
 
