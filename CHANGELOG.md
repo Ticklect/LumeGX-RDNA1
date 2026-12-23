@@ -169,6 +169,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **The report of a lost graphics card tells more about a texture that was already given back**: where the game last showed it, which of its command lists used it last, and when it was let go. Only while the detailed graphics diagnostics are on, as they are by themselves after such a crash.
 - **Every wait of a second or more for a shader is named in the log**, however many came before it, and one that is still going on is named after 10 seconds.
 - The log names the render size that an upscaler really works from, with its part of the output, each time it changes; it names HelixSR where that answers for DLSS, and says once when the game's own sharpening is replaced by the layer's. (From Ticklect.)
+- - **A guide to what a useful report holds** ([docs/log-submission.md](docs/log-submission.md)), and `tools\log_report.py`, which makes a readable report of frame rates, dropped work and card memory from a log or a log ZIP, without names or paths. (By Ticklect.)
+- - `build-windows.cmd` checks what building LumeGX needs, names what is missing and builds; it downloads nothing without asking ([docs/building-windows.md](docs/building-windows.md)). (By Ticklect.)
 
 #### Changed
 - The keys of a settings file that this version does not know are named together in a few lines, each with the known key it may have meant; before, a file of another build filled the log with a line for each. None of them is used, and all stay in the file. (From Ticklect.)
@@ -185,6 +187,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **The game's async compute choice is kept** when the recording threads are changed: only opening the Advanced page with another number than 5 used to turn it off for good. (From Ticklect.)
 - **Ultra performance reaches the game when its settings file cannot be written**: the launcher now names the mode it starts the game with, and the layer takes it by name. (From Ticklect.)
 - - **A frame generation choice that cannot run as picked says what runs in its place** ("DLSS 3× (here: MVFG 3×)") in the launcher's list, in the log and in the F10 menu, with the reason there. It ran as something else without a word. The choice itself is kept, also XeSS or FSR past 2×, and counts again where it can run. (From Ticklect.)
+- - **The launcher's "Render resolution" is called what it is, the output resolution**: with an upscaler the game renders below it. The note of frame generation says that it needs DLSS, FSR or XeSS as the upscaler. (From Ticklect.)
 
 ### License
 
