@@ -2506,8 +2506,9 @@ pub(crate) fn before_resize() -> bool {
         // (Another swap chain may take this one's place: `crate::presentqueue::remake`.)
         p.shows = None;
         p.sets = [None, None];
-        if generated_each() == 0 {
-            // Off, and only its lists were waited for: nothing holds the swap chain.
+        if generated_each() == 0 && presentqueue::wanted() {
+            // Off, and only its lists were waited for: nothing holds the swap chain. (Without that
+            // queue the next present lets it go: [`release_parked`].)
             *presenting = None;
             PARKED.store(false, Relaxed);
         }
