@@ -223,6 +223,16 @@ pub const USER_GROUP_BASE: u32 = 0x104;
 /// without one gets in its variant (`super::quad_mask_ps`).
 /// (`sites::USER_RTAS` takes 0x105 to 0x108.)
 pub const USER_QUAD_MASK: u32 = 0x109;
+/// `RootType::Other` code of a user-data dword that is 0 in every stage of a graphics pipeline.
+/// On an NVIDIA card (`lower::hidden_user_rows`) those stages add it to the row of every other
+/// user-data read, so the driver cannot know the row when it compiles the program: in the
+/// pixel programs of mesh pipelines some reads of root constants at a row the code names give
+/// an earlier draw's words there (objects drawn black, grey or flashing; reported on RTX 20 to
+/// 50 cards), and reads at a row found while the program runs do not.
+///
+/// It is the code of [`USER_GROUP_BASE`]: the first group of a dispatch, which a draw has none
+/// of, so the host already fills it with 0 there.
+pub const USER_ZERO: u32 = USER_GROUP_BASE;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -479,12 +489,20 @@ impl Shader {
     pub fn pair_lanes(&mut self, mode: u32) -> Result<(), &'static str> {
         let threads = self.threads.map(|t| t.iter().product::<u32>());
         let group = match (threads, self.wave_size, self.mesh) {
-            (Some(g), Some(64), None) if g % 64 == 0 && self.lds_dwords == 0 && self.lds.is_none() => g,
-            _ => return Err("lane pairs: not a compute program of whole 64-lane waves without group memory"),
+            (Some(g), Some(64), None) if g % 64 == 0 => g,
+            _ => return Err("lane pairs: not a compute program of whole 64-lane waves"),
         };
         let counter = if group > 64 {
-            self.lds_dwords = 1;
-            Some((self.lds(), 0, mode))
+            if self.lds_dwords == 0 && self.lds.is_none() {
+                self.lds_dwords = 1;
+                Some((self.lds(), 0, mode))
+            } else {
+                // (a dword of its own beside the program's group memory)
+                let i32t = self.t.i32;
+                let arr = self.m.array(1, i32t);
+                let g = self.m.global("lds_pairs", arr, 3);
+                Some((g, 0, mode))
+            }
         } else {
             None
         };
@@ -1398,7 +1416,14 @@ fn record(what: impl FnOnce() -> String) {
 /// Runs `f`, and gives what it emitted ([`RECORDED`]) with its result.
 #[cfg(test)]
 pub(crate) fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            RECORDED.with(|r| *r.borrow_mut() = None);
+        }
+    }
     RECORDED.with(|r| *r.borrow_mut() = Some(Vec::new()));
+    let _clear = Clear;
     let out = f();
     let all = RECORDED.with(|r| r.borrow_mut().take()).unwrap_or_default();
     (out, all)
@@ -1406,6 +1431,7 @@ pub(crate) fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
 
 #[cfg(test)]
 mod tests {
+    use crate::emit::bitcode::{Rmw, pred};
     use super::*;
     use crate::emit::bitcode::{Bin, Term};
 
@@ -1475,5 +1501,44 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+
+    /// A program of two 64-lane waves with group memory: an add by every
+    /// lane, a barrier, and a guarded store (with a barrier under the guard
+    /// too, if `inside`).
+    fn pair(inside: bool) -> Result<String, &'static str> {
+        let mut s = Shader::new(false);
+        s.threads = Some([128, 1, 1]);
+        s.wave_size = Some(64);
+        s.lds_dwords = 128;
+        let (e, void, i32t) = (s.entry, s.t.void, s.t.i32);
+        let lds = s.lds();
+        let (one, mode) = (s.m.i32(1), s.m.i32(9));
+        let flat = s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+        let at = s.m.element(e, lds, flat);
+        s.m.atomic(e, Rmw::Add, at, one);
+        s.op(e, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        let first = s.m.cmp(e, pred::EQ, flat, one);
+        let (then, join) = (s.m.new_block(), s.m.new_block());
+        s.m.terminate(e, Term::CondBr(first, then, join));
+        s.m.store(then, at, flat);
+        if inside {
+            s.op(then, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        }
+        s.m.terminate(then, Term::Br(join));
+        s.m.terminate(join, Term::Ret);
+        s.pair_lanes(9)?;
+        assert_eq!((s.threads, s.wave_size), (Some([64, 1, 1]), Some(32)));
+        Ok(s.m.listing())
+    }
+
+    /// Each of a thread's two lanes uses the group's memory for itself; the
+    /// host waves count themselves in a dword of their own.
+    #[test]
+    fn lane_pairs_keep_the_programs_group_memory() {
+        let made = pair(false).unwrap();
+        assert_eq!(made.matches("AtomicRmw").count(), 3, "{made}");
+        assert_eq!(made.matches("= Store").count(), 3, "{made}");
+        assert!(pair(true).is_err());
     }
 }

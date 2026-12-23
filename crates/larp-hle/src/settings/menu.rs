@@ -952,7 +952,11 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         Err(e) => format!("not written to {} ({e})", s.path.display()),
     };
     let opt = &mut s.opts[o];
-    let when = match opt.when(s.live) {
+    let when = opt.when(s.live);
+    if when == When::Reset {
+        larp_gpu::dlss::reset_change_made();
+    }
+    let when = match when {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
             super::ours(def.target, to.map(|i| def.choices[i].value));
@@ -975,12 +979,10 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         }
         When::Start(why) => format!("at the next start ({why})"),
     };
-    println!(
-        "settings       menu: {} {} -> {}, {when}; {saved}",
-        def.key,
-        was,
-        opt.text(to)
-    );
+    let now = opt.text(to);
+    println!("settings       menu: {} {was} -> {now}, {when}; {saved}", def.key);
+    // In the timed log too, beside what the change sets off; without the file's path.
+    tracing::info!("settings: menu: {} {was} -> {now}, {when}", def.key);
     if def.target == Target::Upscaler
         && s.live
         && let Some(taa) = s.opts.iter_mut().find(|opt| opt.def.key == "taa")

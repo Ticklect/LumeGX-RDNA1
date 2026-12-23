@@ -62,6 +62,8 @@ pub(crate) struct Spans {
     peak: AtomicU32,
     published: AtomicU64,
     refused: AtomicU64,
+    /// That no page was free was said.
+    full: std::sync::Once,
 }
 
 // SAFETY: the words of a page are written by its one writer before a span's handle exists and
@@ -87,6 +89,7 @@ impl Spans {
             peak: AtomicU32::new(0),
             published: AtomicU64::new(0),
             refused: AtomicU64::new(0),
+            full: std::sync::Once::new(),
         }
     }
 
@@ -111,6 +114,13 @@ impl Spans {
             self.close(w);
             let Some(page) = self.free.lock().unwrap_or_else(|e| e.into_inner()).pop() else {
                 self.refused.fetch_add(1, Relaxed);
+                self.full.call_once(|| {
+                    tracing::warn!(
+                        pages = self.pages.len(),
+                        "descriptor tables: no page free for published lists: binds build theirs in scratch memory until \
+                         pages come back (said once; counted with the frame-rate line)"
+                    );
+                });
                 return None;
             };
             // (The writer's hold: free pages have none, so nothing else holds or reads it.)

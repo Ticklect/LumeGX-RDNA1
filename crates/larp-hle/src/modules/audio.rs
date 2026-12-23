@@ -1214,6 +1214,7 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("larp XMA decoder".into())
                 .spawn(move || {
+                    larp_core::stack::commit();
                     #[cfg(windows)]
                     if priority != 0 {
                         use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
@@ -1277,13 +1278,16 @@ static XMA_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// The audio path's starvation counts of the frame-rate window just ended, for the line
 /// `larp_gpu::threadpol` says with it (`LARP_FRAME_THREADS`): the title's DSP commands
-/// (their time, the longest, those over 5 ms) and the XMA decoder's passes.
+/// (their time, the longest, those over 5 ms), who computed the echoes' parts, the XMA decoder's
+/// passes, the packets, and the longest waits for a sound thread.
 pub fn health() -> String {
     let (calls, ms, max, long) = super::dsp::take_counts();
+    let echo = super::dsp::take_parts();
+    let [echo_wait, opus_wait] = super::sound::take_waits();
     let (packets, opus_ms, opus_max, early) = super::apu::take_counts();
     let [passes, slow, late, dry] = std::array::from_fn(|i| XMA_COUNTS[i].swap(0, Ordering::Relaxed));
     format!(
-        "dsp commands {calls} in {ms:.0} ms (longest {max:.1} ms, {long} over 5 ms); xma passes {passes}, slow(>=4 ms) {slow}, late(>10 ms gap) {late}, dry blocks {dry}; opus packets {packets} in {opus_ms:.0} ms (longest {opus_max:.1} ms), asked for before ready {early}"
+        "dsp commands {calls} in {ms:.0} ms (longest {max:.1} ms, {long} over 5 ms){echo}; xma passes {passes}, slow(>=4 ms) {slow}, late(>10 ms gap) {late}, dry blocks {dry}; opus packets {packets} in {opus_ms:.0} ms (longest {opus_max:.1} ms), asked for before ready {early}; longest wait for a sound thread: echo {echo_wait:.1} ms, opus {opus_wait:.1} ms"
     )
 }
 

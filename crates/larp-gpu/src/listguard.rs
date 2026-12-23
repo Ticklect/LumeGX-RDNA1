@@ -2,8 +2,13 @@
 //! reset only once the card is done with every list recorded from it?
 //!
 //! Every list sent is noted against the allocator it was last opened on,
-//! and the queue's next signal gives those the fence value that tells they
-//! have run. A reset checks them. One that comes too early is said in the
+//! and the queue's next signal of each fence gives those a fence value that
+//! tells they have run. A reset checks that one of them is reached a queue:
+//! several threads signal the graphics queue, each a fence of its own, and
+//! note it just before, so the order they are noted in need not be the
+//! queue's. Held to the first noted alone, lists whose flight had landed
+//! were said to be reset early while the landing thread's own signal,
+//! noted ahead of the flight's, was yet to be sent. One that comes too early is said in the
 //! log at once, whether or not the card faults on it: the fault is rare,
 //! the early reset would not be. The removal report adds the allocators
 //! made or reset shortly before ([`recent`]).
@@ -24,10 +29,9 @@ struct Used {
     resets: u32,
     /// Lists sent from it since its reset.
     sent: u32,
-    /// Sent, and no signal of that queue since: the queues.
-    unsignalled: Vec<usize>,
-    /// The fence values behind the lists sent, one a fence (the highest).
-    behind: Vec<(ID3D12Fence, u64)>,
+    /// By queue it had lists sent to: the first value of each fence noted
+    /// behind the last of them.
+    behind: Vec<(usize, Vec<(ID3D12Fence, u64)>)>,
 }
 
 #[derive(Default)]
@@ -59,7 +63,6 @@ impl Guard {
             reset: None,
             resets: 0,
             sent: 0,
-            unsignalled: Vec::new(),
             behind: Vec::new(),
         })
     }
@@ -68,18 +71,18 @@ impl Guard {
         let Some(&key) = self.lists.get(&list) else { return };
         let used = self.allocator(key);
         used.sent += 1;
-        if !used.unsignalled.contains(&queue) {
-            used.unsignalled.push(queue);
+        match used.behind.iter_mut().find(|(q, _)| *q == queue) {
+            // What was signalled so far says nothing of this list.
+            Some((_, signals)) => signals.clear(),
+            None => used.behind.push((queue, Vec::new())),
         }
     }
 
     fn signalled(&mut self, queue: usize, fence: &ID3D12Fence, value: u64) {
         for used in self.allocators.values_mut() {
-            let Some(at) = used.unsignalled.iter().position(|&q| q == queue) else { continue };
-            used.unsignalled.swap_remove(at);
-            match used.behind.iter_mut().find(|(f, _)| f == fence) {
-                Some((_, v)) => *v = (*v).max(value),
-                None => used.behind.push((fence.clone(), value)),
+            let Some((_, signals)) = used.behind.iter_mut().find(|(q, _)| *q == queue) else { continue };
+            if !signals.iter().any(|(f, _)| f == fence) {
+                signals.push((fence.clone(), value));
             }
         }
     }
@@ -89,20 +92,23 @@ impl Guard {
     fn reset(&mut self, key: usize, reached: impl Fn(&ID3D12Fence) -> u64) -> Option<String> {
         self.checked += 1;
         let used = self.allocator(key);
-        let waiting: Vec<(u64, u64)> =
-            used.behind.iter().map(|(f, v)| (reached(f), *v)).filter(|(at, v)| at < v).collect();
-        let early = (!waiting.is_empty() || !used.unsignalled.is_empty()).then(|| {
+        // A queue is done with it once any fence behind its last list is reached.
+        let waiting: Vec<Vec<(u64, u64)>> = used
+            .behind
+            .iter()
+            .map(|(_, signals)| signals.iter().map(|(f, v)| (reached(f), *v)).collect::<Vec<_>>())
+            .filter(|signals| signals.iter().all(|(at, v)| at < v))
+            .collect();
+        let early = (!waiting.is_empty()).then(|| {
             format!(
-                "allocator {} (reset {} times before), {} lists sent from it: fence values reached and needed {waiting:?}, \
-                 queues sent to with no signal since {}",
+                "allocator {} (reset {} times before), {} lists sent from it: by queue not done with it, fence values \
+                 reached and needed {waiting:?}",
                 used.id,
                 used.resets,
                 used.sent,
-                used.unsignalled.len()
             )
         });
         used.behind.clear();
-        used.unsignalled.clear();
         used.sent = 0;
         used.resets += 1;
         used.reset = Some(Instant::now());
@@ -149,6 +155,8 @@ pub(crate) unsafe fn execute(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12C
             guard.sent(queue.as_raw() as usize, list.as_raw() as usize);
         }
     }
+    // (Heaps evicted for a moment are resident again first.)
+    let _here = crate::seat::entering();
     // SAFETY: the caller's.
     unsafe { queue.ExecuteCommandLists(lists) }
 }
@@ -244,5 +252,35 @@ mod tests {
         g.signalled(7, &f, 4);
         assert_eq!(g.reset(100, |_| 4), None, "run");
         assert_eq!((g.checked, g.early), (5, 3));
+    }
+
+    #[test]
+    #[ignore = "needs a D3D12 device"]
+    fn a_reset_is_in_time_once_any_fence_behind_the_lists_is_reached() {
+        let mut g = Guard::default();
+        let (ours, landing) = (fence(), fence());
+        g.lists.insert(1, 100);
+        // The landing thread notes its signal between a submission's lists and that
+        // submission's own signal, and is slower to send it.
+        g.sent(7, 1);
+        g.signalled(7, &landing, 883);
+        g.signalled(7, &ours, 9);
+        assert_eq!(g.reset(100, |f| if *f == ours { 9 } else { 882 }), None, "the card ran the lists");
+        // Neither is reached: early.
+        g.sent(7, 1);
+        g.signalled(7, &landing, 884);
+        g.signalled(7, &ours, 10);
+        assert!(g.reset(100, |f| if *f == ours { 9 } else { 883 }).is_some());
+        // What was signalled ahead of a later list does not count for it.
+        g.sent(7, 1);
+        g.signalled(7, &ours, 11);
+        g.sent(7, 1);
+        assert!(g.reset(100, |_| 11).is_some());
+        // Each queue for itself.
+        g.sent(7, 1);
+        g.sent(8, 1);
+        g.signalled(7, &ours, 12);
+        g.signalled(8, &landing, 885);
+        assert!(g.reset(100, |f| if *f == ours { 12 } else { 884 }).is_some());
     }
 }

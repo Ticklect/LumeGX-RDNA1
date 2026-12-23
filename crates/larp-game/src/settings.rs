@@ -54,6 +54,9 @@ pub enum Target {
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
+    /// The limit of the streamed textures' detail in memory (`larp_gpu::pager::limit`): 0 none,
+    /// 1 by the card's room, else MB.
+    TextureMemory,
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
@@ -79,6 +82,11 @@ pub enum Target {
     FilmGrain,
     /// The title's lens flares (`larp_hle::screenfx`): 0 left out, 1 as the title draws them.
     LensFlares,
+    /// The notice in play that shaders are being compiled (`larp_gpu::pipeline::notice`): 0 off,
+    /// 1 while the picture waits for one, 2 also while they are compiled in the background.
+    ShaderNotice,
+    /// Our light without ray queries (`larp_gpu::lighting`): 0 the traced one with the lighting set, 1 the simple one.
+    Lighting,
 }
 
 impl Target {
@@ -96,13 +104,16 @@ impl Target {
             Target::Reflex => Some("on"),
             Target::AntiLag2 => Some("off"),
             Target::FrameGeneration => Some("off"),
-            Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
+            Target::FrameGenerator => Some("DLSS where it can generate, else FSR, else MVFG"),
             Target::TextureDetail => Some("full"),
+            Target::TextureMemory => Some("auto"),
             Target::Language => Some("English"),
             Target::FirstPerson => Some("off"),
             Target::DarnerMouse => Some("off"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
             Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
+            Target::ShaderNotice => Some("needed"),
+            Target::Lighting => Some("normal"),
         }
     }
 
@@ -121,6 +132,7 @@ impl Target {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::TextureMemory
             | Target::FirstPerson
             | Target::DarnerMouse
             | Target::Language
@@ -128,7 +140,9 @@ impl Target {
             | Target::TrafficDensity
             | Target::Vignette
             | Target::FilmGrain
-            | Target::LensFlares => false,
+            | Target::LensFlares
+            | Target::ShaderNotice
+            | Target::Lighting => false,
         }
     }
 }
@@ -256,6 +270,23 @@ const fn untested(
 ) -> Setting {
     Setting { key, page: Page::Untested, label, about, target: field(at, kind), choices, when, env: None }
 }
+
+/// The see-through and particle shadows of the sun share a texture that the
+/// title makes only where one of the two is on as it builds its shadow
+/// targets (title+0xCC38A0). A change of either reaches the render state at
+/// once (+0x5AD09F0's copy, `frame_build_render_state`), which then reads the
+/// texture's size with no check: turned on in play, it crashed at +0x7B5799.
+/// Its frame reset would build the targets too.
+const SHADOW_TEXTURE: When = When::Start("its shadow texture is made only as the title starts");
+
+/// The scene the local lights' rays are traced in is made once (title+0x5B28160,
+/// kept in title+0x84CEA58 and never made again): with 33 instance lists where
+/// this setting is above low, with one at low. The setting itself is read again
+/// at every frame reset (title+0x5B28110), and a pass that then takes it as on
+/// reads past the one list (title+0x4EAB820). The value of the file is in the
+/// title's first settings apply, before it has a graphics device. (Found by
+/// vodka, f00685be.)
+const LOCAL_SHADOW_SCENE: When = When::Start("the scene its rays are traced in is made once, as the title starts");
 
 /// Every option, in the order of the file and the menu. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
@@ -452,6 +483,25 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_TEXTURE_DETAIL"),
     },
     Setting {
+        key: "texture_memory",
+        page: Page::Picture,
+        label: "Texture memory",
+        about: "A limit for the memory of the streamed textures' finer levels. auto: none until the card's memory runs short, then as much as fits. A number: never more; the farthest textures lose detail first. Models and other things that load are not limited by it.",
+        target: Target::TextureMemory,
+        choices: &[
+            c("off", 0.0),
+            c("auto", 1.0),
+            c("400 MB", 400.0),
+            c("600 MB", 600.0),
+            c("800 MB", 800.0),
+            c("1000 MB", 1000.0),
+            c("1200 MB", 1200.0),
+            c("1500 MB", 1500.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_TEXTURE_LIMIT"),
+    },
+    Setting {
         key: "first_person",
         page: Page::Picture,
         label: "First-person view",
@@ -470,6 +520,26 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_MNK"),
+    },
+    Setting {
+        key: "shader_notice",
+        page: Page::Picture,
+        label: "Shader notice",
+        about: "A small notice at the right edge while shaders are compiled in play: when the picture waits for one or objects are missing until it is ready (needed), or also while they are compiled in the background (always).",
+        target: Target::ShaderNotice,
+        choices: &[c("off", 0.0), c("needed", 1.0), c("always", 2.0)],
+        when: When::Now,
+        env: Some("LARP_SHADER_NOTICE"),
+    },
+    Setting {
+        key: "lighting",
+        page: Page::Picture,
+        label: "Lighting",
+        about: "How light spreads without ray tracing: normal is our full lighting, simple a softer, simpler one; where ray tracing is in use this has no effect.",
+        target: Target::Lighting,
+        choices: &[c("normal", 0.0), c("simple", 1.0)],
+        when: When::Now,
+        env: Some("LARP_SCREEN_PROBES_LIGHT"),
     },
     Setting {
         key: "draw_scale",
@@ -676,14 +746,14 @@ pub const SETTINGS: &[Setting] = &[
     untested("ped_prop_max_texture_quality", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
     untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
     untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun.", 0x588, Kind::I32, QUALITY, When::Now),
-    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Now),
+    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, LOCAL_SHADOW_SCENE),
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
     untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.", 0x59c, Kind::I32, QUALITY, When::Now),
-    untested("shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Tinted shadows of see-through surfaces.", 0x5a0, Kind::Bool, SWITCH, When::Now),
+    untested("shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Tinted shadows of see-through surfaces.", 0x5a0, Kind::Bool, SWITCH, SHADOW_TEXTURE),
     untested("shadow_grass_shadows", "Grass shadows", "Quality of grass shadows.", 0x5a4, Kind::I32, QUALITY, When::Now),
     untested("shadow_long_shadows", "Long shadows", "Long shadows.", 0x5a8, Kind::Bool, SWITCH, When::Now),
-    untested("shadow_particle_shadows", "Particle shadows", "Shadows of particles.", 0x5a9, Kind::Bool, SWITCH, When::Now),
+    untested("shadow_particle_shadows", "Particle shadows", "Shadows of particles.", 0x5a9, Kind::Bool, SWITCH, SHADOW_TEXTURE),
     untested("shadow_soft_shadows", "Soft shadows", "Soft shadows.", 0x5ac, Kind::I32, QUALITY, When::Reset),
     untested("sharpen_intensity", "Sharpening strength (adv.)", "A second sharpening strength, of the advanced part; no reader of it was found.", 0x5b4, Kind::F32, &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("2", 2.0)], When::Now),
     untested("ssro_sample_count", "Screen-space samples", "Samples of the screen-space reflection and occlusion.", 0x5b8, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("4", 4.0), c("8", 8.0)], When::Now),
@@ -710,3 +780,163 @@ pub const SETTINGS: &[Setting] = &[
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
     untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The two whose texture the title makes only with one of them on wait for the
+    /// next start; the shadow settings it takes in play stay so.
+    #[test]
+    fn shadows_with_a_texture_of_their_own_wait_for_the_next_start() {
+        let when = |key: &str| SETTINGS.iter().find(|s| s.key == key).expect(key).when;
+        for key in ["shadow_particle_shadows", "shadow_alpha_tinted_shadows"] {
+            assert!(matches!(when(key), When::Start(_)), "{key}");
+        }
+        for key in ["shadow_grass_shadows", "shadow_long_shadows", "directional_screen_space_shadow_quality"] {
+            assert_eq!(when(key), When::Now, "{key}");
+        }
+    }
+
+    /// Up or down: the scene has the instance lists of the value the title started with.
+    #[test]
+    fn ray_traced_local_shadows_wait_for_the_next_start() {
+        let when = |key: &str| SETTINGS.iter().find(|s| s.key == key).expect(key).when;
+        assert_eq!(when("rt_local_shadows"), LOCAL_SHADOW_SCENE);
+        assert_eq!(when("rt_directional_shadows"), When::Now);
+    }
+}
+
+#[cfg(test)]
+mod table_tests {
+    use super::*;
+
+    fn setting(key: &str) -> &'static Setting {
+        SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("no setting {key}"))
+    }
+
+    #[test]
+    fn keys_are_unique_and_well_formed() {
+        let mut seen = Vec::new();
+        for s in SETTINGS {
+            assert!(!seen.contains(&s.key), "{} twice", s.key);
+            seen.push(s.key);
+            assert!(
+                !s.key.is_empty()
+                    && s.key.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+                "{} is not an ini key",
+                s.key
+            );
+            assert!(!s.label.is_empty() && !s.about.is_empty(), "{} needs its words", s.key);
+            assert!(!s.choices.is_empty(), "{} offers nothing", s.key);
+            let mut texts = Vec::new();
+            for choice in s.choices {
+                assert!(!texts.contains(&choice.text), "{}: {} twice", s.key, choice.text);
+                texts.push(choice.text);
+                assert!(choice.value.is_finite(), "{}: {} is not a number", s.key, choice.text);
+                // `default` is the file's word for leaving the title's (or the layer's) value;
+                // no choice may also be called that, or the two could not be told apart.
+                assert_ne!(choice.text, "default", "{}", s.key);
+            }
+        }
+    }
+
+    #[test]
+    fn field_offsets_lie_in_the_block_and_do_not_overlap() {
+        let width = |kind: Kind| match kind {
+            Kind::Bool => 1,
+            Kind::U32 | Kind::I32 | Kind::F32 => 4,
+        };
+        let mut ranges: Vec<(usize, usize, &str)> = Vec::new();
+        for s in SETTINGS {
+            match s.target {
+                Target::Field { at, kind } => ranges.push((at, at + width(kind), s.key)),
+                Target::OutputSize { width_at, height_at } => {
+                    assert_ne!(width_at, height_at, "{}", s.key);
+                    ranges.push((width_at, width_at + 4, s.key));
+                    ranges.push((height_at, height_at + 4, s.key));
+                }
+                _ => {}
+            }
+        }
+        assert!(!ranges.is_empty());
+        for &(start, end, key) in &ranges {
+            assert!(end <= BLOCK_SIZE, "{key} at {start:#x}..{end:#x} is past the block");
+        }
+        ranges.sort_unstable();
+        for pair in ranges.windows(2) {
+            assert!(
+                pair[0].1 <= pair[1].0,
+                "{} ({:#x}..{:#x}) overlaps {} ({:#x}..{:#x})",
+                pair[0].2,
+                pair[0].0,
+                pair[0].1,
+                pair[1].2,
+                pair[1].0,
+                pair[1].1
+            );
+        }
+    }
+
+    #[test]
+    fn env_vars_are_unique_and_the_layer_defaults_are_named() {
+        let mut vars = Vec::new();
+        for s in SETTINGS {
+            if let Some(var) = s.env {
+                assert!(var.starts_with("LARP_"), "{}: {var}", s.key);
+                assert!(!vars.contains(&var), "{var} sets two options");
+                vars.push(var);
+            }
+            // A title field's default is the title's own value (nothing to name); every one of
+            // the layer's own options must say what its default does, for the file and the menu.
+            match s.target {
+                Target::Field { .. } | Target::OutputSize { .. } => {
+                    assert_eq!(s.target.layer_default(), None, "{}", s.key)
+                }
+                _ => assert!(
+                    s.target.layer_default().is_some_and(|d| !d.is_empty()),
+                    "{} does not name its layer default",
+                    s.key
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn a_size_survives_being_one_number() {
+        for (w, h) in [(3840, 2160), (2560, 1440), (1920, 1080), (1280, 720), (0, 0), (65535, 65535)] {
+            assert_eq!(size_of(size(w, h)), (w, h));
+        }
+        // The resolution choices' texts are the sizes their values hold.
+        for choice in setting("resolution").choices {
+            let (w, h) = size_of(choice.value);
+            assert_eq!(choice.text, format!("{w}x{h}"));
+        }
+    }
+
+    #[test]
+    fn the_scales_run_the_way_their_names_say() {
+        // Upscaler modes, sharpest first: each renders fewer pixels than the one before.
+        let modes = setting("upscaler_mode").choices;
+        let names: Vec<&str> = modes.iter().map(|c| c.text).collect();
+        assert_eq!(names, ["native", "quality", "balanced", "performance", "ultra performance"]);
+        assert!(modes.windows(2).all(|w| w[0].value > w[1].value));
+        assert_eq!(modes[0].value, 1.0);
+        assert!((modes[1].value - 2.0 / 3.0).abs() < 1e-12, "quality is the title's two thirds");
+
+        // Texture detail: full, then levels down, in order.
+        let textures = setting("texture_detail").choices;
+        assert_eq!(
+            textures.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(),
+            [("full", 0.0), ("1 level down", 1.0), ("2 levels down", 2.0)]
+        );
+
+        // The world-load scales rise step by step and pass through 100% = the title's own.
+        for key in ["draw_scale", "crowd_density", "traffic_density"] {
+            let choices = setting(key).choices;
+            assert!(choices.windows(2).all(|w| w[0].value < w[1].value), "{key}");
+            let full = choices.iter().find(|c| c.text == "100%").expect("100% is offered");
+            assert_eq!(full.value, 1.0, "{key}");
+        }
+    }
+}

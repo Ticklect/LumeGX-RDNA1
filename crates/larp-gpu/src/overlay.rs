@@ -1,8 +1,9 @@
 //! Panels of text the layer draws over the frame it presents: the settings
 //! menu (`larp_hle::settings`) in the middle, the performance panel
 //! ([`perf`]) in the top left corner, and the pipelines' progress
-//! (`crate::pipeline`) in the middle of the top, each shown and hidden on
-//! its own.
+//! (`crate::pipeline`) in the middle of the top, and in play the small
+//! notice of pipelines being made (`crate::pipeline::notice`) at the right
+//! edge, each shown and hidden on its own.
 //! Drawn on the host side, at the output size, after the title's frame is
 //! copied into the swap chain's buffer.
 //!
@@ -116,10 +117,14 @@ enum Place {
     /// scale that follows the output's height (it is never shown with the
     /// performance panel, which has the corner's place).
     Meter = 4,
+    /// The notice of pipelines the scene needs, at the right edge
+    /// ([`notice_corner`]). Not drawn while the menu or the progress at the
+    /// top shows.
+    Notice = 5,
 }
 
 /// Every place, in the order they are drawn: the menu lies over the popup.
-const PLACES: [Place; 5] = [Place::Popup, Place::Middle, Place::Corner, Place::Top, Place::Meter];
+const PLACES: [Place; 6] = [Place::Notice, Place::Popup, Place::Middle, Place::Corner, Place::Top, Place::Meter];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -140,7 +145,7 @@ enum Content {
     Painted(Painter),
 }
 
-static SLOTS: [Slot; 5] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 5];
+static SLOTS: [Slot; 6] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 6];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -215,6 +220,31 @@ pub(crate) fn show_at_top(panel: Panel) {
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
     take_away(Place::Top);
+}
+
+/// Shows the notice `panel` at the right edge from the next present on, in
+/// place of the one shown there.
+pub(crate) fn show_notice(panel: Panel) {
+    put(Place::Notice, panel);
+}
+
+/// Shows no notice from the next present on.
+pub(crate) fn hide_notice() {
+    take_away(Place::Notice);
+}
+
+/// Whether `place` is drawn while the places `shows` says show: the notice
+/// gives way to the menu, which can cover the whole output, and to the
+/// progress at the top, which says the same.
+fn drawn_beside(place: Place, shows: impl Fn(Place) -> bool) -> bool {
+    shows(place) && !(place == Place::Notice && (shows(Place::Middle) || shows(Place::Top)))
+}
+
+/// The top left corner of the notice, `w` x `h`, on the output, `inset` from
+/// its right edge: a third of the way down, under the title's money and
+/// weapon and the popup in that corner, over its phone and buttons.
+fn notice_corner((width, height): (u32, u32), (w, h): (u32, u32), inset: u32) -> (u32, u32) {
+    (width.saturating_sub(w + inset), (height / 3).min(height.saturating_sub(h + inset)))
 }
 
 /// Where on the output the popup stands.
@@ -698,7 +728,7 @@ fn picture(
 pub(crate) use copy::record;
 
 /// A painted picture blended over the back buffer by each pixel's alpha:
-/// one triangle whose pixel shader reads the picture from an upload
+/// one triangle whose pixel shader reads the picture from a
 /// buffer (after Darner's see-through pass, host/overlay.rs).
 mod blend {
     use std::sync::{Mutex, OnceLock};
@@ -896,10 +926,12 @@ mod copy {
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
     /// it. A changed panel is drawn into a new buffer; the one before lives
-    /// on with the lists that copy from it.
+    /// on with the lists that copy from it. Of a large one the card has a copy
+    /// ([`on_card`]).
     struct Drawn {
         output: (u32, u32, i32),
         buffer: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+        card: Option<(ID3D12Resource, u64)>,
         number: u64,
         /// How far the picture stands in from the output's edges (the
         /// corner's panel).
@@ -943,7 +975,71 @@ mod copy {
         None
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 5] = [const { Mutex::new(None) }; 5];
+    /// From this size on a panel's picture is read from the card's own memory.
+    const LARGE: u64 = 256 << 10;
+
+    /// Copies `upload`, a panel's newly drawn picture of `size` bytes, into a
+    /// buffer in the card's memory (`card`: the one of the panel before, if it has
+    /// that size) in front of the panel's draw in `list`; what to read from then on.
+    /// From the upload buffer every picture shown fetched it over the bus again:
+    /// 4 bytes a pixel, twice a frame with frame generation. Lists that draw a
+    /// panel run one after the other, so the one before is not read any more.
+    fn on_card(
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        upload: ID3D12Resource,
+        size: u64,
+        card: &mut Option<(ID3D12Resource, u64)>,
+        used: &mut Vec<ID3D12Resource>,
+    ) -> ID3D12Resource {
+        if size < LARGE {
+            return upload;
+        }
+        #[cfg(test)]
+        if NEVER.load(std::sync::atomic::Ordering::Relaxed) {
+            return upload;
+        }
+        if card.as_ref().is_none_or(|(_, made_for)| *made_for != size) {
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: size,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation of a buffer.
+            let created = unsafe {
+                host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
+            };
+            let (Ok(()), Some(made)) = (created, made) else { return upload };
+            crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &heap, &made);
+            *card = Some((made, size));
+        }
+        let Some((card, _)) = card.as_ref() else { return upload };
+        // SAFETY: an open list; both buffers hold `size` bytes. The card's is in the
+        // common state between lists, as every buffer, and a copy's destination here.
+        unsafe {
+            list.CopyBufferRegion(card, 0, &upload, 0, size);
+            list.ResourceBarrier(&[crate::host::transition(
+                card,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+        }
+        used.push(upload);
+        card.clone()
+    }
+
+    /// For the timing test: every picture from the upload buffer, as before.
+    #[cfg(test)]
+    pub(super) static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    static DRAWN: [Mutex<Option<Drawn>>; 6] = [const { Mutex::new(None) }; 6];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -969,11 +1065,13 @@ mod copy {
         height: u32,
     ) -> Option<Vec<ID3D12Resource>> {
         let texel = texel(format)?;
-        let buffers: Vec<ID3D12Resource> = PLACES
-            .iter()
-            .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
-            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
-            .collect();
+        let mut buffers: Vec<ID3D12Resource> = Vec::new();
+        for &place in &PLACES {
+            if super::drawn_beside(place, |p| SLOTS[p as usize].shown.load(std::sync::atomic::Ordering::Acquire)) {
+                let drawn = record_one(host, list, back, format, texel, width, height, place, &mut buffers);
+                buffers.extend(drawn);
+            }
+        }
         (!buffers.is_empty()).then_some(buffers)
     }
 
@@ -988,19 +1086,20 @@ mod copy {
         width: u32,
         height: u32,
         place: Place,
+        used: &mut Vec<ID3D12Resource>,
     ) -> Option<ID3D12Resource> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let output = (width, height, format.0);
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }
-        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false });
+        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, card: None, number: 0, inset: 0, blend: false });
         let look_of = |panel: &Panel| match place {
             Place::Middle => {
                 let s = scale(panel, width, height);
                 (s > 0).then(|| Look::menu(s))
             }
-            Place::Corner | Place::Top | Place::Popup | Place::Meter => fit_corner(panel, corner_scale(height), width, height),
+            Place::Corner | Place::Top | Place::Popup | Place::Meter | Place::Notice => fit_corner(panel, corner_scale(height), width, height),
         };
         if let Some((number, picture, look)) = picture(place, d.number, (width, height), look_of) {
             if let Some(rgba) = picture.rgba.as_ref().filter(|_| super::blend::ready(host, format)) {
@@ -1018,7 +1117,8 @@ mod copy {
                         RowPitch: pitch as u32,
                     },
                 };
-                d.buffer = Some((resource, footprint));
+                let size = pitch * u64::from(picture.height);
+                d.buffer = Some((on_card(host, list, resource, size, &mut d.card, used), footprint));
                 d.number = number;
                 d.inset = 0;
                 d.blend = true;
@@ -1041,7 +1141,8 @@ mod copy {
             // SAFETY: the new buffer, mapped, is `pitch` bytes a row for the
             // picture's rows, and nothing reads it yet.
             unsafe { encode(&picture, texel, data, pitch as usize) };
-            d.buffer = Some((resource, footprint));
+            let size = pitch * u64::from(picture.height);
+            d.buffer = Some((on_card(host, list, resource, size, &mut d.card, used), footprint));
             d.number = number;
             d.inset = match look {
                 Some(look) if !matches!(place, Place::Middle | Place::Popup) => look.px(CORNER_INSET),
@@ -1061,6 +1162,7 @@ mod copy {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner | Place::Meter => (inset, inset),
             Place::Top => ((width - f.Width) / 2, inset),
+            Place::Notice => super::notice_corner((width, height), (f.Width, f.Height), inset),
             Place::Popup => super::popup_at((width, height), (f.Width, f.Height)),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
@@ -1114,22 +1216,73 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
 
-    fn meter() -> Panel {
+    fn meter(with_generated: Option<f64>) -> Panel {
         let times: VecDeque<f32> = (0..200).map(|i| if i % 40 == 0 { 38.0 } else { 6.9 + (i % 7) as f32 * 0.3 }).collect();
-        perf::compact(&times, Some(cpu::row(Some(37), &[20, 45, 71, 12, 96, 30], 6)), Some(97))
+        perf::compact(&times, with_generated, Some(cpu::row(Some(37), &[20, 45, 71, 12, 96, 30], 6)), Some(97), 0)
     }
 
     /// The meter is small at every output: at the scale each height asks of
-    /// it, it takes under a fifth of the width and a seventh of the height.
+    /// it, it takes under a fifth of the width and a seventh of the height (a sixth with the row of
+    /// frame generation's rate).
+    /// The menu, a painted picture as large as the output, over a 4K picture: the
+    /// card's time of a draw, with the picture in the PC's memory and on the card;
+    /// and the same pixels from both.
+    #[test]
+    #[ignore = "needs a card"]
+    fn the_menu_is_read_from_the_cards_memory() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let host = crate::host::host().expect("a host");
+        let (w, h) = (3840u32, 2160u32);
+        let texture = |state| {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(w),
+                Height: h,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            };
+            crate::dlssfg::texture(&desc, state).expect("a texture")
+        };
+        let back = texture(D3D12_RESOURCE_STATE_COPY_DEST);
+        super::show_painted(std::sync::Arc::new(|w, h| {
+            Some((w, h, (0..w * h).map(|i| [i as u8, (i >> 8) as u8, (i >> 16) as u8, 200]).collect()))
+        }));
+        let mut pictures = Vec::new();
+        for never in [true, false] {
+            super::copy::NEVER.store(never, std::sync::atomic::Ordering::Relaxed);
+            super::SLOTS[super::Place::Middle as usize].panel.lock().unwrap().as_mut().unwrap().0 += 1000;
+            let mut took = Vec::new();
+            for _ in 0..12 {
+                let mut keep = None;
+                took.push(crate::fgclock::timed(host, |list| {
+                    keep = super::record(host, list, &back, DXGI_FORMAT_R8G8B8A8_UNORM, w, h);
+                }));
+                assert!(keep.is_some());
+            }
+            println!("in the PC's memory {never}: first {:.2} ms, then {:.2?}", took[0], &took[6..]);
+            pictures.push(crate::fgclock::read(host, &back, D3D12_RESOURCE_STATE_COPY_DEST));
+        }
+        super::hide();
+        assert!(pictures[0].iter().any(|&b| b != 0));
+        assert!(pictures[0] == pictures[1], "the two pictures differ");
+    }
+
     #[test]
     fn the_compact_meter_is_small_at_1080_and_at_4k() {
-        let panel = meter();
-        for (w, h) in [(1920u32, 1080u32), (2560, 1440), (3840, 2160)] {
+        for (rate, share, (w, h)) in [(None, 7, (1920u32, 1080u32)), (None, 7, (2560, 1440)), (None, 7, (3840, 2160)),
+            (Some(286.0), 6, (1920, 1080)), (Some(286.0), 6, (2560, 1440)), (Some(286.0), 6, (3840, 2160))]
+        {
+            let panel = meter(rate);
             let s = ((h as f32 / 1080.0 * 0.75 * 8.0).round() / 8.0).clamp(0.5, 4.0);
             let look = Look::corner(s);
             let (pw, ph) = size(&panel, &look);
             let (pw, ph) = (look.px(pw + 2 * 16), look.px(ph + 2 * 16));
-            assert!(pw * 5 < w && ph * 7 < h, "{w}x{h}: {pw}x{ph}");
+            assert!(pw * 5 < w && ph * share < h, "{w}x{h}: {pw}x{ph}");
             let picture = raster(&panel, look);
             assert_eq!((picture.width, picture.height), (look.px(size(&panel, &look).0), look.px(size(&panel, &look).1)));
         }
@@ -1174,13 +1327,88 @@ mod tests {
         }
     }
 
+    /// The outputs the notice is looked at on: 720p, 1080p, 4K and 21:9.
+    const OUTPUTS: [(&str, u32, u32); 4] = [("720", 1280, 720), ("1080", 1920, 1080), ("2160", 3840, 2160), ("21x9", 3440, 1440)];
+
+    fn by_height(h: u32) -> f32 {
+        ((h as f32 / 1080.0 * 0.75 * 8.0).round() / 8.0).clamp(0.5, 4.0)
+    }
+
+    /// Where a corner panel's picture is on the output: left, top, right, bottom.
+    fn stands(panel: &Panel, (w, h): (u32, u32), at: impl Fn((u32, u32), (u32, u32), u32) -> (u32, u32)) -> [u32; 4] {
+        let look = copy::fit_corner(panel, by_height(h), w, h).expect("fits");
+        let of = size(panel, &look);
+        let of = (look.px(of.0), look.px(of.1));
+        let (x, y) = at((w, h), of, look.px(16));
+        [x, y, x + of.0, y + of.1]
+    }
+
+    /// The notice is small, stands at the right edge, and is clear of the meter, of the popup in
+    /// every place at its largest, of the picture's middle and of the title's foot and head.
+    #[test]
+    fn the_notice_is_small_and_out_of_the_way() {
+        let meter = perf::compact(&(0..200).map(|_| 6.9).collect(), Some(286.0), Some(cpu::row(Some(37), &[40; 6], 6)), Some(97), 128);
+        for (name, w, h) in OUTPUTS {
+            for (which, panel) in crate::pipeline::notice::examples() {
+                let n = stands(&panel, (w, h), notice_corner);
+                assert!((n[2] - n[0]) * 3 < w && (n[3] - n[1]) * 14 < h, "{name} {which}: {n:?}");
+                assert!(n[2] < w && n[0] * 100 > w * 62 && n[1] * 5 > h && n[3] * 2 < h, "{name} {which}: {n:?}");
+                let clear = |o: [u32; 4]| n[2] <= o[0] || o[2] <= n[0] || n[3] <= o[1] || o[3] <= n[1];
+                assert!(clear(stands(&meter, (w, h), |_, _, inset| (inset, inset))), "{name} {which}: the meter");
+                // (its largest plate, with the room around it for its shadow)
+                let popup = (712 * h / 1080, 192 * h / 1080);
+                for at in [PopupAt::Bottom, PopupAt::Top, PopupAt::TopLeft, PopupAt::TopRight, PopupAt::BottomLeft, PopupAt::BottomRight] {
+                    let (x, y) = popup_corner(at, (w, h), popup);
+                    assert!(clear([x, y, x + popup.0, y + popup.1]), "{name} {which}: {at:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_notice_gives_way_to_the_menu_and_the_progress() {
+        let with = |others: &[Place]| drawn_beside(Place::Notice, |p| p == Place::Notice || others.contains(&p));
+        assert!(with(&[]) && with(&[Place::Meter, Place::Corner, Place::Popup]));
+        assert!(!with(&[Place::Middle]) && !with(&[Place::Top]));
+        assert!(!drawn_beside(Place::Notice, |_| false));
+        assert!(drawn_beside(Place::Meter, |_| true));
+    }
+
+    /// Draws the notice in every form on a grey output of each size, beside the meter, in the
+    /// language of `LARP_LANGUAGE`, to `LARP_METER_SHOT` (a folder) as .ppm files.
+    #[test]
+    #[ignore = "writes pictures; run with LARP_METER_SHOT"]
+    fn notice_pictures() {
+        let Some(dir) = std::env::var_os("LARP_METER_SHOT") else { return };
+        larp_core::i18n::initialize(None);
+        let times: VecDeque<f32> = (0..200).map(|i| if i % 40 == 0 { 38.0 } else { 6.9 + (i % 7) as f32 * 0.3 }).collect();
+        let meter = perf::compact(&times, Some(286.0), Some(cpu::row(Some(37), &[20, 45, 71, 12, 96, 30], 6)), Some(97), 128);
+        for (name, w, h) in OUTPUTS {
+            for (which, notice) in crate::pipeline::notice::examples() {
+                let mut output = vec![[96u8, 104, 112]; (w * h) as usize];
+                let mut lay = |panel: &Panel, [x, y, ..]: [u32; 4]| {
+                    let p = raster(panel, copy::fit_corner(panel, by_height(h), w, h).expect("fits"));
+                    for (n, row) in p.pixels.chunks(p.width as usize).enumerate() {
+                        let at = ((y + n as u32) * w + x) as usize;
+                        output[at..at + row.len()].copy_from_slice(row);
+                    }
+                };
+                lay(&meter, stands(&meter, (w, h), |_, _, inset| (inset, inset)));
+                lay(&notice, stands(&notice, (w, h), notice_corner));
+                let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+                ppm.extend(output.iter().flatten());
+                std::fs::write(std::path::Path::new(&dir).join(format!("notice-{which}-{name}.ppm")), ppm).unwrap();
+            }
+        }
+    }
+
     /// Draws the meter at 1080 and 2160 rows to `LARP_METER_SHOT` (a folder) as .ppm files.
     #[test]
     #[ignore = "writes pictures; run with LARP_METER_SHOT"]
     fn meter_pictures() {
         let Some(dir) = std::env::var_os("LARP_METER_SHOT") else { return };
         for (name, s) in [("1080", 0.75f32), ("2160", 1.5)] {
-            let p = raster(&meter(), Look::corner(s));
+            let p = raster(&meter(Some(286.0)), Look::corner(s));
             let mut ppm = format!("P6\n{} {}\n255\n", p.width, p.height).into_bytes();
             for px in &p.pixels {
                 ppm.extend_from_slice(px);
@@ -1248,7 +1476,7 @@ mod tests {
             let row = cpu::row(whole, &loads, fast);
             let card = whole.map(|w| if w == 12 { 41 } else { 99 });
             let times: VecDeque<f32> = (0..200).map(|i| if i % 40 == 0 { 38.0 } else { 6.9 + (i % 7) as f32 * 0.3 }).collect();
-            for (view, panel) in [("compact", perf::compact(&times, Some(row.clone()), card)), ("full", perf::full(times, row, card))] {
+            for (view, panel) in [("compact", perf::compact(&times, None, Some(row.clone()), card, 0)), ("full", perf::full(times, row, card))] {
                 for (rows, s) in [("1080", 0.75f32), ("2160", 1.5)] {
                     let p = raster(&panel, Look::corner(s));
                     let mut ppm = format!("P6\n{} {}\n255\n", p.width, p.height).into_bytes();

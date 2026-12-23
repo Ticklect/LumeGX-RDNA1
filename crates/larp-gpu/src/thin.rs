@@ -625,6 +625,7 @@ fn pool() -> &'static Pool {
         );
         for n in 0..workers() {
             let made = std::thread::Builder::new().name(format!("larp: records lists {n}")).spawn(move || {
+                larp_core::stack::commit();
                 let own = if boost() { crate::threadpol::own_handle() } else { 0 };
                 loop {
                     let job = {
@@ -1167,6 +1168,21 @@ extern "system" fn written_targets(this: This, count: u64, handles: u64, one_ran
     written::<TARGETS>(this, count, handles, one_range, depth, e, f, g)
 }
 
+/// The copies of a texture region, `(to, x, y, z, from, box)`, in the newer lists' table.
+const COPY_TEXTURE: usize = 16;
+const COPY_TEXTURE_X: usize = 85;
+
+/// A copy of a texture region. One whose source the title may write again before the list is
+/// recorded is not written down: the method settles what was so far and records it now.
+extern "system" fn written_copy_texture<const SLOT: usize>(this: This, to: u64, b: u64, c: u64, d: u64, from: u64, f: u64, g: u64) -> u64 {
+    if on_of(this).recording.load(Relaxed) && crate::list::copy_reads_now(to as *const _, from as *const _) {
+        // SAFETY: as in [`written`].
+        let method: Method = unsafe { std::mem::transmute(method(SLOT)) };
+        return method(this, to, b, c, d, from, f, g);
+    }
+    written::<SLOT>(this, to, b, c, d, from, f, g)
+}
+
 /// A target's clear `(handle, colour, count, rectangles)`, likewise.
 extern "system" fn written_clear_target(this: This, handle: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> u64 {
     let on = on_of(this);
@@ -1286,8 +1302,10 @@ pub(crate) const fn table(mut f: [*const (); 160]) -> [*const (); 160] {
     macro_rules! write {
         ($($slot:literal)*) => { $( f[$slot] = written::<$slot> as *const (); )* };
     }
-    write!(12 13 14 15 16 17 19 20 21 22 23 24 25 26 28 29 30 32 35 36 37 38 39 40 41 42 43 44 45 46 47 48
-        61 62 71 72 73 74 80 85 86 100 129 131 132 142 146);
+    write!(12 13 14 15 17 19 20 21 22 23 24 25 26 28 29 30 32 35 36 37 38 39 40 41 42 43 44 45 46 47 48
+        61 62 71 72 73 74 80 86 100 129 131 132 142 146);
+    f[COPY_TEXTURE] = written_copy_texture::<COPY_TEXTURE> as *const ();
+    f[COPY_TEXTURE_X] = written_copy_texture::<COPY_TEXTURE_X> as *const ();
     f[TARGETS] = written_targets as *const ();
     f[CLEAR_TARGET] = written_clear_target as *const ();
     f[CLEAR_DEPTH] = written_clear_depth as *const ();

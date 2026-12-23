@@ -20,6 +20,12 @@ pub fn run(
 
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
+    if execute {
+        const BUILD: &str = env!("LUMEGX_BUILD");
+        larp_core::runlog::started(BUILD);
+        larp_loader::crash_records_name(BUILD);
+        larp_gpu::on_card(larp_loader::crash_records_card);
+    }
     let cfg = larp_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = larp_loader::prepare(&original)?;
@@ -197,22 +203,29 @@ pub fn run(
     crate::hooks::probe_tile_follows_quality(&hash, image.base());
     crate::hooks::gi_ultra_reflections(&hash, image.base());
     larp_loader::report_crashes();
-    // The run before ended in a host GPU failure: device-removed data on for this one, so that a failure
-    // again comes with the commands the card stood in (ka1qux/clancy-larp 90dc05b4).
+    if let Some(places) = larp_game::faults::faults(&hash) {
+        larp_loader::title_faults(image.base(), places);
+    }
+    // The last thing that happened was a host GPU failure, with no run ended in order since: device-removed
+    // data on for this one, so that a failure again comes with the commands the card stood in
+    // (ka1qux/clancy-larp 90dc05b4).
     let crashes = temp.with_file_name("crashes.log");
+    let last_end = temp.with_file_name("last-end.txt");
     if std::env::var_os("LARP_D3D12_DRED").is_none()
         && let Ok(text) = std::fs::read_to_string(&crashes)
         && let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-        && last_crash_was_gpu_failure(&text, now.as_secs())
+        && last_crash_was_gpu_failure(&text, now.as_secs(), larp_core::runlog::last_end(&last_end))
     {
         larp_gpu::dred_after_crash();
         println!(
-            "crashes       the last run ended in a host GPU failure: device-removed data is on for this one (LARP_D3D12_DRED=0 turns it off)"
+            "crashes       the last run ended in a host GPU failure: device-removed data is on until a run ends in order (LARP_D3D12_DRED=0 turns it off)"
         );
     }
     larp_loader::log_crashes_to(crashes);
+    larp_core::runlog::ended_file(last_end);
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::runtime::use_console_timers();
+    larp_gpu::awake::start();
     // Every thread's stack when the title stops for good (the stall observer).
     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
     #[cfg(feature = "diagnostics")]
@@ -236,7 +249,11 @@ pub fn run(
     crate::hooks::streamed_final(&hash, image.base());
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
+    crate::hooks::watchdog(&hash, image.base());
+    crate::hooks::tint_lookup(&hash, image.base());
+    crate::stuck::install(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
+    crate::hooks::frame_reset_ask(&hash, image.base());
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
@@ -260,6 +277,7 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    crate::constant_heap::install(&hash, image.base());
     // Mouse and keyboard (`LARP_MNK=1`): the mouse camera hook, before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mousehook::install(image.base()) };
@@ -281,6 +299,12 @@ pub fn run(
     larp_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // Without a device nothing would be drawn, and the title would end at the first texture it
+    // reads back, with a message about that.
+    if let Some(why) = larp_gpu::no_device() {
+        larp_loader::log_crash(&format!("larp: {why}"));
+        anyhow::bail!(why);
+    }
     // Start only after setup succeeds, immediately before title code can run.
     // The guard joins its worker before the mapped image is released.
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
@@ -293,6 +317,7 @@ pub fn run(
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     drop(_title_watchdog);
+    larp_core::runlog::ended();
     println!("title exited with {code}");
     Ok(())
 }
@@ -823,10 +848,11 @@ mod stream_budget_tests {
 }
 
 /// Whether the last entry of `crashes.log` (`text`) is a host GPU failure of
-/// the last three days (`now` in Unix seconds). An entry starts with a line
+/// the last three days (`now` in Unix seconds) and no run ended in order after
+/// it (`ended`, the time of the last that did). An entry starts with a line
 /// `unix time <seconds>, process <id>`; the line after it says what ended the
 /// run.
-fn last_crash_was_gpu_failure(text: &str, now: u64) -> bool {
+fn last_crash_was_gpu_failure(text: &str, now: u64, ended: Option<u64>) -> bool {
     let lines: Vec<&str> = text.lines().collect();
     let Some(at) = lines.iter().rposition(|l| l.starts_with("unix time ")) else {
         return false;
@@ -836,7 +862,7 @@ fn last_crash_was_gpu_failure(text: &str, now: u64) -> bool {
         .and_then(|rest| rest.split(',').next())
         .and_then(|n| n.trim().parse::<u64>().ok());
     let failure = lines.get(at + 1).is_some_and(|l| l.contains("host GPU failure"));
-    failure && when.is_some_and(|t| now.saturating_sub(t) <= 3 * 24 * 3600)
+    failure && when.is_some_and(|t| now.checked_sub(t).is_some_and(|age| age <= 3 * 24 * 3600) && ended.is_none_or(|e| e <= t))
 }
 
 #[cfg(test)]
@@ -844,6 +870,10 @@ mod crash_log_tests {
     use super::last_crash_was_gpu_failure;
 
     const GPU: &str = "unix time 1796682035, process 12996
+larp: host GPU failure: host GPU device removed after 12 submissions
+
+";
+    const NAMED: &str = "unix time 1796682035, process 12996, LumeGX 1.0.12 (commit 0123456789ab), run 20261222-084348, play log play-20261222-084348.log, AMD Radeon RX 5700 XT (1002:731f), driver 32.0.21045.29003
 larp: host GPU failure: host GPU device removed after 12 submissions
 
 ";
@@ -855,14 +885,27 @@ larp: unhandled exception 0x80000003 at larp-image.dll+0x1330a44
     #[test]
     fn only_a_recent_gpu_failure_as_the_last_entry_counts() {
         let now = 1796682035 + 3600;
-        assert!(last_crash_was_gpu_failure(GPU, now));
+        assert!(last_crash_was_gpu_failure(GPU, now, None));
+        assert!(last_crash_was_gpu_failure(NAMED, now, None));
         // An exception of the title after it: the last entry is not a GPU failure.
-        assert!(!last_crash_was_gpu_failure(&format!("{GPU}{TITLE}"), 1796690291 + 60));
+        assert!(!last_crash_was_gpu_failure(&format!("{GPU}{TITLE}"), 1796690291 + 60, None));
+        // Of a time still to come: the clock was set back since.
+        assert!(!last_crash_was_gpu_failure(GPU, 1796682034, None));
         // Older than three days.
-        assert!(!last_crash_was_gpu_failure(GPU, 1796682035 + 4 * 24 * 3600));
-        assert!(!last_crash_was_gpu_failure("", now));
+        assert!(!last_crash_was_gpu_failure(GPU, 1796682035 + 4 * 24 * 3600, None));
+        assert!(!last_crash_was_gpu_failure("", now, None));
         assert!(!last_crash_was_gpu_failure("unix time x, process 1
 larp: host GPU failure
-", now));
+", now, None));
+    }
+
+    #[test]
+    fn a_run_ended_in_order_after_the_failure_turns_it_off() {
+        let (failed, now) = (1796682035, 1796682035 + 3600);
+        assert!(last_crash_was_gpu_failure(NAMED, now, Some(failed - 60)), "the run before the failure");
+        assert!(!last_crash_was_gpu_failure(NAMED, now, Some(failed + 60)));
+        // A failure again after that one turns it on again.
+        let again = NAMED.replace("1796682035", "1796682935");
+        assert!(last_crash_was_gpu_failure(&format!("{NAMED}{again}"), now, Some(failed + 60)));
     }
 }

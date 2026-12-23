@@ -25,7 +25,7 @@
 //! Entries are written by one thread from a queue of at most 256 MiB of
 //! decoded bytes; a result that does not fit is not stored (counted). The
 //! store stops taking entries at `LARP_DSTORAGE_CACHE_GB` of data
-//! (256 by default).
+//! (256 by default), or where its drive has 10 GiB left ([`KEEP_FREE`]).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -227,6 +227,21 @@ struct Files {
     index: std::fs::File,
     data_end: u64,
     index_end: u64,
+    /// What may still be written before the drive is asked again ([`room`]).
+    room: u64,
+}
+
+/// What the store leaves free on its drive, for Windows' page file, the saves and the shader
+/// caches.
+const KEEP_FREE: u64 = 10 << 30;
+/// How much is written before the drive is asked again what it has left.
+const ASK_EVERY: u64 = 64 << 20;
+
+/// What may be written now, with `free` bytes left on the drive, before the next look; none if
+/// `need` does not fit.
+fn room(free: u64, need: u64) -> u64 {
+    let left = free.saturating_sub(KEEP_FREE);
+    if need > left { 0 } else { left.min(ASK_EVERY.max(need)) }
 }
 
 fn read_all_at(file: &std::fs::File, mut out: &mut [u8], mut at: u64) -> std::io::Result<()> {
@@ -255,6 +270,17 @@ fn write_all_at(file: &std::fs::File, mut bytes: &[u8], mut at: u64) -> std::io:
     Ok(())
 }
 
+/// A short/new header or a known different identity is incompatible. An
+/// unreadable header proves neither: leave both files alone for a later run.
+fn header_matches(expected: &[u8; HEADER as usize], read: impl FnOnce(&mut [u8]) -> std::io::Result<()>) -> std::io::Result<bool> {
+    let mut found = [0; HEADER as usize];
+    match read(&mut found) {
+        Ok(()) => Ok(&found == expected),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Opens the two files (emptied if another identity made them) and reads
 /// the index.
 fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
@@ -272,11 +298,11 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     let mut header = [0u8; HEADER as usize];
     header[..16].copy_from_slice(MAGIC);
     header[16..].copy_from_slice(&identity());
-    let ours = |file: &std::fs::File| {
-        let mut found = [0u8; HEADER as usize];
-        read_all_at(file, &mut found, 0).is_ok() && found == header
-    };
-    if !(ours(&data) && ours(&index)) {
+    // Check both, even if the first was definitely stale. An I/O error
+    // on either is not permission to truncate an existing store.
+    let data_ours = header_matches(&header, |out| read_all_at(&data, out, 0))?;
+    let index_ours = header_matches(&header, |out| read_all_at(&index, out, 0))?;
+    if !(data_ours && index_ours) {
         let had = data.metadata()?.len();
         data.set_len(0)?;
         index.set_len(0)?;
@@ -292,6 +318,7 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
             index,
             data_end: HEADER,
             index_end: HEADER,
+            room: 0,
         });
     }
     let data_len = data.metadata()?.len();
@@ -355,6 +382,7 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         index,
         data_end,
         index_end,
+        room: 0,
     })
 }
 
@@ -362,6 +390,8 @@ enum WriteOutcome {
     Stored,
     Duplicate,
     OverCap,
+    /// The drive would have less than [`KEEP_FREE`] left.
+    DriveFull,
     Oversized,
 }
 
@@ -390,6 +420,15 @@ fn append_entry(
     if files.data_end.saturating_add(loc.record_len()) > store.cap {
         return Ok(WriteOutcome::OverCap);
     }
+    let need = loc.record_len() + INDEX_RECORD as u64;
+    if need > files.room {
+        let free = store.data.parent().map_or(u64::MAX, super::super::storage::disk_free);
+        files.room = room(free, need);
+        if need > files.room {
+            return Ok(WriteOutcome::DriveFull);
+        }
+    }
+    files.room -= need;
     let head_len = RECORD_HEAD + entry.path.len();
     let merge = bytes.len() <= WRITE_MERGE_MAX;
     write_buf.clear();
@@ -463,6 +502,15 @@ fn write(store: &Store, mut files: Files) {
                     tracing::debug!(
                         cap_gb = store.cap >> 30,
                         "dstorage store: full (LARP_DSTORAGE_CACHE_GB); nothing more is stored"
+                    );
+                }
+                OVER_CAP.fetch_add(1, Relaxed);
+            }
+            Ok(WriteOutcome::DriveFull) => {
+                if !FULL.swap(true, Relaxed) {
+                    tracing::info!(
+                        keep_gb = KEEP_FREE >> 30,
+                        "dstorage store: its drive is nearly full; nothing more is stored in this run"
                     );
                 }
                 OVER_CAP.fetch_add(1, Relaxed);
@@ -901,12 +949,34 @@ mod tests {
     }
 
     #[test]
+    fn unknown_header_is_not_a_format_mismatch() {
+        let header = [7; HEADER as usize];
+        assert!(header_matches(&header, |out| { out.copy_from_slice(&header); Ok(()) }).unwrap());
+        assert!(!header_matches(&header, |_| Ok(())).unwrap());
+        use std::io::ErrorKind;
+        assert!(!header_matches(&header, |_| Err(ErrorKind::UnexpectedEof.into())).unwrap());
+        for kind in [ErrorKind::Interrupted, ErrorKind::PermissionDenied, ErrorKind::Other] {
+            assert_eq!(header_matches(&header, |_| Err(kind.into())).unwrap_err().kind(), kind);
+        }
+    }
+
+    #[test]
     fn cap_parsing_saturates_without_overflow() {
         assert_eq!(parse_cap_bytes(None), DEFAULT_CAP_GB << 30);
         assert_eq!(parse_cap_bytes(Some("0")), 0);
         assert_eq!(parse_cap_bytes(Some(" 64 ")), 64 << 30);
         assert_eq!(parse_cap_bytes(Some("not-a-number")), DEFAULT_CAP_GB << 30);
         assert_eq!(parse_cap_bytes(Some("18446744073709551615")), u64::MAX);
+    }
+
+    #[test]
+    fn the_store_leaves_the_drive_its_room() {
+        assert_eq!(room(0, 1), 0);
+        assert_eq!(room(KEEP_FREE, 1), 0);
+        assert_eq!(room(KEEP_FREE + 5, 5), 5);
+        assert_eq!(room(KEEP_FREE + 5, 6), 0);
+        assert_eq!(room(u64::MAX, 1), ASK_EVERY);
+        assert_eq!(room(u64::MAX, ASK_EVERY + 1), ASK_EVERY + 1, "one larger than a look's worth");
     }
 
     #[test]

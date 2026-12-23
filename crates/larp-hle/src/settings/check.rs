@@ -3,7 +3,9 @@
 //! this build does not know or take, what to do about it, and the two ways
 //! out, each with the old file kept beside it: the lines that mean nothing
 //! here taken out (`larp settings clean`), or everything at its default again
-//! (`larp settings reset`).
+//! (`larp settings reset`). A key no option has is told of only and stays in
+//! the file: it is nearly always an option of an older or newer build, which
+//! finds the player's choice there when it is run again.
 //!
 //! A run reads such a file without complaint but for its log: unknown keys
 //! and values are passed over there.
@@ -22,7 +24,7 @@ const FOREIGN: usize = 5;
 /// What is wrong with a line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Fault {
-    /// A key no option has.
+    /// A key no option has (stays in the file).
     Unknown,
     /// A value its option does not have.
     Value,
@@ -131,11 +133,13 @@ fn has(program: &[u8], name: &[u8]) -> bool {
 
 /// What to do about `faults`, faults in all.
 fn verdict(faults: &[Finding]) -> &'static str {
-    let own = faults.iter().filter(|f| !matches!(f.fault, Fault::Variable | Fault::Again)).count();
+    let own = faults.iter().filter(|f| !matches!(f.fault, Fault::Variable | Fault::Again | Fault::Unknown)).count();
     if faults.iter().any(|f| f.fault == Fault::Text) || own >= FOREIGN {
         "reset"
-    } else if !faults.is_empty() {
+    } else if faults.iter().any(|f| f.fault != Fault::Unknown) {
         "clean"
+    } else if !faults.is_empty() {
+        "note"
     } else {
         "ok"
     }
@@ -148,8 +152,9 @@ fn field(text: &str) -> String {
 
 /// `larp settings check`: a line per fault (`fault`, file, line, key, value,
 /// parted by tabs), how many options are set to other than default, how many
-/// of those are of the untested page, and last the verdict: `ok`, `clean`
-/// (take the faulty lines out) or `reset`.
+/// of those are of the untested page, and last the verdict: `ok`, `note` (only
+/// keys this build does not know), `clean` (take the faulty lines out) or
+/// `reset`.
 pub(super) fn report(settings: &Path, variables: &str) -> Result<String, String> {
     let read = |path: &Path| match read_text(path) {
         Ok(text) => Ok(text),
@@ -205,15 +210,16 @@ fn without(text: &str, faults: &[Finding]) -> String {
     out
 }
 
-/// `larp settings clean`: the faulty lines out of both files, every good one
-/// and every comment as it was, the files as they were kept beside them.
+/// `larp settings clean`: the faulty lines out of both files, every good one,
+/// every unknown key and every comment as it was, the files as they were kept beside them.
 pub(super) fn clean(settings: &Path) -> Result<String, String> {
     let mut kept = Vec::new();
     let mut gone = 0;
     let menu = menu_path(settings);
     for (path, faults_of) in [(settings, settings_faults as fn(&str) -> Vec<Finding>), (menu.as_path(), menu_faults)] {
         let Ok(text) = read_text(path) else { continue };
-        let faults = faults_of(&text);
+        let mut faults = faults_of(&text);
+        faults.retain(|f| f.fault != Fault::Unknown);
         if faults.is_empty() {
             continue;
         }
@@ -273,8 +279,10 @@ mod tests {
         assert_eq!(verdict(&settings_faults(text)), "clean");
         assert_eq!(verdict(&settings_faults("frame_rate = 6\u{FFFD}0\n")), "reset");
         assert_eq!(words("an_older_option = default\n"), []);
-        let foreign: String = (0..FOREIGN).map(|i| format!("other_{i} = 1\n")).collect();
-        assert_eq!(verdict(&settings_faults(&foreign)), "reset");
+        // Another program's file; but any number of another build's options is only told of.
+        assert_eq!(verdict(&settings_faults(&"just words\n".repeat(FOREIGN))), "reset");
+        let other: String = (0..34).map(|i| format!("other_{i} = 1\n")).collect();
+        assert_eq!(verdict(&settings_faults(&other)), "note");
     }
 
     #[test]
@@ -293,16 +301,16 @@ mod tests {
         assert_eq!(of("LARP_GONE=1;PATH=x;LARP_LIST_THIN=0\nLARP_TURBO=2"), ["LARP_GONE", "LARP_TURBO"]);
     }
 
-    /// Cleaning keeps every good line and comment, and the old file.
+    /// Cleaning keeps every good line, comment and unknown key, and the old file.
     #[test]
     fn cleaning_takes_out_only_the_faulty_lines() {
         let dir = folder("clean");
         let ini = dir.join("settings.ini");
-        let was = "; mine\nlod_scale = 0.5 ; far\nturbo = 1\n\n[untested]\nframe_rate = 61\n";
+        let was = "; mine\nlod_scale = 0.5 ; far\nturbo = 1\njust words\n\n[untested]\nframe_rate = 61\n";
         std::fs::write(&ini, was).expect("written");
         let note = clean(&ini).expect("cleaned");
         assert!(note.starts_with("2\t"), "{note}");
-        assert_eq!(std::fs::read_to_string(&ini).expect("read"), "; mine\nlod_scale = 0.5 ; far\n\n[untested]\n");
+        assert_eq!(std::fs::read_to_string(&ini).expect("read"), "; mine\nlod_scale = 0.5 ; far\nturbo = 1\n\n[untested]\n");
         assert_eq!(std::fs::read_to_string(dir.join("settings.old1.ini")).expect("kept"), was);
         // Nothing left to do: no second copy.
         assert_eq!(clean(&ini).expect("again"), "0\t");
@@ -334,7 +342,7 @@ mod tests {
         assert_eq!(report(&ini, "").expect("no file"), "set\t0\nuntested\t0\nverdict\tok");
         std::fs::write(&ini, "lod_scale = 0.5\nturbo\t= a\n").expect("written");
         let said = report(&ini, "").expect("a report");
-        assert_eq!(said, "fault\tunknown\tsettings.ini\t2\tturbo\ta\nset\t1\nuntested\t1\nverdict\tclean");
+        assert_eq!(said, "fault\tunknown\tsettings.ini\t2\tturbo\ta\nset\t1\nuntested\t1\nverdict\tnote");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

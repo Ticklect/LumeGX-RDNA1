@@ -6,6 +6,7 @@
 mod advisor;
 mod agility;
 mod census;
+mod constant_heap;
 mod copyback;
 mod discord;
 mod heap_events;
@@ -13,11 +14,13 @@ mod hooks;
 mod inspect;
 mod mips;
 mod mods;
+mod ownheap;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
 mod run;
 mod shader;
+mod stuck;
 mod subrender;
 mod translate;
 mod ziplogs;
@@ -42,10 +45,14 @@ use clap::{Parser, Subcommand, ValueEnum};
 /// guarantee. Freed pages are scheduled for decommit once
 /// `MIMALLOC_PURGE_DELAY` (1000 ms by default) has passed, and that expiry
 /// is checked while the allocator runs or collects, so idle time alone
-/// does not promise the memory back.
+/// does not promise the memory back; where much was freed at once it is
+/// asked for (`larp_gpu::ownheap`). A block it cannot have is asked for
+/// again for some seconds (`larp_gpu::Insisting`), and each is counted for
+/// the log's line on what is held and not in use.
 #[cfg(not(feature = "diagnostics"))]
 #[global_allocator]
-static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static HEAP: larp_gpu::Insisting<larp_gpu::Tallied<mimalloc::MiMalloc>> =
+    larp_gpu::Insisting(larp_gpu::Tallied(mimalloc::MiMalloc));
 
 /// In diagnostics builds every block of ours is counted on its way to
 /// mimalloc (`larp_gpu` `copystat`'s memory lines). Only this binary's own
@@ -54,7 +61,8 @@ static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// included), leave their allocator uncounted and those counters at zero.
 #[cfg(feature = "diagnostics")]
 #[global_allocator]
-static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
+static HEAP: larp_gpu::Insisting<larp_gpu::Tallied<larp_gpu::Counting<mimalloc::MiMalloc>>> =
+    larp_gpu::Insisting(larp_gpu::Tallied(larp_gpu::Counting(mimalloc::MiMalloc)));
 
 #[derive(Parser)]
 #[command(
@@ -256,8 +264,24 @@ enum Console {
     Ps5Pro,
 }
 
+/// The DLLs `build.rs` has the linker leave out of the start, now that the
+/// addresses the game needs below 4 GB are kept: OptiScaler and others
+/// stand in for them in `bin`, and some make a device as they load, whose
+/// driver takes that space (185 MB in one piece, without which the game ends
+/// at `+0x19f4f58`).
+fn load_held_back() {
+    for dll in ["dxgi.dll", "d3d12.dll", "winmm.dll", "dbghelp.dll"] {
+        let name: Vec<u16> = dll.encode_utf16().chain([0]).collect();
+        // SAFETY: a terminated name, searched for as the program's own
+        // imports are.
+        unsafe { windows_sys::Win32::System::LibraryLoader::LoadLibraryW(name.as_ptr()) };
+    }
+}
+
 fn main() -> Result<()> {
+    ownheap::named();
     larp_core::logging::init();
+    let _settled = larp_core::logqueue::Settled;
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
@@ -307,6 +331,8 @@ fn main() -> Result<()> {
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if execute {
+                larp_hle::modules::xmem::reserve_low4g_cushion();
+                load_held_back();
                 advisor::check();
                 mods::load_mfg();
                 mods::load_mods();
@@ -321,6 +347,7 @@ fn main() -> Result<()> {
                 card_budget,
                 &title_args,
             )
+            .inspect_err(|_| larp_core::runlog::did_not_start())
         }
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),

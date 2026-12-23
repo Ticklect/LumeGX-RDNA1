@@ -296,6 +296,104 @@ impl GraphicsState {
         state
     }
 
+    /// Blended draws with depth to targets of these formats.
+    #[cfg(test)]
+    pub(super) fn to_targets(formats: &[i32]) -> GraphicsState {
+        let mut state = Self::of_the_gbuffer();
+        state.targets = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: formats.len() as u32, ..Default::default() };
+        for (to, &f) in state.targets.RTFormats.iter_mut().zip(formats) {
+            *to = DXGI_FORMAT(f);
+        }
+        state.blend.RenderTarget[0].BlendEnable = true.into();
+        state
+    }
+
+    /// Each of its fields but the vertex input's, as a number, in a fixed order: `f` may change it.
+    /// ([`GraphicsState::patched`] and the table for `tools/shipped_pipelines.py` count by it.)
+    fn each_field(&mut self, mut f: impl FnMut(&mut u32)) {
+        macro_rules! fields {
+            ($($field:expr => $kind:ty),* $(,)?) => {
+                $({
+                    let mut n = $field as u32;
+                    f(&mut n);
+                    $field = n as $kind;
+                })*
+            };
+        }
+        let blend = &mut self.blend;
+        fields!(blend.AlphaToCoverageEnable.0 => i32, blend.IndependentBlendEnable.0 => i32);
+        for t in &mut blend.RenderTarget {
+            fields!(
+                t.BlendEnable.0 => i32, t.LogicOpEnable.0 => i32, t.SrcBlend.0 => i32, t.DestBlend.0 => i32,
+                t.BlendOp.0 => i32, t.SrcBlendAlpha.0 => i32, t.DestBlendAlpha.0 => i32, t.BlendOpAlpha.0 => i32,
+                t.LogicOp.0 => i32, t.RenderTargetWriteMask => u8,
+            );
+        }
+        fields!(self.sample_mask => u32);
+        let r = &mut self.rasterizer;
+        fields!(r.FillMode.0 => i32, r.CullMode.0 => i32, r.FrontCounterClockwise.0 => i32, r.DepthBias => i32);
+        for bias in [&mut r.DepthBiasClamp, &mut r.SlopeScaledDepthBias] {
+            let mut n = bias.to_bits();
+            f(&mut n);
+            *bias = f32::from_bits(n);
+        }
+        fields!(
+            r.DepthClipEnable.0 => i32, r.MultisampleEnable.0 => i32, r.AntialiasedLineEnable.0 => i32,
+            r.ForcedSampleCount => u32, r.ConservativeRaster.0 => i32,
+        );
+        let d = &mut self.depth;
+        fields!(
+            d.DepthEnable.0 => i32, d.DepthWriteMask.0 => i32, d.DepthFunc.0 => i32, d.StencilEnable.0 => i32,
+            d.StencilReadMask => u8, d.StencilWriteMask => u8,
+        );
+        for face in [&mut d.FrontFace, &mut d.BackFace] {
+            fields!(
+                face.StencilFailOp.0 => i32, face.StencilDepthFailOp.0 => i32, face.StencilPassOp.0 => i32,
+                face.StencilFunc.0 => i32,
+            );
+        }
+        let mut bounds = u32::from(self.depth_bounds);
+        f(&mut bounds);
+        self.depth_bounds = bounds != 0;
+        fields!(self.strip_cut.0 => i32, self.topology.0 => i32);
+        for format in &mut self.targets.RTFormats {
+            fields!(format.0 => i32);
+        }
+        fields!(
+            self.targets.NumRenderTargets => u32, self.depth_format.0 => i32, self.samples.Count => u32,
+            self.samples.Quality => u32,
+        );
+    }
+
+    /// Another state of the title's: this one with some fields changed, by their place
+    /// ([`GraphicsState::each_field`]).
+    pub(super) fn patched(&self, changes: &[(u8, u32)]) -> GraphicsState {
+        let names = self.names.clone();
+        let inputs = self.inputs.iter().zip(&names);
+        let inputs = inputs.map(|(e, name)| D3D12_INPUT_ELEMENT_DESC { SemanticName: PCSTR(name.as_ptr().cast()), ..*e }).collect();
+        let mut state = GraphicsState { names, inputs, ..*self };
+        let mut at = 0u8;
+        state.each_field(|n| {
+            if let Some(&(_, to)) = changes.iter().find(|c| c.0 == at) {
+                *n = to;
+            }
+            at += 1;
+        });
+        state
+    }
+
+    /// Its fields as [`GraphicsState::each_field`] counts them, then the vertex input.
+    #[cfg(test)]
+    pub(super) fn fields(&self) -> String {
+        let mut fields = Vec::new();
+        self.patched(&[]).each_field(|n| fields.push(n.to_string()));
+        let of = |(e, name): (&D3D12_INPUT_ELEMENT_DESC, &CString)| {
+            format!("{name:?}{}/{}/{}/{}", e.SemanticIndex, e.Format.0, e.InputSlot, e.AlignedByteOffset)
+        };
+        let input: String = self.inputs.iter().zip(&self.names).map(of).collect();
+        format!("{};{}", fields.join(","), &blake3::hash(input.as_bytes()).to_hex()[..16])
+    }
+
     /// Whether it draws to the scene's own targets, which every frame clears and draws again,
     /// with the scene's depth: the G-buffer, the alpha prepass, or blended over the lit scene
     /// (glass, particles).
@@ -774,6 +872,7 @@ fn own_pixel(dxil: &[u8]) -> Arc<Shader> {
         // (not a program's hash: nothing is found by it)
         hash: format!("own-{:02x}{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2], digest[3]),
         container: super::kept::Container::new(&[]),
+        name: std::sync::OnceLock::new(),
         translated: std::sync::OnceLock::from(Some(translated())),
         quad: std::sync::OnceLock::from(Some(translated())),
     })
@@ -911,6 +1010,7 @@ impl HostPipeline {
             // (not a program's hash: nothing is found by it)
             hash: if indexed { format!("{}-records-indexed", ms.hash) } else { format!("{}-records", ms.hash) },
             container: super::kept::Container::new(&[]),
+            name: std::sync::OnceLock::new(),
             translated: std::sync::OnceLock::from(Some(Translated {
                 code,
                 host: vs,

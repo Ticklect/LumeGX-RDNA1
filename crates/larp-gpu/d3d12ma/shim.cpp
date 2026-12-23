@@ -129,6 +129,22 @@ static Sizes sizes_of(ID3D12Device* device, const D3D12_RESOURCE_DESC& asked) {
     return sizes;
 }
 
+// A texture of `desc` in `state`, placed at `piece`, which it holds from then on; where it cannot be
+// made the piece is given back.
+static HRESULT placed_at(ID3D12Device* device, D3D12MA::Allocation* piece, const D3D12_RESOURCE_DESC* desc,
+                         D3D12_RESOURCE_STATES state, ID3D12Resource** texture) {
+    *texture = nullptr;
+    HRESULT hr =
+        device->CreatePlacedResource(piece->GetHeap(), piece->GetOffset(), desc, state, nullptr, IID_PPV_ARGS(texture));
+    if (SUCCEEDED(hr)) hr = (*texture)->SetPrivateDataInterface(PIECE, piece);
+    piece->Release();
+    if (FAILED(hr) && *texture) {
+        (*texture)->Release();
+        *texture = nullptr;
+    }
+    return hr;
+}
+
 // A texture of `desc` in `state`, placed in a piece of `info`'s size and alignment (what the device
 // answered for `desc`) of a heap, of the pool of the textures on 4 KiB with `on_small`; `how` as
 // `larp_d3d12ma_texture`'s, without the 4.
@@ -159,15 +175,7 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         }
     }
     if (FAILED(hr)) return hr;
-    hr = device->CreatePlacedResource(piece->GetHeap(), piece->GetOffset(), desc, state, nullptr, IID_PPV_ARGS(texture));
-    if (SUCCEEDED(hr)) hr = (*texture)->SetPrivateDataInterface(PIECE, piece);
-    // The texture holds the piece now; where it does not, this gives the piece back.
-    piece->Release();
-    if (FAILED(hr) && *texture) {
-        (*texture)->Release();
-        *texture = nullptr;
-    }
-    return hr;
+    return placed_at(device, piece, desc, state, texture);
 }
 
 // A texture of `asked` in `state`, placed in a piece of a heap; `bytes` is the piece's size. With
@@ -229,4 +237,72 @@ extern "C" void larp_d3d12ma_pool_fill(D3D12MA::Pool* pool, LarpPoolFill* out);
 
 extern "C" void larp_d3d12ma_fill(Heaps* heaps, LarpPoolFill out[3]) {
     for (int i = 0; i < 3; ++i) larp_d3d12ma_pool_fill(heaps->pools[i], &out[i]);
+}
+
+// The heaps of pool `pool`, one by one (`inside.cpp`).
+struct LarpHeapFill {
+    UINT64 id, size, free, pieces;
+};
+extern "C" UINT64 larp_d3d12ma_pool_heaps(D3D12MA::Pool* pool, LarpHeapFill* out, UINT64 most);
+extern "C" UINT64 larp_d3d12ma_piece_heap(D3D12MA::Pool* pool, D3D12MA::Allocation* piece);
+extern "C" void larp_d3d12ma_pool_sort(D3D12MA::Pool* pool);
+extern "C" HRESULT larp_d3d12ma_piece_fuller(D3D12MA::Pool* pool, D3D12MA::Allocation* from, const UINT64* avoid,
+                                             UINT64 avoided, D3D12MA::Allocation** out);
+
+extern "C" UINT64 larp_d3d12ma_heaps(Heaps* heaps, UINT32 pool, LarpHeapFill* out, UINT64 most) {
+    return larp_d3d12ma_pool_heaps(heaps->pools[pool], out, most);
+}
+
+extern "C" UINT64 larp_d3d12ma_pool_held(D3D12MA::Pool* pool, ID3D12Heap** out, UINT64 most);
+extern "C" UINT64 larp_d3d12ma_heaps_held(Heaps* heaps, UINT32 pool, ID3D12Heap** out, UINT64 most) {
+    return larp_d3d12ma_pool_held(heaps->pools[pool], out, most);
+}
+
+extern "C" void larp_d3d12ma_sort(Heaps* heaps, UINT32 pool) { larp_d3d12ma_pool_sort(heaps->pools[pool]); }
+
+// The piece `texture` holds as its private data, with a reference; none for a texture not placed here.
+static D3D12MA::Allocation* piece_of(ID3D12Resource* texture) {
+    IUnknown* held = nullptr;
+    UINT size = sizeof(held);
+    if (FAILED(texture->GetPrivateData(PIECE, &size, &held)) || size != sizeof(held)) return nullptr;
+    return static_cast<D3D12MA::Allocation*>(held);
+}
+
+// The pool (into `pool`) and the number of the heap `texture` lies in; 0: a heap of its own, or not
+// placed here. A texture never moves: the answer holds for its life.
+extern "C" UINT64 larp_d3d12ma_heap_of(Heaps* heaps, ID3D12Resource* texture, UINT32* pool) {
+    D3D12MA::Allocation* piece = piece_of(texture);
+    if (!piece) return 0;
+    UINT64 id = 0;
+    for (UINT32 i = 0; i < 3 && id == 0; ++i) {
+        id = larp_d3d12ma_piece_heap(heaps->pools[i], piece);
+        *pool = i;
+    }
+    piece->Release();
+    return id;
+}
+
+// A texture like `old` in `state`, placed in the free space of a fuller heap of the same pool
+// (`larp_d3d12ma_piece_fuller`); `bytes` is its piece's size. `old` stays as it is. Not for a target:
+// those need a clear or a discard before their first use in memory another texture held.
+extern "C" HRESULT larp_d3d12ma_relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
+                                         D3D12_RESOURCE_STATES state, const UINT64* avoid, UINT64 avoided,
+                                         ID3D12Resource** texture, UINT64* bytes) {
+    *texture = nullptr;
+    *bytes = 0;
+    D3D12MA::Allocation* from = piece_of(old);
+    if (!from) return E_INVALIDARG;
+    D3D12MA::Allocation* piece = nullptr;
+    HRESULT hr = E_INVALIDARG;
+    for (int i : { 0, 2 }) {
+        if (larp_d3d12ma_piece_heap(heaps->pools[i], from) == 0) continue;
+        hr = larp_d3d12ma_piece_fuller(heaps->pools[i], from, avoid, avoided, &piece);
+        break;
+    }
+    from->Release();
+    if (FAILED(hr)) return hr;
+    *bytes = piece->GetSize();
+    // (With the alignment it was placed on, which a texture placed on 4 KiB names.)
+    const D3D12_RESOURCE_DESC desc = old->GetDesc();
+    return placed_at(device, piece, &desc, state, texture);
 }

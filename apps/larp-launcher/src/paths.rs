@@ -134,6 +134,39 @@ pub fn game_exe(dir: &str) -> GameExe {
     GameExe::Ok
 }
 
+/// The game's textures for its own effects: some copies of the game lack the file, or hold a cut one,
+/// and the game stops at its title screen (`+0x3e42541`).
+pub const GRAPHICS_TEXTURES: &str = r"data\ttdb\graphics\ttdb_graphics.ttpf";
+const GRAPHICS_TEXTURES_SIZE: u64 = 34_411_776;
+
+/// Whether [`GRAPHICS_TEXTURES`] is missing or cut short in the game folder. A larger one is a mod's.
+pub fn graphics_textures_bad(dir: &str) -> bool {
+    std::fs::metadata(Path::new(dir.trim()).join(GRAPHICS_TEXTURES)).map_or(0, |m| m.len()) < GRAPHICS_TEXTURES_SIZE
+}
+
+/// The four parts of the version in `file`'s version resource; None where it has none.
+pub fn file_version(file: &Path) -> Option<[u16; 4]> {
+    use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW};
+    let name = wide_path(file);
+    // SAFETY: a terminated path; a buffer of the size asked for, aligned for the structure read
+    // from it; the pointer returned lies in it.
+    unsafe {
+        let size = GetFileVersionInfoSizeW(name.as_ptr(), std::ptr::null_mut());
+        let mut data = vec![0u64; (size as usize).div_ceil(8)];
+        if size == 0 || GetFileVersionInfoW(name.as_ptr(), 0, size, data.as_mut_ptr().cast()) == 0 {
+            return None;
+        }
+        let (mut at, mut len) = (std::ptr::null_mut(), 0u32);
+        if VerQueryValueW(data.as_ptr().cast(), wide("\\").as_ptr(), &mut at, &mut len) == 0 || (len as usize) < size_of::<VS_FIXEDFILEINFO>() {
+            return None;
+        }
+        let v = at.cast::<VS_FIXEDFILEINFO>().read_unaligned();
+        let part = |v: u32| [(v >> 16) as u16, v as u16];
+        let ([a, b], [c, d]) = (part(v.dwFileVersionMS), part(v.dwFileVersionLS));
+        Some([a, b, c, d])
+    }
+}
+
 /// `"N bytes"` under 1 KB, else `"N KB"` with thousands separators.
 pub fn format_bytes(n: u64) -> String {
     if n < 1024 { format!("{n} bytes") } else { format!("{} KB", thousands(n / 1024, ',')) }
@@ -743,39 +776,81 @@ mod tests {
 
     #[test]
     fn the_launchers_own_larp_helpers_are_not_the_game() {
-        if game_running() {
-            return; // A real game runs on this PC: nothing here can be told apart.
+        use std::sync::atomic::Ordering::SeqCst;
+        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+        const FIXTURE: &str = "LUMEGX_TEST_HELPER_BARRIER";
+        const TEST: &str = "paths::tests::the_launchers_own_larp_helpers_are_not_the_game";
+        if let Some(dir) = std::env::var_os(FIXTURE) {
+            // Child mode: signal our exact PID, then remain alive until the parent releases us.
+            // A failed/panicking parent cannot leave this fixture running indefinitely.
+            let dir = Path::new(&dir);
+            std::fs::write(dir.join("ready"), std::process::id().to_string()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !dir.join("release").exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            return;
         }
-        let dir = std::env::temp_dir().join(format!("larp-helper-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        // A stand-in named larp.exe that waits about two seconds.
+        if game_running() {
+            return; // This assertion is global; leave a real game untouched.
+        }
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-helper-{}-{unique}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
         let exe = dir.join("larp.exe");
-        std::fs::copy(r"C:\Windows\System32\cmd.exe", &exe).unwrap();
-        let wait = ["/c", "ping -n 3 127.0.0.1 >nul"];
-        let helper = {
-            let exe = exe.clone();
-            std::thread::spawn(move || helper_output(std::process::Command::new(&exe).args(wait)).unwrap())
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        let command = || {
+            let mut c = std::process::Command::new(&exe);
+            c.args(["--exact", TEST]).env(FIXTURE, &dir);
+            c
         };
-        std::thread::sleep(std::time::Duration::from_millis(700));
-        // Seen in the process list as a larp.exe (what the old check went by), yet not the game.
-        // A larp.exe started otherwise is not tried here: it would be the game for the other
-        // tests running at the same time.
-        let seen = HELPERS.lock().unwrap().clone();
-        assert!(seen.iter().any(|id| larp_processes().iter().any(|(p, _)| p == id)));
-        assert!(!game_running(), "a helper counted as the game");
-        assert!(helper.join().unwrap().status.success());
-        assert!(!HELPERS.lock().unwrap().iter().any(|id| seen.contains(id)));
-        // The gap between a helper's start and its id listed: a larp.exe of the launcher's own is
-        // that helper. Ended before the gap closes, so no other test meets it as a game.
-        STARTING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let mut early = std::process::Command::new(&exe).args(wait).spawn().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        let mut cmd = command();
+        let helper = std::thread::spawn(move || helper_output(&mut cmd));
+        // Do not guess that a two-second ping is still alive after a fixed sleep.
+        // Require this exact PID in both the launcher's registry and the real ToolHelp snapshot.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let listed = loop {
+            let id = std::fs::read_to_string(dir.join("ready")).ok().and_then(|s| s.parse::<u32>().ok());
+            if let Some(id) = id
+                && HELPERS.lock().unwrap().contains(&id)
+                && larp_processes().contains(&(id, std::process::id()))
+            {
+                break Some(id);
+            }
+            if helper.is_finished() || Instant::now() >= deadline { break None; }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let counted_as_game = game_running();
+        std::fs::write(dir.join("release"), b"").unwrap();
+        let output = helper.join().unwrap().unwrap();
+        assert!(output.status.success(), "helper failed: {}", String::from_utf8_lossy(&output.stderr));
+        let id = listed.expect("live fixture PID not present in both HELPERS and ToolHelp");
+        assert!(!counted_as_game, "a registered helper counted as the game");
+        assert!(!HELPERS.lock().unwrap().contains(&id), "completed helper remained registered");
+
+        // Check the startup gap while an independently spawned, unregistered fixture is live.
+        std::fs::remove_file(dir.join("ready")).unwrap();
+        std::fs::remove_file(dir.join("release")).unwrap();
+        struct Starting;
+        impl Drop for Starting {
+            fn drop(&mut self) { STARTING.fetch_sub(1, SeqCst); }
+        }
+        STARTING.fetch_add(1, SeqCst);
+        let guard = Starting;
+        let mut early = command().spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let found = loop {
+            if larp_processes().contains(&(early.id(), std::process::id())) { break true; }
+            if early.try_wait().unwrap().is_some() || Instant::now() >= deadline { break false; }
+            std::thread::sleep(Duration::from_millis(20));
+        };
         let in_gap = game_running();
-        let _ = early.kill();
-        let _ = early.wait();
-        STARTING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        assert!(!in_gap, "a helper not yet listed counted as the game");
+        std::fs::write(dir.join("release"), b"").unwrap();
+        let status = early.wait().unwrap();
+        drop(guard);
         let _ = std::fs::remove_dir_all(&dir);
+        assert!(found && status.success(), "startup-gap fixture not observed alive");
+        assert!(!in_gap, "a helper not yet registered counted as the game");
     }
 
     #[test]
@@ -793,6 +868,22 @@ mod tests {
         let _ = wait.kill();
         let _ = wait.wait();
         assert_eq!(first(&line.unwrap()).as_deref(), Some("/c"));
+    }
+
+    #[test]
+    fn a_missing_or_cut_texture_file_is_found() {
+        let dir = std::env::temp_dir().join(format!("larp-launcher-ttdb-{}", std::process::id()));
+        let file = dir.join(GRAPHICS_TEXTURES);
+        let at = dir.to_str().unwrap();
+        assert!(graphics_textures_bad(at));
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let f = std::fs::File::create(&file).unwrap();
+        f.set_len(GRAPHICS_TEXTURES_SIZE - 1).unwrap();
+        assert!(graphics_textures_bad(at));
+        f.set_len(GRAPHICS_TEXTURES_SIZE).unwrap();
+        assert!(!graphics_textures_bad(at));
+        drop(f);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

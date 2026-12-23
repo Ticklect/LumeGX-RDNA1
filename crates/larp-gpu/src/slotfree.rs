@@ -39,8 +39,10 @@
 //! The same wait keeps the host slot: a slot freed while it showed a texture
 //! of `crate::texevents`' registry keeps showing it while the slot waits here
 //! (`crate::texevents::freed_held`), for the lists above, which may run up to
-//! the push. Just before the push [`send`] ends that hold, and the host slot
-//! is made from its record, null (`crate::texevents::slot_returning`): after
+//! the push, and one that held a buffer view keeps that
+//! (`crate::descriptor::view_slot_freeing`). Just before the push [`send`] ends
+//! that hold, and the host slot is made from its record, null
+//! (`crate::texevents::slot_returning`, `crate::descriptor::view_slot_returning`): after
 //! the push the pool may give the slot to a view on any thread at once, and
 //! that view's making must find the hold over. So no record is ever written
 //! in a slot whose hold stands, and one clock, this module's, ends both.
@@ -60,28 +62,28 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 /// Frames the submit thread must have begun since a free before its stamp
 /// is taken (module comment).
-const FRAMES: u64 = 3;
+pub(crate) const FRAMES: u64 = 3;
 
 /// Slots waiting at most. The pool holds 327,680; a driven run frees up to
 /// some 2,800 a frame.
 const LIMIT: usize = 65_536;
 
-struct Waiting {
-    slot: u64,
+pub(crate) struct Waiting {
+    pub(crate) slot: u64,
     /// The frame of the free.
-    frame: u64,
+    pub(crate) frame: u64,
     /// The last submission started when [`FRAMES`] frames had begun since
     /// the free; 0 until then.
-    stamp: u64,
+    pub(crate) stamp: u64,
 }
 
 /// The slots waiting, oldest first, and how many at its front are stamped
 /// (with `LARP_SUBMIT_SLOTFREE_CURSOR`): stamping goes from the front and
 /// stops at the first too young, and pushes go from the front, so the
 /// stamped entries are always a prefix.
-struct Queue {
-    q: VecDeque<Waiting>,
-    stamped: usize,
+pub(crate) struct Queue {
+    pub(crate) q: VecDeque<Waiting>,
+    pub(crate) stamped: usize,
 }
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue { q: VecDeque::new(), stamped: 0 });
@@ -89,9 +91,9 @@ static QUEUE: Mutex<Queue> = Mutex::new(Queue { q: VecDeque::new(), stamped: 0 }
 /// What one pass over the queue did: the slots to push, those of them
 /// pushed early for the limit, and the entries looked at and stamped.
 #[derive(Default, Debug, PartialEq)]
-struct Pass {
-    ready: Vec<u64>,
-    early: u64,
+pub(crate) struct Pass {
+    pub(crate) ready: Vec<u64>,
+    pub(crate) early: u64,
     visited: u64,
     stamped: u64,
     waited_frames: u64,
@@ -102,7 +104,7 @@ struct Pass {
 /// stamped, and those whose stamp has finished (or over [`LIMIT`]) leave
 /// the front. With `cursor`, stamping begins after the stamped prefix;
 /// without, at the front, passing over the stamped ones.
-fn pass(queue: &mut Queue, frame: u64, started: u64, finished: u64, cursor: bool) -> Pass {
+pub(crate) fn pass(queue: &mut Queue, frame: u64, started: u64, finished: u64, cursor: bool) -> Pass {
     let mut out = Pass::default();
     let Queue { q, stamped } = queue;
     if cursor {
@@ -155,8 +157,8 @@ const EARLY: usize = 2;
 const WAITED_FRAMES: usize = 3;
 /// Host slots made null while their slot waits here: of texture and other
 /// views (must be 0: `crate::texevents::freed_held` keeps a registry
-/// texture's), of buffer views (the draws' pass over the buffer views picked
-/// by index, `crate::draw`, looks at a freed one again and makes it null).
+/// texture's), of buffer views (must be 0:
+/// `crate::descriptor::host::HostHeap::buffer_slot_freeing` keeps them).
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const NULLED_WAITING: usize = 4;
 const COUNTS: usize = 6;
@@ -178,6 +180,11 @@ pub(crate) fn waits(slot: u64) -> bool {
 /// The detour is placed: `push` is `desc_view_pool_free` as it was.
 pub fn placed(push: usize) {
     PUSH.store(push, Relaxed);
+}
+
+/// Whether frees are kept back from the title's pool: the detour is placed.
+pub(crate) fn active() -> bool {
+    PUSH.load(Relaxed) != 0
 }
 
 /// The title freed the view slot at `slot` (its record's address), and the
@@ -324,7 +331,7 @@ pub(crate) fn line(frames: f64) {
                 "freed view slots per frame: {:.1} held back from the title's pool, {:.1} given back (after {:.1} frames \
                  on average), {:.2} given back early for the limit of {LIMIT} waiting (expected 0); host slots made \
                  null while their slot was held back: of texture and other views {:.2} (expected 0), of buffer views \
-                 {:.2}; now {waiting} wait, the most since the start {}",
+                 {:.2} (expected 0); now {waiting} wait, the most since the start {}",
                 c[DEFERRED] / frames,
                 c[PUSHED] / frames,
                 if c[PUSHED] > 0.0 { c[WAITED_FRAMES] / c[PUSHED] } else { 0.0 },

@@ -10,15 +10,16 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
-use larp_game::hooks::{Function, HeapEvents, ViewItems};
+use larp_game::hooks::{Function, HeapEvents, RecordFrees, RecordRoom, ViewItems};
 use larp_hle::heapfeed::{self, Event};
+use larp_hle::recfree;
 
 /// The build's table and the image's base, set before the first detour is
 /// placed.
 static TABLE: OnceLock<(HeapEvents, usize)> = OnceLock::new();
 
 /// The functions as they were, one per hook, by the indices below.
-static ORIGINALS: [AtomicUsize; 18] = [const { AtomicUsize::new(0) }; 18];
+static ORIGINALS: [AtomicUsize; 21] = [const { AtomicUsize::new(0) }; 21];
 const WRITEBACK: usize = 0;
 const FLIP: usize = 1;
 const ENQUEUE_LISTS: usize = 2;
@@ -38,6 +39,9 @@ const VIEW_FINISH: usize = 15;
 const MATERIAL_COPY_PARAM: usize = 16;
 #[cfg(feature = "diagnostics")]
 const HIT_RECORD: usize = 17;
+const RECORD_FREE: usize = 18;
+const PART_FREE: usize = 19;
+const RECORDS_SWAP: usize = 20;
 
 /// # Safety
 /// Slot `row` of [`ORIGINALS`] holds the function as it was, of type `F`
@@ -220,6 +224,10 @@ extern "system" fn flipping() -> u64 {
         let flips = FLIPS.fetch_add(1, Ordering::Relaxed) + 1;
         if flips % FLIPS_PER_LINE == 0 {
             print_seen();
+        }
+        if flips % FLIPS_PER_COUNT == 0 {
+            // SAFETY: as above.
+            unsafe { records_taken(t, *image) };
         }
     }
     original()
@@ -1196,6 +1204,100 @@ unsafe fn record_pool_empty(pool: usize) -> bool {
     }
 }
 
+/// `LARP_RECORD_POOL`: how many records the record pool is made with, no
+/// fewer than the title asks for and no more than [`RecordRoom::most`];
+/// unset, the most. The title's 20,000 are one for each set of textures a
+/// material draws with, written again each time one of them is streamed.
+/// Busy scenes take them all within minutes; a set then keeps a record that
+/// names slots of textures long gone, and its surfaces show whatever those
+/// slots hold now (ravana 25b37c2c saw the pool fill, larp 5617766ad grew it
+/// where it lies; GPL-3.0-or-later).
+const RECORD_POOL: &str = "LARP_RECORD_POOL";
+
+fn records_wanted(room: &RecordRoom, asked: Option<&str>) -> usize {
+    asked.and_then(|v| v.trim().parse().ok()).unwrap_or(room.most).clamp(room.stock, room.most)
+}
+
+/// The bytes to make the pool with for `wanted` records of `record` bytes,
+/// the title having laid out `bytes` of them at `records` in the arena
+/// `[arena, arena + arena_bytes)`: `None`, and the title's own stay, where
+/// that is not the pool as the table knows it, or `wanted` do not fit.
+fn record_bytes(room: &RecordRoom, record: usize, wanted: usize, records: usize, bytes: u32, arena: usize, arena_bytes: usize) -> Option<u32> {
+    let wanted = wanted.checked_mul(record)?;
+    let known = arena != 0 && records >= arena && bytes as usize == room.stock * record;
+    let fits = records.checked_add(wanted)? <= arena.checked_add(arena_bytes)?;
+    (known && fits && wanted > bytes as usize).then_some(u32::try_from(wanted).ok()?)
+}
+
+/// The title has laid its first graphics arena out, the record pool's memory
+/// last, and makes the pool next: from more bytes, if they fit
+/// ([`record_bytes`]).
+fn arena_laid_out(_: usize, image: usize) {
+    crate::constant_heap::laid_out();
+    let Some((t, _)) = TABLE.get() else { return };
+    let (r, room) = (&t.record_pool, &t.record_pool.room);
+    let wanted = records_wanted(room, std::env::var(RECORD_POOL).ok().as_deref());
+    if wanted == room.stock {
+        return;
+    }
+    // SAFETY: globals of this image, which the function that just returned
+    // on this thread wrote and the next call reads.
+    let grown = unsafe {
+        let at = image + room.bytes;
+        let grown = record_bytes(
+            room,
+            r.record,
+            wanted,
+            global(image + room.records),
+            global(at),
+            global(image + room.arena),
+            global(image + room.arena_bytes),
+        );
+        if let Some(bytes) = grown {
+            (at as *mut u32).write_volatile(bytes);
+        }
+        grown
+    };
+    match grown {
+        Some(_) => tracing::info!("graphics records: the title's pool of {} records is made with {wanted} ({RECORD_POOL})", room.stock),
+        None => tracing::warn!("graphics records: no room known for {wanted} records; the pool keeps the title's {}", room.stock),
+    }
+}
+
+/// A line is said at the first count and each time the most ever taken
+/// passes another this many records.
+const FILL_STEP: usize = 1000;
+/// The flips between two counts of the records taken.
+const FLIPS_PER_COUNT: u64 = 256;
+/// The steps last told, and one; 0: none yet.
+static FILL_TOLD: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts the records taken and says so when they pass another
+/// [`FILL_STEP`].
+///
+/// # Safety
+/// `t` is the table of the image at `image`.
+unsafe fn records_taken(t: &HeapEvents, image: usize) {
+    let r = &t.record_pool;
+    // SAFETY: the pool's descriptor, a title global read only when not 0; a
+    // byte for each record, which other threads may change meanwhile.
+    let (taken, count) = unsafe {
+        let pool: usize = global(image + r.pool);
+        if pool == 0 {
+            return;
+        }
+        let (flags, count) = (load::<usize>(pool + r.taken_at), load::<u32>(pool + r.count_at) as usize);
+        if flags == 0 || count == 0 || count > r.room.most {
+            return;
+        }
+        ((0..count).filter(|i| ((flags + i) as *const u8).read_volatile() & 1 != 0).count(), count)
+    };
+    let step = taken / FILL_STEP + 1;
+    if step > FILL_TOLD.fetch_max(step, Ordering::Relaxed) {
+        tracing::info!("graphics records: {taken} of the title's {count} records are taken, the most so far");
+    }
+}
+
 /// In place of `gpupool_record48_rebuild_q(set)`: whether it writes a
 /// record is read at entry; then the function, and the record it wrote, by
 /// the index it returns (passed back).
@@ -1227,10 +1329,20 @@ extern "system" fn record_rebuilt(set: usize) -> u64 {
         // SAFETY: as above.
         return unsafe { load::<u64>(set + r.rebuild_at) } & r.index_mask;
     }
-    if !heapfeed::on() {
-        return original(set);
-    }
+    // The parts written with the record, each to another place in its pool.
+    // SAFETY: the set the title passed, alive for this call.
+    let changed = if writes { unsafe { parts_changed(set, &t.record_frees) } } else { Vec::new() };
     let result = original(set);
+    if writes {
+        // SAFETY: the parts of the set, which the function just wrote on
+        // this thread.
+        let mut taken: Vec<(usize, u32)> = unsafe { changed.iter().filter_map(|&part| part_taken(part, &t.record_frees)).collect() };
+        taken.push((recfree::RECORDS, (result & r.index_mask) as u32));
+        recfree::taken(&taken);
+    }
+    if !heapfeed::on() {
+        return result;
+    }
     if writes {
         // SAFETY: the title's global, the pool's descriptor (read only when
         // not 0): its records' base and stride.
@@ -1247,6 +1359,114 @@ extern "system" fn record_rebuilt(set: usize) -> u64 {
         }
     }
     result
+}
+
+/// The parts of `set` whose data is to be written again.
+///
+/// # Safety
+/// `set` is a set of the title's, laid out as `f` says.
+unsafe fn parts_changed(set: usize, f: &RecordFrees) -> Vec<usize> {
+    // SAFETY: by the contract; the title's function reads the same pointers
+    // with no check.
+    unsafe {
+        let (count, parts) = (load::<u32>(set + f.parts_count_at) as usize, load::<usize>(set + f.parts_at));
+        if parts == 0 {
+            return Vec::new();
+        }
+        (0..count)
+            .map(|i| load::<usize>(parts + 8 * i))
+            .filter(|&part| part != 0 && load::<u8>(part + f.part_flags_at) & f.part_changed != 0)
+            .collect()
+    }
+}
+
+/// The pool and index of a part that was to be written again, if it was.
+///
+/// # Safety
+/// `part` is a part of a set of the title's, laid out as `f` says.
+unsafe fn part_taken(part: usize, f: &RecordFrees) -> Option<(usize, u32)> {
+    // SAFETY: by the contract.
+    unsafe {
+        let index = load::<i32>(part + f.part_index_at);
+        let pool = load::<u32>(part + f.part_pool_at) as usize;
+        let written = load::<u8>(part + f.part_flags_at) & f.part_changed == 0;
+        (written && index >= 0 && pool < recfree::PARTS).then_some((pool, index as u32))
+    }
+}
+
+/// In place of `sub_1400B4480(index)`: the record waits until no list in
+/// flight can read it (`larp_gpu::recfree`). No caller reads the result.
+extern "system" fn record_given_back(index: u32) -> u64 {
+    if recfree::give_back(recfree::RECORDS, index) {
+        return 0;
+    }
+    // SAFETY: the function as it was.
+    let original: extern "system" fn(u32) -> u64 = unsafe { original(RECORD_FREE) };
+    original(index)
+}
+
+/// In place of `sub_1400B44B0(pool, index)`: the same for a part.
+extern "system" fn part_given_back(pool: u8, index: u32) -> u64 {
+    if recfree::give_back(part_pool(pool), index) {
+        return 0;
+    }
+    // SAFETY: the function as it was.
+    let original: extern "system" fn(u8, u32) -> u64 = unsafe { original(PART_FREE) };
+    original(pool, index)
+}
+
+/// The pool of parts numbered `pool`; a number no pool of parts has is no
+/// pool of [`recfree`]'s at all, not its last.
+fn part_pool(pool: u8) -> usize {
+    match usize::from(pool) {
+        pool if pool < recfree::PARTS => pool,
+        _ => usize::MAX,
+    }
+}
+
+/// The pool whose descriptor's pointer is at `at`, as it is now.
+///
+/// # Safety
+/// `at` is a title global that holds such a pointer, or 0.
+unsafe fn room(at: usize, count_at: usize, f: &RecordFrees) -> recfree::Room {
+    // SAFETY: by the contract; the descriptor lives as long as the title
+    // once made, and its head is one aligned word.
+    unsafe {
+        let pool: usize = global(at);
+        if pool == 0 {
+            return recfree::Room::default();
+        }
+        let head: u64 = global(pool + f.head_at);
+        recfree::Room { pool, count: load(pool + count_at), taken: (head >> f.taken_shift) as u32 & 0x1_FFFF }
+    }
+}
+
+/// In place of `sub_145244D50()`: the records whose wait is over go onto the
+/// title's lists, then the swap. Here, on the swap's thread, no give-back can
+/// fall between the title's reading of a list's place and of its number.
+extern "system" fn records_swapping() -> u64 {
+    if let Some((t, image)) = TABLE.get() {
+        let (f, r) = (&t.record_frees, &t.record_pool);
+        // SAFETY: the title's globals for this image's pools.
+        let rooms = std::array::from_fn(|i| unsafe {
+            let at = if i == recfree::RECORDS { r.pool } else { f.part_pools + 8 * i };
+            room(image + at, r.count_at, f)
+        });
+        for (pool, index) in recfree::due(&rooms) {
+            // SAFETY: the functions as they were: some are due only once all
+            // three detours are placed.
+            unsafe {
+                if pool == recfree::RECORDS {
+                    original::<extern "system" fn(u32) -> u64>(RECORD_FREE)(index);
+                } else {
+                    original::<extern "system" fn(u8, u32) -> u64>(PART_FREE)(pool as u8, index);
+                }
+            }
+        }
+    }
+    // SAFETY: the function as it was.
+    let original: extern "system" fn() -> u64 = unsafe { original(RECORDS_SWAP) };
+    original()
 }
 
 /// In place of `drawpacket_build(item, model, a, b, e)` (the fifth on the
@@ -1544,6 +1764,12 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
     };
     let _ = TABLE.set((events, base));
     let e = &events;
+    let laid_out = &e.record_pool.room.laid_out;
+    // SAFETY: the table is for this exact image, mapped at `base`, and no
+    // title code runs yet; the function called returns to its caller.
+    if let Err(e) = unsafe { larp_loader::call_after(base + laid_out.rva, &laid_out.bytes, arena_laid_out, base) } {
+        tracing::warn!("hook: the first graphics arena's layout at title+{:#x} not placed: {e}; the record pool keeps its size", laid_out.rva);
+    }
     // The enqueues and the discard first, which take what the kicks note
     // and mark; the flip before the write-back, whose marks it takes. Until
     // the feed is told the hooks are in, each placed hook only calls the
@@ -1602,6 +1828,24 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
             }
         }
     }
+    // Records given back wait for the lists in flight. All three or none:
+    // until the layer is told, each only calls its function.
+    let f = &e.record_frees;
+    let frees = [
+        ("the swap of the lists of records given back", &f.swap, records_swapping as *const () as usize, RECORDS_SWAP),
+        ("a graphics record's give-back", &f.record, record_given_back as *const () as usize, RECORD_FREE),
+        ("a record part's give-back", &f.part, part_given_back as *const () as usize, PART_FREE),
+    ];
+    // SAFETY: as above.
+    let failed = frees.into_iter().find_map(|(name, f, hook, row)| unsafe {
+        larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &ORIGINALS[row]).err().map(|e| (name, f.rva, e))
+    });
+    match failed {
+        None => recfree::placed(),
+        Some((name, rva, e)) => tracing::warn!(
+            "hook: {name} at title+{rva:#x} not placed: {e}; graphics records go back to the title's pools as the title gives them back"
+        ),
+    }
     // Diagnostics: the hit records' builder, for the slots their material
     // tables name (`larp_gpu` `tableslots`). Nothing rests on it.
     #[cfg(feature = "diagnostics")]
@@ -1621,7 +1865,33 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod record_pool_tests {
-    use super::record_pool_head_empty;
+    use super::{record_bytes, record_pool_head_empty, records_wanted};
+    use larp_game::hooks::{RecordRoom, hooks};
+
+    fn room() -> RecordRoom {
+        hooks(larp_game::KNOWN_BUILDS[0].blake3).unwrap().heap_events.unwrap().record_pool.room
+    }
+
+    #[test]
+    fn the_switch_stays_between_the_titles_count_and_the_most() {
+        let of = |v| records_wanted(&room(), v);
+        assert_eq!([of(None), of(Some("many")), of(Some("90000"))], [40_000; 3]);
+        assert_eq!([of(Some("0")), of(Some("20000"))], [20_000; 2]);
+        assert_eq!(of(Some(" 30000 ")), 30_000);
+    }
+
+    #[test]
+    fn the_pool_grows_only_where_the_arena_holds_it() {
+        let (arena, bytes) = (0x4EBD_0000, 49_283_072);
+        let last = arena + bytes - 40_000 * 48;
+        let of = |records, laid, arena| record_bytes(&room(), 48, 40_000, records, laid, arena, bytes);
+        assert_eq!(of(last, 960_000, arena), Some(1_920_000));
+        assert_eq!(of(last + 1, 960_000, arena), None);
+        // Not the pool the table knows.
+        assert_eq!(of(last, 960_048, arena), None);
+        assert_eq!(of(arena - 48, 960_000, arena), None);
+        assert_eq!(of(last, 960_000, 0), None);
+    }
 
     #[test]
     fn record_pool_head_marks_the_end_of_its_free_list() {

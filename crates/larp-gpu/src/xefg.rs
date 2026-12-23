@@ -221,7 +221,7 @@ fn api() -> Option<&'static Api> {
         Err(why) => {
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
-                tracing::warn!(why, "XeSS frame generation: not loaded; frames are presented as they are");
+                tracing::warn!(asked = asked(), why, "XeSS frame generation: not loaded; frames are presented as they are");
             }
             None
         }
@@ -345,7 +345,7 @@ pub(crate) fn swap_chain(
     let mut xell = null_mut();
     // SAFETY: the host device and room for the handle.
     if unsafe { (api.xell_create)(device.as_raw(), &mut xell) } != SUCCESS || xell.is_null() {
-        tracing::warn!("XeSS frame generation: XeLL could not be made; presenting without it");
+        tracing::warn!(asked = asked(), "XeSS frame generation: XeLL could not be made; presenting without it");
         return None;
     }
     // SAFETY: a made XeLL context. Latency reduction on (`bLowLatencyMode`, bit 0): Intel's swap chain generates
@@ -357,7 +357,7 @@ pub(crate) fn swap_chain(
     // SAFETY: as above.
     let code = unsafe { (api.create)(device.as_raw(), &mut fg) };
     if code < SUCCESS || fg.is_null() {
-        tracing::warn!(code, "XeSS frame generation: not supported on this device; presenting without it");
+        tracing::warn!(asked = asked(), code, "XeSS frame generation: not supported on this device; presenting without it");
         return None;
     }
     let flags = INIT_INVERTED_DEPTH;
@@ -385,7 +385,7 @@ pub(crate) fn swap_chain(
         if code == SUCCESS { (api.swap_chain_ptr)(fg, &IDXGISwapChain4::IID, &mut chain) } else { code }
     };
     if code < SUCCESS || chain.is_null() {
-        tracing::warn!(code, "XeSS frame generation: its swap chain could not be made; presenting without it");
+        tracing::warn!(asked = asked(), code, "XeSS frame generation: its swap chain could not be made; presenting without it");
         return None;
     }
     let mut props = Properties::default();

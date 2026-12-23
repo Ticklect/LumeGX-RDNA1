@@ -36,6 +36,10 @@ pub(crate) fn run(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> (bool, C
             }
             Err(e) => tracing::warn!(error = %e, "half conversion check did not run"),
         }
+        if math && out.iter().all(|how| *how != CardHalf::Off) {
+            // Nothing a narrower form could better, and each is a wait for the card.
+            break;
+        }
     }
     (math, out[0], out[1])
 }

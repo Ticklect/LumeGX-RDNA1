@@ -76,6 +76,15 @@ debug = "line-tables-only"
 # `larp-gpu`, and without this nothing is inlined over that line.
 lto = "thin"
 
+# Release with whole-program fat LTO in one codegen unit
+# (`cargo build --profile dist -p larp`, in target\dist), so that the
+# optimiser sees both sides of that line at once. Minutes on one thread: not
+# for everyday builds and tests. No script uses it yet.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p larp --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.

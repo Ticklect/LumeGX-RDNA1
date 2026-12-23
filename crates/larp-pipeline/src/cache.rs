@@ -371,6 +371,7 @@ fn spawn_writer(inner: &Inner) -> Option<SyncSender<WriteJob>> {
     #[cfg(test)]
     let gate = inner.gate.clone();
     let spawned = std::thread::Builder::new().name("larp-cache-writer".into()).spawn(move || {
+        larp_core::stack::commit();
         for job in jobs {
             match job {
                 WriteJob::Entry { path, bytes, replace } => {

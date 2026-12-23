@@ -191,6 +191,9 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
 
 fn make() -> Option<ID3D12Heap> {
     let host = crate::host::host()?;
+    if !crate::shortmem::may_ask(crate::shortmem::Of::Card, HEAP) {
+        return None;
+    }
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
         Properties: D3D12_HEAP_PROPERTIES {
@@ -204,12 +207,16 @@ fn make() -> Option<ID3D12Heap> {
     // SAFETY: plain creation.
     let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
     let Some(heap) = made.as_ref().ok().and(heap) else {
+        if let Err(e) = &made {
+            crate::shortmem::refused(crate::shortmem::Of::Card, HEAP, e);
+        }
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::warn!(error = ?made.err(), "host copies: no heap to place them in: each is made on its own (said once)")
         });
         return None;
     };
+    crate::shortmem::granted(crate::shortmem::Of::Card, HEAP);
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
     crate::host::name(&heap, || "host copies of memory the GPU owns".to_owned());
     tracing::debug!(

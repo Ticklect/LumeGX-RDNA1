@@ -64,7 +64,7 @@ impl Lang {
     }
 }
 
-static ES: [(&str, &str); 312] = [
+static ES: [(&str, &str); 329] = [
     ("achievement_popup", "Aviso en el juego"),
     ("achievement_popup_note", "Muestra un aviso con sonido sobre el juego al desbloquear un logro. Se guardan igual con esto apagado."),
     ("agility_missing", "Falta este componente obligatorio"),
@@ -120,9 +120,10 @@ static ES: [(&str, &str); 312] = [
     ("chk_leave", "Dejar como está"),
     ("chk_line", "{0}, línea {1}: no es un ajuste"),
     ("chk_more", "y {0} más"),
+    ("chk_note", "Tu archivo de ajustes tiene opciones que esta versión no conoce. Aquí no hacen nada y se quedan en el archivo para la versión a la que pertenecen:\n\n{0}"),
     ("chk_reset", "Restablecer valores"),
     ("chk_text", "{0}, línea {1}: caracteres ilegibles"),
-    ("chk_unknown", "{0}, línea {1}: \"{2}\" no es una opción de esta versión"),
+    ("chk_unknown", "Opciones que esta versión no conoce (se quedan en el archivo): {0}"),
     ("chk_value", "{0}, línea {1}: \"{3}\" no es un valor que admita {2}"),
     ("chk_variable", "Variable {2}: esta versión no la lee"),
     ("chk_vars", "Las variables desconocidas también se quitan de la lista del lanzador."),
@@ -147,7 +148,7 @@ static ES: [(&str, &str); 312] = [
     ("first_person_note", "Pulsa F7 para cambiar de vista durante la partida."),
     ("found", "Detectado"),
     ("framegen", "Generación de fotogramas"),
-    ("framegen_note", "Mejora la fluidez y añade latencia. MVFG viene integrado. XeSS se instala en Juego, en el apartado Estado."),
+    ("framegen_note", "Mejora la fluidez y añade latencia. Necesita DLSS, FSR o XeSS como reescalado. MVFG viene integrado. XeSS se instala en Juego, en el apartado Estado."),
     ("fsr_missing", "Sin instalar. Se usará el suavizado del juego."),
     ("fsr_version", "Versión de FSR"),
     ("fsr_version_note", "La versión más reciente usa FSR 4 si la GPU es compatible."),
@@ -207,6 +208,7 @@ static ES: [(&str, &str); 312] = [
     ("m_memory_disk", "liberar al menos {0:N0} GB en {1} o mover el archivo de paginación a una unidad con más espacio"),
     ("m_memory_fixed", "abrir la configuración avanzada del sistema y ajustar la memoria virtual a un máximo de al menos {0:N0} MB o activar la administración automática"),
     ("m_memory_now", ", ampliable a {0:N0} GB"),
+    ("m_mfg_missing", "MFG Unlocker está activado, pero falta su winmm.dll, así que no hace nada.\n\nCopia winmm.dll en esta carpeta o desactiva MFG Unlocker:\n{0}\n\n¿Iniciar igualmente?"),
     ("m_no_layer", "No se encontró larp.exe."),
     ("m_no_zip", "No se creó el ZIP. Comprueba si hay registros."),
     ("m_nv_heap", "La memoria para shaders de NVIDIA está en 512 MB. El juego podría cerrarse con el error Device Lost (0x887A0005).\n\nLumeGX puede ponerla en 2048 MB, solo para larp.exe. Windows te pedirá permiso.\n\n¿Hacerlo ahora? Si eliges No, se dejará de preguntar."),
@@ -278,9 +280,11 @@ static ES: [(&str, &str); 312] = [
     ("reco_ram", "Con menos de 16 GB de RAM, cierra las demás aplicaciones al jugar."),
     ("reco_strip", "Ajustes sugeridos para este equipo ({0})"),
     ("reco_wait", "Detectando el equipo…"),
-    ("resolution", "Resolución"),
+    ("resolution", "Resolución de salida"),
     ("resolution_note", "El valor predeterminado usa la del juego."),
     ("sens", "Sensibilidad del ratón"),
+    ("shader_notice", "Aviso de compilación de shaders"),
+    ("shader_notice_note", "En la partida, cuando la imagen espera a un shader; siempre: también en segundo plano"),
     ("share_logs", "Apoyarnos con registros automáticos"),
     ("share_logs_note", "Tras cada sesión, el mismo ZIP de «Informar de un problema» llega al equipo de LumeGX: registros, ajustes y notas de cierres, sin tu usuario ni el nombre del equipo de Windows. Nos ayuda a ver patrones entre tarjetas y ajustes. Nunca mientras juegas. Se guardan 90 días."),
     ("sharpening", "Nitidez"),
@@ -323,6 +327,8 @@ static ES: [(&str, &str); 312] = [
     ("tab_quality", "Calidad"),
     ("tab_tools", "Herramientas"),
     ("texture", "Detalle de texturas"),
+    ("texture_memory", "Memoria de texturas"),
+    ("texture_memory_note", "Límite solo para las texturas. Auto: actúa cuando a la tarjeta le falta memoria"),
     ("texture_note", "Con 8 GB de VRAM o menos, baja un nivel. El juego puede reducirlo si la memoria se llena."),
     ("triggers", "Gatillos adaptativos DualSense"),
     ("triggers_note", "Requiere un mando DualSense de PS5."),
@@ -335,11 +341,20 @@ static ES: [(&str, &str); 312] = [
     ("upscaling_note", "El reescalado mejora el rendimiento a costa de algo de nitidez."),
     ("v_1down", "Un nivel menos"),
     ("v_2down", "Dos niveles menos"),
+    ("v_always", "Siempre"),
     ("v_auto", "Automático"),
     ("v_auto_threads", "Auto ({0} en este PC)"),
     ("v_borderless", "Sin bordes"),
     ("v_compact", "Compacto"),
     ("v_default", "Predeterminado"),
+    ("v_dlss_balanced", "DLSS equilibrado (58 %)"),
+    ("v_dlss_native", "DLSS nativo (DLAA)"),
+    ("v_dlss_performance", "DLSS rendimiento (50 %)"),
+    ("v_dlss_quality", "DLSS calidad (67 %)"),
+    ("v_fsr_balanced", "FSR equilibrado (58 %)"),
+    ("v_fsr_native", "FSR nativo"),
+    ("v_fsr_performance", "FSR rendimiento (50 %)"),
+    ("v_fsr_quality", "FSR calidad (67 %)"),
     ("v_full", "Completo"),
     ("v_fullscreen", "Pantalla completa"),
     ("v_game_taa", "Desactivado (TAA del juego)"),
@@ -352,6 +367,7 @@ static ES: [(&str, &str); 312] = [
     ("v_max", "máximo"),
     ("v_mnk", "Teclado y ratón"),
     ("v_model_e", "Modelo E"),
+    ("v_needed", "Si hace falta"),
     ("v_newest", "Más reciente"),
     ("v_off", "Desactivado"),
     ("v_off_f", "Desactivada"),
@@ -360,6 +376,7 @@ static ES: [(&str, &str); 312] = [
     ("v_playstation", "PlayStation"),
     ("v_prompts_auto", "Automático según dispositivo"),
     ("v_res_default", "Predeterminada del juego"),
+    ("v_runs_here_as", "{0} (aquí: {1})"),
     ("v_sens_default", "predeterminado"),
     ("v_series_s", "Xbox Series S"),
     ("v_series_x", "Xbox Series X"),
@@ -379,7 +396,7 @@ static ES: [(&str, &str); 312] = [
     ("xess_missing", "Sin instalar o incompleto. Descarga 73 MB para usar Intel XeSS (reescalado y generación de fotogramas)."),
 ];
 
-static EN: [(&str, &str); 312] = [
+static EN: [(&str, &str); 329] = [
     ("achievement_popup", "Popup in the game"),
     ("achievement_popup_note", "Shows a popup with a chime over the game when an achievement unlocks. They are kept all the same with this off."),
     ("agility_missing", "missing (required)"),
@@ -435,9 +452,10 @@ static EN: [(&str, &str); 312] = [
     ("chk_leave", "Leave as is"),
     ("chk_line", "{0}, line {1}: not a setting"),
     ("chk_more", "and {0} more"),
+    ("chk_note", "Your settings file has options this version does not know. They do nothing here, and stay in the file for the version they belong to:\n\n{0}"),
     ("chk_reset", "Reset to defaults"),
     ("chk_text", "{0}, line {1}: unreadable characters"),
-    ("chk_unknown", "{0}, line {1}: \"{2}\" is not an option of this build"),
+    ("chk_unknown", "Options this version does not know (they stay in the file): {0}"),
     ("chk_value", "{0}, line {1}: \"{3}\" is not a value {2} takes"),
     ("chk_variable", "Variable {2}: this build does not read it"),
     ("chk_vars", "The unknown variables are also taken out of the launcher's own list."),
@@ -462,7 +480,7 @@ static EN: [(&str, &str); 312] = [
     ("first_person_note", "F7 switches while playing"),
     ("found", "found"),
     ("framegen", "Frame generation"),
-    ("framegen_note", "Smoother, a little more latency. MVFG: the layer's own, any card. Intel XeSS: any card, once got (Game, status)"),
+    ("framegen_note", "Smoother, a little more latency. Needs DLSS, FSR or XeSS as the upscaler. MVFG: the layer's own, any card. Intel XeSS: any card, once got (Game, status)"),
     ("fsr_missing", "not there: the game's own AA"),
     ("fsr_version", "FSR version"),
     ("fsr_version_note", "Newest: FSR 4 where the card has it"),
@@ -522,6 +540,7 @@ static EN: [(&str, &str); 312] = [
     ("m_memory_disk", "free at least {0:N0} GB on {1}, where Windows grows the page file, or move the page file to a drive with more space (Start, type \"View advanced system settings\", Performance: Settings, Advanced, Virtual memory: Change)"),
     ("m_memory_fixed", "Start, type \"View advanced system settings\", Performance: Settings, Advanced, Virtual memory: Change; set a page file with a maximum of at least {0:N0} MB (or tick \"Automatically manage\")"),
     ("m_memory_now", ", which can grow to {0:N0} GB"),
+    ("m_mfg_missing", "MFG Unlocker is on, but its winmm.dll is missing, so it does nothing.\n\nPut winmm.dll in this folder, or turn MFG Unlocker off:\n{0}\n\nStart anyway?"),
     ("m_no_layer", "larp.exe was not found."),
     ("m_no_zip", "No zip was made (no logs yet?)."),
     ("m_nv_heap", "Your NVIDIA card keeps compiled shaders in a heap of 512 MB by default, too small for this game: it can crash with \"Device Lost\" (0x887A0005) after a while.\n\nLumeGX can set it to 2048 MB, for larp.exe only. Windows will ask for your permission.\n\nSet it now? (No: not asked again.)"),
@@ -593,9 +612,11 @@ static EN: [(&str, &str); 312] = [
     ("reco_ram", "Under 16 GB of RAM: close other programs while playing."),
     ("reco_strip", "Suggested settings for this PC ({0})"),
     ("reco_wait", "Reading this PC..."),
-    ("resolution", "Render resolution"),
+    ("resolution", "Output resolution"),
     ("resolution_note", "Default: the game's own"),
     ("sens", "Mouse sensitivity"),
+    ("shader_notice", "Notice while shaders compile"),
+    ("shader_notice_note", "In play, when the picture waits for a shader; always: in the background too"),
     ("share_logs", "Support us with automated logs"),
     ("share_logs_note", "After each session, the same zip as \"Report a problem\" goes to the LumeGX team: logs, settings and crash notes, with your Windows user and computer names taken out. It helps us spot patterns across cards and settings. Never while you play. Kept 90 days."),
     ("sharpening", "Sharpening"),
@@ -638,6 +659,8 @@ static EN: [(&str, &str); 312] = [
     ("tab_quality", "Quality"),
     ("tab_tools", "Tools"),
     ("texture", "Texture detail"),
+    ("texture_memory", "Texture memory"),
+    ("texture_memory_note", "A limit for textures alone. Automatic: acts only when the card runs short of memory"),
     ("texture_note", "Lower: one level down on cards of 8 GB or less. On a card that stays full the game takes a level off by itself"),
     ("triggers", "DualSense adaptive triggers"),
     ("triggers_note", "Only with a DualSense (PlayStation 5) pad"),
@@ -650,11 +673,20 @@ static EN: [(&str, &str); 312] = [
     ("upscaling_note", "Upscaling renders below the output size: faster, a little softer."),
     ("v_1down", "1 level lower"),
     ("v_2down", "2 levels lower"),
+    ("v_always", "Always"),
     ("v_auto", "Automatic"),
     ("v_auto_threads", "Auto ({0} on this PC)"),
     ("v_borderless", "Borderless"),
     ("v_compact", "Compact"),
     ("v_default", "Default"),
+    ("v_dlss_balanced", "DLSS Balanced (58%)"),
+    ("v_dlss_native", "DLSS native (DLAA)"),
+    ("v_dlss_performance", "DLSS Performance (50%)"),
+    ("v_dlss_quality", "DLSS Quality (67%)"),
+    ("v_fsr_balanced", "FSR Balanced (58%)"),
+    ("v_fsr_native", "FSR native (anti-aliasing only)"),
+    ("v_fsr_performance", "FSR Performance (50%)"),
+    ("v_fsr_quality", "FSR Quality (67%)"),
     ("v_full", "Full"),
     ("v_fullscreen", "Fullscreen"),
     ("v_game_taa", "Off (the game's own TAA)"),
@@ -667,6 +699,7 @@ static EN: [(&str, &str); 312] = [
     ("v_max", "strongest"),
     ("v_mnk", "Mouse and keyboard"),
     ("v_model_e", "Model E (default)"),
+    ("v_needed", "When needed"),
     ("v_newest", "Newest"),
     ("v_off", "Off"),
     ("v_off_f", "Off"),
@@ -675,6 +708,7 @@ static EN: [(&str, &str); 312] = [
     ("v_playstation", "PlayStation"),
     ("v_prompts_auto", "Automatic (by the input and the pad connected)"),
     ("v_res_default", "Game default"),
+    ("v_runs_here_as", "{0} (here: {1})"),
     ("v_sens_default", "default"),
     ("v_series_s", "Xbox Series S"),
     ("v_series_x", "Xbox Series X"),
@@ -694,7 +728,7 @@ static EN: [(&str, &str); 312] = [
     ("xess_missing", "not there or incomplete: Get it (73 MB) for the Intel XeSS upscaler and frame generation choices"),
 ];
 
-static PT: [(&str, &str); 312] = [
+static PT: [(&str, &str); 329] = [
     ("achievement_popup", "Aviso no jogo"),
     ("achievement_popup_note", "Mostra um aviso com som sobre o jogo quando uma conquista desbloqueia. Elas são guardadas mesmo com isto desligado."),
     ("agility_missing", "faltando (obrigatório)"),
@@ -750,9 +784,10 @@ static PT: [(&str, &str); 312] = [
     ("chk_leave", "Deixar como está"),
     ("chk_line", "{0}, linha {1}: não é um ajuste"),
     ("chk_more", "e mais {0}"),
+    ("chk_note", "Seu arquivo de ajustes tem opções que esta versão não conhece. Aqui elas não fazem nada e ficam no arquivo para a versão a que pertencem:\n\n{0}"),
     ("chk_reset", "Restaurar padrões"),
     ("chk_text", "{0}, linha {1}: caracteres ilegíveis"),
-    ("chk_unknown", "{0}, linha {1}: \"{2}\" não é uma opção desta versão"),
+    ("chk_unknown", "Opções que esta versão não conhece (ficam no arquivo): {0}"),
     ("chk_value", "{0}, linha {1}: \"{3}\" não é um valor que {2} aceite"),
     ("chk_variable", "Variável {2}: esta versão não a lê"),
     ("chk_vars", "As variáveis desconhecidas também saem da lista do lançador."),
@@ -777,7 +812,7 @@ static PT: [(&str, &str); 312] = [
     ("first_person_note", "F7 alterna durante o jogo"),
     ("found", "encontrado"),
     ("framegen", "Frame generation"),
-    ("framegen_note", "Mais fluido, um pouco mais de atraso. MVFG: o da camada, qualquer placa. Intel XeSS: qualquer placa, depois de baixado (Jogo, status)"),
+    ("framegen_note", "Mais fluido, um pouco mais de atraso. Precisa de DLSS, FSR ou XeSS como upscaler. MVFG: o da camada, qualquer placa. Intel XeSS: qualquer placa, depois de baixado (Jogo, status)"),
     ("fsr_missing", "ausente: AA do próprio jogo"),
     ("fsr_version", "Versão do FSR"),
     ("fsr_version_note", "Mais nova: FSR 4 onde a placa tem"),
@@ -837,6 +872,7 @@ static PT: [(&str, &str); 312] = [
     ("m_memory_disk", "libere pelo menos {0:N0} GB em {1}, onde o Windows aumenta o arquivo de paginação, ou mude o arquivo de paginação para um disco com mais espaço (Iniciar, digite \"Exibir configurações avançadas do sistema\", Desempenho: Configurações, Avançado, Memória virtual: Alterar)"),
     ("m_memory_fixed", "Iniciar, digite \"Exibir configurações avançadas do sistema\", Desempenho: Configurações, Avançado, Memória virtual: Alterar; defina um arquivo de paginação com máximo de pelo menos {0:N0} MB (ou marque \"Gerenciar automaticamente\")"),
     ("m_memory_now", ", que pode crescer até {0:N0} GB"),
+    ("m_mfg_missing", "O MFG Unlocker está ligado, mas falta o winmm.dll dele, então ele não faz nada.\n\nColoque o winmm.dll nesta pasta ou desligue o MFG Unlocker:\n{0}\n\nAbrir mesmo assim?"),
     ("m_no_layer", "O larp.exe não foi encontrado."),
     ("m_no_zip", "Nenhum zip foi gerado (ainda não há logs?)."),
     ("m_nv_heap", "A sua placa NVIDIA guarda os shaders compilados num espaço de 512 MB por padrão, pequeno demais para este jogo: ele pode fechar com \"Device Lost\" (0x887A0005) depois de um tempo.\n\nO LumeGX pode ajustar para 2048 MB, só para o larp.exe. O Windows vai pedir sua permissão.\n\nAjustar agora? (Não: não pergunta de novo.)"),
@@ -908,9 +944,11 @@ static PT: [(&str, &str); 312] = [
     ("reco_ram", "Menos de 16 GB de RAM: feche outros programas enquanto joga."),
     ("reco_strip", "Configurações sugeridas para este PC ({0})"),
     ("reco_wait", "Lendo este PC..."),
-    ("resolution", "Resolução de render"),
+    ("resolution", "Resolução de saída"),
     ("resolution_note", "Padrão: a do próprio jogo"),
     ("sens", "Sensibilidade do mouse"),
+    ("shader_notice", "Aviso de compilação de shaders"),
+    ("shader_notice_note", "No jogo, quando a imagem espera por um shader; sempre: também em segundo plano"),
     ("share_logs", "Apoiar com logs automáticos"),
     ("share_logs_note", "Depois de cada sessão, o mesmo zip de \"Relatar um problema\" vai para a equipe do LumeGX: logs, configurações e notas de falhas, sem o seu usuário e o nome do computador no Windows. Ajuda a ver padrões entre placas e configurações. Nunca durante o jogo. Ficam guardados 90 dias."),
     ("sharpening", "Nitidez"),
@@ -953,6 +991,8 @@ static PT: [(&str, &str); 312] = [
     ("tab_quality", "Qualidade"),
     ("tab_tools", "Ferramentas"),
     ("texture", "Detalhe de textura"),
+    ("texture_memory", "Memória de texturas"),
+    ("texture_memory_note", "Um limite só para as texturas. Automático: age só quando falta memória na placa"),
     ("texture_note", "Menor: um nível abaixo em placas de 8 GB ou menos. Se a placa fica cheia, o jogo tira um nível sozinho"),
     ("triggers", "Gatilhos adaptativos do DualSense"),
     ("triggers_note", "Só com um controle DualSense (PlayStation 5)"),
@@ -965,11 +1005,20 @@ static PT: [(&str, &str); 312] = [
     ("upscaling_note", "O upscaling renderiza abaixo da saída: mais rápido, um pouco mais suave."),
     ("v_1down", "1 nível abaixo"),
     ("v_2down", "2 níveis abaixo"),
+    ("v_always", "Sempre"),
     ("v_auto", "Automático"),
     ("v_auto_threads", "Auto ({0} neste PC)"),
     ("v_borderless", "Sem bordas"),
     ("v_compact", "Compacto"),
     ("v_default", "Padrão"),
+    ("v_dlss_balanced", "DLSS Equilibrado (58%)"),
+    ("v_dlss_native", "DLSS nativo (DLAA)"),
+    ("v_dlss_performance", "DLSS Desempenho (50%)"),
+    ("v_dlss_quality", "DLSS Qualidade (67%)"),
+    ("v_fsr_balanced", "FSR Equilibrado (58%)"),
+    ("v_fsr_native", "FSR nativo (só antialiasing)"),
+    ("v_fsr_performance", "FSR Desempenho (50%)"),
+    ("v_fsr_quality", "FSR Qualidade (67%)"),
     ("v_full", "Completo"),
     ("v_fullscreen", "Tela cheia"),
     ("v_game_taa", "Desligado (TAA do próprio jogo)"),
@@ -982,6 +1031,7 @@ static PT: [(&str, &str); 312] = [
     ("v_max", "máxima"),
     ("v_mnk", "Mouse e teclado"),
     ("v_model_e", "Model E (padrão)"),
+    ("v_needed", "Quando necessário"),
     ("v_newest", "Mais nova"),
     ("v_off", "Desligado"),
     ("v_off_f", "Desligada"),
@@ -990,6 +1040,7 @@ static PT: [(&str, &str); 312] = [
     ("v_playstation", "PlayStation"),
     ("v_prompts_auto", "Automático (pela entrada e o controle ligado)"),
     ("v_res_default", "Padrão do jogo"),
+    ("v_runs_here_as", "{0} (aqui: {1})"),
     ("v_sens_default", "padrão"),
     ("v_series_s", "Xbox Series S"),
     ("v_series_x", "Xbox Series X"),
@@ -1009,6 +1060,22 @@ static PT: [(&str, &str); 312] = [
     ("xess_missing", "ausente ou incompleto: Baixar (73 MB) para o upscaler e a geração de quadros Intel XeSS"),
 ];
 
+/// A missing key, shown as itself so the gap is visible, interned once:
+/// lookups repeat per frame, so leaking a fresh copy each time would grow
+/// without bound. One leaked allocation per distinct missing key, ever.
+fn intern_missing(key: &str) -> &'static str {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static INTERNED: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let mut set = INTERNED.get_or_init(|| Mutex::new(HashSet::new())).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&known) = set.get(key) {
+        return known;
+    }
+    let leaked: &'static str = Box::leak(key.to_owned().into_boxed_str());
+    set.insert(leaked);
+    leaked
+}
+
 /// The text of `key` in `lang` (the key itself where it has none, so that a missing one shows).
 pub fn text(lang: Lang, key: &str) -> &'static str {
     let table: &[(&str, &str)] = match lang {
@@ -1025,7 +1092,7 @@ pub fn text(lang: Lang, key: &str) -> &'static str {
     };
     let find = |table: &[(&str, &'static str)]| table.binary_search_by(|e| e.0.cmp(key)).ok().map(|i| table[i].1);
     // A text a later language does not have yet shows in English.
-    find(table).or_else(|| find(&EN)).unwrap_or_else(|| Box::leak(key.to_owned().into_boxed_str()))
+    find(table).or_else(|| find(&EN)).unwrap_or_else(|| intern_missing(key))
 }
 
 /// A text written in the code in Spanish, Portuguese and English, in one of the later
@@ -1078,6 +1145,14 @@ pub fn fmt(template: &str, args: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_key_is_interned_once() {
+        let a = text(Lang::En, "no_such_key");
+        let b = text(Lang::En, "no_such_key");
+        assert_eq!(a, "no_such_key");
+        assert!(std::ptr::eq(a, b), "repeated missing lookups must not leak afresh");
+    }
 
     #[test]
     fn both_tables_have_every_key_in_order() {

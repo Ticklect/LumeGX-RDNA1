@@ -42,6 +42,7 @@ use std::sync::{Arc, Mutex};
 
 use larp_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES};
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 
 use crate::askwhy::{Ask, Who};
 use crate::descriptor::host::HostHeap;
@@ -173,6 +174,16 @@ impl Drop for LetGo {
             crate::host::retire(shadow);
         }
     }
+}
+
+/// At the title's frame reset (`crate::poolheap`): the numbers of copies on
+/// the host buffers `stale`, whose title buffers are released, are taken
+/// back and the copies let go once the card is done with them. How many.
+pub(crate) fn let_go_of(stale: &std::collections::HashSet<usize>) -> usize {
+    let Ok(mut memory) = MEMORY.try_lock() else { return 0 };
+    let gone = LetGo(memory.as_mut().map_or_else(Vec::new, |m| m.numbered_of(stale)));
+    drop(memory);
+    gone.0.len()
 }
 
 /// For the memory line (`crate::shadow::memory_line`): the copies numbered
@@ -507,6 +518,18 @@ impl Memory {
             ORPHANS[0].fetch_add(gone.len() as u64, std::sync::atomic::Ordering::Relaxed);
             ORPHANS[1].fetch_add(gone.iter().map(|s| s.span().1).sum::<u64>(), std::sync::atomic::Ordering::Relaxed);
         }
+        gone
+    }
+
+    /// Takes the numbers from the copies whose host buffer is one of `stale`
+    /// (by interface pointer), as [`Memory::orphans`] does from those no one
+    /// else holds.
+    fn numbered_of(&mut self, stale: &std::collections::HashSet<usize>) -> Vec<Arc<Shadow>> {
+        let numbers: Vec<usize> = (0..self.copies.len())
+            .filter(|&n| self.copies[n].as_ref().is_some_and(|c| stale.contains(&(c.shadow.buffer.as_raw() as usize))))
+            .collect();
+        let gone: Vec<Arc<Shadow>> = numbers.into_iter().filter_map(|n| self.take_back(n)).map(|c| c.shadow).collect();
+        self.handed += u64::from(!gone.is_empty());
         gone
     }
 

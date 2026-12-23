@@ -12,14 +12,17 @@
 //! the threads apart: "title update", "title render", "title record N",
 //! "title submit", "title audio".
 //!
-//! `LARP_FRAME_THREADS=<policy>` (default `record`) changes priorities:
+//! `LARP_FRAME_THREADS=<policy>` (default `ranked`) changes priorities:
+//! - `ranked`: one order for all of them ([`ranked`]), top first: the title's
+//!   mixer and its submitting thread (time critical, as it asks), the recording
+//!   threads (highest, as many as the host has room for, [`ranked_room`]), the
+//!   layer's sound decoders (above normal), the title's job threads (normal,
+//!   where it asks for highest: they spin while they wait);
+//! - `record`: as before `ranked`: the title's own priorities, and of the
+//!   threads that record lists, the render thread among them, as many at
+//!   highest as [`record_room`] says; the Opus decoders at highest;
 //! - `frame`: the title's frame threads (update, render, recording, submit) at
 //!   least above normal;
-//! - `record`: only the title's pool threads that record lists, at highest: the
-//!   level of the title's job threads, which otherwise go ahead of them when
-//!   processors run short. As many of them as the host has room for
-//!   ([`record_room`]): with every processor taken by a thread at highest,
-//!   the threads below (Windows' audio service among them) get none;
 //! - `record+all`: every recording thread at highest, whatever the host;
 //! - `frame+bg`: also the layer's background workers (storage inflate and
 //!   streaming) at most below normal;
@@ -30,15 +33,15 @@
 //! `record+all`, where some recording thread is raised, those audio threads
 //! go at least to highest with them ([`audio_up`]).
 //!
-//! Never above highest (`record`; the others normal's next step) and never real-time or time-critical. A
-//! thread's priority when it is first tagged (the title's own, which reaches
-//! Windows unchanged: the layer hooks only affinity and `CreateThread`) is its
-//! base: the policy only raises frame threads above it or lowers the others
-//! below it, and `off` puts the base back. A priority the title sets later
-//! stays until the next change of state.
+//! Never above highest and never real-time or time-critical but where the title
+//! asks for that itself. What the title asks for a thread is its base: read
+//! where the thread is first tagged, and with `ranked` kept from each of the
+//! title's calls ([`title_sets`]), which then gives the thread what the policy
+//! makes of it. With the other policies those calls reach Windows unchanged,
+//! and stay until the next change of state.
 //!
-//! `LARP_FRAME_THREADS_ALTERNATE=<seconds>`: the policy is on and off in turn,
-//! each state for that many seconds in whole frame-rate windows (the frame-rate
+//! `LARP_FRAME_THREADS_ALTERNATE=<seconds>`: the policy is on and off in turn
+//! (`ranked`: off is `record`, so that the two are compared; else off is the bases), each state for that many seconds in whole frame-rate windows (the frame-rate
 //! line's, five seconds), starting off, and the line after the frame-rate
 //! line says which state its window was in ([`window`]).
 
@@ -64,6 +67,11 @@ pub enum Role {
     TitleAudio,
     /// A layer thread of audio emulation (the XMA decoder).
     Audio,
+    /// A layer thread that decodes Opus packets and computes echoes ahead.
+    Opus,
+    /// A title thread with none of these roles that asked for more than normal:
+    /// its job threads. Known by the title's own calls ([`title_sets`]) alone.
+    Job,
     /// A layer worker whose work no frame waits for (storage inflate).
     Background,
 }
@@ -73,13 +81,15 @@ enum Class {
     Frame,
     Audio,
     Background,
+    Job,
 }
 
 impl Role {
     /// A thread tagged with several roles keeps the highest.
     fn rank(self) -> u8 {
         match self {
-            Role::TitleAudio | Role::Audio | Role::Background => 1,
+            Role::Job => 0,
+            Role::TitleAudio | Role::Audio | Role::Opus | Role::Background => 1,
             Role::Record => 2,
             Role::Submit => 3,
             Role::Update => 4,
@@ -88,8 +98,9 @@ impl Role {
     }
     fn class(self) -> Class {
         match self {
-            Role::TitleAudio | Role::Audio => Class::Audio,
+            Role::TitleAudio | Role::Audio | Role::Opus => Class::Audio,
             Role::Background => Class::Background,
+            Role::Job => Class::Job,
             _ => Class::Frame,
         }
     }
@@ -101,6 +112,8 @@ impl Role {
             Role::Render => "title render",
             Role::TitleAudio => "title audio",
             Role::Audio => "audio",
+            Role::Opus => "opus",
+            Role::Job => "title job",
             Role::Background => "background",
         }
     }
@@ -109,6 +122,8 @@ impl Role {
 /// What `LARP_FRAME_THREADS` asks for.
 #[derive(Clone, Copy, Default)]
 struct Policy {
+    /// [`ranked`]; with `record`, which is its state off.
+    ranked: bool,
     record: bool,
     /// With `record`: every recording thread, not only those with room.
     all: bool,
@@ -124,6 +139,16 @@ struct Policy {
 impl Policy {
     fn any(self) -> bool {
         self.record || self.frame
+    }
+
+    /// The priority of thread `e` with the policy on (`active`) or off.
+    fn wanted(self, e: &Entry, active: bool) -> i32 {
+        match (self.ranked, active) {
+            (true, true) => ranked(e.role, e.base, e.seat),
+            // (Off, `ranked` is `record`: see the module.)
+            (true, false) | (false, true) => self.priority(e.role, e.base, e.room),
+            (false, false) => e.base,
+        }
     }
 
     /// The priority of a thread of `role` whose own is `base`; `room`: a
@@ -147,20 +172,42 @@ impl Policy {
     }
 }
 
+/// The order `ranked` puts the threads in: the priority of a thread of `role`
+/// for which the title (or the layer, for its own) asks `asked`; `seat`: a
+/// recording thread of the title's pool among those with room ([`ranked_room`]).
+///
+/// The job threads feed the recording threads, so they are held at normal and
+/// not below. The render thread and the update thread keep what the title asks.
+/// (The cap is Darner's, 0feb1b3e.)
+fn ranked(role: Role, asked: i32, seat: bool) -> i32 {
+    const TIME_CRITICAL: i32 = 15;
+    if asked >= TIME_CRITICAL {
+        return asked;
+    }
+    match role {
+        Role::TitleAudio | Role::Submit => asked.max(2),
+        Role::Record if seat => 2,
+        Role::Opus => 1,
+        Role::Record | Role::Job => asked.min(0),
+        Role::Update | Role::Render | Role::Audio | Role::Background => asked,
+    }
+}
+
 fn policy() -> Policy {
     static POLICY: OnceLock<Policy> = OnceLock::new();
     *POLICY.get_or_init(|| {
         let text = std::env::var("LARP_FRAME_THREADS").unwrap_or_default();
         let mut policy = match text.trim() {
             "off" => Policy::default(),
-            "" | "record" => Policy { record: true, ..Policy::default() },
+            "" | "ranked" => Policy { ranked: true, record: true, ..Policy::default() },
+            "record" => Policy { record: true, ..Policy::default() },
             "record+all" => Policy { record: true, all: true, ..Policy::default() },
             "frame" => Policy { frame: true, ..Policy::default() },
             "frame+bg" => Policy { frame: true, bg: true, ..Policy::default() },
             "frame+bg+audio" => Policy { frame: true, bg: true, audio: true, ..Policy::default() },
             other => {
                 tracing::warn!(
-                    "LARP_FRAME_THREADS={other} is none of off, record, record+all, frame, frame+bg and frame+bg+audio; off is used"
+                    "LARP_FRAME_THREADS={other} is none of off, ranked, record, record+all, frame, frame+bg and frame+bg+audio; off is used"
                 );
                 Policy::default()
             }
@@ -169,6 +216,8 @@ fn policy() -> Policy {
         policy.audio_up = audio_up(policy, audio_asked, processors());
         if policy.any() {
             tracing::info!(
+                ranked = policy.ranked,
+                ranked_room = ranked_room(processors()),
                 record = policy.record,
                 record_room = if policy.all { u64::MAX } else { record_room(processors()) as u64 },
                 frame = policy.frame,
@@ -198,6 +247,9 @@ fn audio_up(policy: Policy, asked: bool, logical: usize) -> bool {
 /// block of host features, `crate::caps`).
 pub(crate) fn policy_name() -> &'static str {
     let p = policy();
+    if p.ranked {
+        return "ranked";
+    }
     match (p.record, p.all, p.frame, p.bg, p.audio) {
         (true, true, ..) => "record+all",
         (true, false, ..) => "record",
@@ -227,7 +279,7 @@ fn on() -> bool {
     ON.load(Relaxed)
 }
 
-/// The title's task workers, which it runs at highest itself.
+/// The title's task workers, which without [`ranked`] run at highest, as it asks.
 const TASK_WORKERS: usize = 8;
 /// Processors left to the threads below highest: one core's two.
 const LEFT_BELOW: usize = 2;
@@ -240,6 +292,27 @@ const LEFT_BELOW: usize = 2;
 fn record_room(logical: usize) -> usize {
     logical.saturating_sub(TASK_WORKERS + LEFT_BELOW)
 }
+
+/// How many of the title's pool threads that record lists [`ranked`] puts at
+/// highest on a host of `logical` processors. Threads at highest on every
+/// processor starve those below, Windows' audio service first, so with each
+/// thread at highest or above running at once there are left:
+/// - [`LEFT_BELOW`] processors, as for [`record_room`];
+/// - [`JOBS_LEFT`] for the title's job threads, which make what the recording
+///   threads wait for. (With every recording thread at highest beside them,
+///   frames came late.)
+///
+/// The job threads are at normal here and take none of the places; the threads
+/// the title has at time critical ([`TIME_CRITICAL_THREADS`]) do.
+fn ranked_room(logical: usize) -> usize {
+    logical.saturating_sub(TIME_CRITICAL_THREADS + LEFT_BELOW + JOBS_LEFT)
+}
+
+/// The title's threads at time critical that work through a frame: the mixer's, the submitting and
+/// the update thread.
+const TIME_CRITICAL_THREADS: usize = 3;
+/// Processors [`ranked_room`] leaves to the job threads: one core's two.
+const JOBS_LEFT: usize = 2;
 
 fn processors() -> usize {
     usable_processors()
@@ -302,23 +375,52 @@ mod usable_tests {
 /// A tagged thread: its id, a handle to set its priority from another
 /// thread (0: none), the priority it had when first tagged, its role, and
 /// for a recording thread whether it is one of those with room
-/// ([`record_room`]).
+/// ([`record_room`]), and with [`ranked`] ([`ranked_room`]).
 struct Entry {
     id: u32,
     handle: usize,
     base: i32,
     role: Role,
     room: bool,
+    seat: bool,
+}
+
+impl Entry {
+    /// The priority the thread is to have now.
+    fn wanted(&self, active: bool) -> i32 {
+        policy().wanted(self, active)
+    }
 }
 
 static THREADS: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 /// Recording threads named so far.
 static RECORDERS: AtomicU64 = AtomicU64::new(0);
 
-/// The priority a thread of this role has now, from its base.
-fn wanted(role: Role, base: i32, room: bool, active: bool) -> i32 {
-    if active { policy().priority(role, base, room) } else { base }
+/// Gives recording threads their places in the order they first record. The
+/// title's render thread is the first to record a list, for some 2 ms a frame,
+/// and it is none of the pool's: the title asks more than normal for it and
+/// normal for them. It took one of [`record_room`]'s places, and takes none
+/// with [`ranked`].
+#[derive(Default)]
+struct Places {
+    all: usize,
+    pool: usize,
 }
+
+impl Places {
+    /// Whether the next recording thread, for which the title asks `asked`, has a place on a
+    /// host of `logical` processors: by [`record_room`], by [`ranked_room`].
+    fn next(&mut self, asked: i32, logical: usize) -> (bool, bool) {
+        let room = self.all < record_room(logical);
+        self.all += 1;
+        let pool = asked <= 0;
+        let seat = pool && self.pool < ranked_room(logical);
+        self.pool += usize::from(pool);
+        (room, seat)
+    }
+}
+
+static PLACES: Mutex<Places> = Mutex::new(Places { all: 0, pool: 0 });
 
 #[cfg(windows)]
 fn set_priority(handle: usize, priority: i32) {
@@ -356,7 +458,6 @@ fn tagged(role: Role) {
         Some(n) => format!("title record {n}"),
         None => role.name().to_owned(),
     };
-    let room = recorder.is_some_and(|n| (n as usize) < record_room(processors()));
     // Only the title's threads (and the layer's unnamed ones) are named: a layer thread with a name keeps it.
     if matches!(role, Role::Record | Role::Submit | Role::Update | Role::Render | Role::TitleAudio) {
         let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
@@ -365,24 +466,101 @@ fn tagged(role: Role) {
     }
     let active = on();
     let mut threads = THREADS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(entry) = threads.iter_mut().find(|e| e.id == id) {
-        entry.role = role;
-        entry.room |= room;
-        let priority = wanted(role, entry.base, entry.room, active);
-        set_priority(entry.handle, priority);
-        return;
+    let known = threads.iter().position(|e| e.id == id);
+    let at = known.unwrap_or_else(|| {
+        // SAFETY: a plain query of this thread's priority and a handle for another thread's later use.
+        let (base, handle) = unsafe {
+            (GetThreadPriority(own), OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION, 0, id) as usize)
+        };
+        threads.push(Entry { id, handle, base, role, room: false, seat: false });
+        threads.len() - 1
+    });
+    let entry = &mut threads[at];
+    entry.role = role;
+    if recorder.is_some() {
+        (entry.room, entry.seat) = PLACES.lock().unwrap_or_else(|e| e.into_inner()).next(entry.base, processors());
     }
-    // SAFETY: a plain query of this thread's priority and a handle for another thread's later use.
-    let (base, handle) = unsafe {
-        (GetThreadPriority(own), OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION, 0, id) as usize)
-    };
+    let given = entry.wanted(active);
     if policy().any() {
-        tracing::info!(thread = id, role = role.name(), base_priority = base, room, "frame threads: thread tagged");
+        tracing::info!(
+            thread = id,
+            role = role.name(),
+            base_priority = entry.base,
+            room = if policy().ranked { entry.seat } else { entry.room },
+            given,
+            "frame threads: thread tagged"
+        );
     }
-    if handle != 0 {
-        set_priority(handle, wanted(role, base, room, active));
+    if entry.handle != 0 {
+        set_priority(entry.handle, given);
     }
-    threads.push(Entry { id, handle, base, role, room });
+}
+
+/// The title asks priority `asked` for the thread of `thread` (its handle, or
+/// the calling thread's pseudo-handle). With [`ranked`] that is the thread's base
+/// from now on and it gets what the policy makes of it; a thread with no role
+/// for which more than normal is asked is taken for one of the title's job
+/// threads ([`Role::Job`]). With another policy the call is Windows' alone, and
+/// so are the background modes, which are no levels. The answer is Windows'.
+#[cfg(windows)]
+pub fn title_sets(thread: *mut std::ffi::c_void, asked: i32) -> i32 {
+    title_sets_by(policy(), thread, asked)
+}
+
+#[cfg(windows)]
+fn title_sets_by(policy: Policy, thread: *mut std::ffi::c_void, asked: i32) -> i32 {
+    use windows_sys::Win32::System::Threading::{
+        GetThreadId, OpenThread, SetThreadPriority, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_INFORMATION,
+    };
+    const TIME_CRITICAL: i32 = 15;
+    let mut given = asked;
+    let mut threads;
+    if policy.ranked && asked <= TIME_CRITICAL {
+        let active = on();
+        // Held over the call below: a thread tagged at the same time reads all of this or none.
+        threads = THREADS.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the handle is the title's; the answer is 0 for one that is not a thread's.
+        let id = unsafe { GetThreadId(thread) };
+        let mut at = threads.iter().position(|e| id != 0 && e.id == id);
+        if at.is_none() && id != 0 && (1..TIME_CRITICAL).contains(&asked) {
+            threads.retain(|e| !e.ended());
+            // SAFETY: a handle of ours to a thread of this process.
+            let handle = unsafe { OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION, 0, id) as usize };
+            if handle != 0 {
+                threads.push(Entry { id, handle, base: asked, role: Role::Job, room: false, seat: false });
+                at = Some(threads.len() - 1);
+                tracing::debug!(thread = id, asked, "frame threads: a title thread asks for more than normal");
+            }
+        }
+        if let Some(at) = at {
+            threads[at].base = asked;
+            given = policy.wanted(&threads[at], active);
+        }
+    }
+    // SAFETY: the title's call, its level perhaps changed.
+    unsafe { SetThreadPriority(thread, given) }
+}
+
+#[cfg(windows)]
+impl Entry {
+    /// Whether this is a job thread that has ended; its handle is closed then (the title makes
+    /// some for a video's length). The entry must go.
+    fn ended(&self) -> bool {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::GetExitCodeThread;
+        if self.role != Role::Job {
+            return false;
+        }
+        let mut code = 0u32;
+        // SAFETY: the entry's own handle, closed once: the caller drops the entry.
+        unsafe {
+            let ended = GetExitCodeThread(self.handle as _, &mut code) != 0 && code != STILL_ACTIVE as u32;
+            if ended {
+                CloseHandle(self.handle as _);
+            }
+            ended
+        }
+    }
 }
 
 /// A handle to the calling thread by which another may set its priority ([`raise`]); 0 if there
@@ -400,6 +578,14 @@ pub(crate) fn raise(handle: usize, up: bool) {
         // SAFETY: a handle of this process's own, never closed.
         unsafe { SetThreadPriority(handle as _, if up { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL }) };
     }
+}
+
+/// Puts the calling thread at highest, as the raised recording threads are:
+/// for a short piece of work the frame waits for, or short ones at their time.
+pub(crate) fn highest() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+    // SAFETY: the calling thread's pseudo-handle.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
 }
 
 /// Names the calling thread: its description (which samplers and the
@@ -440,12 +626,7 @@ pub(crate) fn window(frames: u64) {
     tracing::info!(
         "frame threads window: {} ({}); audio {health}",
         if state { "on" } else { "off" },
-        match (p.frame, p.bg, p.audio) {
-            (false, ..) => "record",
-            (_, true, true) => "frame+bg+audio",
-            (_, true, false) => "frame+bg",
-            _ => "frame",
-        }
+        policy_name()
     );
     let Some(seconds) = alternate() else { return };
     let mut changed = CHANGED.lock().unwrap_or_else(|e| e.into_inner());
@@ -458,7 +639,7 @@ pub(crate) fn window(frames: u64) {
         #[cfg(windows)]
         for entry in THREADS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             if entry.handle != 0 {
-                set_priority(entry.handle, wanted(entry.role, entry.base, entry.room, now));
+                set_priority(entry.handle, entry.wanted(now));
             }
         }
     }
@@ -488,6 +669,85 @@ mod tests {
         assert_eq!(p.priority(Role::Record, 0, false), 2);
         // Beside eight task workers, with two processors left free.
         assert_eq!([8, 12, 16, 20, 32].map(record_room), [0, 2, 6, 10, 22]);
+    }
+
+    /// The whole order on a host of `logical` processors: the title's render thread records
+    /// first, then its `pool` recording threads. Render, recording threads, mixer, submission,
+    /// Opus, XMA, a job thread.
+    fn order(p: Policy, active: bool, logical: usize, pool: usize) -> (i32, Vec<i32>, [i32; 5]) {
+        let mut places = Places::default();
+        let mut recorder = |base, role| {
+            let (room, seat) = places.next(base, logical);
+            p.wanted(&Entry { id: 0, handle: 0, base, role, room, seat }, active)
+        };
+        let render = recorder(1, Role::Render);
+        let pool = (0..pool).map(|_| recorder(0, Role::Record)).collect();
+        let other = |role, base| p.wanted(&Entry { id: 0, handle: 0, base, role, room: false, seat: false }, active);
+        let rest = [(Role::TitleAudio, 15), (Role::Submit, 15), (Role::Opus, 2), (Role::Audio, 1), (Role::Job, 2)];
+        (render, pool, rest.map(|(role, base)| other(role, base)))
+    }
+
+    const RANKED: Policy = Policy { ranked: true, record: true, all: false, frame: false, bg: false, audio: false, audio_up: false };
+
+    #[test]
+    fn ranked_is_one_order_from_the_sound_to_the_job_threads() {
+        for (logical, raised) in [(8, 1), (12, 5), (16, 6), (32, 6)] {
+            let (render, pool, rest) = order(RANKED, true, logical, 6);
+            let expected: Vec<i32> = (0..6).map(|n| if n < raised { 2 } else { 0 }).collect();
+            assert_eq!((render, pool), (1, expected), "{logical}");
+            assert_eq!(rest, [15, 15, 1, 1, 0], "{logical}");
+            // With all of them running at once, the threads below highest have four processors.
+            assert!(raised + TIME_CRITICAL_THREADS + LEFT_BELOW + JOBS_LEFT <= logical, "{logical}");
+        }
+        assert_eq!([2, 4, 6, 7, 8, 16].map(ranked_room), [0, 0, 0, 0, 1, 9]);
+    }
+
+    #[test]
+    fn ranked_off_is_record_as_it_was() {
+        let record = Policy { record: true, ..Policy::default() };
+        for (logical, raised) in [(8, 0), (12, 1), (16, 5), (32, 6)] {
+            let off = order(RANKED, false, logical, 6);
+            assert_eq!(off, order(record, true, logical, 6), "{logical}");
+            // The render thread, which records first, has one of the places.
+            assert_eq!(off.1.iter().filter(|&&p| p == 2).count(), raised, "{logical}");
+            assert_eq!(off.2, [15, 15, 2, 1, 2], "{logical}");
+        }
+    }
+
+    #[test]
+    fn a_job_thread_is_held_at_normal_and_never_below_what_it_asks() {
+        assert_eq!([-15, -2, -1, 0, 1, 2, 15].map(|asked| ranked(Role::Job, asked, false)), [-15, -2, -1, 0, 0, 0, 15]);
+        // Submission and mixer never under the recording threads.
+        assert_eq!([Role::Submit, Role::TitleAudio].map(|r| ranked(r, 0, false)), [2, 2]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn what_the_title_asks_is_the_base_and_the_order_stays_on_top() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, GetThreadPriority};
+        std::thread::spawn(|| {
+            // SAFETY: the calling thread's own pseudo-handle, id and priority.
+            let (own, id) = unsafe { (GetCurrentThread(), GetCurrentThreadId()) };
+            let now = || unsafe { GetThreadPriority(own) };
+            let base = || THREADS.lock().unwrap().iter().find(|e| e.id == id).map(|e| (e.role, e.base));
+            // Normal or less: Windows' alone.
+            assert_ne!(title_sets_by(RANKED, own, -1), 0);
+            assert_eq!((now(), base()), (-1, None));
+            // More: a job thread, held at normal with what it asked kept.
+            assert_ne!(title_sets_by(RANKED, own, 2), 0);
+            assert_eq!((now(), base()), (0, Some((Role::Job, 2))));
+            // It records lists, and the title asks again.
+            THREADS.lock().unwrap().iter_mut().filter(|e| e.id == id).for_each(|e| (e.role, e.seat) = (Role::Record, true));
+            assert_ne!(title_sets_by(RANKED, own, 0), 0);
+            assert_eq!((now(), base()), (2, Some((Role::Record, 0))));
+            assert_ne!(title_sets_by(RANKED, own, 15), 0);
+            assert_eq!((now(), base()), (15, Some((Role::Record, 15))));
+            // With another policy the title's call is not looked at.
+            assert_ne!(title_sets_by(Policy { ranked: false, ..RANKED }, own, 1), 0);
+            assert_eq!((now(), base()), (1, Some((Role::Record, 15))));
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

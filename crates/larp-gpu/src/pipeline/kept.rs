@@ -333,6 +333,7 @@ pub(super) fn idle() {
     // (here, not at the lowest priority: a creation of the title's waits for that table's lock)
     let shaders = super::all_shaders();
     let spawned = std::thread::Builder::new().name("larp-shaders-let-go".into()).stack_size(8 << 20).spawn(move || {
+        larp_core::stack::commit();
         use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
         // SAFETY: a plain call on our own thread.
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) };

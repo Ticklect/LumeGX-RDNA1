@@ -61,6 +61,8 @@ pub(crate) struct Shader {
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     container: kept::Container,
+    /// The title's name for it ([`Shader::name`]).
+    name: OnceLock<Option<String>>,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
@@ -106,6 +108,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
                 container,
+                name: OnceLock::new(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
             })
@@ -137,6 +140,11 @@ pub(crate) struct Translated {
 }
 
 impl Shader {
+    /// The title's name for it, as its container holds it (`make::entry_name`).
+    pub(crate) fn name(&self) -> Option<&str> {
+        self.name.get_or_init(|| make::entry_name(&self.container.bytes()).map(str::to_owned)).as_deref()
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
@@ -435,6 +443,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
         container: kept::Container::new(&[]),
+        name: OnceLock::new(),
         translated,
         quad: OnceLock::new(),
     }))
@@ -473,7 +482,25 @@ fn from_cache(
 /// the kept form the host asks for (`shader_cache::Form::kept_for`) and the facts of its console
 /// programs. The form is chosen by the stage and the facts are the entry's on a hit (nothing
 /// decoded); a container whose programs say otherwise is translated again in their form.
+/// A panic in the translator is an error like any other: the program does not translate (its
+/// cell keeps that answer), and the thread, a worker's or the title's, goes on.
 fn translate(container: &[u8], quad_masked: bool, stage: &str) -> Result<(Translated, Cached), String> {
+    panic_as_error(|| translate_unguarded(container, quad_masked, stage))
+}
+
+/// `f`'s result, or its panic as an error.
+fn panic_as_error<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .unwrap_or_else(|panic| Err(format!("the translator panicked: {}", panic_message(&*panic))))
+}
+
+/// What a caught panic said, if it said it as text.
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
+    let text = panic.downcast_ref::<&str>().copied();
+    text.or_else(|| panic.downcast_ref::<String>().map(String::as_str)).unwrap_or("(no message)")
+}
+
+fn translate_unguarded(container: &[u8], quad_masked: bool, stage: &str) -> Result<(Translated, Cached), String> {
     use crate::shader_cache::{Facts, Form, native_programs};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -657,18 +684,24 @@ pub(crate) fn quad_variants() -> bool {
 /// program's variant in place of the program (`Shader::quad_translated`), or a
 /// pixel stage that kills by the mask where it has none, and the sample mask
 /// all enabled (the quad mask takes the pipeline's place). Queued on first use;
-/// `None` while it is being made, or if it cannot be made.
-pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+/// `None` while it is being made and the draw can go whole meanwhile
+/// (`make::variant_ready`; not with `whole` false), or if it cannot be made.
+pub(crate) fn quad_pipeline<'a>(this: This, whole: bool) -> Option<&'a host::HostPipeline> {
     if this.is_null() || !quad_variants() {
         return None;
     }
     let p = pipeline(this);
-    make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
+    make::variant_ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))), whole)
 }
 
 /// Host pipelines queued and not made yet.
 pub(crate) fn making() -> u64 {
     make::waiting()
+}
+
+/// The pipelines queued and being made, and what is written of them, for a stall's report.
+pub(crate) fn background_now() -> String {
+    format!("pipelines: {} being made, {} not made yet, {}", make::making_now(), make::waiting(), blobs::writer_now())
 }
 
 /// Host pipelines, for the performance panel: made (compiled by the
@@ -1022,10 +1055,16 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
-mod blobs;
+/// Pipelines loaded from their cached blobs and made without one, since the start.
+pub(crate) fn made_since_start() -> [u64; 2] {
+    [&blobs::LOADED, &blobs::MADE].map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+pub(crate) mod blobs;
 mod created;
 mod kept;
 mod lost;
+pub mod notice;
 mod shipped;
 mod took;
 pub(crate) mod host;
@@ -1049,6 +1088,23 @@ pub(crate) fn removal_note() -> String {
 /// (`crate::stall`).
 pub fn stacks_at_stall(dump: fn()) {
     crate::stall::stacks_with(dump);
+}
+
+/// `look` is called ten times a second while no frame begins, with the milliseconds since the last
+/// one did (from a tenth of a second on).
+pub fn look_at_stall(look: fn(u64)) {
+    crate::stall::looks_with(look);
+}
+
+/// Where the title's own watchdog has its figures, for the stall observer's reports
+/// (`crate::stall`): the time it was fed, what it calls first, and the callback that
+/// stands for the wait for the render thread.
+///
+/// # Safety
+/// `fed` and `told` stay readable, eight bytes each and aligned.
+pub unsafe fn title_watchdog(fed: usize, told: usize, for_render: usize) {
+    // SAFETY: the caller's contract.
+    unsafe { crate::stall::watchdog_with(fed, told, for_render) };
 }
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title

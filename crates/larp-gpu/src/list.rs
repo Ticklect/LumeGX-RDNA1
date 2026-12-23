@@ -540,6 +540,11 @@ unsafe impl Send for Idle {}
 /// graphics kernel's time to free them).
 static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
 
+/// Host lists kept idle now ([`IDLE`]).
+pub(crate) fn idle_lists() -> usize {
+    IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len()
+}
+
 /// The most host lists kept idle, and the most upload memory they may keep
 /// between them (a list keeps no scratch chunks over a reset). The count is
 /// above what a frame's flights hold at once, not a budget: a list dropped
@@ -825,6 +830,11 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
     let Some(current) = host.as_ref() else {
         return;
     };
+    // The gathered mesh executions stand before the write, in the part they were recorded in: that part keeps their
+    // pipelines and buffers, and a queue waiting for the value goes on once they have run. (They were left for the next
+    // part, behind the signal, with nothing kept there. Found by the Larp-Navi project.)
+    crate::meshsteps::reason(crate::meshsteps::Ctr::R_WAIT_CUT);
+    state.lock().unwrap_or_else(|e| e.into_inner()).flush_mesh(current);
     if gate.is_empty()
         && current.untouched()
         && let Some(last) = earlier.last()
@@ -1207,6 +1217,7 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
+    crate::stall::progress();
     let result = {
         let _hook = crate::timeline::hook(false);
         close_inside(this)
@@ -1357,18 +1368,91 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 // A depth texture's unordered access is its colour twin's
                 // (the host gives the depth texture none): the barrier is
                 // on the texture shaders write, one of the layer's own.
-                match crate::resource::twin_resource(b.first) {
+                let named: This = match crate::resource::twin_resource(b.first) {
                     Some(twin) => {
                         // Kept as the texture is, above.
                         list.keep(twin);
                         twin.as_raw().cast_const().cast()
                     }
                     None => host(b.first)?,
-                }
+                };
+                writable_or_all(named)
             },
+            flags: 0,
             ..*b
         }),
         _ => None,
+    }
+}
+
+/// What an unordered access barrier may name for `resource`: itself, or every resource (none) where it was made
+/// without unordered access. D3D12 takes no such barrier on one: the list it is recorded into does not close
+/// (0x80070057), which ended the game. (Found by the Larp-Navi project.)
+fn writable_or_all(resource: This) -> This {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ID3D12Resource};
+    use windows::core::Interface;
+    let raw = resource.cast_mut().cast::<std::ffi::c_void>();
+    // SAFETY: none, or a live host resource the caller's list keeps, borrowed for the query.
+    let writable = unsafe { ID3D12Resource::from_raw_borrowed(&raw) }
+        .is_some_and(|r| unsafe { r.GetDesc() }.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0);
+    if writable { resource } else { std::ptr::null() }
+}
+
+/// A list with an unordered access barrier on a buffer made without unordered access does not close; with what
+/// [`writable_or_all`] names in its place it does. One that has it is named as it is.
+#[cfg(test)]
+#[test]
+fn an_unordered_access_barrier_names_only_what_has_it() {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+    use windows::core::Interface;
+    // SAFETY: plain creations on the software adapter; the lists are not run.
+    unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("a factory");
+        let adapter: IDXGIAdapter = factory.EnumWarpAdapter().expect("the software adapter");
+        let mut device: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).expect("a device");
+        let device = device.expect("a device");
+        let buffer = |flags| {
+            let mut made: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: 65536,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        Flags: flags,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut made,
+                )
+                .expect("a buffer");
+            made.expect("a buffer")
+        };
+        let closes = |named: This| {
+            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("an allocator");
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("a list");
+            let barrier = Barrier { first: named, ..UAV_BARRIER };
+            list.ResourceBarrier(std::slice::from_raw_parts((&raw const barrier).cast::<D3D12_RESOURCE_BARRIER>(), 1));
+            list.Close()
+        };
+        let (plain, written) = (buffer(D3D12_RESOURCE_FLAG_NONE), buffer(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
+        let (plain, written): (This, This) = (plain.as_raw().cast_const().cast(), written.as_raw().cast_const().cast());
+        assert_eq!(closes(plain).map_err(|e| e.code().0 as u32), Err(0x8007_0057), "refused as it is");
+        assert!(writable_or_all(plain).is_null() && closes(writable_or_all(plain)).is_ok());
+        assert!(writable_or_all(written) == written && closes(written).is_ok());
+        assert!(writable_or_all(std::ptr::null()).is_null());
     }
 }
 
@@ -1644,6 +1728,23 @@ pub(crate) struct CopyLocation {
     footprint: crate::resource::PlacedFootprint,
 }
 
+impl CopyLocation {
+    /// A subresource of a texture, not a place in a buffer.
+    fn is_texture(&self) -> bool {
+        self.kind == 0
+    }
+}
+
+/// Whether the copy of a texture region from `src` to `dst`, as the title passes them, must read
+/// title memory at the title's call (`crate::hairtables`): `crate::thin` does not write it down.
+pub(crate) fn copy_reads_now(dst: *const CopyLocation, src: *const CopyLocation) -> bool {
+    // SAFETY: the title passes both locations (null is tolerated).
+    let (Some(dst), Some(src)) = (unsafe { dst.as_ref() }, unsafe { src.as_ref() }) else {
+        return false;
+    };
+    dst.is_texture() && !src.is_texture() && crate::hairtables::reads_now(dst.resource as usize)
+}
+
 /// Texture to texture on the GPU; buffer to texture through an upload
 /// buffer filled at submission. Texture to buffer (read back) is not done
 /// yet.
@@ -1725,7 +1826,11 @@ extern "system" fn copy_texture_region(
             };
             // The list owns this mapped D3D12 upload buffer. Wine can report
             // its address as MEM_FREE, so use the host-upload path.
-            list.defer_fill(staging, data, bytes as usize, crate::host::StepFrom::FillFootprint);
+            if dst.is_texture() && crate::hairtables::reads_now(dst.resource as usize) {
+                list.fill_now(staging, data, bytes as usize);
+            } else {
+                list.defer_fill(staging, data, bytes as usize, crate::host::StepFrom::FillFootprint);
+            }
             (buffer, 0)
         };
         from.resource = buffer.as_raw().cast_const().cast();
@@ -2271,16 +2376,18 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 }
 
 /// `BeginQuery(heap, type, index)`: an occlusion query runs on the host
-/// (`crate::query`).
+/// (`crate::query`). The mesh executions gathered before it run before it,
+/// not counted by it.
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
-    if let Some(host) = host_list(this) {
+    if let Some(host) = ordered_host_list(this) {
         crate::query::begin(host, heap, kind, index);
     }
 }
 
-/// `EndQuery(heap, type, index)`, likewise.
+/// `EndQuery(heap, type, index)`, likewise: the mesh executions gathered
+/// while the query was open run before it ends, counted by it.
 extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
-    if let Some(host) = host_list(this) {
+    if let Some(host) = ordered_host_list(this) {
         crate::query::end(host, heap, kind, index);
     }
 }

@@ -846,13 +846,14 @@ impl Decoder {
         if carry.samples.len() != FRAME_SAMPLES / 2 * self.channels {
             return false;
         }
+        // All channels before any is changed: what is refused leaves the decoder as it was.
+        let sound = |&len: &u16| (MIN_SUBFRAME..=FRAME_SAMPLES).contains(&usize::from(len)) && len.is_power_of_two();
+        if !carry.block_len[..self.channels].iter().all(sound) {
+            return false;
+        }
         self.reset();
         for c in 0..self.channels {
-            let len = usize::from(carry.block_len[c]);
-            if !(MIN_SUBFRAME..=FRAME_SAMPLES).contains(&len) || !len.is_power_of_two() {
-                return false;
-            }
-            self.ch[c].prev_block_len = len;
+            self.ch[c].prev_block_len = usize::from(carry.block_len[c]);
             for i in 0..FRAME_SAMPLES / 2 {
                 self.ch[c].out[i] = carry.samples[i * self.channels + c];
             }
@@ -1399,6 +1400,22 @@ mod tests {
         assert!(!Decoder::new(1, 48_000).resume(&carry), "another channel count");
         let bad = Carry { block_len: [100, 256], ..carry };
         assert!(!Decoder::new(2, 48_000).resume(&bad), "not a block length");
+    }
+
+    /// A carry refused for its second channel leaves the decoder as it was.
+    #[test]
+    fn a_refused_carry_leaves_the_decoder_unchanged() {
+        let mut decoder = Decoder::new(2, 48_000);
+        for c in 0..2 {
+            decoder.ch[c].prev_block_len = 512 >> c;
+            for i in 0..FRAME_SAMPLES / 2 {
+                decoder.ch[c].out[i] = i as f32 * if c == 0 { 0.001 } else { -0.001 };
+            }
+        }
+        let before = decoder.carry();
+        let bad = Carry { block_len: [128, 100], samples: vec![9.0; FRAME_SAMPLES] };
+        assert!(!decoder.resume(&bad));
+        assert_eq!(decoder.carry(), before);
     }
 
     /// The half frame a loud stream carries goes past full scale until the

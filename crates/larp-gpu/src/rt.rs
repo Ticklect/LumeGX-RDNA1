@@ -699,11 +699,36 @@ fn make_empty(
     Some((structure, bottom))
 }
 
+/// The empty top level's address on the card, once there is one.
+pub(crate) fn empty_top() -> Option<u64> {
+    // SAFETY: a live buffer.
+    READY.get()?.as_ref().map(|r| unsafe { r.empty.GetGPUVirtualAddress() })
+}
+
+/// The device's ray-tracing interface and an empty top level of a test's own
+/// (its bottom level is never freed).
+#[cfg(test)]
+pub(crate) fn empty_for_test(host: &'static crate::host::Host) -> Option<(ID3D12Device5, ID3D12Resource)> {
+    let device = host.device.cast::<ID3D12Device5>().ok()?;
+    let mut tier = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+    // SAFETY: a structure of the feature's size.
+    unsafe {
+        let size = size_of_val(&tier) as u32;
+        device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, std::ptr::from_mut(&mut tier).cast(), size).ok()?;
+    }
+    if tier.RaytracingTier == D3D12_RAYTRACING_TIER_NOT_SUPPORTED {
+        return None;
+    }
+    let (top, bottom) = make_empty(host, &device)?;
+    std::mem::forget(bottom);
+    Some((device, top))
+}
+
 /// A device-local buffer that shaders may write, starting in `state`; `what` it is for, as
 /// `crate::host::note_buffer` logs it. Counted as ray tracing's (`crate::hostmem`): every
 /// caller is.
 #[track_caller]
-fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option<ID3D12Resource> {
+pub(crate) fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option<ID3D12Resource> {
     let host = host()?;
     // A piece of a heap of ours (`crate::heaps`): a build writes its
     // structure and uses its scratch as it likes, and the decoded inputs and
@@ -2171,8 +2196,9 @@ struct Job {
     count: u32,
     /// Bottom level: the geometry descriptions (host addresses).
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
-    /// Bottom level: packed index buffers to decode (geometry, source, triangles, corner swap).
-    decodes: Vec<(usize, (u64, u64), u32, bool)>,
+    /// Bottom level: packed index buffers to decode (geometry, source, triangles, corner swap, the end of the
+    /// source's bytes from its address).
+    decodes: Vec<(usize, (u64, u64), u32, bool, u32)>,
     /// Bottom level: quantised positions (vertex format 16) to decode (geometry, source of the
     /// header and vertices, vertices, stride).
     positions: Vec<(usize, (u64, u64), u32, u32)>,
@@ -2464,6 +2490,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         // SAFETY: an open list; both structures live while the list holds them.
         unsafe {
             l4.ResourceBarrier(&[uav_barrier()]);
+            l.structures.copied(gpu, from_gpu, how);
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
         }
         if let (Some(f), Some(r)) = (&from_range, &range) {
@@ -2594,8 +2621,8 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
         match geometry(at + i * 56, &mut copies) {
             Ok((g, decode, positions, transform, seen)) => {
-                if let Some((source, triangles, swap)) = decode {
-                    job.decodes.push((job.geometries.len(), source, triangles, swap));
+                if let Some((source, triangles, swap, end)) = decode {
+                    job.decodes.push((job.geometries.len(), source, triangles, swap, end));
                 }
                 if let Some((source, stride)) = positions {
                     // SAFETY: triangle descriptions (`geometry` makes only those).
@@ -2874,6 +2901,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
 /// corner swap), the quantised positions to decode for it: (host address and bias of the
 /// header, stride), its transform (title address, the 48 bytes there now; the description's
 /// `Transform3x4` is set by [`place_transforms`]), and its title side.
+/// (A packed buffer's fourth value is where its bytes end, from its host address.)
 #[allow(clippy::type_complexity)]
 fn geometry(
     g: u64,
@@ -2881,7 +2909,7 @@ fn geometry(
 ) -> Result<
     (
         D3D12_RAYTRACING_GEOMETRY_DESC,
-        Option<((u64, u64), u32, bool)>,
+        Option<((u64, u64), u32, bool, u32)>,
         Option<((u64, u64), u32)>,
         Option<(u64, [u32; 12])>,
         Seen,
@@ -2960,7 +2988,8 @@ fn geometry(
                 return Err(Refusal::Alignment);
             }
             // (the decoded buffer's address is set when it is made)
-            (0, Some(((gpu & !15, gpu & 15), indices / 3, swap)))
+            let end = u32::try_from((gpu & 15) + len).map_err(|_| Refusal::NoCopy)?;
+            (0, Some(((gpu & !15, gpu & 15), indices / 3, swap, end)))
         }
     };
     // SAFETY: triangle descriptions (`describe` makes only those).
@@ -3126,10 +3155,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             ready.decode.bind(l);
         }
         for job in &mut jobs {
-            for &(g, (source, bias), triangles, swap) in &job.decodes {
+            for &(g, (source, bias), triangles, swap, end) in &job.decodes {
                 // SAFETY: an open list, live buffers (the copy is held by the list).
                 unsafe {
-                    let constants = [triangles, u32::from(swap), bias as u32, 0];
+                    let constants = [triangles, u32::from(swap), bias as u32, end];
                     l.list().SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                     l.list().SetComputeRootShaderResourceView(1, source);
                     l.list().SetComputeRootUnorderedAccessView(2, base + at);
@@ -3533,6 +3562,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 DestBuffer: post_gpu + 8 * u64::from(s),
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
+            l.structures.built(desc);
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
         l4.ResourceBarrier(&[uav_barrier()]);
@@ -3914,20 +3944,25 @@ fn decoded_indices(triangles: u32) -> u64 {
 /// triangle (corners in bits 6:0, 13:7, 20:14, block in 31:21), then the 16-bit indices; a
 /// block's base in indices is its record's dword 0 bit 14 << 16 | dword 1 bits 15:0. A triangle
 /// past the triangle dwords is 0 0 0. `swap`: corners 0 and 2 change places (the geometry's
-/// stride bit 15).
+/// stride bit 15). Nothing is read past `end` bytes of t0, the end of the source's bytes in the host copy
+/// (`crate::bvh::packed_indices`): a root view has no bounds of its own, and what lies there is 0.
 const DECODE: &str = r"
-cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint unused; };
+cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint end; };
 ByteAddressBuffer ib : register(t0);
 RWByteAddressBuffer outb : register(u0);
+uint word(uint a) {
+    return a < end && end - a >= 4u ? ib.Load(a) : 0u;
+}
 uint u16at(uint o) {
     uint a = bias + o;
-    uint w = ib.Load(a & ~3u);
+    uint w = word(a & ~3u);
     return (w >> ((a & 2u) * 8u)) & 0xFFFFu;
 }
 uint3 corners(uint t, uint first, uint words) {
     if (t >= triangles || t >= words) return uint3(0u, 0u, 0u);
-    uint tri = ib.Load(bias + first + 4u * t);
-    uint2 rec = ib.Load2(bias + 12u + 16u * (tri >> 21));
+    uint tri = word(bias + first + 4u * t);
+    uint at_rec = bias + 12u + 16u * (tri >> 21);
+    uint2 rec = uint2(word(at_rec), word(at_rec + 4u));
     uint base = (((rec.x >> 14) & 1u) << 16) | (rec.y & 0xFFFFu);
     uint at = first + 4u * words;
     uint c0 = tri & 0x7Fu;
@@ -3940,8 +3975,8 @@ uint3 corners(uint t, uint first, uint words) {
 void main(uint3 id : SV_DispatchThreadID) {
     uint p = id.x;
     if (2u * p >= triangles) return;
-    uint blocks = ib.Load(bias) & 0x1FFFFu;
-    uint words = ib.Load(bias + 4u);
+    uint blocks = word(bias) & 0x1FFFFu;
+    uint words = word(bias + 4u);
     uint first = 12u + 16u * blocks;
     uint3 a = corners(2u * p, first, words);
     uint3 b = corners(2u * p + 1u, first, words);
@@ -5215,5 +5250,62 @@ mod live_parts_tests {
         assert_eq!(leases, [10]);
         assert_eq!(spans, [20]);
         assert_eq!(ranges, [30, 40]);
+    }
+}
+
+#[cfg(test)]
+mod decode_tests {
+    use super::*;
+
+    /// On the card: a packed index buffer decodes to its triangles' indices, and a triangle that names a block or an
+    /// index past the end of the source's bytes reads zeros there, not what lies behind.
+    #[test]
+    fn a_packed_buffer_is_not_read_past_its_end() {
+        use crate::hostmem::Pool;
+        let Some(host) = host() else {
+            eprintln!("no host GPU; skipped");
+            return;
+        };
+        const BIAS: usize = 4;
+        let triangle = |block: u32, c: [u32; 3]| block << 21 | c[2] << 14 | c[1] << 7 | c[0];
+        // One block based at index 1, four triangles, five indices.
+        let mut words = vec![1u32, 4, 0, 0, 1, 0, 0];
+        words.extend([triangle(0, [0, 1, 2]), triangle(0, [3, 2, 1]), triangle(9, [0, 1, 2]), triangle(0, [100, 0, 101])]);
+        let mut source = vec![0xFFu8; BIAS];
+        source.extend(words.iter().flat_map(|w| w.to_le_bytes()));
+        source.extend([10u16, 11, 12, 13, 14].iter().flat_map(|i| i.to_le_bytes()));
+        source.extend([0u8; 2]);
+        let end = source.len() as u32;
+        source.resize(4096, 0xFF);
+        let pass = pass(&host.device, "packed indices", DECODE, &DECODE_ROOT).expect("the decoder");
+        // SAFETY: mapped buffers written before any list reads them; the lists are executed and waited for before the
+        // buffers are read or dropped.
+        let got = unsafe {
+            let (from, data) = host.upload_buffer(Pool::Bind, source.len() as u64).unwrap();
+            std::ptr::copy_nonoverlapping(source.as_ptr(), data, source.len());
+            let out = host.uav_buffer(Pool::Bind, 256).unwrap();
+            let back = host.read_back_buffer(Pool::Bind, 256).unwrap();
+            let run = |record: &dyn Fn(&HostList)| {
+                let list = host.new_list().unwrap();
+                record(&list);
+                list.close();
+                host.execute(&[&list]);
+                list.release();
+            };
+            run(&|l| {
+                pass.bind(l);
+                l.list().SetComputeRoot32BitConstants(0, 4, [4u32, 0, BIAS as u32, end].as_ptr().cast(), 0);
+                l.list().SetComputeRootShaderResourceView(1, from.GetGPUVirtualAddress());
+                l.list().SetComputeRootUnorderedAccessView(2, out.GetGPUVirtualAddress());
+                l.list().Dispatch(1, 1, 1);
+            });
+            run(&|l| l.list().CopyBufferRegion(&back, 0, &out, 0, 256));
+            let mut ptr = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut ptr)).unwrap();
+            let got = std::slice::from_raw_parts(ptr.cast::<u16>(), 12).to_vec();
+            back.Unmap(0, None);
+            got
+        };
+        assert_eq!(got, [11, 12, 13, 14, 13, 12, 10, 11, 12, 0, 11, 0]);
     }
 }

@@ -16,6 +16,7 @@ mod community;
 mod lab;
 mod notes;
 mod deps;
+mod gamefiles;
 mod paths;
 mod play;
 mod profiles;
@@ -129,6 +130,8 @@ fn play_now(root: &paths::Root) -> Option<i32> {
     let mut on_disk = s.clone();
     play::sync_from_game(&mut s, Some(layer));
     let ready = paths::game_exe(s.get("game_dir")) == paths::GameExe::Ok
+        && !paths::graphics_textures_bad(s.get("game_dir"))
+        && !gamefiles::asks(&gamefiles::bad(s.get("game_dir")), s.get("files_seen"))
         && play::has_agility(Some(layer))
         && !paths::game_running()
         && system::memory_warning(ui::App::lang_of(&ui::App::saved_lang(root))).is_none();
@@ -143,7 +146,13 @@ fn play_now(root: &paths::Root) -> Option<i32> {
         attend_page(root, &s, false, || matches!(game.borrow_mut().try_wait(), Ok(None)));
     }
     let ended = game.borrow_mut().wait();
-    Some(ended.ok().and_then(|e| e.code()).unwrap_or(1))
+    let code = ended.ok().and_then(|e| e.code());
+    if !paths::game_running() {
+        let (logs, id) = (layer.home.join("logs"), game.borrow().id());
+        larp_core::runlog::process_ended(&logs, id, code);
+        services::record_from_windows(&logs, paths::title_id(s.get("game_dir")).as_deref(), id, code);
+    }
+    Some(code.unwrap_or(1))
 }
 
 /// `--dry-run`: the files and the environment PLAY would write and the command it would start,

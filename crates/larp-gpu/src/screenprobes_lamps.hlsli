@@ -1,7 +1,7 @@
 // The lamps' level term (the set's lamps' level, hygiene bit HY_LAMP_TERM), included by screenprobes.hlsl after its
 // views and helpers. The title's own lamps are evaluated at a sample of this frame's probes, as the title's tiled
 // light (TL_PS_*_PBR_MATERIAL_*, shaders/replace/tl_pbr_light*.hlsli) evaluates their diffuse light: the tile's
-// light list (CS_PrescalarizeLightLoop's t1+4, 240 x 136 tiles of 8 x 8 pixels, a word of a range then 12 words
+// light list (CS_PrescalarizeLightLoop's t1+4, a tile of 8 x 8 pixels at any render size, a word of a range then 12 words
 // of a bit a lamp), the interior and exterior gates (record +0x18 bits 20 and 21 against the stencil's room bit),
 // the clip planes (bit 24, +0xa0), the range window, the near fade, the shape of each type (a sphere, a spot with
 // its cone and beam, a tube, a rectangle by its corners' form factor) and the title's shadow masks (the mask
@@ -127,12 +127,15 @@ uint lamp_list_word(uint2 tile, uint slice) {
 // The title's diffuse light of lamp record `i` at camera-relative `p` with normal `n` (the scene's units, before
 // the G-buffer's colour), its shadow mask read at block `block`.
 float3 lamp_light(uint i, float3 p, float3 n, bool inside, uint2 block) {
+    // The list may be another frame's than the records: a lamp past the records bound (0: not given) is none. They are
+    // a root view, whose reads D3D12 does not keep inside the buffer.
+    if (i >= (lamps_held != 0 ? lamps_held : 384u)) return 0;
     uint at = i * 512;
     uint bits = lamps.Load(at + 24);
     if ((bits >> 17) & 1) return 0;                    // the player's figure only
     if (((bits >> 20) & 1) && !inside) return 0;       // inside rooms only
     if (((bits >> 21) & 1) && inside) return 0;        // outside only
-    float4 col = asfloat(lamp_colours.Load4((lamps.Load(at + 16) & 0x1ff) * 16));
+    float4 col = asfloat(lamp_colours.Load4(min(lamps.Load(at + 16) & 0x1ff, 383u) * 16));
     if (!(col.w > 0) || !all(col.rgb == col.rgb) || all(col.rgb <= 0)) return 0;
     float3 C = asfloat(lamps.Load3(at));
     float3 Lv = C - p;
@@ -244,14 +247,6 @@ float3 lamps_at(float3 p, float3 n, bool inside, int2 pixel) {
     return sum;
 }
 
-#ifdef ROOM_PLACES
-// The level inside is made from places in the world (`screenprobes_room.hlsli`): this pass leaves the probes' sums inside
-// in that store's head (their lamps' light and count, their colour, the openings' sums) and only the level outside in `sky`.
-static const uint HY_PLACES = 1u << 27;
-static const uint RP_HEAD = 32768 * 64 + 512 * 80;
-static const uint RP_VIEW = RP_HEAD;
-bool places_on() { return (hygiene & HY_PLACES) != 0; }
-#endif
 groupshared float4 lamp_in[256];
 groupshared float4 lamp_out[256];
 groupshared float2 lamp_rho[256];
@@ -282,6 +277,10 @@ void lamp_level(uint3 tid : SV_GroupThreadID)
         // The player's figure (stencil bits 0 and 6 without 1): its own lamps and colour are not the room's.
         if ((st & 0x43) == 0x41) continue;
         bool inside = (st & stencil_bits) != 0;
+#ifdef KEPT_LIGHT
+        // (Inside the light kept by place serves.)
+        if (inside && (hygiene & (1u << 27)) != 0) continue;
+#endif
         float3 n = unpack_normal(w.z);
         float3 pos = position(r, pixel, z, size);
         float3 e = lamp_term_on() ? lamps_at(pos, n, inside, pixel) : 0;
@@ -323,13 +322,6 @@ void lamp_level(uint3 tid : SV_GroupThreadID)
         GroupMemoryBarrierWithGroupSync();
     }
     if (tid.x != 0) return;
-#ifdef ROOM_PLACES
-    if (places_on()) {
-        words.Store4(RP_VIEW, asuint(lamp_in[0]));
-        words.Store(RP_VIEW + 16, asuint(lamp_rho[0].x));
-        words.Store4(RP_VIEW + 32, sky.Load4(OPEN_SUMS));
-    }
-#endif
     float4 age = asfloat(sky.Load4(LAMP_AT + 32));
     // HY_ROBUST: a cut takes this frame's level whole, not eased from the view before, and drops only what it has none of.
     bool fresh = (hygiene & (HY_RESET | HY_ROBUST)) == (HY_RESET | HY_ROBUST);
@@ -340,9 +332,6 @@ void lamp_level(uint3 tid : SV_GroupThreadID)
         uint b = LAMP_AT + 16 * o;
         float4 old = asfloat(sky.Load4(b));
         bool held = !fresh && old.w > 0 && all(abs(old) < 1e30);
-#ifdef ROOM_PLACES
-        if (o == 0 && places_on()) { sum.w = 0; held = false; }
-#endif
         if (sum.w >= 16) {
             refreshed[o] = true;
             float3 e = sum.rgb / sum.w;
@@ -359,17 +348,6 @@ void lamp_level(uint3 tid : SV_GroupThreadID)
             }
         }
     }
-#ifdef ROOM_PLACES
-    if (places_on()) {
-        sky.Store4(OPEN_SUMS, uint4(0, 0, 0, 0));
-        if ((hygiene & HY_RESET) != 0) {
-            if (!refreshed.y) sky.Store4(LAMP_AT + 16, uint4(0, 0, 0, 0));
-            age[1] = refreshed.y ? 1 : 0;
-        }
-        sky.Store(LAMP_AT + 36, asuint(age[1]));
-        return;
-    }
-#endif
     // The openings' light the last trace gave the probes inside (the player's figure left out), eased as the
     // lamps' light; dropped with the room's mean.
     uint4 sums = sky.Load4(OPEN_SUMS);

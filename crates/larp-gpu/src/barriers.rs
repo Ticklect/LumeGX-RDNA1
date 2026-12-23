@@ -47,6 +47,8 @@
 //!   generation's copies of the upscaler's inputs, a cast view's copy),
 //!   with no barrier of the layer's. A list cannot bracket such a read: it
 //!   does not know the layout a texture has at its start.
+//!   On a depth texture it is the direct queue's GENERIC_READ
+//!   ([`depth_read`]).
 //! - Layout 31, the back buffer handed to the display (state 22), becomes
 //!   the common layout with any access: the layer reads the frame from it
 //!   there (`crate::host` `present`).
@@ -114,7 +116,7 @@ pub(crate) const LAYOUT_RENDER_TARGET: u32 = 2;
 pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
 const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
 const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
-const LAYOUT_SHADER_RESOURCE: u32 = 6;
+pub(crate) const LAYOUT_SHADER_RESOURCE: u32 = 6;
 pub(crate) const LAYOUT_COPY_SOURCE: u32 = 7;
 pub(crate) const LAYOUT_COPY_DEST: u32 = 8;
 const LAYOUT_RESOLVE_SOURCE: u32 = 9;
@@ -146,6 +148,10 @@ const LAYOUTS: [u32; 5] = [0x80 | 0x400 | 0x800 | 0x10, 0x80 | 0x800 | 0x40 | 0x
 /// one kind (1,024).
 const MOST_GROUPS: u32 = 256;
 const MOST_RECORDS: u32 = 1024;
+
+/// DEPTH_STENCIL_WRITE, and it with DEPTH_STENCIL_READ.
+const ACCESS_DEPTH_WRITE: u32 = 0x20;
+const ACCESS_DEPTH: u32 = 0x20 | 0x40;
 
 const GROUP_TEXTURE: u32 = 1;
 const GROUP_BUFFER: u32 = 2;
@@ -256,15 +262,53 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
     (layout, access, sync)
 }
 
+/// [`side`], where its layout is not UNDEFINED, with no NONE: a sync of ALL
+/// and any access of the layout. What NONE promises holds for the one
+/// `ExecuteCommandLists` call the list ends up in, and that cannot be told
+/// here (`crate::scopes`); and a copy of the layer's that stands behind an
+/// entry in the same list (a depth texture's twin, [`Read::twins`]) uses the
+/// texture after it. The title states NONE at such a layout hardly ever: a
+/// wait costs less than looking at every use would. (After larp 3bd694ac6.)
+fn defined_side((layout, access, sync): (u32, u32, u32)) -> (u32, u32, u32) {
+    if sync == SYNC_NONE && layout != LAYOUT_UNDEFINED && crate::scopes::on() {
+        crate::scopes::widened();
+        return (layout, ACCESS_COMMON, SYNC_ALL);
+    }
+    (layout, access, sync)
+}
+
+/// The host layout for [`side`]'s `layout` on a texture that is one for
+/// depth (`depth`): its GENERIC_READ is the direct queue's. The title takes a
+/// depth texture to layout 19 (read as depth and by shaders) in one list and
+/// states 6 before the next barrier, some lists on, with no barrier between:
+/// one layout holds both reads on the console. On the host 19 and
+/// GENERIC_READ are two, and the second barrier would name a layout the
+/// texture is not in. The direct queue's holds all the other does, and every
+/// host queue is a direct one (`crate::queues::COMPUTE_TYPE`), so the layer
+/// has the one layout for both and nothing to mend at the submission.
+/// (`LARP_DEPTH_READ_LAYOUT=0`: two, as before. The fault was found by the
+/// larp project, ffce03454, which puts a barrier between the two instead.)
+fn depth_read(layout: u32, depth: bool) -> u32 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if depth
+        && layout == LAYOUT_GENERIC_READ
+        && *ON.get_or_init(|| crate::perf_flags::speed_on("LARP_DEPTH_READ_LAYOUT"))
+    {
+        LAYOUT_DIRECT_GENERIC_READ
+    } else {
+        layout
+    }
+}
+
 /// The layout a title texture's host texture is made in for the layout the
 /// title creates it with ([`side`]'s; a texture the title creates in no
 /// layout, a member of its alias pool, in the common one: the first
 /// barrier that names it leaves UNDEFINED, which any layout may be left
-/// as).
-pub(crate) fn made_in(layout: u32, depth_unordered: bool) -> u32 {
+/// as). `depth`: it is a depth texture ([`depth_read`]).
+pub(crate) fn made_in(layout: u32, depth: bool, depth_unordered: bool) -> u32 {
     match side(layout, ACCESS_COMMON, SYNC_ALL, depth_unordered).0 {
         LAYOUT_UNDEFINED => LAYOUT_COMMON,
-        layout => layout,
+        layout => depth_read(layout, depth),
     }
 }
 
@@ -312,6 +356,38 @@ pub(crate) fn names(sub: [u32; 6], shape: [u32; 3], index: u32) -> bool {
     }
     let at = [index % mips, index / mips % slices, index / (mips * slices)];
     (0..3).all(|i| at[i] >= sub[2 * i] && at[i] - sub[2 * i] < sub[2 * i + 1])
+}
+
+/// Whether the ranges `a` and `b` of a texture of `shape` share a
+/// subresource.
+pub(crate) fn overlap(a: [u32; 6], b: [u32; 6], shape: [u32; 3]) -> bool {
+    match (index(a), index(b)) {
+        _ if a[0] == ALL_SUBRESOURCES || b[0] == ALL_SUBRESOURCES => true,
+        (Some(a), _) => names(b, shape, a),
+        (_, Some(b)) => names(a, shape, b),
+        _ => (0..3).map(|i| 2 * i).all(|i| a[i] < b[i].saturating_add(b[i + 1]) && b[i] < a[i].saturating_add(a[i + 1])),
+    }
+}
+
+/// Whether range `a` of a texture of `shape` holds all of range `b` (no
+/// where it cannot be told from the two alone).
+pub(crate) fn covers(a: [u32; 6], b: [u32; 6], shape: [u32; 3]) -> bool {
+    if a == b || a[0] == ALL_SUBRESOURCES {
+        return true;
+    }
+    match (index(a), index(b)) {
+        _ if b[0] == ALL_SUBRESOURCES => false,
+        (Some(_), _) => false,
+        (_, Some(b)) => names(a, shape, b),
+        _ => (0..3)
+            .map(|i| 2 * i)
+            .all(|i| a[i] <= b[i] && b[i].saturating_add(b[i + 1]) <= a[i].saturating_add(a[i + 1])),
+    }
+}
+
+/// The subresource a range names by its index alone.
+fn index(sub: [u32; 6]) -> Option<u32> {
+    (sub[1] == 0).then_some(sub[0])
 }
 
 /// The texture barriers that take host texture `texture` of a title
@@ -393,6 +469,44 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
     }
 }
 
+/// For a list whose commands are lost: the barriers that take each texture
+/// through the layouts `entries` say (texture, subresources, from, to; host
+/// layouts, in recorded order), behind and ahead of any use, one call each.
+pub(crate) fn record_layouts<'a>(
+    list7: &ID3D12GraphicsCommandList7,
+    entries: impl Iterator<Item = (&'a ID3D12Resource, [u32; 6], [u32; 2])>,
+) {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D12::*;
+    // Whether the card may keep bytes of its own about the texture.
+    let written = |texture: &ID3D12Resource| {
+        let any = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+            | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+            | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        // SAFETY: a plain query of a live texture.
+        unsafe { texture.GetDesc() }.Flags.0 & any.0 != 0
+    };
+    for (texture, sub, layout) in entries {
+        if layout[0] == layout[1] {
+            continue;
+        }
+        // (UNDEFINED as in [`around`].)
+        let of = |l| if l == LAYOUT_UNDEFINED { (SYNC_NONE, ACCESS_NO_ACCESS) } else { (SYNC_ALL, ACCESS_COMMON) };
+        let [before, after] = layout.map(of);
+        // (What the texture held ends here: the discard makes the card's own
+        // bytes about it whole, which the lost clear or first draw had.)
+        let barrier = Texture {
+            sync: [before.0, after.0],
+            access: [before.1, after.1],
+            layout,
+            resource: texture.as_raw(),
+            sub,
+            flags: u32::from(layout[0] == LAYOUT_UNDEFINED && written(texture)),
+        };
+        record(list7, &[], &[barrier]);
+    }
+}
+
 /// The barriers that take the whole of a depth texture from the common
 /// layout to DEPTH_STENCIL_WRITE and back: around the pass that draws a
 /// depth plane's twin into the plane (`crate::host::HostList::twin_out`),
@@ -454,9 +568,14 @@ impl Global {
     /// is read from its two refusals, DEPTH_STENCIL_WRITE to
     /// SHADER_RESOURCE and the rule for COMMON, not from the
     /// specification). Any access before (COMMON) goes with any after
-    /// alone, and NO_ACCESS is no global barrier's.
+    /// alone, and NO_ACCESS is no global barrier's. Depth writes before go
+    /// with nothing but depth accesses after: not with COMMON, nor with a
+    /// buffer's (found by the ravana project; `every_pair_taken_closes`).
     fn global_takes(&self) -> bool {
         let [before, after] = self.access;
+        if before & ACCESS_DEPTH_WRITE != 0 && (after & ACCESS_DEPTH == 0 || after & !ACCESS_DEPTH != 0) {
+            return false;
+        }
         if before == ACCESS_COMMON || after == ACCESS_COMMON {
             return after == ACCESS_COMMON && before != ACCESS_NO_ACCESS;
         }
@@ -826,6 +945,9 @@ impl Read {
         let resource = r.resource as crate::object::This;
         let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side(resource)).flatten() else {
             self.refused += 1;
+            if !resource.is_null() && r.sub[0] == ALL_SUBRESOURCES && r.sub[1] == 0 {
+                crate::resource::stated_without(resource, r.layout[1]);
+            }
             return;
         };
         // A texture of the layer's own (an object at a loaded handle,
@@ -834,7 +956,11 @@ impl Read {
             return;
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
-        let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+        let depth = crate::resource::depth_texture(resource);
+        let [before, after] = [0, 1].map(|i| {
+            let (layout, access, sync) = defined_side(side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+            (depth_read(layout, depth), access, sync)
+        });
         let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
             Some(at) => at,
             None => {
@@ -1159,7 +1285,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         stated(list, read);
         for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
             let discard = ends_contents(texture.sub, texture.layout, texture.flags);
-            list.stated(&read.copies[at], texture.sub, texture.layout[1], says, discard);
+            let none = texture.sync.map(|sync| sync == SYNC_NONE);
+            list.stated(&read.copies[at], texture.sub, texture.layout, none, says, discard);
         }
         for at in &read.forget {
             list.twin_forget(Some(&read.copies[*at]));
@@ -1929,6 +2056,23 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
     title_groups(list, 1, std::ptr::from_ref(&group).cast());
 }
 
+/// One title texture entry on `list`, of the whole of title texture
+/// `resource`, from and to (sync, access, layout).
+#[cfg(test)]
+pub(crate) fn title_entry_for_test(list: &HostList, resource: usize, before: (u32, u32, u32), after: (u32, u32, u32)) {
+    let record = TextureRecord {
+        sync: [before.0, after.0],
+        access: [before.1, after.1],
+        layout: [before.2, after.2],
+        resource,
+        sub: WHOLE,
+        flags: 0,
+        _pad: 0,
+    };
+    let group = Group { kind: GROUP_TEXTURE, count: 1, records: std::ptr::from_ref(&record).cast() };
+    title_groups(list, 1, std::ptr::from_ref(&group).cast());
+}
+
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
@@ -2572,6 +2716,66 @@ mod tests {
         assert_eq!(pairs(clear_ranges(4, 3, [3, 5, 2, 9, 0, 0])), [(3, 2)]);
     }
 
+    /// Every access pair [`Global::global_takes`] lets through is one the runtime closes a list with: each single
+    /// access before with each single one and each two after, on the system's software device.
+    #[test]
+    fn every_pair_taken_closes() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+        use windows::core::Interface;
+        // SAFETY: plain creations on the software adapter; the lists are not run.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("a factory");
+            let adapter: IDXGIAdapter = factory.EnumWarpAdapter().expect("the software adapter");
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).expect("a device");
+            let device = device.expect("a device");
+            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("an allocator");
+            let closes = |g: Global| {
+                let list: ID3D12GraphicsCommandList =
+                    device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("a list");
+                let list: ID3D12GraphicsCommandList7 = list.cast().expect("enhanced barriers");
+                let host = D3D12_GLOBAL_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC(g.sync[0] as i32),
+                    SyncAfter: D3D12_BARRIER_SYNC(g.sync[1] as i32),
+                    AccessBefore: D3D12_BARRIER_ACCESS(g.access[0] as i32),
+                    AccessAfter: D3D12_BARRIER_ACCESS(g.access[1] as i32),
+                };
+                list.Barrier(&[D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_GLOBAL,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &host },
+                }]);
+                list.Close().is_ok()
+            };
+            let one: Vec<u32> =
+                std::iter::once(ACCESS_COMMON).chain((0..17).map(|bit| 1u32 << bit).filter(|a| a & ACCESS_IMAGE != 0)).collect();
+            let (mut taken, mut refused, mut wrong) = (0, 0, Vec::new());
+            for &before in &one {
+                for &a in &one {
+                    for &b in one.iter().filter(|&&b| b >= a && (a != ACCESS_COMMON || b == ACCESS_COMMON)) {
+                        let g = Global { sync: [SYNC_ALL, SYNC_ALL], access: [before, a | b] };
+                        if !g.global_takes() {
+                            refused += 1;
+                            continue;
+                        }
+                        taken += 1;
+                        if !closes(g) {
+                            wrong.push(g.access);
+                        }
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "taken, but the list does not close: {wrong:x?}");
+            assert!(taken > 100 && refused > 100, "{taken} taken, {refused} refused");
+            // What stands in for a refused pair closes, and the runtime does refuse the ones left out for depth writes.
+            assert!(closes(FULL));
+            assert!(!closes(Global { sync: FULL.sync, access: [ACCESS_DEPTH_WRITE, ACCESS_COMMON] }));
+            assert!(!closes(Global { sync: FULL.sync, access: [ACCESS_DEPTH_WRITE, ACCESS_INDIRECT_ARGUMENT] }));
+        }
+    }
+
     /// The distant windows' culling alone is followed by a wait of ours: a
     /// global barrier from its compute writes to anything after, the window
     /// draws' indirect argument reads included; D3D12 takes it.
@@ -2811,6 +3015,46 @@ mod tests {
             side(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE, false),
             (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE),
         );
+    }
+
+    #[test]
+    fn none_stays_only_at_undefined() {
+        let none = |layout| defined_side(side(layout, ACCESS_NO_ACCESS, SYNC_NONE, false));
+        assert_eq!(none(LAYOUT_UNDEFINED), (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE));
+        assert_eq!(none(LAYOUT_SHADER_RESOURCE), (LAYOUT_GENERIC_READ, ACCESS_COMMON, SYNC_ALL));
+        assert_eq!(none(LAYOUT_DEPTH_STENCIL_WRITE), (LAYOUT_DEPTH_STENCIL_WRITE, ACCESS_COMMON, SYNC_ALL));
+        let write = (LAYOUT_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE, SYNC_DEPTH_STENCIL);
+        assert_eq!(defined_side(write), write);
+    }
+
+    /// The layouts the title takes for one are one on a depth texture.
+    #[test]
+    fn a_depth_texture_has_one_read_layout() {
+        for layout in [LAYOUT_SHADER_RESOURCE, LAYOUT_GENERIC_READ, LAYOUT_DIRECT_GENERIC_READ] {
+            assert_eq!(made_in(layout, true, false), LAYOUT_DIRECT_GENERIC_READ);
+            assert_eq!(made_in(layout, true, true), LAYOUT_DIRECT_GENERIC_READ);
+        }
+        assert_eq!(made_in(LAYOUT_SHADER_RESOURCE, false, false), LAYOUT_GENERIC_READ);
+        assert_eq!(made_in(LAYOUT_DEPTH_STENCIL_WRITE, true, false), LAYOUT_DEPTH_STENCIL_WRITE);
+        assert_eq!(made_in(LAYOUT_UNORDERED_ACCESS, true, true), LAYOUT_COMMON);
+        for access in [ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] {
+            assert_eq!(holds(LAYOUT_DIRECT_GENERIC_READ, access), holds(LAYOUT_GENERIC_READ, access));
+        }
+    }
+
+    #[test]
+    fn ranges_overlap_and_cover_as_their_subresources_do() {
+        let shape = [3, 2, 2];
+        let mut subs = vec![WHOLE, [0, 0, 0, 0, 0, 0], [7, 0, 0, 0, 0, 0], [0, 3, 0, 2, 0, 2]];
+        subs.extend([[1, 1, 0, 2, 0, 1], [1, 2, 1, 1, 0, 2], [0, 2, 0, 1, 1, 1], [2, 1, 1, 1, 1, 1]]);
+        let set = |sub| (0..12).filter(|&i| names(sub, shape, i)).collect::<std::collections::BTreeSet<_>>();
+        for &a in &subs {
+            for &b in &subs {
+                assert_eq!(overlap(a, b, shape), !set(a).is_disjoint(&set(b)), "{a:?} {b:?}");
+                assert!(!covers(a, b, shape) || set(a).is_superset(&set(b)), "{a:?} {b:?}");
+            }
+        }
+        assert!(covers([1, 2, 0, 2, 0, 1], [1, 1, 0, 2, 0, 1], shape));
     }
 
     #[test]

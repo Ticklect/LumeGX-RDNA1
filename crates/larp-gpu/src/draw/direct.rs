@@ -86,14 +86,14 @@ impl td::Work for Doing<'_> {
         }
     }
 
-    fn verify(&mut self, entry: u32, word: u32, kept: Option<&[u64; 4]>) -> bool {
+    fn verify(&mut self, entry: u32, word: u32, kept: Option<&[u64; 4]>) -> Option<bool> {
         use crate::descriptor::stage;
         let record = kept.copied().unwrap_or_else(|| crate::descriptor::whole_record(self.handle(entry & tablefill::INDEX)));
         let frame = stage::use_frame();
         let live = &self.state.live;
-        crate::descriptor::staged_of(&record).is_some_and(|r| match stage::quick(&r) {
-            Some(q) if q.carried => q.index == word,
-            _ => stage::published(&r, live, frame).is_some_and(|s| s.index == word),
+        crate::descriptor::staged_of(&record).and_then(|r| match stage::quick(&r) {
+            Some(q) if q.carried => (q.index == word).then_some(true),
+            _ => stage::published(&r, live, frame).filter(|s| s.index == word).map(|s| !s.settled),
         })
     }
 

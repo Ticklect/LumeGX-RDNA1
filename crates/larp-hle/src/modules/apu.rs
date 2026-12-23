@@ -5,7 +5,7 @@
 //! A title connects once for one kind of processing, gets a block of memory
 //! for its packets and output, and then queues per-stream commands
 //! (activate, process, reset, deactivate) and dequeues one result per
-//! command. The commands run on threads of ours ([`decoders`]), as the console's
+//! command. The commands run on threads of ours ([`super::sound`]), as the console's
 //! decoder works beside the title's processor; a result is "pending" until its
 //! command has run, and results come out in the order of the commands.
 #![allow(non_snake_case)]
@@ -15,13 +15,13 @@ use std::alloc::Layout;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{Sender, channel};
 use std::sync::{Mutex, OnceLock};
 
 use opus_pure::OpusDecoder;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 
+use super::sound::Pool;
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
@@ -153,6 +153,11 @@ pub struct Connection {
 struct State {
     /// Commands whose results are not yet dequeued, per stream.
     queued: Vec<u32>,
+    /// The decoder thread of each stream, chosen at its first command and kept: a stream's
+    /// commands run in order, so on one thread.
+    thread: Vec<Option<usize>>,
+    /// Streams of each decoder thread.
+    streams_of: Vec<usize>,
     /// One per command not yet dequeued, in the order of the commands.
     results: VecDeque<Slot>,
     /// How many at the front of `results` are there to be taken.
@@ -198,7 +203,7 @@ enum Command {
 }
 
 /// A command on its way to a decoder thread, and its number.
-struct Job {
+pub(super) struct Job {
     connection: *const Connection,
     id: CommandId,
     command: Command,
@@ -209,52 +214,38 @@ struct Job {
 // command's pointers are into the connection's memory.
 unsafe impl Send for Job {}
 
-/// The decoder threads: 2 to 4 by the processor, at the priority of the title's audio, which
-/// waits for them. None with `LARP_OPUS_THREADS=0`: a command then runs in the title's call.
+#[cfg(test)]
+impl Job {
+    /// One that is never run.
+    pub(super) fn none() -> Job {
+        let id = CommandId { kind: RESET, stream: 0, sequence: 0, options: 0, context: 0 };
+        Job { connection: std::ptr::null(), id, command: Command::Reset, n: 0 }
+    }
+}
+
+/// The threads that decode, the pool's ([`super::sound`]). `None` with `LARP_OPUS_THREADS=0`: a
+/// command then runs in the title's call.
 ///
 /// The title queues packets from its one mixer thread, which has the sound of the next few
 /// milliseconds to finish: decoded there they take a large part of it (up to 415 ms of a second
 /// on a Xeon E5-2680 v4, clancy-larp's measurement; the idea of the threads is ReVIctory's).
 /// Below the highest priority they were kept from a small processor by the frame's own threads,
 /// and the sound crackled (vodka 0.5.1).
-fn decoders() -> &'static [Sender<Job>] {
-    static THREADS: OnceLock<Vec<Sender<Job>>> = OnceLock::new();
-    THREADS.get_or_init(|| {
-        if std::env::var("LARP_OPUS_THREADS").is_ok_and(|v| v.trim() == "0") {
+fn decoders() -> Option<&'static Pool> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let off = std::env::var("LARP_OPUS_THREADS").is_ok_and(|v| v.trim() == "0");
+        if off {
             tracing::info!("audio decoder: packets are decoded in the title's calls (LARP_OPUS_THREADS=0)");
-            return Vec::new();
         }
-        let count = (std::thread::available_parallelism().map_or(8, |n| n.get()) / 4).clamp(2, 4);
-        let threads: Vec<_> = (0..count).filter_map(decoder).collect();
-        tracing::info!(threads = threads.len(), "audio decoder: packets are decoded on threads of ours");
-        threads
-    })
-}
-
-fn decoder(i: usize) -> Option<Sender<Job>> {
-    let (send, jobs) = channel::<Job>();
-    let started = std::thread::Builder::new().name(format!("larp-opus-{i}")).spawn(move || {
-        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
-        // SAFETY: this thread's own pseudo handle.
-        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
-        larp_gpu::threadpol::tag(larp_gpu::threadpol::Role::Audio);
-        let _flushed = super::audio::Flushed::new();
-        for job in jobs {
-            finish(&job);
-        }
+        !off
     });
-    match started {
-        Ok(_) => Some(send),
-        Err(e) => {
-            tracing::warn!(error = %e, "audio decoder: a decoder thread could not be started");
-            None
-        }
-    }
+    on.then(super::sound::pool)
 }
 
 /// Runs a command, gives out its result and wakes the title if it is to be. Ends with the
 /// command counted off: nothing of the connection is touched after.
-fn finish(job: &Job) {
+pub(super) fn finish(job: &Job) {
     // SAFETY: see `Job`.
     let connection = unsafe { &*job.connection };
     let result = execute(connection, &job.id, &job.command);
@@ -265,6 +256,12 @@ fn finish(job: &Job) {
         unsafe { SetEvent(connection.event) };
     }
     connection.running.fetch_sub(1, Ordering::Release);
+}
+
+/// The decoder thread with the fewest streams, the first of several. By the stream's number alone
+/// a title that uses every other one had them all on one thread of two.
+fn least_loaded(streams_of: &[usize]) -> usize {
+    (0..streams_of.len()).min_by_key(|&i| streams_of[i]).unwrap_or(0)
 }
 
 /// Packets decoded, the microseconds they took, the longest, and the times the title asked for a
@@ -347,6 +344,8 @@ pub extern "system" fn XApuConnect(
         running: AtomicU32::new(0),
         state: Mutex::new(State {
             queued: vec![0; streams],
+            thread: vec![None; streams],
+            streams_of: vec![0; decoders().map_or(0, Pool::lanes)],
             results: VecDeque::new(),
             ready: 0,
             commands: 0,
@@ -435,8 +434,16 @@ pub extern "system" fn XApuEnqueueCommand(
     let job = Job { connection: std::ptr::from_ref(connection), id, command, n };
     // All of a stream's commands go to one thread, sent under the queue's lock: they run in the
     // order they were queued.
-    let left = match threads.get(stream % threads.len().max(1)) {
-        Some(thread) => thread.send(job).err().map(|e| e.0),
+    let State { thread, streams_of, .. } = &mut *state;
+    let chosen = *thread[stream].get_or_insert_with(|| {
+        let least = least_loaded(streams_of);
+        if let Some(n) = streams_of.get_mut(least) {
+            *n += 1;
+        }
+        least
+    });
+    let left = match threads {
+        Some(pool) => pool.packet(chosen, job).err(),
         None => Some(job),
     };
     drop(state);
@@ -884,6 +891,21 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_goes_to_the_decoder_thread_with_the_fewest() {
+        let mut of = vec![0; 2];
+        let spread: Vec<usize> = (0..6)
+            .map(|_| {
+                let i = least_loaded(&of);
+                of[i] += 1;
+                i
+            })
+            .collect();
+        assert_eq!(spread, [0, 1, 0, 1, 0, 1]);
+        assert_eq!(least_loaded(&[3, 3, 2, 3]), 2);
+        assert_eq!(least_loaded(&[]), 0);
+    }
+
+    #[test]
     fn the_converter_follows_its_pitch() {
         // Pitch 1: the input as it is (behind by the one frame it needs).
         let mut c = Converter::new(1, 1.0);
@@ -936,7 +958,7 @@ mod tests {
     #[test]
     fn results_wait_for_the_ones_before_them() {
         let of = |n: u32| ApuResult { id: id(PROCESS, n), ..blank() };
-        let mut s = State { queued: vec![0; 3], results: VecDeque::new(), ready: 0, commands: 3, dequeued: 0 };
+        let mut s = State { queued: vec![0; 3], thread: vec![None; 3], streams_of: Vec::new(), results: VecDeque::new(), ready: 0, commands: 3, dequeued: 0 };
         s.results.extend([false, false, true].map(|signal| Slot { result: None, signal }));
         assert!(!s.done(2, of(2)), "the last one first: nothing to take yet");
         assert_eq!(s.ready, 0);
@@ -945,7 +967,7 @@ mod tests {
         assert!(s.done(1, of(1)), "now the one it was asked for can be taken");
         assert_eq!(s.ready, 3);
         // Numbers go on past where they wrap.
-        let mut s = State { queued: vec![0; 1], results: VecDeque::new(), ready: 0, commands: 1, dequeued: u32::MAX };
+        let mut s = State { queued: vec![0; 1], thread: vec![None; 1], streams_of: Vec::new(), results: VecDeque::new(), ready: 0, commands: 1, dequeued: u32::MAX };
         s.results.extend([true, true].map(|signal| Slot { result: None, signal }));
         assert!(!s.done(0, of(0)) && s.done(u32::MAX, of(0)) && s.ready == 2);
     }
@@ -958,6 +980,29 @@ mod tests {
     /// Many streams at once, each packet's frames as one decoder alone makes them, in order.
     #[test]
     fn streams_side_by_side_decode_as_one_alone() {
+        side_by_side(|| ());
+    }
+
+    /// The same with echoes on the same threads: the packets come out as before and in order, the
+    /// echoes as the title's thread alone makes them. A block of each echo comes every 4 ms, five
+    /// times as often as in the title, with 24 packets.
+    #[test]
+    fn packets_and_echoes_share_the_threads() {
+        let mut echoes = crate::modules::dsp::Echoes::new(6, 94);
+        crate::modules::sound::take_waits();
+        crate::modules::dsp::take_parts();
+        for _ in 0..8 {
+            side_by_side(|| {
+                echoes.block();
+                std::thread::sleep(std::time::Duration::from_millis(4));
+            });
+        }
+        let [echo, packet] = crate::modules::sound::take_waits();
+        println!("longest wait for a thread: an echo's part {echo:.2} ms, a packet {packet:.2} ms{}", crate::modules::dsp::take_parts());
+    }
+
+    /// Queues packets of many streams, `then` after one of each, and checks all that comes out.
+    fn side_by_side(mut then: impl FnMut()) {
         const STREAMS: usize = 24;
         const PACKETS: usize = 12;
         let input = ConnectInput {
@@ -1010,6 +1055,7 @@ mod tests {
                 };
                 assert_eq!(XApuEnqueueCommand(handle, (&raw const command).cast(), std::ptr::null_mut()), S_OK);
             }
+            then();
         }
         // As a title may: one wait for the last, then every result is there.
         // SAFETY: the connection's event.

@@ -13,6 +13,9 @@
 
 use std::sync::OnceLock;
 
+use crate::madeonce::{MadeOnce, Not};
+use crate::shortmem::Of;
+
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
@@ -39,22 +42,24 @@ unsafe impl Sync for DirectArgs {}
 
 /// The [`DirectArgs`] table. `LARP_MESH_DIRECT_BATCH=0` turns direct dispatch batching off.
 pub(crate) fn direct_args() -> Option<&'static DirectArgs> {
-    static MADE: OnceLock<Option<DirectArgs>> = OnceLock::new();
-    MADE.get_or_init(|| {
+    static MADE: MadeOnce<DirectArgs> = MadeOnce::new();
+    let size = u64::from(DIRECT_ROWS) * 12;
+    MADE.get_or_try("mesh records' direct dispatch arguments", Of::Pc, size, || {
         if std::env::var("LARP_MESH_DIRECT_BATCH").is_ok_and(|v| v.trim() == "0") {
-            return None;
+            return Err(Not::Off);
         }
-        let host = crate::host::host()?;
-        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, u64::from(DIRECT_ROWS) * 12)?;
+        let host = crate::host::host().ok_or(Not::Off)?;
+        let (buffer, data) = host
+            .upload_buffer(crate::hostmem::Pool::Upload, size)
+            .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY))?;
         crate::host::name(&buffer, || "mesh records: direct dispatch arguments".to_owned());
         // SAFETY: `data` maps the whole new buffer, DIRECT_ROWS rows of three u32.
         let rows = unsafe { std::slice::from_raw_parts_mut(data.cast::<u32>(), DIRECT_ROWS as usize * 3) };
         for (k, row) in rows.chunks_exact_mut(3).enumerate() {
             row.copy_from_slice(&[k as u32, 1, 1]);
         }
-        Some(DirectArgs(buffer))
+        Ok(DirectArgs(buffer))
     })
-    .as_ref()
 }
 
 /// Bytes of the whole buffer (both halves with [`halves_on`]).
@@ -84,10 +89,10 @@ fn half_bytes() -> u64 {
 
 /// The records' buffer, made on first use; none if the host gives no memory for it (said once).
 pub(crate) fn records() -> Option<&'static Records> {
-    static MADE: OnceLock<Option<Records>> = OnceLock::new();
-    MADE.get_or_init(|| {
-        let host = crate::host::host()?;
-        let size = bytes();
+    static MADE: MadeOnce<Records> = MadeOnce::new();
+    let size = bytes();
+    MADE.get_or_try("mesh records' buffer", Of::Card, size, || {
+        let host = crate::host::host().ok_or(Not::Off)?;
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -113,22 +118,16 @@ pub(crate) fn records() -> Option<&'static Records> {
                 &mut made,
             )
         };
-        let buffer = match (r, made) {
-            (Ok(()), Some(b)) => b,
-            (r, _) => {
-                tracing::warn!(error = ?r.err(), size, "mesh records: no buffer, mesh dispatches are dropped");
-                return None;
-            }
-        };
+        r?;
+        let buffer = made.ok_or(Not::Off)?;
         crate::hostmem::committed(crate::hostmem::Pool::Bind, &heap, &buffer);
         crate::host::note_buffer("mesh records", &buffer, size);
         crate::host::name(&buffer, || "mesh records".to_owned());
         // SAFETY: a plain query of a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         tracing::info!(mib = size >> 20, "mesh records: buffer made");
-        Some(Records { buffer, gpu, bytes: size })
+        Ok(Records { buffer, gpu, bytes: size })
     })
-    .as_ref()
 }
 
 /// Whether parts of mesh dispatches take places of their own in the records' buffer
@@ -199,10 +198,10 @@ fn index_bytes() -> u64 {
 /// compute pass writes it as an unordered access view, its draw reads it as the index buffer,
 /// and the dispatch leaves it common again ([`transition`]).
 pub(crate) fn indices() -> Option<&'static Records> {
-    static MADE: OnceLock<Option<Records>> = OnceLock::new();
-    MADE.get_or_init(|| {
-        let host = crate::host::host()?;
-        let size = index_bytes();
+    static MADE: MadeOnce<Records> = MadeOnce::new();
+    let size = index_bytes();
+    MADE.get_or_try("mesh records' index list buffer", Of::Card, size, || {
+        let host = crate::host::host().ok_or(Not::Off)?;
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -227,22 +226,16 @@ pub(crate) fn indices() -> Option<&'static Records> {
                 &mut made,
             )
         };
-        let buffer = match (r, made) {
-            (Ok(()), Some(b)) => b,
-            (r, _) => {
-                tracing::warn!(error = ?r.err(), size, "mesh records: no index list buffer, mesh dispatches that write one are dropped");
-                return None;
-            }
-        };
+        r?;
+        let buffer = made.ok_or(Not::Off)?;
         crate::hostmem::committed(crate::hostmem::Pool::Bind, &heap, &buffer);
         crate::host::note_buffer("mesh record indices", &buffer, size);
         crate::host::name(&buffer, || "mesh record indices".to_owned());
         // SAFETY: a plain query of a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         tracing::info!(mib = size >> 20, "mesh records: index list buffer made");
-        Some(Records { buffer, gpu, bytes: size })
+        Ok(Records { buffer, gpu, bytes: size })
     })
-    .as_ref()
 }
 
 /// A transition of `r`'s buffer, whole, from `before` to `after` (`None` if they are the same).
@@ -386,7 +379,8 @@ pub(crate) fn after_compute(list: &crate::host::HostList, r: &Records, other: Op
 /// (`crate::draw::State::flush_mesh`). Each record's groups take a place in
 /// the records' buffer the clamp gives (`crate::indirect`
 /// `mesh_records_batch_args`); a record the buffer has no room left for in
-/// its batch runs empty, which the frame report says.
+/// its batch runs empty, which the frame report says. [`batch_now`] keeps
+/// the batches below that.
 ///
 /// 128 by default: with 32, two thirds of the batches in the city ended only because they were
 /// full. At 128 the largest batch took about 62 MB of a 128 MB half; 256 overflowed now and then.
@@ -400,6 +394,74 @@ pub(crate) fn batch_size() -> usize {
         tracing::info!(n, "mesh records: indirect executions gathered into batches of at most this many (LARP_MESH_RECORDS_BATCH)");
         n
     })
+}
+
+/// The bytes of the records' buffer one batch has: a half with [`halves_on`].
+pub(crate) fn batch_room(records: &Records) -> u64 {
+    if halves_on() { records.bytes / 2 } else { records.bytes }
+}
+
+/// The least a batch is made: past it, few records each asking for much
+/// share the room anyway.
+const BATCH_LEAST: usize = 8;
+/// Frames after a change before what the card says is of batches made since.
+const BATCH_SETTLES: u64 = 6;
+/// Frames in which no batch asked for much before batches grow again.
+const BATCH_CALM: u64 = 90;
+
+/// The size of the batches as their room allows. How much a record asks for
+/// is known to the card alone, so the batches follow what the last ones
+/// asked for ([`asked`]): past five eighths of the room they are made
+/// smaller by halves, before one of them asks for more than there is;
+/// after [`BATCH_CALM`] frames under a quarter, larger again up to
+/// [`batch_size`]. A quarter: twice as large, they stay below the half.
+struct Sizer {
+    now: usize,
+    changed: u64,
+    busy: u64,
+}
+
+impl Sizer {
+    /// A batch asked for `asked` of `room` bytes, read in frame `frame`.
+    fn asked(&mut self, asked: u64, room: u64, frame: u64, most: usize) {
+        self.now = self.now.min(most);
+        let settled = frame >= self.changed + BATCH_SETTLES;
+        if asked * 4 >= room {
+            self.busy = frame;
+        }
+        let mut asked = asked;
+        if settled && asked * 8 > room * 5 {
+            while asked * 8 > room * 5 && self.now > BATCH_LEAST.min(most) {
+                self.now = (self.now / 2).max(BATCH_LEAST.min(most));
+                asked /= 2;
+                self.changed = frame;
+            }
+        } else if self.now < most && frame >= self.busy.max(self.changed) + BATCH_CALM {
+            self.now = (self.now * 2).min(most);
+            self.changed = frame;
+        }
+    }
+}
+
+static SIZER: std::sync::Mutex<Sizer> = std::sync::Mutex::new(Sizer { now: usize::MAX, changed: 0, busy: 0 });
+/// [`Sizer::now`], for the recording threads.
+static BATCH_NOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// The most executions gathered into a batch now: [`batch_size`], or fewer
+/// while batches ask for much of their room.
+pub(crate) fn batch_now() -> usize {
+    batch_size().min(BATCH_NOW.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The most a batch of a list's last run asked for, in bytes (0: it had none).
+pub(crate) fn asked(bytes: u64) {
+    if bytes == 0 {
+        return;
+    }
+    let Some(records) = records() else { return };
+    let mut sizer = SIZER.lock().unwrap_or_else(|e| e.into_inner());
+    sizer.asked(bytes, batch_room(records), crate::frame::current(), batch_size());
+    BATCH_NOW.store(sizer.now, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The command signature of a batched record's compute pass (`draw` false:
@@ -540,4 +602,50 @@ pub(crate) fn barrier(list: &ID3D12GraphicsCommandList, r: &Records) {
     };
     // SAFETY: an open list; the buffer lives as long as the process.
     unsafe { list.ResourceBarrier(&[b]) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROOM: u64 = 128 << 20;
+
+    /// What a batch of `n` records asks for where a full one of 128 asks for `full`.
+    fn run(sizer: &mut Sizer, frames: std::ops::Range<u64>, full: u64) -> usize {
+        for frame in frames {
+            let n = sizer.now.min(128) as u64;
+            sizer.asked(full * n / 128, ROOM, frame, 128);
+        }
+        sizer.now
+    }
+
+    #[test]
+    fn batches_shrink_before_their_room_ends_and_grow_back() {
+        let mut sizer = Sizer { now: usize::MAX, changed: 0, busy: 0 };
+        // The city's usual 62 MB: as they are.
+        assert_eq!(run(&mut sizer, 10..200, 62 << 20), 128);
+        // 100 MB still fits, and is made smaller already.
+        assert_eq!(run(&mut sizer, 200..210, 100 << 20), 64);
+        // It stays so, without going back and forth.
+        assert_eq!(run(&mut sizer, 210..1000, 100 << 20), 64);
+        // Four times the room: small enough at once.
+        assert_eq!(run(&mut sizer, 1000..1001, 512 << 20), 16);
+        assert_eq!(run(&mut sizer, 1001..2000, 512 << 20), 16);
+        // Calm again.
+        assert_eq!(run(&mut sizer, 2000..2400, 40 << 20), 128);
+    }
+
+    #[test]
+    fn what_older_batches_asked_for_does_not_shrink_them_twice() {
+        let mut sizer = Sizer { now: 128, changed: 0, busy: 0 };
+        for frame in 100..100 + BATCH_SETTLES {
+            sizer.asked(100 << 20, ROOM, frame, 128);
+        }
+        assert_eq!(sizer.now, 64);
+        sizer.asked(u64::from(u32::MAX) << 8, ROOM, 200, 128);
+        assert_eq!(sizer.now, BATCH_LEAST);
+        // A smaller choice of the player's is kept.
+        sizer.asked(1, ROOM, 10_000, 4);
+        assert_eq!(sizer.now, 4);
+    }
 }

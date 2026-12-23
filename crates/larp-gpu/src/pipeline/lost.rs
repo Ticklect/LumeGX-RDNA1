@@ -17,8 +17,8 @@
 //!   start. The first of those with a time are judged once more ([`again`]), and if they come
 //!   back quickly the rest is passed over again. A start that made them all and finds as much
 //!   lost at the next one has a cache too small for them, and does not do it again.
-//! - The driver's version is kept beside the blobs ([`FILE`]) with what is known of it; another
-//!   version is said, and is no verdict.
+//! - The driver's version is kept beside the blobs ([`FILE`]) with what is known of it. Another
+//!   version is no verdict while the handful can tell; where they cannot, it has lost them.
 //!
 //! (To look at a few at the start is larp-amd's idea, 5414ec2.)
 //!
@@ -115,6 +115,8 @@ struct Watch {
     again: (u32, u64, u64),
     /// What the file ([`FILE`]) says now, if it is of this driver.
     saved: Option<Kept>,
+    /// The last start was with another driver.
+    changed: bool,
 }
 
 impl Watch {
@@ -122,12 +124,12 @@ impl Watch {
     fn new(driver: String, file: Option<Kept>) -> Watch {
         match file {
             Some(kept) if kept.driver == driver => Watch::of(kept.clone(), Some(kept)),
-            _ => Watch::of(Kept { driver, ..Kept::default() }, None),
+            other => Watch { changed: other.is_some(), ..Watch::of(Kept { driver, ..Kept::default() }, None) },
         }
     }
 
     fn of(kept: Kept, saved: Option<Kept>) -> Watch {
-        Watch { kept, verdict: Verdict::Open, tried: [0; 2], again: (0, 0, 0), saved }
+        Watch { kept, verdict: Verdict::Open, tried: [0; 2], again: (0, 0, 0), saved, changed: false }
     }
 
     /// One tried at the start: whether that settled it.
@@ -144,6 +146,14 @@ impl Watch {
             self.kept.remade = anew;
         }
         true
+    }
+
+    /// None is tried any more: with another driver all are made again unless they said something.
+    /// ([`Watch::again`] ends that if it kept them.)
+    fn tried_all(&mut self) {
+        if self.verdict == Verdict::Open && self.changed {
+            self.verdict = Verdict::Lost;
+        }
     }
 
     /// One made again: whether the first of them say that the driver has them after all.
@@ -224,7 +234,12 @@ pub(super) fn tried_anew() -> u32 {
 
 /// None is tried any more, after `took` in all: what they said.
 pub(super) fn tried_all(took: Duration) {
-    let Some((verdict, [had, compiled_anew], remade)) = with(|w| (w.verdict, w.tried, w.kept.remade)) else { return };
+    let said = with(|w| {
+        w.tried_all();
+        MAKE_ALL.store(w.verdict == Verdict::Lost, Relaxed);
+        (w.verdict, w.tried, w.kept.remade)
+    });
+    let Some((verdict, [had, compiled_anew], remade)) = said else { return };
     let ms = took.as_millis() as u64;
     match verdict {
         Verdict::Open => tracing::info!(
@@ -297,6 +312,11 @@ thread_local! {
 /// of them was.
 pub(super) fn here() -> Option<How> {
     HERE.take()
+}
+
+/// [`here`], left as it is.
+pub(super) fn here_so_far() -> Option<How> {
+    HERE.get()
 }
 
 /// The host made a pipeline, in `took`.
@@ -392,7 +412,17 @@ mod tests {
         // It kept the compiled shaders, or it did not.
         assert!([5, 4, 6].map(|took| other.tried(1000, ms(took)))[2]);
         assert_eq!(other.verdict, Verdict::Fine);
-        assert_eq!(Watch::new("b".into(), None).verdict, Verdict::Open);
+        other.tried_all();
+        assert_eq!(other.verdict, Verdict::Fine);
+        // Nothing to tell it by: all made again, but for a first start and for the same driver.
+        let end = |driver: &str, file| {
+            let mut watch = Watch::new(driver.into(), file);
+            watch.tried(1000, ms(900));
+            watch.tried_all();
+            watch.verdict
+        };
+        let of = [end("b", Some(kept("a", true))), end("a", Some(kept("a", false))), end("b", None)];
+        assert_eq!(of, [Verdict::Lost, Verdict::Open, Verdict::Open]);
     }
 
     /// A start with the driver's cache there, its first creations slow: 47 of 140 over 50 ms, with

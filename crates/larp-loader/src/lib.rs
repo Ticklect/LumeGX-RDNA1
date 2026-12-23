@@ -24,6 +24,7 @@
 pub mod clzero;
 mod console_insn;
 mod insn_counts;
+mod nullread;
 mod crash;
 mod detour;
 mod hooks;
@@ -35,6 +36,7 @@ mod relocate;
 mod replay;
 pub mod resolve;
 mod sample;
+pub mod spin;
 mod stacks;
 mod threads;
 mod thunks;
@@ -45,9 +47,10 @@ pub mod vehicle_notch;
 mod windows;
 
 pub use crash::{
-    locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
+    crash_records_card, crash_records_name, locate, log_crash, log_crashes_to, note_damaged_file, note_title_output, report_crashes, report_unhandled, set_filter,
 };
 pub use after::call_after;
+pub use nullread::{BadRead, Interpreter, NoFile, Places, Step, name_files_by, title_faults};
 pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use relocate::{MoveError, Moved, function_ends, move_data};

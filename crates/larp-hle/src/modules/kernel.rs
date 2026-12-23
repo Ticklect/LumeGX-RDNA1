@@ -590,15 +590,9 @@ mod host {
     }
 
     pub(super) fn set_unhandled_exception_filter(filter: extern "system" fn(*const c_void) -> i32) {
+        type Filter = unsafe extern "system" fn(*const windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32;
         // SAFETY: our filter takes the exception pointers as an opaque pointer.
-        unsafe {
-            windows_sys::Win32::System::Diagnostics::Debug::SetUnhandledExceptionFilter(
-                std::mem::transmute::<
-                    extern "system" fn(*const c_void) -> i32,
-                    windows_sys::Win32::System::Diagnostics::Debug::LPTOP_LEVEL_EXCEPTION_FILTER,
-                >(filter),
-            )
-        };
+        unsafe { larp_loader::set_filter(std::mem::transmute::<extern "system" fn(*const c_void) -> i32, Filter>(filter)) };
     }
 
     pub(super) fn report_unhandled(info: *const c_void) {

@@ -71,6 +71,23 @@ pub fn card_vendor() -> Option<u32> {
     Some(VENDOR.load(std::sync::atomic::Ordering::Acquire)).filter(|&v| v != 0)
 }
 
+/// What is told the card's name and driver once it is opened ([`on_card`]).
+static ON_CARD: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+
+/// Sets what is told the card's name, ids and driver version, as one text,
+/// when the host device is made (the runtime's crash records).
+pub fn on_card(tell: fn(&str)) {
+    let _ = ON_CARD.set(tell);
+}
+
+/// The card as a crash record names it.
+fn card_words(name: &str, ids: Option<(u32, u32)>, driver: Option<i64>) -> String {
+    let name = if name.is_empty() { "unknown card" } else { name };
+    let ids = ids.map_or_else(String::new, |(vendor, device)| format!(" ({vendor:04x}:{device:04x})"));
+    let driver = driver.map_or_else(|| "unknown".to_owned(), crate::amdgen::driver_version);
+    format!("{name}{ids}, driver {driver}")
+}
+
 /// `device`'s answer to `feature` in a `T`, if it gives one.
 fn ask<T: Default>(device: &ID3D12Device, feature: D3D12_FEATURE) -> Option<T> {
     let mut data = T::default();
@@ -90,11 +107,18 @@ impl Caps {
             ids.filter(|&(vendor, _)| vendor == 0x1002).and_then(|(_, id)| crate::amdgen::generation(id));
         // SAFETY: as above.
         let driver = adapter.and_then(|a| unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok());
+        if let Some(tell) = ON_CARD.get() {
+            let name = desc.as_ref().map_or_else(String::new, |d| {
+                let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+                String::from_utf16_lossy(&d.Description[..end]).trim().to_owned()
+            });
+            tell(&card_words(&name, ids, driver));
+        }
         let local_budget = adapter
             .and_then(|a| {
                 let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
                 // SAFETY: as above.
-                unsafe { a.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.ok().map(|()| info.Budget)
+                unsafe { a.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.ok().map(|()| crate::cardmem::without_held([info.Budget, 0])[0])
             })
             .unwrap_or(0);
         let o1 = ask::<D3D12_FEATURE_DATA_D3D12_OPTIONS1>(device, D3D12_FEATURE_D3D12_OPTIONS1);
@@ -380,4 +404,15 @@ mod tests {
         assert!(lines.contains(&("adapter", "1002:7551".to_owned())));
         assert!(lines.contains(&("ray tracing tier", "1.1".to_owned())));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_card_is_named_with_its_driver() {
+    let driver = 32i64 << 48 | 21045 << 16 | 29003;
+    assert_eq!(
+        card_words("AMD Radeon RX 5700 XT", Some((0x1002, 0x731f)), Some(driver)),
+        "AMD Radeon RX 5700 XT (1002:731f), driver 32.0.21045.29003"
+    );
+    assert_eq!(card_words("", None, None), "unknown card, driver unknown");
 }

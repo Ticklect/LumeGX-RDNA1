@@ -567,6 +567,7 @@ mod player {
     const FLOAT_SUBTYPE: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 
     pub fn run() {
+        larp_core::stack::commit();
         // SAFETY: COM on this thread of ours.
         if let Err(e) = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok() {
             tracing::warn!(error = %e, "haptics: no COM; not played");

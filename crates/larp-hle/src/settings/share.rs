@@ -45,10 +45,10 @@ const CONTROLS_SECTION: &str = "controls";
 /// Keys that are never exported and never imported: the memory budgets, which depend on the machine's
 /// card and memory; the menus' language and the output size, the player's own and their monitor's
 /// (a shared file would put someone else's on them).
-const EXCLUDED: &[&str] = &["stream_budget", "card_budget", "language", "resolution"];
+const EXCLUDED: &[&str] = &["stream_budget", "card_budget", "texture_memory", "language", "resolution"];
 /// The options of `settings.ini` among them.
 #[cfg(test)]
-const PERSONAL: &[&str] = &["language", "resolution"];
+const PERSONAL: &[&str] = &["texture_memory", "language", "resolution"];
 
 /// Whether `key` is machine-specific: by name, or by looking like a folder,
 /// a path, a library or a device.

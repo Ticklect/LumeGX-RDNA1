@@ -14,10 +14,11 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use crate::descriptor::View;
 use crate::host::HostList;
+use crate::lighting::PerLight;
 
 /// `VS_BlitInteriorStencilQuads`.
 pub(crate) const PROGRAM: &str = "b1c7b63699659817";
@@ -39,7 +40,7 @@ const SAME: f32 = 0.05;
 
 /// Whether the openings are read: with the probes' openings term (part of the lighting set).
 pub fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+    static ON: PerLight<bool> = PerLight::new();
     *ON.get_or_init(|| {
         let on = crate::screenprobes::openings_on();
         if on {

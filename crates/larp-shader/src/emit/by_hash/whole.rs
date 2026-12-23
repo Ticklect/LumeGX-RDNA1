@@ -30,6 +30,15 @@
     // Each host wave on its own gives the upper four rows of the tile their own box, tested
     // by lanes 32-63 against entries 32-63 only, and two paths through one tile.
     (0x0a5ecfee6b79e13b, Rule::WaveWide),
+    // CS_GenerateShadowMasks (the mask pass with the lamps' ray-traced shadows off): the same
+    // code 0x30 lower down: the tile's box 0x70f8-0x7334, the worker loop 0x7338-0x7590, the
+    // tile's paths 0x1b74 ... 0x75fc, the first-lane atomics at 0x77fc, 0x7870, 0x78d8 and
+    // 0x7a40, LDS at 0x79c0 and 0x7aa8. Without the rule it ran as two half-tiles.
+    (0xbc76c37f9fa3672b, Rule::WaveWide),
+    // CS_GenerateShadowMasks_Raytraced (with them on): the same steps: the tile's box
+    // 0x70d0-0x72cc, the worker loop to 0x7528, the tile's paths 0x1b4c ... 0x758c, the
+    // atomics at 0x776c, 0x77e4, 0x7848 and 0x79b0, LDS at 0x7930 and 0x7a18.
+    (0x12b0005a30bc18a9, Rule::WaveWide),
     // The tiled shadow programs (`CS_ShadowRenderTiled*_9945271c`). A thread group is one
     // tile of the tile list (8 x 16 or 16 x 16 threads: two or four console waves); the code
     // steers the filtering of a wave's block of pixels by what its 64 lanes hold together,
@@ -82,6 +91,46 @@
     // of values made of scalars (0x268, 0x670, 0x3d84; be6c 0x64c, 0x1380, 0x13a4, 0x1de0).
     (0x922e1d0ee1e19a85, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaCB
     (0xbe6ce5d849d51127, Rule::LanePairs), // CS_ShadowRenderTiledCascadesCB
+    // The family's programs of 16 x 16 threads (four console waves to a group, one pixel a
+    // lane; no LDS, no `s_barrier`) whose code decides something for a wave and that had no
+    // form of their own. Wave-wide values, of the kinds above:
+    // - "some lane's sample is below 0" (`v_cmp_gt_f32 vcc, 0`, `s_bcnt1_i32_b64 .., vcc`,
+    //   `s_cbranch_scc0`), once per cascade: 0x3f88, 0x7610 in 191e; 0x4ec4, 0x9480 in ab54;
+    //   0x4848, 0x87ac in 1d44; 0x4f84, 0x9aac, 0xe088, 0x12b7c in d7db; 0x4214, 0x7fc8,
+    //   0xb840, 0xf5e0 in b4b0; 0x492c, 0x8dd4, 0xcd38, 0x111dc in abd7;
+    // - "every lane's three weights are 1.0": 0x17d0, 0x5d8c in ab54; 0x1860, 0x63c8, 0xa9ac,
+    //   0xf49c in d7db;
+    // - "some lane has it set", after which the wave's first lane sets the bit in the tile's
+    //   word: counted at 0x7d9c, 0x9c08, 0x8f3c, 0x13308, 0xfd6c, 0x1196c.
+    // Their first-lane reads are of the tile's record and of values made of scalars.
+    // The three without PPPC paths did translate, with the two halves of a wave exchanging at
+    // group barriers. The last branch (0x7dc0, 0x9c2c, 0x8f60) then has fourteen of those
+    // barriers behind it, and each of the group's four console waves takes it or not by its
+    // own count: a barrier only some of a group's threads come to has no defined result. The
+    // three with PPPC paths ran as half-waves deciding for themselves. As lane pairs none of
+    // the six has a barrier or an exchange.
+    (0x191ecaed66eea3b1, Rule::LanePairs), // CS_ShadowRenderTiledCascades
+    (0xab5455fc6abb804f, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlpha
+    (0x1d44a723bdebbf27, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlpha
+    (0xd7db57731ada919b, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaPPPC
+    (0xb4b0427232707598, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairPPPC
+    (0xabd7a22106898c66, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlphaPPPC
+    // The Misc programs of the family beside MiscCB (first entry of this table): the same
+    // shape and the same wave-wide values,
+    // - "some lane's sample is below 0": 0x2aac, 0x4cc0 in 65de; 0x40b4, 0x788c in 31d7;
+    //   0x416c, 0x79d8 in 240c; 0x2b70, 0x52dc, 0x7500, 0x9c64 in 466e; 0x2c48, 0x5464,
+    //   0x774c, 0x9f60 in 56f3;
+    // - "every lane's three weights are 1.0": 0x16bc, 0x4e94 in 31d7;
+    // - the bit in the tile's word: 0x5438, 0x8018, 0x8164, 0xa3dc, 0xa6f0.
+    // Without an entry they translate with the two halves of a wave exchanging at group
+    // barriers, 51 to 95 of them, all where every thread comes: by the code that is exact.
+    // So is the form MiscCB had, and MiscCB stood wrong in the game on an RTX 5070 Ti, for a
+    // reason nobody has found. As lane pairs these have no barrier and no exchange either.
+    (0x65de113e23fa4fdd, Rule::LanePairs), // CS_ShadowRenderTiledMisc
+    (0x31d703207b51549a, Rule::LanePairs), // CS_ShadowRenderTiledMiscAlpha
+    (0x240cb516c1af0bc3, Rule::LanePairs), // CS_ShadowRenderTiledMiscHair
+    (0x466ec41d3f9d24c0, Rule::LanePairs), // CS_ShadowRenderTiledMiscPPPC
+    (0x56f3bf2d9388e5a7, Rule::LanePairs), // CS_ShadowRenderTiledMiscCBPPPC (8 x 16 threads)
     // CS_ProjDecalResolve_Vectorized (64 x 1 x 1: an 8 x 8 pixel tile). 0x398: s80 is the
     // number of lanes inside the target (`s_bcnt1_i32_b64` of EXEC after the bounds test).
     // Each round of the decal loop (0x1c30) takes the lowest decal of every lane's own mask
@@ -157,6 +206,8 @@
     // holds it. The block's extents (0x100, 0x258, 0x3a8, 0x18a8, 0x2408) and each light's
     // record (0x1af8-0x1f70, 0x2658-0x2ad0) are made of scalars.
     (0xd3e5_b737_ea7c_c150, Rule::WaveWideMade),
+    // CS_ClusterLightsWorldSpaceIntensityBased: the same code, instruction for instruction.
+    (0x55d2_bce9_1ec9_abcc, Rule::WaveWideMade),
     // CS_IrradianceCache_Shade (64 x 1 x 1: one console wave per group, one lane per texel of
     // a probe's 8 x 8 map). Offsets are this program's.
     // - Volume loops (wave OR at 0xa668, 0xb410, 0xded8, 0xec08, 0x11b80, 0x12880; each inside
@@ -235,4 +286,17 @@
     // this program's group grid, one host wave's tiles of one list, differing from frame to
     // frame. Under vkd3d-proton the same form lost none.
     (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
+    // The sun shadows' tile classification: CS_CalcRasterClassificationListCounts, and
+    // CS_CalcRTClassificationListCounts and CS_WriteRTClassificationResults (1024 threads: 16
+    // console waves). Between two of the console's barriers every thread goes around a loop of 25
+    // classes; the wave's first lane writes the count of its 64 lanes with the class's bit
+    // (`v_cmp_ne_u32`, `s_bcnt1_i32_b64`, `v_cmpx_eq_i32` with `v_mbcnt`, `ds_write_b32`; in the
+    // first at 0xf48-0xfa8). Before and after it thread 0 alone clears and sums the waves' counts
+    // in LDS, in lane branches that no meeting of two host waves can stand in, so every other
+    // form asks for waves of 64 lanes. NVIDIA has none: the pipelines were refused
+    // (0x80070057), the dispatches dropped, and the sun lit nothing. (Found by BaysideVI,
+    // e27b679, on an RTX 5060 Ti.)
+    (0xeae3498e6553afa8, Rule::LanePairs),
+    (0x67353810417f6c19, Rule::LanePairs),
+    (0x4e9b58cc637d9272, Rule::LanePairs),
 ]

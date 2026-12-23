@@ -56,7 +56,7 @@ fn places(nl: &str) -> Vec<(String, String)> {
             "        // The lamps' level (the set's lamps' level, screenprobes_lamps.hlsli): inside before the openings are added,".to_owned(),
             lines(&[
                 "        t_base = light;",
-                "#ifdef WORLD_CACHE",
+                "#if defined(WORLD_CACHE) && !defined(KEPT_LIGHT)",
                 "        t_cache = from_cache;",
                 "#endif",
                 "        // The lamps' level (the set's lamps' level, screenprobes_lamps.hlsli): inside before the openings are added,",
@@ -69,6 +69,10 @@ fn places(nl: &str) -> Vec<(String, String)> {
                 "        if (t_level) {",
                 "            float4 tm = asfloat(sky.Load4(LAMP_AT));",
                 "            if (tm.w > 0 && tm.w < 1 && inv_k > 0 && inv_k < 1e20) t_lamp = dot(k_bounce() * tm.w / (1 - tm.w) * tm.rgb * inv_k, LUMA);",
+                "#ifdef KEPT_LIGHT",
+                "            // (The light kept by place counts as the level's first part.)",
+                "            t_lamp = 1e9;",
+                "#endif",
                 "        }",
                 "        t_pre_sky = light;",
                 "        // the set's sky term, the set's openings: the sky cube through the occupancy grid, the openings inside.",
@@ -148,8 +152,7 @@ fn places(nl: &str) -> Vec<(String, String)> {
 
 /// The pass's text with the split (see [`places`]).
 pub(super) fn trace_part(text: &str) -> String {
-    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut out = text.to_owned();
+    let (mut out, nl) = super::splice_input(text);
     for (from, to) in places(nl) {
         if out.matches(from.as_str()).count() != 1 {
             tracing::error!(place = %from.lines().next().unwrap_or_default(), "screen probes: a place of the terms' log is not found once; not logged");

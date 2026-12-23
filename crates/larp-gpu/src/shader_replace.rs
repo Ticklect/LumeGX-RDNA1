@@ -607,6 +607,11 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         tracing::debug!(hash, stage, file = %file.path.display(), "shader replacement not used: it traces with ray queries, which the host has not");
         return None;
     }
+    if larp_shader::emit::host_uses_wave32() && wave_lanes(&file.bytes) > 32 {
+        // (the same: NVIDIA's waves are 32 lanes, and it refuses a pipeline that asks for 64)
+        tracing::debug!(hash, stage, file = %file.path.display(), "shader replacement not used: it asks for waves of 64 lanes, which the host has not");
+        return None;
+    }
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
@@ -688,6 +693,15 @@ fn traces(dxil: &[u8]) -> bool {
     c.part(FourCC::SFI0)
         .and_then(|p| <[u8; 8]>::try_from(p.data.get(..8)?).ok())
         .is_some_and(|features| u64::from_le_bytes(features) & 0x10_0000 != 0)
+}
+
+/// The fewest lanes a wave of the container's program may have (`PSV0`: the
+/// runtime info after its size); 0 where it does not say.
+fn wave_lanes(dxil: &[u8]) -> u32 {
+    let Ok(c) = Container::parse(dxil) else { return 0 };
+    c.part(FourCC::PSV0)
+        .and_then(|p| <[u8; 4]>::try_from(p.data.get(20..24)?).ok())
+        .map_or(0, u32::from_le_bytes)
 }
 
 /// Program `hash` of `stage` does not translate: said if the folder has a
@@ -928,6 +942,33 @@ mod tests {
     /// undefined on a miss, and a card may remove the device on such a read: every replacement
     /// reads them only inside a branch on its query's hit (`shaders/replace/README.md`,
     /// "Ray tracing"). A source check; the compiled code keeps the branch where it is `[branch]`.
+    /// A container with a `PSV0` part that asks for waves of `lanes`.
+    fn asks_for(lanes: u32) -> Vec<u8> {
+        let mut info = vec![0u8; 52];
+        info[16..20].copy_from_slice(&lanes.to_le_bytes());
+        info[20..24].copy_from_slice(&lanes.to_le_bytes());
+        let mut part = b"PSV0".to_vec();
+        part.extend((info.len() as u32 + 4).to_le_bytes());
+        part.extend((info.len() as u32).to_le_bytes());
+        part.extend(info);
+        let mut out = b"DXBC".to_vec();
+        out.extend([0; 16]);
+        for n in [1, 36 + part.len() as u32, 1, 36] {
+            out.extend(n.to_le_bytes());
+        }
+        out.extend(part);
+        out
+    }
+
+    /// NVIDIA's waves have 32 lanes: a pipeline that asks for 64 is refused,
+    /// and its dispatches did nothing.
+    #[test]
+    fn a_replacement_for_waves_of_64_is_told() {
+        assert_eq!(super::wave_lanes(&asks_for(64)), 64);
+        assert_eq!(super::wave_lanes(&asks_for(32)), 32);
+        assert_eq!(super::wave_lanes(b"none"), 0);
+    }
+
     #[test]
     fn replacements_read_a_committed_hit_only_behind_its_test() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");

@@ -257,6 +257,7 @@ impl Sanitizer {
             )
         };
         let tex = res.ok().and(made)?;
+        crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &tex);
         tracing::info!(
             size = format_args!("{}x{}", src_desc.Width, src_desc.Height),
             format = src_desc.Format.0,
@@ -401,6 +402,16 @@ const _: () = {
 /// `xess_result_t`: success, and the warnings (above 0) that are not
 /// failures.
 const SUCCESS: i32 = 0;
+const DEVICE_OUT_OF_MEMORY: i32 = -5;
+
+/// A call of the runtime's through [`crate::thrown::guarded`].
+///
+/// # Safety
+/// As the call's.
+unsafe fn guarded(what: &str, call: usize, arguments: [*const std::ffi::c_void; 4]) -> i32 {
+    // SAFETY: the caller's.
+    unsafe { crate::thrown::guarded(what, call, arguments, DEVICE_OUT_OF_MEMORY as u32) as i32 }
+}
 
 /// `xess_init_flags_t`.
 const HIGH_RES_MV: u32 = 1 << 0;
@@ -617,6 +628,8 @@ unsafe extern "C" fn log(message: *const std::ffi::c_char, level: i32) {
 /// Input Resolution", XeSS 1.3 and later) holds it, the tightest first.
 fn preset(ratio: f32) -> (i32, &'static str) {
     match ratio {
+        // No ratio at all is not ultra performance.
+        r if !r.is_finite() || r <= 0.0 => (103, "quality"),
         r if r <= 1.01 => (106, "native anti-aliasing"),
         r if r <= 1.51 => (104, "ultra quality"),
         r if r <= 1.71 => (103, "quality"),
@@ -643,6 +656,9 @@ struct State {
     /// A dispatch since the context was initialised: the first resets the
     /// history.
     evaluated: bool,
+    /// Initialising was refused with these init flags: not tried again at every
+    /// frame, only for other flags or in a context made anew.
+    init_failed: Option<u32>,
 }
 
 // SAFETY: the runtime's context is used under `state`'s lock alone.
@@ -654,7 +670,10 @@ impl Drop for Runtime {
         if let Some(api) = API.get() {
             // SAFETY: a context the runtime made; no list that recorded
             // with it is still to run (each held a share).
-            unsafe { (api.destroy)(self.handle) };
+            let result = unsafe { (api.destroy)(self.handle) };
+            if result < SUCCESS {
+                tracing::warn!(result = %result_name(result), "XeSS: a context could not be destroyed");
+            }
             DESTROYED.fetch_add(1, Relaxed);
         }
     }
@@ -695,6 +714,121 @@ fn init_flags(ffx_flags: u32, exposure_texture: bool) -> u32 {
     flags
 }
 
+/// A context of the runtime's on `device`, its messages into the log.
+fn new_runtime(api: &Api, device: &ID3D12Device) -> Result<Runtime, String> {
+    let mut handle: Handle = std::ptr::null_mut();
+    // SAFETY: a live device and an out pointer.
+    let result = unsafe { guarded("making its context", api.create as usize, [device.as_raw(), (&raw mut handle).cast(), std::ptr::null(), std::ptr::null()]) };
+    if result < SUCCESS || handle.is_null() {
+        return Err(format!("the runtime refused it ({})", result_name(result)));
+    }
+    // SAFETY: the context just made; a callback that lives for the program.
+    unsafe { (api.logging)(handle, 2, Some(log)) };
+    CREATED.fetch_add(1, Relaxed);
+    Ok(Runtime { handle, state: Mutex::new(State::default()) })
+}
+
+/// The runtime's shaders for `flags`, compiled by the driver unless its cache has them: 8 to 38 s
+/// the first time on an RX 5700, some milliseconds after.
+fn build(api: &Api, runtime: &Runtime, flags: u32) -> i32 {
+    // (For tests: a driver that takes this many seconds.)
+    static SLOW: OnceLock<u64> = OnceLock::new();
+    let slow = *SLOW.get_or_init(|| {
+        std::env::var("LARP_TEST_XESS_BUILD_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    });
+    if slow != 0 {
+        tracing::warn!(s = slow, "XeSS: its shaders are held up (LARP_TEST_XESS_BUILD_S)");
+        std::thread::sleep(std::time::Duration::from_secs(slow));
+    }
+    // SAFETY: a context the runtime made, no pipeline library.
+    unsafe { guarded("building its pipelines", api.build as usize, [runtime.handle as _, std::ptr::null(), 1 as _, flags as usize as _]) }
+}
+
+/// The init flags the title's contexts get (its create flags are 0x29 in every log).
+const WARM_FLAGS: u32 = INVERTED_DEPTH | ENABLE_AUTOEXPOSURE;
+
+/// Something made once on a thread of its own, for one taker.
+struct Warming<T> {
+    /// 0: not begun; 1: being made; 2: done.
+    stage: AtomicU32,
+    made: Mutex<Option<T>>,
+    done: std::sync::Condvar,
+}
+
+impl<T: Send + 'static> Warming<T> {
+    const fn new() -> Self {
+        Self { stage: AtomicU32::new(0), made: Mutex::new(None), done: std::sync::Condvar::new() }
+    }
+
+    /// Begins it with `make`, once.
+    fn begin(&'static self, make: impl FnOnce() -> Option<T> + Send + 'static) {
+        if self.stage.load(Relaxed) != 0 || self.stage.swap(1, Relaxed) != 0 {
+            return;
+        }
+        /// Done however the thread ends: a taker never waits for one that is gone.
+        struct Ends<T: Send + 'static>(&'static Warming<T>, Option<T>);
+        impl<T: Send + 'static> Drop for Ends<T> {
+            fn drop(&mut self) {
+                let mut made = self.0.made.lock().unwrap_or_else(|e| e.into_inner());
+                *made = self.1.take();
+                self.0.stage.store(2, Relaxed);
+                self.0.done.notify_all();
+            }
+        }
+        let ends = Ends(self, None);
+        // (A thread refused drops the closure, and `ends` with it.)
+        let _ = std::thread::Builder::new().name("larp-xess-warm".into()).spawn(move || {
+            let mut ends = ends;
+            ends.1 = make();
+        });
+    }
+
+    fn under_way(&self) -> bool {
+        self.stage.load(Relaxed) == 1
+    }
+
+    /// What was made, for the first who asks; waits for it while it is being made.
+    fn take(&self) -> Option<T> {
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        while self.under_way() {
+            made = self.done.wait(made).unwrap_or_else(|e| e.into_inner());
+        }
+        made.take()
+    }
+}
+
+static WARMING: Warming<Runtime> = Warming::new();
+
+/// Begins, once, a context whose shaders the driver compiles away from the title's threads. The
+/// title makes its upscaler's context on its render thread inside a frame reset: with the
+/// shaders compiled there no frame began for up to 38 s, and the title's watchdog ends the game
+/// after 30.
+pub(crate) fn warm() {
+    let (Some(api), Some(host)) = (API.get(), crate::host::host()) else { return };
+    WARMING.begin(move || {
+        let started = std::time::Instant::now();
+        let runtime = match new_runtime(api, &host.device) {
+            Ok(runtime) => runtime,
+            Err(why) => {
+                tracing::warn!("XeSS: no context to make its shaders ahead with: {why}");
+                return None;
+            }
+        };
+        let built = build(api, &runtime, WARM_FLAGS);
+        tracing::info!(
+            pipelines = %result_name(built),
+            ms = started.elapsed().as_millis() as u64,
+            "XeSS: shaders made ahead, away from the title's threads"
+        );
+        (built >= SUCCESS).then_some(runtime)
+    });
+}
+
+/// Whether [`warm`]'s shaders are still being made.
+pub(crate) fn warming() -> bool {
+    WARMING.under_way()
+}
+
 /// `ffxCreateContext` for XeSS: a runtime context for the title's flags and
 /// sizes (`ffxCreateContextDescUpscale`: flags at 0x10, the largest render
 /// size at 0x14, the output size at 0x1C), its pipelines built now.
@@ -717,30 +851,32 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         refused("no XeSS runtime or host device".to_owned());
         return (ctx, FFX_ERROR);
     };
-    let mut handle: Handle = std::ptr::null_mut();
-    // SAFETY: the host device and an out pointer.
-    let result = unsafe { (api.create)(host.device.as_raw(), &mut handle) };
-    if result < SUCCESS || handle.is_null() {
-        refused(format!("the runtime refused it ({})", result_name(result)));
-        return (ctx, FFX_ERROR);
-    }
-    // SAFETY: the context just made; a callback that lives for the program.
-    unsafe { (api.logging)(handle, 2, Some(log)) };
-    let runtime = Arc::new(Runtime { handle, state: Mutex::new(State::default()) });
-    CREATED.fetch_add(1, Relaxed);
+    let started = std::time::Instant::now();
+    // The context whose shaders were made ahead, or one of its own.
+    let warmed = WARMING.take();
+    let waited_ms = started.elapsed().as_millis() as u64;
+    let ahead = warmed.is_some();
+    let runtime = match warmed.map_or_else(|| new_runtime(api, &host.device), Ok) {
+        Ok(runtime) => Arc::new(runtime),
+        Err(why) => {
+            refused(why);
+            return (ctx, FFX_ERROR);
+        }
+    };
     // The pipelines for the flags the first dispatch most likely asks (no
     // exposure texture where the title asks for auto exposure), built
     // before the title's first frame needs them.
     let predicted = init_flags(flags, flags & FFX_AUTO_EXPOSURE == 0);
     let started = std::time::Instant::now();
-    // SAFETY: a context the runtime made, no pipeline library.
-    let built = unsafe { (api.build)(handle, std::ptr::null_mut(), true, predicted) };
+    let built = if ahead && predicted == WARM_FLAGS { SUCCESS } else { build(api, &runtime, predicted) };
     tracing::info!(
         flags = format_args!("{flags:#x}"),
         max_render = format_args!("{}x{}", max_render[0], max_render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
         preset = quality_name,
         pipelines = %result_name(built),
+        made_ahead = ahead,
+        waited_ms,
         build_ms = started.elapsed().as_millis() as u64,
         "XeSS: the title's upscaler context made"
     );
@@ -839,6 +975,10 @@ pub(crate) fn dispatch(
         Some(flags) => flags,
         None => {
             let flags = init_flags(ctx.flags, exposure.is_some());
+            if s.init_failed == Some(flags) {
+                SKIPPED.fetch_add(1, Relaxed);
+                return Err(());
+            }
             let params = InitParams {
                 output: ctx.output,
                 quality: ctx.quality,
@@ -859,9 +999,10 @@ pub(crate) fn dispatch(
             memory("right before the XeSS context is initialised");
             // SAFETY: a context the runtime made and parameters alive for
             // the call.
-            let result = unsafe { (api.init)(runtime.handle, &params) };
+            let result = unsafe { guarded("initialising", api.init as usize, [runtime.handle as _, (&raw const params).cast(), std::ptr::null(), std::ptr::null()]) };
             memory("right after the XeSS context is initialised");
             if result < SUCCESS {
+                s.init_failed = Some(flags);
                 once_failed("initialising", result);
                 return Err(());
             }
@@ -882,14 +1023,22 @@ pub(crate) fn dispatch(
     ];
     if s.velocity_scale != scale {
         // SAFETY: an initialised context.
-        unsafe { (api.velocity_scale)(runtime.handle, scale[0], scale[1]) };
+        let result = unsafe { (api.velocity_scale)(runtime.handle, scale[0], scale[1]) };
+        if result < SUCCESS {
+            once_failed("setting the velocity scale", result);
+            return Err(());
+        }
         s.velocity_scale = scale;
     }
     let multiplier =
         if d.pre_exposure.is_finite() && d.pre_exposure > 0.0 { 1.0 / d.pre_exposure } else { 1.0 };
     if s.exposure_multiplier != multiplier {
         // SAFETY: an initialised context.
-        unsafe { (api.exposure_multiplier)(runtime.handle, multiplier) };
+        let result = unsafe { (api.exposure_multiplier)(runtime.handle, multiplier) };
+        if result < SUCCESS {
+            once_failed("setting the exposure multiplier", result);
+            return Err(());
+        }
         s.exposure_multiplier = multiplier;
     }
     let jitter = if negate_jitter() { [-d.jitter[0], -d.jitter[1]] } else { d.jitter };
@@ -944,7 +1093,7 @@ pub(crate) fn dispatch(
     crate::cardzones::own(list, "layer: upscaler (XeSS)");
     // SAFETY: an initialised context, an open host list and live host
     // resources in the states the runtime asks.
-    let result = unsafe { (api.execute)(runtime.handle, list.list().as_raw(), &params) };
+    let result = unsafe { guarded("executing", api.execute as usize, [runtime.handle as _, list.list().as_raw(), (&raw const params).cast(), std::ptr::null()]) };
     if let Some(clean) = sanitized_color {
         unsafe {
             list.list().ResourceBarrier(&[sanitizer_transition(
@@ -996,10 +1145,35 @@ mod tests {
         assert_eq!(preset(1.0 / 0.58).0, 102); // balanced
         assert_eq!(preset(2.0).0, 102); // performance, 1/2
         assert_eq!(preset(3.0).0, 100); // ultra performance, 1/3
+        assert_eq!(preset(f32::NAN).0, 103);
+        assert_eq!(preset(0.0).0, 103);
+    }
+
+    /// Whoever comes while it is made waits for it and gets it; it is made once, for one taker;
+    /// and one whose making fails leaves nobody waiting.
+    #[test]
+    fn what_is_made_ahead_goes_to_one_taker() {
+        static W: Warming<u32> = Warming::new();
+        assert_eq!(W.take(), None, "not begun");
+        W.begin(|| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            Some(7)
+        });
+        W.begin(|| unreachable!("once"));
+        assert!(W.under_way());
+        assert_eq!(W.take(), Some(7));
+        assert!(!W.under_way());
+        assert_eq!(W.take(), None);
+
+        static FAILS: Warming<u32> = Warming::new();
+        FAILS.begin(|| std::panic::resume_unwind(Box::new(())));
+        assert_eq!(FAILS.take(), None);
+        assert!(!FAILS.under_way());
     }
 
     #[test]
     fn flags_follow_the_title() {
+        assert_eq!(init_flags(0x29, false), WARM_FLAGS);
         // The title's 0x29: HDR, inverted depth, auto exposure.
         assert_eq!(init_flags(0x29, false), INVERTED_DEPTH | ENABLE_AUTOEXPOSURE);
         assert_eq!(init_flags(0x29, true), INVERTED_DEPTH | ENABLE_AUTOEXPOSURE);

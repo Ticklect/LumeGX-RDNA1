@@ -254,7 +254,8 @@ impl App {
     ) {
         let tone = self.color();
         let p = ui.painter();
-        let (vs, names) = self.choices(key);
+        let choices = self.choices(key);
+        let (vs, names) = &*choices;
         let val = self.label_of(key, self.s.get(key));
         let res = if enabled {
             hit(ui, r, ("choose", key))
@@ -323,6 +324,12 @@ impl App {
         }
     }
     fn switch(&mut self, ui: &egui::Ui, r: Rect, key: &str, title: &str, note: &str, gl: &str) {
+        let on = self.s.on(key);
+        self.switch_value(ui, r, key, title, note, gl, on);
+    }
+
+    /// [`Self::switch`] showing `on`, which may differ from the choice kept: only a click changes that.
+    fn switch_value(&mut self, ui: &egui::Ui, r: Rect, key: &str, title: &str, note: &str, gl: &str, mut on: bool) {
         let p = ui.painter();
         let a = self.color();
         let feature = self.highlights.find(self.page, key);
@@ -340,7 +347,6 @@ impl App {
             toggle_hovered = toggle.hovered();
         }
         let res = hit(ui, main, ("switch", key)).on_hover_text(self.t(note)).on_disabled_hover_text(self.t(note));
-        let mut on = self.s.on(key);
         if res.clicked() || toggle_clicked {
             on = !on;
             self.s.set(key, if on { "on" } else { "off" });
@@ -1420,6 +1426,8 @@ impl App {
             "\u{e950}",
             true,
         );
+        let row = slot(ui, 64.);
+        self.choose(ui, cell(row, 0, 2), "texture_memory", ("texture_memory", "texture_memory_note"), "\u{e950}", true);
         let r = slot(ui, 56.);
         if self.action(
             ui,
@@ -1514,17 +1522,18 @@ impl App {
         self.group(ui, self.t("grp_draws"));
         let row = slot(ui, 70.);
         self.choose(ui, cell(row, 0, 2), "recording_threads", ("beta_workers", "beta_workers_note"), "\u{e950}", true);
-        // The game's async compute runs only with its own five threads: off and dimmed with more, and
-        // with automatic, which is never five.
+        // The game's async compute runs only with its own five threads: shown off and dimmed with more,
+        // and with automatic, which is never five. The choice itself is kept, and is there again with five.
         let mut side = ui.new_child(egui::UiBuilder::new().max_rect(cell(row, 1, 2)));
-        let note = if self.s.get("recording_threads") == "5" {
+        let five = self.s.get("recording_threads") == "5";
+        let note = if five {
             "async_compute_note"
         } else {
-            self.s.set("async_compute", "off");
             side.disable();
             "async_compute_five"
         };
-        self.switch(&side, cell(row, 1, 2), "async_compute", "async_compute", note, "\u{e945}");
+        let on = five && self.s.on("async_compute");
+        self.switch_value(&side, cell(row, 1, 2), "async_compute", "async_compute", note, "\u{e945}", on);
         let row = slot(ui, 70.);
         self.switch(ui, cell(row, 0, 2), "cpu_reuse", "beta_reuse", "beta_reuse_note", "\u{e895}");
         self.switch(ui, cell(row, 1, 2), "mesh_defer", "beta_defer", "beta_defer_note", "\u{e8b1}");
@@ -1571,6 +1580,8 @@ impl App {
             "\u{e767}",
             true,
         );
+        let row = slot(ui, 70.);
+        self.choose(ui, cell(row, 0, 2), "shader_notice", ("shader_notice", "shader_notice_note"), "\u{e7e7}", true);
         self.pad(ui);
         self.group(ui, self.t("extra_title"));
         let row = slot(ui, 54.);

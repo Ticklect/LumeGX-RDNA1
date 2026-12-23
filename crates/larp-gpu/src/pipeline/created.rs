@@ -267,6 +267,32 @@ struct Disk {
 
 static DISK: Mutex<Option<Disk>> = Mutex::new(None);
 
+/// Only NotFound describes a new catalogue. Treating permission/sharing/I/O errors
+/// as empty gives append an offset of zero against an existing catalogue.
+fn read_or_new(path: &Path) -> std::io::Result<Vec<u8>> {
+    match std::fs::read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        result => result,
+    }
+}
+
+fn read_disk(dir: &Path) -> std::io::Result<Disk> {
+    let (records, whole) = parse(&read_or_new(&dir.join(FILE))?);
+    let mut shaders = HashSet::new();
+    let shaders_whole = visit_shaders(&read_or_new(&dir.join(SHADERS_FILE))?, |hash, _| {
+        shaders.insert(hash.to_hex()[..16].to_owned());
+    });
+    Ok(Disk {
+        keys: records.iter().map(Listed::key).collect(),
+        whole,
+        shaders,
+        shaders_whole,
+        quads: quads(),
+        drawn_rewritten: false,
+        dispatched: dispatched(),
+    })
+}
+
 /// Writes `bodies`, each behind its length, at `whole` of the file at
 /// `path` (behind `tag` in a new file); the file's length then.
 fn append<'a>(
@@ -276,8 +302,15 @@ fn append<'a>(
     bodies: impl Iterator<Item = &'a [u8]>,
 ) -> std::io::Result<u64> {
     let mut file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
-    file.set_len(whole)?;
-    file.seek(SeekFrom::End(0))?;
+    match file.metadata()?.len().cmp(&whole) {
+        std::cmp::Ordering::Greater => file.set_len(whole)?, // drop a torn tail
+        // Never extend a short file with zeros up to a stale writer offset.
+        std::cmp::Ordering::Less => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+        // Ordinary append, including a container file with a live read mapping:
+        // don't request SetEndOfFile to the size the file already has.
+        std::cmp::Ordering::Equal => {}
+    }
+    file.seek(SeekFrom::Start(whole))?;
     // A cold cache can contain hundreds of MB. Stream the existing bytes
     // instead of collecting a second complete file in the writer.
     let mut out = std::io::BufWriter::with_capacity(256 * 1024, file);
@@ -305,6 +338,17 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     let dir = super::blobs::dir()?;
     // Held over the writes: one save at a time.
     let mut disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
+    if disk.is_none() {
+        if !waiting() {
+            return None;
+        }
+        // A transient read error is not an empty cache. Retry before draining
+        // the producer queues or touching either file's end offset.
+        match read_disk(dir) {
+            Ok(initial) => *disk = Some(initial),
+            Err(e) => return Some(Err(e)),
+        }
+    }
     let (fresh, fresh_shaders, fresh_quads, fresh_drawn, fresh_dispatched) = {
         let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
         let noted = noted.as_mut()?;
@@ -324,22 +368,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     {
         return None;
     }
-    let disk = disk.get_or_insert_with(|| {
-        let (records, whole) = parse(&std::fs::read(dir.join(FILE)).unwrap_or_default());
-        let mut shaders = HashSet::new();
-        let shaders_whole = visit_shaders(&std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default(), |hash, _| {
-            shaders.insert(hash.to_hex()[..16].to_owned());
-        });
-        Disk {
-            keys: records.iter().map(Listed::key).collect(),
-            whole,
-            shaders,
-            shaders_whole,
-            quads: quads(),
-            drawn_rewritten: false,
-            dispatched: dispatched(),
-        }
-    });
+    let disk = disk.as_mut()?;
     let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|s| !disk.shaders.contains(&s.hash)).collect();
     let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(key)).collect();
     let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
@@ -772,6 +801,55 @@ mod tests {
     }
 
     #[test]
+    fn catalogue_retry_and_stale_offsets_do_not_destroy_warm_records() {
+        let dir = std::env::temp_dir().join(format!("larp-cache-retry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("records");
+        let _ = std::fs::remove_file(&path);
+        assert!(read_or_new(&path).unwrap().is_empty()); // fresh
+        assert!(read_or_new(&dir).is_err()); // an I/O failure, not a new file
+        let one = append(&path, 0, TAG, [b"one".as_slice()].into_iter()).unwrap();
+        let warm = std::fs::read(&path).unwrap();
+        assert_eq!(append(&path, one + 1, TAG, [b"lost".as_slice()].into_iter()).unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(std::fs::read(&path).unwrap(), warm);
+        // Windows' in-use container view holds the original file prefix. A
+        // successful ordinary append must not resize that mapped prefix.
+        #[cfg(windows)]
+        let map = super::super::kept::Mapping::of(&std::fs::File::open(&path).unwrap()).unwrap();
+        let two = append(&path, one, TAG, [b"two".as_slice()].into_iter()).unwrap();
+        assert_eq!(two, one + 7);
+        assert!(std::fs::read(&path).unwrap().starts_with(&warm));
+        #[cfg(windows)]
+        {
+            assert_eq!(&map[..], &warm[..]);
+            drop(map);
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_shader_catalogue_read_leaves_the_other_catalogue_for_retry() {
+        let dir = std::env::temp_dir().join(format!("larp-cache-read-error-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(FILE);
+        let shader_file = dir.join(SHADERS_FILE);
+        // Header + one valid zero-stage/no-stream recipe.
+        let end = append(&file, 0, TAG, [b"\0\0".as_slice()].into_iter()).unwrap();
+        let original = std::fs::read(&file).unwrap();
+        std::fs::create_dir(&shader_file).unwrap(); // both Windows and Unix refuse a byte read
+        assert!(read_disk(&dir).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        std::fs::remove_dir(&shader_file).unwrap();
+        let disk = read_disk(&dir).unwrap();
+        assert_eq!(disk.whole, end);
+        assert_eq!(disk.shaders_whole, 0);
+        assert_eq!(disk.keys.len(), 1);
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn drawn_list_reads_lines_of_the_first_builds_as_this_session() {
         // The first builds wrote the key alone; blank lines and a line a
         // kill cut short (a key without its number) read as keys.
@@ -1031,6 +1109,98 @@ mod tests {
             }
         }
         println!("pixel programs in the live-quads form: {form}; dxil {bytes_live} -> {bytes_left} bytes in all");
+    }
+
+    /// The title's creations as a table, for the shipped list to be made from players' logs, which
+    /// name waits by their programs and not by key (`docs/shipped-pipelines.md`): written to
+    /// `LARP_LIST_OUT`, a line each in the order created.
+    #[test]
+    #[ignore = "offline: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
+    fn the_creations_as_a_table() {
+        use std::fmt::Write as _;
+        let (Some(dir), Some(out)) = (std::env::var_os("LARP_LIST_BENCH_DIR"), std::env::var_os("LARP_LIST_OUT")) else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
+        let mut stored = ListedShaders::new(&bytes);
+        let list = parse(&std::fs::read(dir.join(FILE)).unwrap()).0;
+        let mut text = String::from("key\tvariant\tstate\tshaders\tbytes\tnames\tleavable\ttargets\n");
+        for listed in &list {
+            let shaders: Option<Vec<_>> = listed.shaders.iter().map(|(stage, hash)| stored.resolve(stage, hash)).collect();
+            let Some(shaders) = shaders else { continue };
+            let graphics = listed.graphics();
+            let targets = graphics.as_ref().map(|g| g.target_set()).unwrap_or_default().replace(['\t', '\n'], " ");
+            let p = super::super::make::Pending::new(shaders, graphics);
+            let _ = writeln!(text, "{}\t{}\t{targets}", p.key(), p.table_columns());
+        }
+        std::fs::write(out, text).unwrap();
+        println!("{} creations", list.len());
+    }
+
+    /// Every key of the shipped list is one the title creates, as this cache's list has its
+    /// creations: a variant's is made from its pipeline's.
+    #[test]
+    #[ignore = "offline: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
+    fn the_shipped_keys_are_of_pipelines_the_title_creates() {
+        let Some(dir) = std::env::var_os("LARP_LIST_BENCH_DIR").map(std::path::PathBuf::from) else { return };
+        let created: HashSet<String> = parse(&std::fs::read(dir.join(FILE)).unwrap()).0.iter().map(Listed::key).collect();
+        let variants: HashSet<String> = created.iter().map(|k| super::super::make::quad_key(k)).collect();
+        let text = include_str!("../../../larp-game/src/hot_pipelines/b99f876b74d4a77f.txt");
+        let mut unknown = std::collections::BTreeMap::new();
+        let mut of = std::collections::BTreeMap::new();
+        for (kind, key) in text.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once(' ')) {
+            let key = key.split(' ').next().unwrap();
+            *of.entry(kind).or_insert(0) += 1;
+            if !created.contains(key) && !(kind == "g" && variants.contains(key)) {
+                *unknown.entry(kind).or_insert(0) += 1;
+            }
+        }
+        // Each of the late forms is the title's own pipeline to the last bit of its state.
+        let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
+        let mut stored = ListedShaders::new(&bytes);
+        let shipped = super::super::shipped::parse(text);
+        let mut late = 0;
+        for listed in parse(&std::fs::read(dir.join(FILE)).unwrap()).0.iter().filter(|l| shipped.late.contains_key(&l.key())) {
+            let shaders = listed.shaders.iter().map(|(stage, hash)| stored.resolve(stage, hash)).collect::<Option<Vec<_>>>().unwrap();
+            for form in super::super::make::late_forms(&super::super::make::Pending::new(shaders, listed.graphics()), &shipped) {
+                assert!(created.contains(form.key()), "{}", listed.key());
+                late += 1;
+            }
+        }
+        assert_eq!(late, shipped.late.values().map(Vec::len).sum::<usize>());
+        println!("{} creations; keys by kind {of:?}, not among them {unknown:?}", created.len());
+        // (a few were gathered on another card, whose formats differ: `crate::resource::target_format`)
+        assert!(unknown.iter().all(|(kind, n)| *kind == "g" && *n < 20));
+    }
+
+    /// What a first start is held for by the rule itself: each pipeline the title creates before its
+    /// world, its lane, and by family how many programs those bring and what they cost.
+    #[test]
+    #[ignore = "offline: LARP_LIST_BENCH_DIR is a private, populated pipeline cache; alone, with LARP_PIPELINE_HOLD=drawn"]
+    fn what_a_first_start_is_held_for() {
+        use super::super::make::{held_for, Pending};
+        const FIRST: usize = 83_498;
+        let Some(dir) = std::env::var_os("LARP_LIST_BENCH_DIR").map(std::path::PathBuf::from) else { return };
+        super::super::shipped::use_list(include_str!("../../../larp-game/src/hot_pipelines/b99f876b74d4a77f.txt"));
+        let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
+        let mut stored = ListedShaders::new(&bytes);
+        let mut rows = std::collections::BTreeMap::<_, [u64; 3]>::new();
+        let mut programs = HashSet::new();
+        let mut all: Vec<_> = Vec::new();
+        for listed in parse(&std::fs::read(dir.join(FILE)).unwrap()).0.iter().take(FIRST) {
+            let shaders = listed.shaders.iter().map(|(stage, hash)| stored.resolve(stage, hash)).collect::<Option<Vec<_>>>().unwrap();
+            let own: Vec<String> = listed.shaders.iter().filter(|s| s.0 != "vertex").map(|s| s.1.clone()).collect();
+            all.push((held_for(&Pending::new(shaders, listed.graphics())), own));
+        }
+        all.sort_by_key(|((lane, ..), _)| *lane);
+        for ((lane, family, ms), own) in all {
+            assert!(lane != "3 later" || family == "World" && ms < 500, "{family} {ms} {own:?}");
+            let new = own.into_iter().filter(|h| programs.insert(h.clone())).count() as u64;
+            let row = rows.entry((lane, family)).or_default();
+            *row = [row[0] + 1, row[1] + new, row[2] + if new == 0 { 0 } else { u64::from(ms) }];
+        }
+        for ((lane, family), [n, programs, ms]) in rows {
+            println!("{lane} | {family} | {n} | {programs} | {} s", ms / 1000);
+        }
     }
 
     #[test]

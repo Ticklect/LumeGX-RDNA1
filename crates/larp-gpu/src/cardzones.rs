@@ -276,10 +276,20 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
     }
 }
 
-/// [`mark`] for work of the layer's own, by its name.
+/// [`mark`] for work of the layer's own, by its name. The list also keeps the name among its programs, for the
+/// report of a lost card: a list with a pass of ours and no program of the title's else says nothing there.
 #[inline(always)]
 pub(crate) fn own(list: &HostList, name: &'static str) {
+    if reported(name) {
+        list.used_pipeline(name);
+    }
     mark(list, name.as_ptr() as u64, || Cow::Borrowed(name));
+}
+
+/// Whether a list's report names this work: a pass of the layer's, but the batches of mesh records, whose programs the
+/// list has already and which come hundreds of times a frame.
+fn reported(name: &str) -> bool {
+    name.starts_with("layer: ") && !name.starts_with("layer: mesh records")
 }
 
 /// A mark of `zones`, the marks of `list`, open.
@@ -1054,4 +1064,11 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
         Some(name) => Cow::Owned(name.clone()),
         None => Cow::Owned(format!("{stage} {hash}")),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_lost_cards_report_names_the_layers_passes() {
+    assert!(reported("layer: screen probes, trace") && reported("layer: ambient fill"));
+    assert!(!reported("layer: mesh records batch, draws") && !reported(START));
 }

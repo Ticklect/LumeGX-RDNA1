@@ -73,8 +73,8 @@ refuse such cards at startup): **build this branch.**
    ```powershell
    .\play-rx5700xt.cmd "C:\path\to\game_scarlett_master.exe"
    ```
-   It runs as a Series S with a 3000 MB stream budget (`LARP_STREAM_BUDGET`; 2500 or 2000 if VRAM runs
-   out, 1500 starved the title), `LARP_PIPELINE_HOLD=drawn` and two background pipeline workers
+   It runs as a Series S with a stream budget sized to the card (`LARP_STREAM_BUDGET=auto`, 3000 MB on 8 GB;
+   leave it there: with less, models and characters load late or not at all, and VRAM falls by only part of it), `LARP_PIPELINE_HOLD=drawn` and two background pipeline workers
    (more took the four cores the game needs).
 
 The first start of a new build compiles the game's pipelines: some 60,000 at the title and about
@@ -114,7 +114,7 @@ changed translates every shader again.
 | `LARP_CARD_TIMES=1` | The card's time per pass in the log |
 | `LARP_RECORD_TIMES=1` | The CPU time the title's threads spend in the layer's commands, by kind, with binds, tables and root views split into their parts |
 | `card memory:` lines | Every 10 s: the card's own memory and the PC's memory shared with it, the layer's five largest pools |
-| `LARP_D3D12_DRED` | Device-removed data; turns on by itself for one run after a run that ended in a GPU failure |
+| `LARP_D3D12_DRED` | Device-removed data; turns on by itself after a run that ended in a GPU failure, until a run has ended in order |
 
 ---
 
@@ -126,6 +126,18 @@ Both the **untouched original `larp` release (`1c2a608`)** and the upstream **Co
 |---|---|---|
 | **Enhanced Fork** | [`main`](https://github.com/gamingwithhomie/larp/tree/main) / [**Latest Release**](https://github.com/gamingwithhomie/larp/releases/latest) | [Download Enhanced Source (.zip)](https://github.com/gamingwithhomie/larp/archive/refs/heads/main.zip) |
 | **Original Stock `larp` (`1c2a608`)** | [`stock-original`](https://github.com/gamingwithhomie/larp/tree/stock-original) / [`v1c2a608-stock-original`](https://github.com/gamingwithhomie/larp/releases/tag/v1c2a608-stock-original) | [Download Stock Source (.zip)](https://github.com/gamingwithhomie/larp/archive/refs/tags/v1c2a608-stock-original.zip) |
+
+---
+
+## Graphics cards that cannot run it
+
+The game's renderer needs **D3D12 enhanced barriers** from the card's driver, and nothing in LumeGX can stand in for them.
+
+- **Radeon RX 400 and RX 500** (such as the RX 580 and RX 590) and **older Intel graphics** (such as UHD): their drivers do not have them.
+- **Radeon RX Vega**: some drivers have them and some do not. Where they are there, the game may still lose the card.
+- **Radeon RX 5000 and newer**: supported. If one is refused, update its driver, and check that `bin\D3D12\D3D12Core.dll` is there.
+
+Such a PC gets the message `LumeGX cannot use this PC's graphics` before the game starts, with what each card lacks.
 
 ---
 
@@ -153,12 +165,12 @@ Both the **untouched original `larp` release (`1c2a608`)** and the upstream **Co
 
 | Symptom / Error | Cause & Fix |
 |---|---|
-| **`exit -2005270523`** (`0x887A0005` after loading screen) | **GPU Device Removed.** On NVIDIA, run `& "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048` (or `1024`) from **Admin PowerShell**. On 8–12 GB cards, use `series-s.cmd` and set `stream_budget = 2500` in `options.ini`. |
+| **`exit -2005270523`** (`0x887A0005` after loading screen) | **GPU Device Removed.** On NVIDIA, run `& "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048` (or `1024`) from **Admin PowerShell**. On 8–12 GB cards, use `series-s.cmd`, a lighter upscaler mode or a lower resolution, no frame generation, and leave `stream_budget = auto`. |
 | **`DXGI_ERROR_DEVICE_HUNG`** (`0x887A0006`) on an **RX 5000 (RDNA 1)** | Use a build of this branch with `LARP_PS_NONUNIFORM_FIRST_LANE` on (the default there). If a hang comes back, `LARP_SKINNED_RECORDS=0` leaves peds and vehicles out; the next run turns `LARP_D3D12_DRED` on by itself, so send that run's log. |
 | **No mesh shaders / missing geometry on an RX 5000** | Builds without mesh records drop every mesh dispatch there. Build this branch; the log says `mesh programs: run as compute programs`. |
 | **Rooms too dark or blown out on a card without ray tracing** | The ambient fill stands in for ray-traced bounce light: `LARP_AMBIENT_FILL=<share>` (0.15 by default, `0` off), or `LARP_AMBIENT_FILL_SWEEP=1` to pick one by eye. |
 | **`exit -1073741819`** (`0xC0000005` on **AMD RX 9060 XT / 9070 / 9070 XT**) | **AMD `amdxc64` shader compiler crash.** Replace `Larp\bin\larp.exe` with [**v2+**](https://github.com/gamingwithhomie/larp/releases/latest) AND **delete the entire `Larp\cache` folder** before launching so broken cached DXIL is rebuilt. |
-| **`exit -1073740791`** (`WaterTarget: no host copy`) | **Wrong GPU or out of VRAM.** Force `Larp\bin\larp.exe` to **High Performance** in Windows Graphics Settings (fixes laptops/iGPUs), launch `series-s.cmd`, and set `stream_budget = 2000` in `options.ini`. |
+| **`exit -1073740791`** (`WaterTarget: no host copy`) | **Wrong GPU or out of VRAM.** Force `Larp\bin\larp.exe` to **High Performance** in Windows Graphics Settings (fixes laptops/iGPUs), launch `series-s.cmd`, use a lighter upscaler mode or a lower resolution, and leave `stream_budget = auto`. |
 | **`exit -2147483645`** (`+0x3e42541` in `crashes.log` after title screen) | **Missing texture DB file.** Verify `<game_dir>\data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes) exists — some repacks omit the `graphics\` subfolder. |
 | **`exit -2147483645`** (`+0x247af2d` at `System Init`, Frame 0) | **Custom output resolution assert.** **Fixed in [v4+](https://github.com/gamingwithhomie/larp/releases/latest)** (`2560x1440`, `1920x1080`, `1664x936`, `1280x720` now launch cleanly via legacy UI layout + 2 MiB-aligned UI pool sizing). On older builds, delete `resolution = ...` from `settings.ini`. |
 | **`exit -2147483645`** (`+0x2279daa` while loading a save on an 8 GB card) | **The title's deadlock check during a streaming pause.** Fixed here: the lowered stream budget is lent back while the title waits (`LARP_STREAM_LOAN`). |
@@ -176,6 +188,8 @@ If you hit an issue not covered above, generate a sanitized log archive (your **
 ```powershell
 & "C:\path\to\Larp\bin\larp.exe" zip-logs
 ```
+
+[Sending logs that can actually be used](docs/log-submission.md) says what else a report needs.
 
 Attach the generated `Larp\logs\larp-logs-*.zip` to your report, along with your GPU, driver version, CPU, RAM, and launcher (`series-s` / `series-x` / `play-rx5700xt.cmd`).
 
@@ -197,7 +211,7 @@ Attach the generated `Larp\logs\larp-logs-*.zip` to your report, along with your
 
 - **The title's graphics heap written straight into card memory** where Resizable BAR is on (`LARP_FED_MAPPED`).
 - **Streaming pause loan** (`LARP_STREAM_LOAN`): no deadlock check while loading a save on an 8 GB card.
-- **Device-removed data on by itself** for one run after a GPU failure.
+- **Device-removed data on by itself** after a GPU failure, until a run has ended in order.
 - **`lod_scale` held** at what F10 asks (larpcity #1937).
 
 ### Earlier larp-amd releases (RDNA 2 and 3)
@@ -237,10 +251,17 @@ Requirements: Windows 10/11 x64, Rust `1.98.1` (pinned by [`rust-toolchain.toml`
 cargo build --release -p larp
 ```
 
+Or `.\build-windows.cmd`, which first checks that everything needed is there, says what is missing and asks before
+any download ([Building on Windows](docs/building-windows.md)).
+
 The build writes `target\release\larp.exe` and compiles the replacement shaders into
 `target\shader-replace`. To run it from the repository on an RDNA 1 card, add the Agility SDK and
 FSR DLLs as in [Running on an RX 5700 XT](#running-on-an-rx-5700-xt); otherwise copy `larp.exe`
 into your `Larp\bin\` folder.
+
+For the fixes of FSR 3.1 frame generation round the player's car, run `tools\fetch-ffx.ps1` once before the
+build: it fetches 13 files of AMD's FidelityFX SDK. Without them the build warns and leaves those fixes out
+([patches](patches/README.md)). Release builds need them.
 
 ---
 
@@ -248,28 +269,35 @@ into your `Larp\bin\` folder.
 
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors (`GPL-3.0-or-later`).
 - **[gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)**, **[larp-amd](https://github.com/iceboerg00/larp-amd)** and **[larpcity/larp](https://github.com/larpcity/larp)** and their contributors.
+- **[larpcity/larp](https://github.com/larpcity/larp)**, c0ldpiston, for the fixes of FSR 3.1 frame generation round the player's car ([patches](patches/README.md)), and MrHumanRebel, for the approach to compacting the textures' heaps; with changed shaders of AMD's **[FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)** (`MIT`, see [NOTICE](NOTICE)).
 - **[clancy-larp](https://github.com/ka1qux/clancy-larp)** by ka1qux and contributors, for the fed heap in card memory, the streaming pause loan and the automatic device-removed data.
 - **[Darner](https://github.com/tyr0nsur/Darner)** and contributors (`GPL-3.0-or-later`) for DualSense HID, button prompts, `nv-profile`, HDR10, exposure, AMD `amdxc64` fixes, mouse and keyboard, Z-ROX controller hold, and the layout of the F10 menu, which follows its F1 menu (the colours are our own).
 - **[Old Wolf](https://github.com/bymsec/victory-rx580)** (VIctory for the RX 580), reviewed for its fixes to cards without mesh shaders or ray tracing ([review](docs/oldwolf-v0.3.3-review.md)).
 - **[Larp-Navi](https://github.com/kazin1898/Larp-Navi)** by kazin1898 and contributors (`GPL-3.0-or-later`) for MVFG frame generation (added there by Yve), the XeSS upscaler, and the switches for vignette, film grain and lens flares (by DrinkYourKoolAid and gamingwithhomie).
 - **[AURIX RX](https://github.com/1Pinex/AURIX-RX)** (`GPL-3.0`) for the rule for light hair and the launcher profiles' memory limits and density steps.
 - **[PengVIn](https://git.gtahub.st/joshdude/PengVIn)** (`GPL-3.0`), after Hufflez's Linux build, for where the game chooses its PS5 Pro preset.
-- **[VODKA](https://github.com/skuza-oss/vodka)** (`GPL-3.0`) for the far street lamps (PandaChanMan) and the reflections at the ultra quality (MarkPorohnja and others).
+- **[VODKA](https://github.com/skuza-oss/vodka)** (`GPL-3.0`) for the far street lamps (PandaChanMan) and the reflections at the ultra quality (MarkPorohnja and others), and for where a moved texture is exchanged while the textures' heaps are compacted.
 - **[Whiskey](https://github.com/nerofrizzy/Whiskey)** (`GPL-3.0`) by frizzynero for the sun's shadow tiles.
-- **[ReVIctory](https://github.com/ReTerryDavis/ReVIctory)** (`GPL-3.0`) for the idea of decoding sound on threads of its own.
+- **[ReVIctory](https://github.com/ReTerryDavis/ReVIctory)** (`GPL-3.0`) for the idea of decoding sound and computing reverb on threads of its own.
+- **[ravana](https://github.com/iamsandakelum/ravana)** (`GPL-3.0`) by Sandakelum Senevirathna for the finding that the game's heap of constants hands out memory outside itself when full, and for the idea of one set of threads for both kinds of sound work.
 - **[XCL](https://github.com/ivall/xcl)** by ivall and contributors (`GPL-2.0-only`) as behavioral reference.
 
-Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Licensed under **GPL-3.0-or-later**, with additional terms under sections 7(b) and 7(c) of the GPL for the material
+written by the LumeGX contributors. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
 ### Using LumeGX in your own project
 
 You are welcome to build on LumeGX, in part or as a whole. Under the GPL, if you pass on code or builds based on it:
 
-- keep the license, the [NOTICE](NOTICE) and the copyright notices that are there;
+- keep the license, the [NOTICE](NOTICE) and the copyright notices that are there, with LumeGX's project URL;
+- say reasonably and clearly that your version is derived from LumeGX-RDNA1, do not misrepresent where LumeGX's
+  material comes from, and do not let your own copyright notice imply that you wrote what you did not change (the
+  additional terms in the [NOTICE](NOTICE));
 - say that you changed it, and when;
 - make the source available under the GPL as well, for builds too.
 
-We also ask, as a courtesy, that you name LumeGX on your project's front page or README, with a link. One line is enough:
+Your own name and branding are fine. The simplest way to say where it comes from is one line on your project's front
+page or README, and we ask, as a courtesy, that you put it there:
 
 ```markdown
 Based on [LumeGX](https://github.com/gabztoo/LumeGX-RDNA1) and its contributors (GPL-3.0-or-later).

@@ -289,6 +289,31 @@ pub fn old_bc7_reading() -> bool {
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    decode_chunked(bc, src, dst, tables, usize::MAX, &mut || {})
+}
+
+/// [`decode`] in chunks of `chunk_blocks` blocks (at least 1), calling
+/// `yield_now` between chunks. A large texture is otherwise one
+/// non-preemptive unit (BC7 roughly 50-67 ms per MiB at the scalar rate
+/// below); the caller (a storage worker) yields the processor there so a
+/// frame thread is not queued behind a whole texture. The records buffer
+/// is one chunk's, not the whole texture's (for BC7 the records are
+/// twice the destination: a 4K texture's were some 32 MB allocated and
+/// zeroed per decode), and the lane state and the block history carry
+/// over the boundary untouched, so the decoded bytes are identical to
+/// [`decode`]'s. On an error the chunks before it are already written,
+/// where [`decode`] (one chunk) writes nothing on a lane error; a
+/// caller that fails the request on an error, as the storage worker
+/// does, never shows the destination either way.
+pub fn decode_chunked(
+    bc: u8,
+    src: &[u8],
+    dst: &mut [u8],
+    tables: &Tables,
+    chunk_blocks: usize,
+    yield_now: &mut dyn FnMut(),
+) -> Result<(), Error> {
+    let chunk_blocks = chunk_blocks.max(1);
     let block = match bc {
         1 | 4 => 8,
         3 | 5 | 6 | 7 => 16,
@@ -307,20 +332,37 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
     };
     let stride = widths.len() * per;
-    let mut records = vec![0u8; blocks * stride];
+    let chunk_blocks = chunk_blocks.min(blocks);
+    let mut records = vec![0u8; chunk_blocks * stride];
+    let mut schedule = Lanes::new(widths);
     let mut next = src.iter().copied();
-    lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
-    let records = records.chunks_exact(stride);
-    let out = dst.chunks_exact_mut(block);
+    // The block history of the format in use, made on its first chunk
+    // and carried over every boundary.
+    let mut plain_history: Option<Vec<Plain>> = None;
+    let mut bc6_history: Option<Vec<(Bc6Ep, Bc6Ix)>> = None;
+    let mut bc7_history: Option<Vec<(Bc7Ep, Bc7Ix)>> = None;
     let t = tables;
-    match bc {
-        1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
-        3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
-        4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
-        5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
-        6 => bc6(records, out, &t.bc6),
-        _ => bc7(records, out, t),
+    let mut start = 0;
+    while start < blocks {
+        let count = chunk_blocks.min(blocks - start);
+        let chunk = &mut records[..count * stride];
+        schedule.run(tables, per, count, |_| next.next(), chunk)?;
+        let records = chunk.chunks_exact(stride);
+        let out = dst[start * block..(start + count) * block].chunks_exact_mut(block);
+        match bc {
+            1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack, plain_history.get_or_insert_with(|| vec![Plain::default(); HISTORY]), start)?,
+            3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack, plain_history.get_or_insert_with(|| vec![Plain::default(); HISTORY]), start)?,
+            4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack, plain_history.get_or_insert_with(|| vec![Plain::default(); HISTORY]), start)?,
+            5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack, plain_history.get_or_insert_with(|| vec![Plain::default(); HISTORY]), start)?,
+            6 => bc6(records, out, &t.bc6, bc6_history.get_or_insert_with(|| vec![(Bc6Ep::default(), Bc6Ix::default()); HISTORY]), start)?,
+            _ => bc7(records, out, t, bc7_history.get_or_insert_with(|| vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY]), start)?,
+        }
+        start += count;
+        if start < blocks {
+            yield_now();
+        }
     }
+    Ok(())
 }
 
 // Lanes.
@@ -438,68 +480,82 @@ fn bucket_of(t: &Tables, model: u8, slot: u32) -> usize {
 /// round the lanes step in order and take at most 8 bytes between them.
 // shortcut: one lane step at a time (BC1 roughly 30-60 MB/s, BC7 15-20 MB/s
 // on one core); if texture streaming needs more, run the schedule only to
-// split the input per lane and decode the lanes apart.
-fn lanes(
-    t: &Tables,
-    widths: &[u8],
-    per: usize,
-    blocks: usize,
-    mut fetch: impl FnMut(usize) -> Option<u8>,
-    records: &mut [u8],
-) -> Result<(), Error> {
-    let mut lanes = [Lane::default(); 16];
-    let lanes = &mut lanes[..widths.len()];
-    for (lane, &width) in lanes.iter_mut().zip(widths) {
-        lane.width = width;
-        lane.need = true;
+// split the input per lane and decode the lanes apart. Until then a
+// decode runs in chunks ([`decode_chunked`]) and the schedule's state
+// carries over the boundary untouched.
+struct Lanes {
+    lanes: [Lane; 16],
+    count: usize,
+}
+
+impl Lanes {
+    fn new(widths: &[u8]) -> Lanes {
+        let mut lanes = [Lane::default(); 16];
+        for (lane, &width) in lanes.iter_mut().zip(widths) {
+            lane.width = width;
+            lane.need = true;
+        }
+        Lanes { lanes, count: widths.len() }
     }
-    let stride = widths.len() * per;
-    let full = (1u32 << widths.len()) - 1;
-    let (mut pos, mut done, mut idle) = (0, 0u32, 0);
-    // Where symbol `pos` of lane 0 goes; lane j's is `per * j` further on.
-    let mut at = 0;
-    while pos < blocks * per {
-        let (mut taken, mut moved) = (0, false);
-        for (j, lane) in lanes.iter_mut().enumerate() {
-            let bit = 1 << j;
-            let before = taken;
-            if !lane.stalled {
-                lane.step(t)?;
-            }
-            let waiting = lane.out.is_some() && done & bit != 0;
-            if lane.need && !waiting && taken < ROUND_BYTES {
-                // Past the end nothing arrives; in a valid stream only finished lanes ask there.
-                if let Some(b) = fetch(j) {
-                    lane.latch = Some(b);
-                    taken += 1;
+
+    /// Decodes `blocks` more blocks' symbols into `records`.
+    fn run(
+        &mut self,
+        t: &Tables,
+        per: usize,
+        blocks: usize,
+        mut fetch: impl FnMut(usize) -> Option<u8>,
+        records: &mut [u8],
+    ) -> Result<(), Error> {
+        let lanes = &mut self.lanes[..self.count];
+        let stride = self.count * per;
+        let full = (1u32 << self.count) - 1;
+        let (mut pos, mut done, mut idle) = (0, 0u32, 0);
+        // Where symbol `pos` of lane 0 goes; lane j's is `per * j` further on.
+        let mut at = 0;
+        while pos < blocks * per {
+            let (mut taken, mut moved) = (0, false);
+            for (j, lane) in lanes.iter_mut().enumerate() {
+                let bit = 1 << j;
+                let before = taken;
+                if !lane.stalled {
+                    lane.step(t)?;
+                }
+                let waiting = lane.out.is_some() && done & bit != 0;
+                if lane.need && !waiting && taken < ROUND_BYTES {
+                    // Past the end nothing arrives; in a valid stream only finished lanes ask there.
+                    if let Some(b) = fetch(j) {
+                        lane.latch = Some(b);
+                        taken += 1;
+                    }
+                }
+                lane.stalled = (lane.need && before >= ROUND_BYTES) || waiting;
+                if !lane.stalled
+                    && let Some(sym) = lane.out.take()
+                {
+                    records[at + j * per] = sym;
+                    done |= bit;
+                    moved = true;
                 }
             }
-            lane.stalled = (lane.need && before >= ROUND_BYTES) || waiting;
-            if !lane.stalled
-                && let Some(sym) = lane.out.take()
-            {
-                records[at + j * per] = sym;
-                done |= bit;
+            if done == full {
+                pos += 1;
+                at += if pos.is_multiple_of(per) {
+                    stride - per + 1
+                } else {
+                    1
+                };
+                done = 0;
                 moved = true;
             }
+            // Nothing read and nothing delivered for a few rounds: no lane can go on.
+            idle = if taken > 0 || moved { 0 } else { idle + 1 };
+            if idle > 3 {
+                return Err(Error("the stream ends early or is corrupt"));
+            }
         }
-        if done == full {
-            pos += 1;
-            at += if pos.is_multiple_of(per) {
-                stride - per + 1
-            } else {
-                1
-            };
-            done = 0;
-            moved = true;
-        }
-        // Nothing read and nothing delivered for a few rounds: no lane can go on.
-        idle = if taken > 0 || moved { 0 } else { idle + 1 };
-        if idle > 3 {
-            return Err(Error("the stream ends early or is corrupt"));
-        }
+        Ok(())
     }
-    Ok(())
 }
 
 // Blocks.
@@ -559,6 +615,7 @@ const BC3: Widths = widths([5, 6, 5, 5, 6, 5, 8, 8], 16, 16, true);
 const BC4: Widths = widths([8, 8, 0, 0, 0, 0, 0, 0], 16, 0, false);
 const BC5: Widths = widths([8, 8, 8, 8, 0, 0, 0, 0], 32, 0, true);
 
+#[allow(clippy::too_many_arguments)]
 fn plain<'a>(
     records: impl Iterator<Item = &'a [u8]>,
     out: impl Iterator<Item = &'a mut [u8]>,
@@ -566,13 +623,15 @@ fn plain<'a>(
     w: &Widths,
     residual: impl Fn(&[u8]) -> Plain,
     pack: fn(&Plain, &mut [u8]),
+    history: &mut [Plain],
+    start: usize,
 ) -> Result<(), Error> {
-    let mut history = vec![Plain::default(); HISTORY];
     let zero = Plain::default();
     for (i, (s, block)) in records.zip(out).enumerate() {
+        let i = start + i;
         let (ep_ref, ix_ref) = references(s, w.paired);
-        let ep_ref = &pick(i, ep_ref, &history, dictionary, &zero).ep;
-        let ix_ref = &pick(i, ix_ref, &history, dictionary, &zero).ix;
+        let ep_ref = &pick(i, ep_ref, history, dictionary, &zero).ep;
+        let ix_ref = &pick(i, ix_ref, history, dictionary, &zero).ix;
         let mut v = residual(s);
         for ((v, r), bits) in v.ep.iter_mut().zip(ep_ref).zip(w.ep) {
             *v = v.wrapping_add(*r) & ((1u16 << bits) - 1) as u8;
@@ -794,10 +853,12 @@ fn bc7<'a>(
     records: impl Iterator<Item = &'a [u8]>,
     out: impl Iterator<Item = &'a mut [u8]>,
     t: &Tables,
+    history: &mut [(Bc7Ep, Bc7Ix)],
+    start: usize,
 ) -> Result<(), Error> {
-    let mut history = vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
     let zero = (Bc7Ep::default(), Bc7Ix::default());
     for (i, (s, block)) in records.zip(out).enumerate() {
+        let i = start + i;
         let (ep_ref, ix_ref) = references(s, true);
         let ctrl = t.ctrl7[usize::from(s[31] & 15) << 5 | usize::from(s[30] & 31)];
         if ctrl == 0 {
@@ -832,7 +893,7 @@ fn bc7<'a>(
                 0,
             ],
         ];
-        let r = &pick(i, ep_ref, &history, &t.bc7, &zero).0;
+        let r = &pick(i, ep_ref, history, &t.bc7, &zero).0;
         let mut ep = Bc7Ep {
             ctrl,
             ..Default::default()
@@ -855,7 +916,7 @@ fn bc7<'a>(
             }
         }
         let bits = BC7_INDEX[mode];
-        let rx = &pick(i, ix_ref, &history, &t.bc7, &zero).1;
+        let rx = &pick(i, ix_ref, history, &t.bc7, &zero).1;
         let mut ix = Bc7Ix {
             bits,
             ..Default::default()
@@ -1094,8 +1155,9 @@ fn bc6<'a>(
     records: impl Iterator<Item = &'a [u8]>,
     out: impl Iterator<Item = &'a mut [u8]>,
     dictionary: &[(Bc6Ep, Bc6Ix)],
+    history: &mut [(Bc6Ep, Bc6Ix)],
+    start: usize,
 ) -> Result<(), Error> {
-    let mut history = vec![(Bc6Ep::default(), Bc6Ix::default()); HISTORY];
     let zero = (
         Bc6Ep::default(),
         Bc6Ix {
@@ -1110,6 +1172,7 @@ fn bc6<'a>(
         })
     };
     for (i, (s, block)) in records.zip(out).enumerate() {
+        let i = start + i;
         let (ep_ref, ix_ref) = references(s, true);
         let mode = s[30].wrapping_add(1);
         if !(1..=14).contains(&mode) {
@@ -1127,7 +1190,7 @@ fn bc6<'a>(
         } else {
             (e0, e1)
         };
-        let r = &pick(i, ep_ref, &history, dictionary, &zero).0;
+        let r = &pick(i, ep_ref, history, dictionary, &zero).0;
         let mut ep = Bc6Ep::default();
         // Endpoint 0 at the base precision, the others per channel; the
         // reference is cut by the mask after the sum.
@@ -1151,7 +1214,7 @@ fn bc6<'a>(
             }
             ep.e[3] = ep.e[1];
         }
-        let rx = &pick(i, ix_ref, &history, dictionary, &zero).1;
+        let rx = &pick(i, ix_ref, history, dictionary, &zero).1;
         let bits = bc6_index_bits(mode);
         let mut ix = Bc6Ix {
             mode,
@@ -1197,6 +1260,168 @@ fn bc6<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A valid packed stream for `blocks` blocks of `bc`, made by running
+    /// the lane schedule itself: each lane is fed a run of fragments
+    /// (headers with varied model shape, alphabet shrink and reset,
+    /// short and long lengths, deterministic pseudo-random payload) and
+    /// the order the schedule takes the bytes in is the stream. Replaying
+    /// that order through [`decode`] hands every lane the same bytes, so
+    /// the stream decodes however the symbols fall, and fragment ends,
+    /// resets and stalls straddle chunk boundaries throughout. There is
+    /// no packed corpus in the repository to take vectors from; the
+    /// golden hashes in the test below were taken from the decoder as
+    /// it stood before chunking, so the shared refactor
+    /// cannot pass against itself.
+    fn synthesised(bc: u8, blocks: usize, seed: u32) -> Vec<u8> {
+        let (widths, per): (&[u8], usize) = match bc {
+            1 => (&[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1),
+            3 => (&[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2),
+            4 => (&[7, 7, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 1),
+            5 => (&[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2),
+            6 => (&[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4], 2),
+            _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
+        };
+        let tables = Tables::builtin().unwrap();
+        let mut queues: Vec<std::collections::VecDeque<u8>> = widths
+            .iter()
+            .enumerate()
+            .map(|(lane, _)| {
+                let mut state = seed ^ (lane as u32).wrapping_mul(0x9e37_79b9) | 1;
+                let mut next = move || {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    (state >> 24) as u8
+                };
+                // The last lane carries BC6H's mode / BC7's control
+                // symbols, so it keeps one long fragment of the most
+                // skewed model: its symbols are nearly all zero, a
+                // valid mode/control. Every other lane runs through
+                // fragments of cycling payload lengths, shapes,
+                // alphabet shrinks and resets.
+                if lane + 1 == widths.len() {
+                    return [0x20 | 15, 0xff, 0xff]
+                        .into_iter()
+                        .chain((0..65536).map(|_| next()))
+                        .collect();
+                }
+                let width = widths[lane];
+                let lengths = [1usize, 2, 3, 5, 17, 64, 255, 256, 257, 1000, 31, 7];
+                let mut queue = Vec::new();
+                let mut fragment = 0usize;
+                while queue.len() < 65536 {
+                    let payload = lengths[(fragment + lane) % lengths.len()];
+                    let shape = (seed as usize + lane + fragment) % 16;
+                    // Shrink the alphabet, keeping the group at least 3.
+                    let shrink = if width > 3 {
+                        (fragment + lane) % usize::from(width - 2)
+                    } else {
+                        0
+                    };
+                    let reset = fragment % 2 == 1;
+                    let long = payload > 256;
+                    let header = ((shrink as u8) << 6)
+                        | if long { 0x20 } else { 0 }
+                        | if reset { 0x10 } else { 0 }
+                        | shape as u8;
+                    queue.push(header);
+                    if long {
+                        let length = (payload - 257) as u16;
+                        queue.push(length as u8);
+                        queue.push((length >> 8) as u8);
+                    } else {
+                        queue.push((payload - 1) as u8);
+                    }
+                    queue.extend((0..payload).map(|_| next()));
+                    fragment += 1;
+                }
+                queue.into_iter().collect()
+            })
+            .collect();
+        let mut stream = Vec::new();
+        let mut records = vec![0u8; blocks * widths.len() * per];
+        Lanes::new(widths).run(
+            &tables,
+            per,
+            blocks,
+            |lane| {
+                let byte = queues[lane].pop_front();
+                if let Some(byte) = byte {
+                    stream.push(byte);
+                }
+                byte
+            },
+            &mut records,
+        )
+        .unwrap();
+        stream
+    }
+
+    /// Chunked decode is byte-identical to plain decode, yield points
+    /// included: same result and, on success, same destination bytes,
+    /// for every format, chunk sizes that do and do not divide the
+    /// block count, and a block count past the 256-block history (the
+    /// lane state and history carry over each boundary). Every
+    /// synthesised stream must succeed. A truncated stream and garbage
+    /// return the same error; what an error leaves in the destination
+    /// is not compared, as earlier chunks are already written.
+    const GOLDEN_BC1: u64 = 0x8cdd_8aed_6356_8272;
+    const GOLDEN_BC3: u64 = 0xfcd0_e0a1_27a5_fbd7;
+    const GOLDEN_BC4: u64 = 0xd465_3243_bfd9_85cc;
+    const GOLDEN_BC5: u64 = 0xdbf4_f9f0_4b99_4810;
+    const GOLDEN_BC6: u64 = 0x6d2c_e669_03e7_64ad;
+    const GOLDEN_BC7: u64 = 0xb065_c140_973d_2e7e;
+
+    #[test]
+    fn chunked_decode_is_byte_identical() {
+        let tables = Tables::builtin().unwrap();
+        for bc in [1u8, 3, 4, 5, 6, 7] {
+            let block = if matches!(bc, 1 | 4) { 8 } else { 16 };
+            let blocks = 600;
+            let stream = synthesised(bc, blocks, 0x1234_5678);
+            for src in [
+                &stream[..],
+                &stream[..stream.len() / 2],
+                &[0xa5u8; 4096][..],
+            ] {
+                let mut want = vec![0xa5u8; blocks * block];
+                let want_result = decode(bc, src, &mut want, &tables);
+                if src.len() == stream.len() {
+                    assert_eq!(want_result, Ok(()), "bc{bc} synthesised stream");
+                    // Golden FNV-1a of the decoded bytes, from the
+                    // pre-chunking decoder.
+                    let golden = match bc {
+                        1 => GOLDEN_BC1,
+                        3 => GOLDEN_BC3,
+                        4 => GOLDEN_BC4,
+                        5 => GOLDEN_BC5,
+                        6 => GOLDEN_BC6,
+                        _ => GOLDEN_BC7,
+                    };
+                    let hash = want.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+                        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+                    });
+                    assert_eq!(hash, golden, "bc{bc} golden hash");
+                }
+                for chunk in [1usize, 7, 64, 257, 100_000] {
+                    let mut got = vec![0xa5u8; blocks * block];
+                    let mut yields = 0usize;
+                    let got_result = decode_chunked(bc, src, &mut got, &tables, chunk, &mut || {
+                        yields += 1;
+                    });
+                    assert_eq!(got_result, want_result, "bc{bc} chunk {chunk}");
+                    if want_result.is_ok() {
+                        assert_eq!(got, want, "bc{bc} chunk {chunk}");
+                    }
+                    if chunk == 7 && want_result.is_ok() {
+                        // One yield at every interior chunk boundary.
+                        assert_eq!(yields, (blocks - 1) / chunk, "bc{bc} yields");
+                    }
+                }
+            }
+        }
+    }
 
     /// The BC7 dictionary as the console's decoder reads it: the word after
     /// the widths is pixel 0's index (the widths again in all entries but the

@@ -541,7 +541,7 @@ pub(crate) fn report(frames: f64) {
         return;
     }
     tracing::debug!(
-        "  sharpening (NIS on DLSS's picture) per frame: {:.2} passes; strength {:.2}; since the start {} copies of the \
+        "  sharpening (NIS on DLSS's or XeSS's picture) per frame: {:.2} passes; strength {:.2}; since the start {} copies of the \
          output made{}",
         PASSES.swap(0, Relaxed) as f64 / frames,
         strength(),

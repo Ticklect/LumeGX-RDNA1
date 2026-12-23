@@ -59,6 +59,7 @@ pub fn start(folder: &Path) {
         return;
     }
     let spawned = std::thread::Builder::new().name("achievements".into()).spawn(move || {
+        larp_core::stack::commit();
         if let Err(e) = write_definitions(&folder) {
             tracing::warn!(error = %e, "achievements: the definitions were not written");
         }

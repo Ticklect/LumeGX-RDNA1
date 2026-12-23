@@ -6,8 +6,101 @@ use std::path::Path;
 use crate::paths::{GAME_EXE, Layer};
 use crate::settings::Settings;
 
+/// Whether the file at `path` is a DLL the layer could load: a whole PE32+ x86-64 DLL, not
+/// merely a file with a DLL's name. A zero-byte, truncated, wrong-architecture or otherwise
+/// corrupt file used to count as present, so the menu offered an upscaler the runtime could
+/// not load and the missing-upscaler warning never fired. The header and every section's raw
+/// data must lie inside the file. The DLL is not loaded here to prove it: mapping an untrusted
+/// binary into the launcher to test it is a worse trade than checking its structure, and no
+/// hash is demanded, so a community build of the same DLL still counts. The answer is kept by
+/// path, size and modification time, since the pickers ask on every frame.
+pub fn dll_ok(path: &Path) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static KEPT: OnceLock<Mutex<HashMap<std::path::PathBuf, (u64, Option<std::time::SystemTime>, bool)>>> = OnceLock::new();
+    let Ok(meta) = std::fs::metadata(path) else { return false };
+    if !meta.is_file() {
+        return false;
+    }
+    let stamp = (meta.len(), meta.modified().ok());
+    let kept = KEPT.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(kept) = kept.lock()
+        && let Some(&(len, modified, ok)) = kept.get(path)
+        && (len, modified) == stamp
+    {
+        return ok;
+    }
+    let ok = read_dll_ok(path, meta.len());
+    if let Ok(mut kept) = kept.lock() {
+        kept.insert(path.to_path_buf(), (stamp.0, stamp.1, ok));
+    }
+    ok
+}
+
+fn read_dll_ok(path: &Path, len: u64) -> bool {
+    use std::io::Read;
+    // Every DLL these checks name is megabytes; a file under a page is a stub or a truncation.
+    if len < 4096 {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    let mut head = vec![0u8; (len.min(64 * 1024)) as usize];
+    if file.read_exact(&mut head).is_err() {
+        return false;
+    }
+    pe_dll_ok(&head, len)
+}
+
+/// The PE structure in `head` (the file's first bytes) of a file of `len` bytes: DOS and PE
+/// signatures, x86-64, the DLL characteristic, a PE32+ optional header, and each section's raw
+/// data inside the file.
+fn pe_dll_ok(head: &[u8], len: u64) -> bool {
+    let u16_at = |at: usize| head.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let u32_at = |at: usize| head.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    if head.get(..2) != Some(&b"MZ"[..]) {
+        return false;
+    }
+    let Some(pe) = u32_at(0x3c).map(|v| v as usize).filter(|&v| v >= 64 && v + 24 <= head.len()) else { return false };
+    if head.get(pe..pe + 4) != Some(&b"PE\0\0"[..]) {
+        return false;
+    }
+    let coff = pe + 4;
+    let (Some(machine), Some(sections), Some(opt_len), Some(characteristics)) =
+        (u16_at(coff), u16_at(coff + 2), u16_at(coff + 16), u16_at(coff + 18))
+    else {
+        return false;
+    };
+    // x86-64, a DLL, and sections the header table can hold.
+    if machine != 0x8664 || characteristics & 0x2000 == 0 || sections == 0 || sections > 96 {
+        return false;
+    }
+    let opt = coff + 20;
+    // PE32+ (0x20b), with an image size: what a 64-bit loader maps.
+    if u16_at(opt) != Some(0x20b) || opt_len < 112 || u32_at(opt + 56).is_none_or(|size| size == 0) {
+        return false;
+    }
+    let table = opt + opt_len as usize;
+    if table + sections as usize * 40 > head.len() {
+        return false;
+    }
+    (0..sections as usize).all(|i| {
+        let at = table + i * 40;
+        match (u32_at(at + 16), u32_at(at + 20)) {
+            // A section with no raw data (uninitialized) has nothing to be truncated.
+            (Some(0), _) => true,
+            (Some(size), Some(ptr)) => ptr > 0 && u64::from(ptr) + u64::from(size) <= len,
+            _ => false,
+        }
+    })
+}
+
+/// FSR's upscaler is there whole: the loader and the upscaler DLL it loads. The loader alone
+/// used to count, and the runtime then had nothing to upscale with.
 pub fn has_fsr(layer: Option<&Layer>) -> bool {
-    layer.is_some_and(|l| l.bin.join("fsr").join("amd_fidelityfx_loader_dx12.dll").is_file())
+    layer.is_some_and(|l| {
+        let dir = l.bin.join("fsr");
+        dll_ok(&dir.join("amd_fidelityfx_loader_dx12.dll")) && dll_ok(&dir.join("amd_fidelityfx_upscaler_dx12.dll"))
+    })
 }
 
 /// HelixSR's FSR 4 beside AMD's files (`bin\helixsr-fsr`, made by the Get it button): the folder.
@@ -15,7 +108,7 @@ pub fn helix_fsr_dir(layer: Option<&Layer>) -> Option<std::path::PathBuf> {
     let dir = layer?.bin.join("helixsr-fsr");
     ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_upscaler_dx12.dll", "amd_fidelityfx_upscaler_dx12.amd.dll"]
         .iter()
-        .all(|n| dir.join(n).is_file())
+        .all(|n| dll_ok(&dir.join(n)))
         .then_some(dir)
 }
 
@@ -25,14 +118,14 @@ pub fn helix_fsr_chosen(s: &Settings, layer: Option<&Layer>) -> bool {
 }
 
 pub fn has_dlss(layer: Option<&Layer>) -> bool {
-    layer.is_some_and(|l| l.bin.join("dlss").join("nvngx_dlss.dll").is_file())
+    layer.is_some_and(|l| dll_ok(&l.bin.join("dlss").join("nvngx_dlss.dll")))
 }
 
 /// HelixSR's DLSS (`bin\helixsr\helixsr.dll`, the HelixSR folder its setup built on this PC; not
 /// in the package: neither its license nor NVIDIA's network allow that): NGX's exports, so the
 /// layer runs DLSS through it on cards without NVIDIA's (`LARP_NGX_CORE`).
 pub fn helixsr_dll(layer: Option<&Layer>) -> Option<std::path::PathBuf> {
-    layer.map(|l| l.bin.join("helixsr").join("helixsr.dll")).filter(|p| p.is_file())
+    layer.map(|l| l.bin.join("helixsr").join("helixsr.dll")).filter(|p| dll_ok(p))
 }
 
 /// HelixSR's Preset K (`bin\helixsr\k`, built by its setup with `--preset-k`): NVIDIA's DLSS 4
@@ -40,9 +133,10 @@ pub fn helixsr_dll(layer: Option<&Layer>) -> Option<std::path::PathBuf> {
 /// place of the Model E network of `helixsr_dll`.
 pub fn helixsr_k_dll(layer: Option<&Layer>) -> Option<std::path::PathBuf> {
     let k = layer?.bin.join("helixsr").join("k");
-    let built = ["helixsr.dll", "helixsr_modelk_kernels.pak", "helixsr_modelk_weights.bin"]
-        .iter()
-        .all(|n| std::fs::metadata(k.join(n)).is_ok_and(|m| m.is_file() && m.len() > 0));
+    let built = dll_ok(&k.join("helixsr.dll"))
+        && ["helixsr_modelk_kernels.pak", "helixsr_modelk_weights.bin"]
+            .iter()
+            .all(|n| std::fs::metadata(k.join(n)).is_ok_and(|m| m.is_file() && m.len() > 0));
     built.then(|| k.join("helixsr.dll"))
 }
 
@@ -103,11 +197,11 @@ fn takes_size(size: &str) -> bool {
 
 /// Intel's XeSS upscaler (`bin\xess\libxess.dll`), apart from its frame generation ([`has_xess`]).
 pub fn has_xess_sr(layer: Option<&Layer>) -> bool {
-    layer.is_some_and(|l| l.bin.join("xess").join("libxess.dll").is_file())
+    layer.is_some_and(|l| dll_ok(&l.bin.join("xess").join("libxess.dll")))
 }
 
 pub fn has_xess(layer: Option<&Layer>) -> bool {
-    layer.is_some_and(|l| l.bin.join("xess").join("libxess_fg.dll").is_file() && l.bin.join("xess").join("libxell.dll").is_file())
+    layer.is_some_and(|l| dll_ok(&l.bin.join("xess").join("libxess_fg.dll")) && dll_ok(&l.bin.join("xess").join("libxell.dll")))
 }
 
 /// Intel's frame generation's multiplier for a choice of the picker (`xess 2x` to `4x`).
@@ -122,13 +216,21 @@ fn xess_factor(choice: &str) -> Option<&'static str> {
 
 /// Whether the layer's upscaler runs with these choices (one missing here runs as FSR,
 /// [`menu_choices`]): frame generation of any kind needs it.
-fn upscales(s: &Settings, layer: &Layer) -> bool {
+pub fn upscales(s: &Settings, layer: &Layer) -> bool {
     menu_choices(s, Some(layer)).0.iter().any(|(k, v)| *k == "upscaler" && v != "off")
 }
 
+/// Whether `bin\D3D12` has the D3D12Core.dll that `larp.exe` asks for: with none there, with one of
+/// another version or with a file that is no DLL, D3D12 makes no device (`0x887E0003`).
 pub fn has_agility(layer: Option<&Layer>) -> bool {
-    layer.is_some_and(|l| l.bin.join("D3D12").join("D3D12Core.dll").is_file())
+    layer.is_some_and(|l| {
+        crate::paths::file_version(&l.bin.join("D3D12").join("D3D12Core.dll")).is_some_and(|v| v[0] == 1 && v[1] == AGILITY)
+    })
 }
+
+/// The Agility SDK's number as `larp.exe` exports it (`D3D12SDKVersion`), the second part of its
+/// DLLs' version.
+const AGILITY: u16 = 620;
 
 /// An ordered list of `key = value` choices.
 pub type Values = Vec<(&'static str, String)>;
@@ -136,6 +238,47 @@ pub type Values = Vec<(&'static str, String)>;
 fn mode_of(upscaler: &str, prefix: &str) -> Option<&'static str> {
     let mode = upscaler.strip_prefix(prefix)?;
     ["native", "quality", "balanced", "performance"].into_iter().find(|m| *m == mode)
+}
+
+/// A frame-generation choice as the picker names it (`dlss 4x` is "DLSS 4\u{d7}").
+pub fn fg_label(choice: &str) -> String {
+    match choice.split_once(' ') {
+        Some(("dlss", n)) => format!("DLSS {}", n.replace('x', "\u{d7}")),
+        Some(("fsr", n)) => format!("FSR {}", n.replace('x', "\u{d7}")),
+        Some(("mvfg", n)) => format!("MVFG {}", n.replace('x', "\u{d7}")),
+        Some(("xess", n)) => format!("Intel XeSS {}", n.replace('x', "\u{d7}")),
+        _ if choice == "off" => "off".to_owned(),
+        _ => choice.to_owned(),
+    }
+}
+
+/// What a requested frame-generation `choice` actually runs as here, and why it
+/// differs (`None` where it runs as picked). Disclosure only: this names the
+/// substitutions/clamps the launcher and layer already make, it changes none
+/// of them, and the requested choice itself is never rewritten to the actual
+/// (so it survives a card/runtime change and is honoured again where it can
+/// run). `intel` is `None` where the card is not known yet: a XeSS 3x/4x ask
+/// is then left as requested.
+pub fn fg_actual(choice: &str, nvidia: bool, intel: Option<bool>, xess_runtime: bool, upscaler: bool) -> (String, Option<&'static str>) {
+    let known = matches!(choice, "off" | "fsr 2x" | "fsr 3x" | "fsr 4x" | "mvfg 2x" | "mvfg 3x" | "mvfg 4x" | "dlss 2x" | "dlss 3x" | "dlss 4x" | "xess 2x" | "xess 3x" | "xess 4x");
+    if !known {
+        return ("off".into(), Some("not a frame-generation choice this launcher knows"));
+    }
+    if choice == "off" {
+        return ("off".into(), None);
+    }
+    if !upscaler {
+        return ("off".into(), Some("frame generation needs the layer's upscaler, which is off"));
+    }
+    match choice {
+        "dlss 2x" if !nvidia => ("fsr 2x".into(), Some("DLSS frame generation needs an NVIDIA card")),
+        "dlss 3x" if !nvidia => ("mvfg 3x".into(), Some("DLSS frame generation needs an NVIDIA card")),
+        "dlss 4x" if !nvidia => ("mvfg 4x".into(), Some("DLSS frame generation needs an NVIDIA card")),
+        "fsr 3x" | "fsr 4x" => ("fsr 2x".into(), Some("FSR frame generation makes one generated picture per frame, 2x at most")),
+        "xess 2x" | "xess 3x" | "xess 4x" if !xess_runtime => ("off".into(), Some("the Intel XeSS frame-generation runtime is not installed")),
+        "xess 3x" | "xess 4x" if intel == Some(false) => ("xess 2x".into(), Some("XeSS frame generation past 2x is Intel cards only")),
+        _ => (choice.to_owned(), None),
+    }
 }
 
 fn frame_generation(file: &mut Values, choice: &str) {
@@ -153,6 +296,9 @@ fn frame_generation_on(file: &mut Values, choice: &str, nvidia: bool) {
         "dlss 4x" if nvidia => ("dlss", "4x"),
         // Without an NVIDIA card: 2x on FSR, 3x and 4x on motion vectors (any card).
         "dlss 2x" | "fsr 2x" => ("fsr", "2x"),
+        // (The F10 menu offers FSR past 2x: written as asked, the layer makes 2x and says so.)
+        "fsr 3x" => ("fsr", "3x"),
+        "fsr 4x" => ("fsr", "4x"),
         "dlss 3x" => ("mvfg", "3x"),
         "dlss 4x" => ("mvfg", "4x"),
         "mvfg 2x" => ("mvfg", "2x"),
@@ -170,6 +316,23 @@ fn frame_generation_on(file: &mut Values, choice: &str, nvidia: bool) {
     file.push(("frame_generation", factor.into()));
 }
 
+/// Whether the launcher's frame generation `choice` will not run as
+/// picked, so the original choice is passed to the game for disclosure
+/// (`LARP_FG_LAUNCHER_CHOICE` in [`environment`]): a DLSS choice on a
+/// card with no NVIDIA frame generation (remapped by
+/// [`frame_generation_on`]), a XeSS choice whose runtime or upscaler
+/// inputs are not there, or any choice with no layer upscaler to give
+/// it inputs. Disclosure only; the remap itself is unchanged.
+fn fg_remapped(choice: &str, nvidia: bool, xess_runs: bool, upscales: bool) -> bool {
+    if choice == "off" {
+        return false;
+    }
+    if !upscales {
+        return true;
+    }
+    (choice.starts_with("dlss ") && !nvidia) || (xess_factor(choice).is_some() && !xess_runs)
+}
+
 /// The upscaler the choice asks for that is not here: the game runs without it, on another one
 /// or on its own anti-aliasing (see [`menu_choices`]).
 pub fn missing_upscaler(s: &Settings, layer: Option<&Layer>) -> Option<&'static str> {
@@ -183,6 +346,32 @@ pub fn missing_upscaler(s: &Settings, layer: Option<&Layer>) -> Option<&'static 
     } else {
         None
     }
+}
+
+/// Log the requested picture settings and the upscaler actually selected by
+/// the launcher's configuration. Runtime initialization can still fail;
+/// the game's own later log reports that outcome.
+fn disclosure(s: &Settings, layer: &Layer) -> String {
+    use std::fmt::Write;
+    let requested = s.get("upscaler");
+    let (file, _) = menu_choices(s, Some(layer));
+    let value = |key: &str| file.iter().rev().find(|(name, _)| *name == key).map(|(_, value)| value.as_str());
+    let kind = value("upscaler").unwrap_or("off");
+    let configured = if kind == "off" {
+        "game taa".to_owned()
+    } else if let Some(mode) = value("upscaler_mode") {
+        format!("{kind} {mode}")
+    } else {
+        kind.to_owned()
+    };
+    let mut line = format!(
+        "launcher plan: resolution={:?} upscaler={requested:?} texture_detail={:?} frame_rate={:?}",
+        s.get("resolution"), s.get("texture_detail"), s.get("frame_rate")
+    );
+    if configured != requested && !(requested == "off" && configured == "game taa") {
+        let _ = write!(line, " runs={configured:?} (configured; see runtime log)");
+    }
+    line
 }
 
 /// The menu's exposure steps; the slider's value goes to the nearest (the first of two as near).
@@ -258,6 +447,8 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
         file.push(("lod_scale", s.get("world_lod").into()));
     }
     file.push(("texture_detail", s.get("texture_detail").into()));
+    // The default as no choice, so that nothing of the launcher's fixes the F10 row.
+    file.push(("texture_memory", match s.get("texture_memory") { "auto" => "default", v => v }.into()));
     // The world's load, only where a choice was made (`keep`: the title's own, F10's).
     for &(key, _) in WORLD_LOAD {
         if s.get(key) != "keep" {
@@ -273,6 +464,10 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
     file.push(("first_person", s.get("first_person").into()));
     // F10's own switch for Darner's scheme.
     file.push(("darner_mouse", if s.get("keyboard") == "darner" { "on" } else { "off" }.into()));
+    // The default as no choice, so that nothing of the launcher's fixes the F10 row.
+    file.push(("shader_notice", match s.get("shader_notice") { v @ ("off" | "always") => v, _ => "default" }.into()));
+    // The same for the light, which the console's profile may have chosen.
+    file.push(("lighting", if s.on("simple_light") { "simple" } else { "default" }.into()));
     file.push(("borderless", if s.get("window_mode") == "windowed" { "off" } else { "on" }.into()));
     menu.push(("prompts", s.get("prompts").into()));
     menu.push(("controls", s.get("input").into()));
@@ -450,6 +645,9 @@ fn ini_values(path: &Path) -> std::collections::HashMap<String, String> {
     out
 }
 
+/// The limits of the textures' memory the launcher offers beside off and auto, as F10 has them.
+pub const TEXTURE_MEMORY: [&str; 6] = ["400 MB", "600 MB", "800 MB", "1000 MB", "1200 MB", "1500 MB"];
+
 /// The mouse sensitivities the launcher offers.
 pub const MOUSE_SENS: [&str; 6] = ["0.5", "0.75", "1.0", "1.25", "1.5", "2.0"];
 
@@ -469,6 +667,7 @@ const HELD: &[&[&str]] = &[
     &["f.frame_generation", "f.frame_generator"],
     &["f.exposure"],
     &["f.texture_detail"],
+    &["f.texture_memory"],
     &["f.first_person"],
     &["f.darner_mouse", "c.profile"],
     // Two names for one option: the game takes either.
@@ -479,6 +678,8 @@ const HELD: &[&[&str]] = &[
     &["m.controls"],
     &["m.ds_triggers"],
     &["m.perf_overlay"],
+    &["f.shader_notice"],
+    &["f.lighting"],
 ];
 
 /// The game's files as they are now.
@@ -657,13 +858,10 @@ pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static s
     }
     match (get(&file, "frame_generation"), get(&file, "frame_generator")) {
         (Some("off"), _) if !s.get("frame_generation").starts_with("xess") => put(s, "frame_generation", "off".to_owned()),
-        (Some(n @ ("2x" | "3x" | "4x")), Some(g @ ("fsr" | "dlss" | "mvfg"))) if g != "fsr" || n == "2x" => {
+        // (FSR's 3x and 4x too, which it makes 2x of: the list then says so.)
+        (Some(n @ ("2x" | "3x" | "4x")), Some(g @ ("fsr" | "dlss" | "mvfg"))) => {
             put(s, "frame_generation", format!("{g} {n}"));
         }
-        // FSR makes one picture to each frame whatever the factor (the F10 row's own note), so
-        // the menu's FSR 3× or 4× is the launcher's FSR 2×. Left out, the launcher's older choice
-        // stayed and was written over the menu's at the next start.
-        (Some("3x" | "4x"), Some("fsr")) => put(s, "frame_generation", "fsr 2x".to_owned()),
         _ => {}
     }
     if let Some(v) = get(&file, "exposure") {
@@ -695,6 +893,12 @@ pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static s
             .collect();
         let text = crate::profiles::encode(&kept);
         put(s, "title_options", text);
+    }
+    match get(&file, "texture_memory") {
+        Some("default" | "auto") => put(s, "texture_memory", "auto".to_owned()),
+        Some("off") => put(s, "texture_memory", "off".to_owned()),
+        Some(v) if TEXTURE_MEMORY.contains(&v) => put(s, "texture_memory", v.to_owned()),
+        _ => {}
     }
     if let Some(v) = get(&file, "texture_detail") {
         match v {
@@ -752,6 +956,17 @@ pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static s
         None if seen.as_ref().is_some_and(|m| m.contains_key("m.ds_triggers")) && !now.contains_key("m.ds_triggers") => {
             put(s, "ds_triggers", "on".to_owned());
         }
+        _ => {}
+    }
+    match get(&file, "shader_notice") {
+        Some("default" | "needed" | "1") => put(s, "shader_notice", "needed".to_owned()),
+        Some("off" | "0") => put(s, "shader_notice", "off".to_owned()),
+        Some("always" | "2") => put(s, "shader_notice", "always".to_owned()),
+        _ => {}
+    }
+    match get(&file, "lighting") {
+        Some("default" | "normal" | "0") => put(s, "simple_light", "off".to_owned()),
+        Some("simple" | "1") => put(s, "simple_light", "on".to_owned()),
         _ => {}
     }
     match get(&menu, "perf_overlay") {
@@ -861,6 +1076,12 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     {
         set(&mut e, "LARP_XESS_FG", factor.into());
     }
+    // A choice that will not run as picked: the game's log and menu then name it too.
+    let fg_choice = s.get("frame_generation");
+    let fg_upscales = upscales(s, layer);
+    if fg_remapped(fg_choice, crate::system::has_rtx(), has_xess(Some(layer)) && fg_upscales, fg_upscales) {
+        set(&mut e, "LARP_FG_LAUNCHER_CHOICE", fg_choice.into());
+    }
     if has_xess(Some(layer)) || has_xess_sr(Some(layer)) {
         set(&mut e, "LARP_XESS_PATH", bin.join("xess").display().to_string());
     }
@@ -886,10 +1107,12 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
             ("frame_generation", "LARP_FRAME_GENERATION"),
             ("frame_generator", "LARP_FRAME_GENERATOR"),
             ("texture_detail", "LARP_TEXTURE_DETAIL"),
+            ("texture_memory", "LARP_TEXTURE_LIMIT"),
             ("draw_scale", "LARP_DRAW_SCALE"),
             ("crowd_density", "LARP_CROWD_DENSITY"),
             ("traffic_density", "LARP_TRAFFIC_DENSITY"),
             ("first_person", "LARP_FIRST_PERSON"),
+            ("shader_notice", "LARP_SHADER_NOTICE"),
             ("display_mode", "LARP_DISPLAY_MODE"),
             ("prompts", "LARP_PROMPTS"),
             ("controls", "LARP_CONTROLS"),
@@ -898,14 +1121,12 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         ];
         for (k, v) in file.iter().chain(menu.iter()) {
             if *k == "upscaler_mode" {
-                let scale = match v.as_str() {
-                    "native" => "1",
-                    "quality" => "0.667",
-                    "balanced" => "0.58",
-                    "performance" => "0.5",
-                    _ => continue,
-                };
-                set(&mut e, "LARP_UPSCALER_SCALE", scale.into());
+                // The mode's own name: the layer takes it exactly
+                // (quality is 2/3, not 0.667), ultra performance too.
+                if !matches!(v.as_str(), "native" | "quality" | "balanced" | "performance" | "ultra performance") {
+                    continue;
+                }
+                set(&mut e, "LARP_UPSCALER_SCALE", v.clone());
                 continue;
             }
             if v != "default"
@@ -951,11 +1172,8 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if !s.on("mesh_defer") {
         set(&mut e, "LARP_MESH_DEFER_PIPELINE", "0".into());
     }
-    // The probes lit softly by the light on screen in place of their trace, on cards running without
-    // ray tracing; the layer ignores it where ray tracing is used.
-    if s.on("simple_light") {
-        set(&mut e, "LARP_SCREEN_PROBES_LIGHT", "simple".into());
-    }
+    // (Simple lighting goes to the game's file alone, `lighting`: as a variable it would hold the
+    // F10 row, also where only a profile chose it.)
     // The title's recording threads: five (the game's own) to eight. Automatic sends nothing: the
     // layer goes by the processors itself.
     // Its async compute is off in the layer unless asked for, and runs only with five.
@@ -996,6 +1214,24 @@ pub fn extra_variables(extra: &str) -> impl Iterator<Item = (String, &str)> {
             && name[5..].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
         ok.then(|| (name.to_ascii_uppercase(), value.trim()))
     })
+}
+
+/// MFG Unlocker asked for (in the Environment variables field, else in the game's menu) and its
+/// `winmm.dll` in none of the places the game loads it from: the folder to put it in.
+pub fn mfg_missing(s: &Settings, layer: &Layer) -> Option<std::path::PathBuf> {
+    let extra = |name: &str| extra_variables(s.get("extra")).filter(|(n, _)| n == name).last().map(|(_, v)| v.to_owned());
+    let on = extra("LARP_MFG_UNLOCKER").or_else(|| {
+        let id = crate::paths::title_id(s.get("game_dir"))?;
+        ini_values(&layer.home.join("data").join(id).join("menu_style.ini")).remove("mfg_unlocker")
+    });
+    if on.as_deref() != Some("1") || extra("LARP_MFG_UNLOCKER_DLL").is_some_and(|p| !p.is_empty()) {
+        return None;
+    }
+    let bin = layer.exe.parent()?;
+    if larp_core::mfg::find(bin).is_some() {
+        return None;
+    }
+    Some(bin.parent().unwrap_or(bin).join("mfg"))
 }
 
 /// The file the game keeps its achievements in; none while the game folder is not known.
@@ -1065,7 +1301,8 @@ pub fn share(layer: &Layer, game_dir: &str, file: &Path, export: bool, lang: &st
 
 /// Writes the game's files (where the title id is known) and starts `larp.exe` with the
 /// environment, its output into `logs\play.log` and `logs\play-out.log`, no console window.
-/// The game's process: `larp.exe` is the game itself (it starts no other), so it ends when the
+/// The log of the run before is kept beside it if that run ended badly
+/// (`larp_core::runlog`). The game's process: `larp.exe` is the game itself (it starts no other), so it ends when the
 /// game does. What the files hold is noted in `s` (`game_seen`), for the caller to save.
 pub fn start(s: &mut Settings, layer: &Layer) -> anyhow::Result<std::process::Child> {
     use std::os::windows::process::CommandExt;
@@ -1082,7 +1319,11 @@ pub fn start(s: &mut Settings, layer: &Layer) -> anyhow::Result<std::process::Ch
     }
     let env = environment(s, layer, id.is_some(), &crate::paths::stamp_now());
     let logs = layer.home.join("logs");
-    let err = std::fs::File::create(logs.join("play.log"))?;
+    // The last run's log stays if that run ended badly: its crash record names it.
+    larp_core::runlog::keep_if_bad(&logs);
+    let mut err = std::fs::File::create(logs.join("play.log"))?;
+    // What was chosen, at the head of the log; the game writes on behind it.
+    let _ = std::io::Write::write_fmt(&mut err, format_args!("{}\n", disclosure(s, layer)));
     let out = std::fs::File::create(logs.join("play-out.log"))?;
     let mut cmd = std::process::Command::new(&layer.exe);
     cmd.args(arguments(s)).current_dir(&layer.home).stdout(out).stderr(err).creation_flags(CREATE_NO_WINDOW);
@@ -1095,6 +1336,7 @@ pub fn start(s: &mut Settings, layer: &Layer) -> anyhow::Result<std::process::Ch
     for (k, v) in &env {
         cmd.env(k, v);
     }
+    cmd.env(larp_core::runlog::RUN, larp_core::runlog::new_name());
     let game = cmd.spawn()?;
     crate::paths::game_started(game.id());
     Ok(game)
@@ -1105,17 +1347,56 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    /// A whole PE32+ x86-64 DLL, as `dll_ok` takes one: headers and one section in the file.
+    fn write_dll(path: &Path) {
+        let mut bytes = vec![0u8; 4096];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[0x3c..0x40].copy_from_slice(&128u32.to_le_bytes());
+        bytes[128..132].copy_from_slice(b"PE\0\0");
+        let coff = 132;
+        bytes[coff..coff + 2].copy_from_slice(&0x8664u16.to_le_bytes());
+        bytes[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes());
+        bytes[coff + 16..coff + 18].copy_from_slice(&240u16.to_le_bytes());
+        bytes[coff + 18..coff + 20].copy_from_slice(&0x2022u16.to_le_bytes());
+        let opt = coff + 20;
+        bytes[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        bytes[opt + 56..opt + 60].copy_from_slice(&0x2000u32.to_le_bytes());
+        let section = opt + 240;
+        bytes[section + 16..section + 20].copy_from_slice(&512u32.to_le_bytes());
+        bytes[section + 20..section + 24].copy_from_slice(&512u32.to_le_bytes());
+        std::fs::write(path, bytes).unwrap();
+    }
+
     fn layer_in(dir: &Path, fsr: bool, dlss: bool) -> Layer {
         let bin = dir.join("bin");
         if fsr {
             std::fs::create_dir_all(bin.join("fsr")).unwrap();
-            std::fs::write(bin.join("fsr").join("amd_fidelityfx_loader_dx12.dll"), b"x").unwrap();
+            write_dll(&bin.join("fsr").join("amd_fidelityfx_loader_dx12.dll"));
+            write_dll(&bin.join("fsr").join("amd_fidelityfx_upscaler_dx12.dll"));
         }
         if dlss {
             std::fs::create_dir_all(bin.join("dlss")).unwrap();
-            std::fs::write(bin.join("dlss").join("nvngx_dlss.dll"), b"x").unwrap();
+            write_dll(&bin.join("dlss").join("nvngx_dlss.dll"));
         }
         Layer { exe: bin.join("larp.exe"), bin, replace: None, home: dir.to_path_buf() }
+    }
+
+    #[test]
+    fn only_the_agility_sdk_larp_asks_for_counts() {
+        let exe = include_str!("../../larp/src/agility.rs");
+        assert!(exe.contains(&format!("D3D12SDKVersion: u32 = {AGILITY};")), "larp.exe asks for another");
+        let d = scratch("agility");
+        let l = layer_in(&d, false, false);
+        assert!(!has_agility(Some(&l)), "none there");
+        let dir = l.bin.join("D3D12");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Half a download, and Windows' own runtime (10.0) copied there: D3D12 refuses both.
+        std::fs::write(dir.join("D3D12Core.dll"), b"x").unwrap();
+        assert!(!has_agility(Some(&l)));
+        let own = Path::new(&std::env::var_os("SystemRoot").unwrap()).join(r"System32\kernel32.dll");
+        std::fs::copy(own, dir.join("D3D12Core.dll")).unwrap();
+        assert!(!has_agility(Some(&l)));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     fn scratch(name: &str) -> PathBuf {
@@ -1260,6 +1541,29 @@ mod tests {
     }
 
     #[test]
+    fn mfg_unlocker_without_its_dll_is_found() {
+        let d = scratch("mfg");
+        let bin = d.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let layer = Layer { exe: bin.join("larp.exe"), bin, replace: None, home: d.clone() };
+        // (A PC with the DLL in its user folder: nothing is ever missing there.)
+        let absent = larp_core::mfg::find(&layer.bin).is_none();
+        let mut s = Settings::parse("");
+        assert_eq!(mfg_missing(&s, &layer), None);
+        s.set("extra", "LARP_MFG_UNLOCKER=1");
+        assert_eq!(mfg_missing(&s, &layer), absent.then(|| d.join("mfg")));
+        s.set("extra", "LARP_MFG_UNLOCKER=1;larp_mfg_unlocker=0");
+        assert_eq!(mfg_missing(&s, &layer), None);
+        s.set("extra", "LARP_MFG_UNLOCKER=1;LARP_MFG_UNLOCKER_DLL=D:\\x\\winmm.dll");
+        assert_eq!(mfg_missing(&s, &layer), None);
+        s.set("extra", "LARP_MFG_UNLOCKER=1");
+        std::fs::create_dir_all(d.join("mfg")).unwrap();
+        std::fs::write(d.join("mfg").join("winmm.dll"), "x").unwrap();
+        assert_eq!(mfg_missing(&s, &layer), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn a_line_with_accents_is_kept_and_does_not_stop_play() {
         let d = scratch("ini-accents");
         let p = d.join("settings.ini");
@@ -1313,7 +1617,7 @@ mod tests {
         // There: DLSS, run by HelixSR's DLL as NGX's core.
         let dll = d.join("bin").join("helixsr").join("helixsr.dll");
         std::fs::create_dir_all(dll.parent().unwrap()).unwrap();
-        std::fs::write(&dll, b"x").unwrap();
+        write_dll(&dll);
         let (file, _) = menu_choices(&s, Some(&layer));
         assert!(file.contains(&("upscaler", "dlss".into())));
         assert!(file.contains(&("upscaler_mode", "quality".into())));
@@ -1334,7 +1638,7 @@ mod tests {
         let layer = layer_in(&d, true, true);
         let dll = d.join("bin").join("helixsr").join("helixsr.dll");
         std::fs::create_dir_all(dll.parent().unwrap()).unwrap();
-        std::fs::write(&dll, b"x").unwrap();
+        write_dll(&dll);
         let e = environment(&s, &layer, true, "");
         let get = |k: &str| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         if crate::system::has_nvidia() {
@@ -1357,7 +1661,7 @@ mod tests {
         for dll in ["helixsr/helixsr.dll", "xess/libxess.dll", "xess/libxess_fg.dll", "xess/libxell.dll"] {
             let dll = layer.bin.join(dll);
             std::fs::create_dir_all(dll.parent().unwrap()).unwrap();
-            std::fs::write(&dll, b"x").unwrap();
+            write_dll(&dll);
         }
         let mut choices: Vec<(&str, String)> = crate::system::RES_SIZES.iter().map(|v| ("resolution", (*v).to_owned())).collect();
         for up in ["fsr", "dlss", "xess"] {
@@ -1373,7 +1677,10 @@ mod tests {
             ("exposure", &["-2", "-1.5", "-1", "-0.75", "-0.5", "-0.25", "0", "0.25", "0.5", "0.75", "1", "1.5", "2"]),
             ("world_lod", &["keep", "default", "0.5"]),
             ("texture_detail", &["full", "1 level down", "2 levels down"]),
+            ("texture_memory", &["off", "auto", "400 MB", "1500 MB"]),
             ("first_person", &["on", "off"]),
+            ("shader_notice", &["off", "needed", "always"]),
+            ("simple_light", &["on", "off"]),
             ("keyboard", &["classic", "darner"]),
             ("window_mode", &["windowed", "borderless", "fullscreen"]),
         ] {
@@ -1412,11 +1719,17 @@ mod tests {
             assert_eq!(missing_upscaler(&s, Some(&bare)), name, "{choice}");
             assert_eq!(missing_upscaler(&s, None), name, "{choice}, no layer");
         }
-        // Each one there: nothing is missing.
-        for (choice, file) in [("fsr balanced", "fsr/amd_fidelityfx_loader_dx12.dll"), ("dlss quality", "helixsr/helixsr.dll"), ("xess quality", "xess/libxess.dll")] {
-            let dll = bare.bin.join(file);
-            std::fs::create_dir_all(dll.parent().unwrap()).unwrap();
-            std::fs::write(&dll, b"x").unwrap();
+        // Each one there whole: nothing is missing. FSR is its loader and its upscaler DLL.
+        for (choice, files) in [
+            ("fsr balanced", &["fsr/amd_fidelityfx_loader_dx12.dll", "fsr/amd_fidelityfx_upscaler_dx12.dll"][..]),
+            ("dlss quality", &["helixsr/helixsr.dll"][..]),
+            ("xess quality", &["xess/libxess.dll"][..]),
+        ] {
+            for file in files {
+                let dll = bare.bin.join(file);
+                std::fs::create_dir_all(dll.parent().unwrap()).unwrap();
+                write_dll(&dll);
+            }
             s.set("upscaler", choice);
             assert_eq!(missing_upscaler(&s, Some(&bare)), None, "{choice}");
         }
@@ -1433,14 +1746,14 @@ mod tests {
         let helixsr = d.join("bin").join("helixsr");
         let k = helixsr.join("k");
         std::fs::create_dir_all(&k).unwrap();
-        std::fs::write(helixsr.join("helixsr.dll"), b"x").unwrap();
+        write_dll(&helixsr.join("helixsr.dll"));
         let core = |s: &Settings| {
             environment(s, &layer, true, "20260101-000000").into_iter().find(|(n, _)| n == "LARP_NGX_CORE").map(|(_, v)| v)
         };
         let model_e = Some(helixsr.join("helixsr.dll").display().to_string());
         // Chosen, not built (its DLL without its weights): Model E.
         s.set("dlss_model", "k");
-        std::fs::write(k.join("helixsr.dll"), b"x").unwrap();
+        write_dll(&k.join("helixsr.dll"));
         std::fs::write(k.join("helixsr_modelk_kernels.pak"), b"x").unwrap();
         assert_eq!(helixsr_k_dll(Some(&layer)), None);
         assert_eq!(core(&s), model_e);
@@ -1466,12 +1779,12 @@ mod tests {
         let amd = Some(d.join("bin").join("fsr").display().to_string());
         let helix = d.join("bin").join("helixsr-fsr");
         std::fs::create_dir_all(&helix).unwrap();
-        std::fs::write(helix.join("amd_fidelityfx_loader_dx12.dll"), b"x").unwrap();
-        std::fs::write(helix.join("amd_fidelityfx_upscaler_dx12.dll"), b"x").unwrap();
+        write_dll(&helix.join("amd_fidelityfx_loader_dx12.dll"));
+        write_dll(&helix.join("amd_fidelityfx_upscaler_dx12.dll"));
         // AMD's own upscaler, which it passes the rest to, is missing: AMD's folder.
         assert!(!helix_fsr_chosen(&s, Some(&layer)));
         assert_eq!(path(&s), amd);
-        std::fs::write(helix.join("amd_fidelityfx_upscaler_dx12.amd.dll"), b"x").unwrap();
+        write_dll(&helix.join("amd_fidelityfx_upscaler_dx12.amd.dll"));
         assert!(helix_fsr_chosen(&s, Some(&layer)));
         assert_eq!(path(&s), Some(helix.display().to_string()));
         for other in ["newest", "3.1"] {
@@ -1496,8 +1809,8 @@ mod tests {
         // Got: its multiplier and its folder.
         let xess = d.join("bin").join("xess");
         std::fs::create_dir_all(&xess).unwrap();
-        std::fs::write(xess.join("libxess_fg.dll"), b"x").unwrap();
-        std::fs::write(xess.join("libxell.dll"), b"x").unwrap();
+        write_dll(&xess.join("libxess_fg.dll"));
+        write_dll(&xess.join("libxell.dll"));
         let e = environment(&s, &layer_in(&d, true, false), true, "20260101-000000");
         let get = |k: &str| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("LARP_XESS_FG"), Some("3"));
@@ -1552,7 +1865,7 @@ mod tests {
         assert_eq!(fresh.get("upscaler"), "fsr balanced");
         let hx = layer.bin.join("helixsr");
         std::fs::create_dir_all(&hx).unwrap();
-        std::fs::write(hx.join("helixsr.dll"), b"x").unwrap();
+        write_dll(&hx.join("helixsr.dll"));
         let reference = load_settings(&ini, Some(&layer));
         assert_eq!(reference.get("upscaler"), "dlss balanced");
         std::fs::write(&ini, "stream_budget = 3000\nframe_generation = fsr 2x\nmesh_defer = off\n").unwrap();
@@ -1587,12 +1900,63 @@ mod tests {
     }
 
     #[test]
+    fn a_dll_counts_only_where_it_is_whole() {
+        let d = scratch("dll-ok");
+        let dll = d.join("thing.dll");
+        // Nothing there, an empty file, a stub, and text with a DLL's name: none of them is one.
+        assert!(!dll_ok(&dll));
+        for bytes in [&b""[..], &b"x"[..], &b"MZ"[..], &[0u8; 8192][..]] {
+            std::fs::write(&dll, bytes).unwrap();
+            assert!(!dll_ok(&dll), "{} bytes", bytes.len());
+        }
+        write_dll(&dll);
+        assert!(dll_ok(&dll));
+        let whole = std::fs::read(&dll).unwrap();
+        // Truncated into its section, a 32-bit machine, and not a DLL at all.
+        std::fs::write(&dll, &whole[..600]).unwrap();
+        assert!(!dll_ok(&dll), "truncated");
+        // A same-size rewrite is told from the kept answer by its modification time.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let mut wrong = whole.clone();
+        wrong[132..134].copy_from_slice(&0x14cu16.to_le_bytes());
+        std::fs::write(&dll, &wrong).unwrap();
+        assert!(!dll_ok(&dll), "x86, not x86-64");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let mut exe = whole.clone();
+        exe[150..152].copy_from_slice(&0x0022u16.to_le_bytes());
+        std::fs::write(&dll, &exe).unwrap();
+        assert!(!dll_ok(&dll), "an executable, not a DLL");
+        // FSR is its loader and its upscaler: either one corrupt and FSR is not offered, and a
+        // choice of it is named missing instead of falling back in silence.
+        let layer = layer_in(&d, true, false);
+        assert!(has_fsr(Some(&layer)));
+        std::fs::write(layer.bin.join("fsr").join("amd_fidelityfx_upscaler_dx12.dll"), b"").unwrap();
+        assert!(!has_fsr(Some(&layer)));
+        let mut s = Settings::default();
+        s.set("upscaler", "fsr balanced");
+        assert_eq!(missing_upscaler(&s, Some(&layer)), Some("FSR"));
+        // The log line says what was chosen and what runs in its place.
+        let line = disclosure(&s, &layer);
+        assert!(line.contains("upscaler=\"fsr balanced\""), "{line}");
+        assert!(line.contains("runs=\"game taa\""), "{line}");
+        write_dll(&layer.bin.join("fsr").join("amd_fidelityfx_upscaler_dx12.dll"));
+        let line = disclosure(&s, &layer);
+        assert!(!line.contains("runs="), "{line}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
     fn simple_lighting_is_off_by_default_and_asks_for_the_simple_light() {
         let d = scratch("simple-light");
         let layer = layer_in(&d, true, false);
-        for (ini, on) in [("", false), ("simple_light = on\n", true)] {
-            let env = environment(&Settings::parse(ini), &layer, true, "");
-            assert_eq!(env.contains(&("LARP_SCREEN_PROBES_LIGHT".into(), "simple".into())), on, "{ini}");
+        for (ini, value) in [("", "default"), ("simple_light = on\n", "simple")] {
+            let s = Settings::parse(ini);
+            assert!(menu_choices(&s, Some(&layer)).0.contains(&("lighting", value.into())), "{ini}");
+            // Never as a variable, which would hold the F10 row; one the player set by hand goes along.
+            for written in [true, false] {
+                assert!(environment(&s, &layer, written, "").iter().all(|(k, _)| k != "LARP_SCREEN_PROBES_LIGHT"), "{ini}");
+            }
+            let env = environment(&s, &layer, true, "");
             assert!(!env.iter().any(|(k, _)| k == "LARP_SCREEN_PROBES_TRACE" || k == "LARP_LIST_THIN"), "{ini}");
         }
         let _ = std::fs::remove_dir_all(d);
@@ -1769,12 +2133,12 @@ mod tests {
         s.set("frame_generation", "xess 2x");
         sync_from_game(&mut s, Some(&layer));
         assert_eq!(s.get("frame_generation"), "xess 2x");
-        // FSR at 3× or 4× in the menu: FSR 2×, what it makes, not the launcher's older choice.
+        // FSR at 3× or 4× in the menu: as picked there, not the launcher's older choice.
         s.set("frame_generation", "mvfg 3x");
         set_ini_values(&data.join("settings.ini"), &vec![("frame_generator", "fsr".into()), ("frame_generation", "4x".into())])
             .unwrap();
         sync_from_game(&mut s, Some(&layer));
-        assert_eq!(s.get("frame_generation"), "fsr 2x");
+        assert_eq!(s.get("frame_generation"), "fsr 4x");
         // Every generator and multiplier of the menu's comes back as picked, and XeSS as the upscaler.
         for (generator, factor) in [("mvfg", "2x"), ("mvfg", "3x"), ("mvfg", "4x"), ("dlss", "2x"), ("dlss", "3x"), ("dlss", "4x")] {
             set_ini_values(&data.join("settings.ini"), &vec![("frame_generator", generator.into()), ("frame_generation", factor.into())])
@@ -1843,6 +2207,89 @@ mod tests {
         write_as_play(&mut s, &layer);
         assert_eq!(value("settings.ini", "upscaler_sharpening"), "0.6");
         assert_eq!(value("settings.ini", "upscaler_mode"), "ultra performance", "another choice, not touched");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The shader notice's choice goes to the game's file and comes back from F10's changes there;
+    /// it is never sent as a variable, which would hold the F10 row.
+    #[test]
+    fn the_shader_notice_follows_f10_and_the_launcher_and_holds_no_row() {
+        let (d, layer, mut s) = played("shader-notice", true, &[]);
+        let ini = layer.home.join("data").join("7952987A").join("settings.ini");
+        let value = || ini_values(&ini).get("shader_notice").cloned();
+        assert_eq!(value().as_deref(), Some("default"));
+        for (f10, here) in [("off", "off"), ("always", "always"), ("default", "needed"), ("always", "always"), ("needed", "needed")] {
+            set_ini_values(&ini, &vec![("shader_notice", f10.into())]).unwrap();
+            s = reopened(&s, &layer);
+            assert_eq!(s.get("shader_notice"), here);
+            write_as_play(&mut s, &layer);
+            assert_eq!(value().as_deref(), Some(f10), "not touched here");
+        }
+        for (here, file) in [("off", "off"), ("always", "always"), ("needed", "default")] {
+            s.set("shader_notice", here);
+            write_as_play(&mut s, &layer);
+            assert_eq!(value().as_deref(), Some(file));
+            assert!(environment(&s, &layer, true, "").iter().all(|(n, _)| n != "LARP_SHADER_NOTICE"));
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The limit of texture memory likewise.
+    #[test]
+    fn the_texture_memory_follows_f10_and_the_launcher_and_holds_no_row() {
+        let (d, layer, mut s) = played("texture-memory", true, &[]);
+        let ini = layer.home.join("data").join("7952987A").join("settings.ini");
+        let value = || ini_values(&ini).get("texture_memory").cloned();
+        assert_eq!(value().as_deref(), Some("default"));
+        for (f10, here) in [("off", "off"), ("800 MB", "800 MB"), ("auto", "auto"), ("default", "auto")] {
+            set_ini_values(&ini, &vec![("texture_memory", f10.into())]).unwrap();
+            s = reopened(&s, &layer);
+            assert_eq!(s.get("texture_memory"), here);
+            write_as_play(&mut s, &layer);
+            assert_eq!(value().as_deref(), Some(f10), "not touched here");
+        }
+        for (here, file) in [("off", "off"), ("1200 MB", "1200 MB"), ("auto", "default")] {
+            s.set("texture_memory", here);
+            write_as_play(&mut s, &layer);
+            assert_eq!(value().as_deref(), Some(file));
+            assert!(environment(&s, &layer, true, "").iter().all(|(n, _)| n != "LARP_TEXTURE_LIMIT"));
+        }
+        // The launcher's numbers are F10's.
+        let row = larp_game::settings::SETTINGS.iter().find(|s| s.key == "texture_memory").unwrap();
+        assert_eq!(row.choices[2..].iter().map(|c| c.text).collect::<Vec<_>>(), TEXTURE_MEMORY);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Simple lighting goes to the game's file and comes back from F10's changes there, and a choice of the launcher's
+    /// from before F10 had the row is written at the next start.
+    #[test]
+    fn the_light_follows_f10_and_the_launcher_and_holds_no_row() {
+        let (d, layer, mut s) = played("lighting", true, &[("simple_light", "on")]);
+        let ini = layer.home.join("data").join("7952987A").join("settings.ini");
+        let value = || ini_values(&ini).get("lighting").cloned();
+        assert_eq!(value().as_deref(), Some("simple"));
+        for (f10, here) in [("normal", "off"), ("simple", "on"), ("default", "off"), ("simple", "on")] {
+            set_ini_values(&ini, &vec![("lighting", f10.into())]).unwrap();
+            s = reopened(&s, &layer);
+            assert_eq!(s.get("simple_light"), here);
+            write_as_play(&mut s, &layer);
+            assert_eq!(value().as_deref(), Some(f10), "not touched here");
+        }
+        for (here, file) in [("off", "default"), ("on", "simple")] {
+            s.set("simple_light", here);
+            write_as_play(&mut s, &layer);
+            assert_eq!(value().as_deref(), Some(file));
+            assert!(environment(&s, &layer, true, "").iter().all(|(n, _)| n != "LARP_SCREEN_PROBES_LIGHT"));
+        }
+        // An earlier launcher's: on here, no such line in the file and none noted.
+        let without = std::fs::read_to_string(&ini).unwrap().lines().filter(|l| !l.starts_with("lighting")).collect::<Vec<_>>().join("\r\n");
+        std::fs::write(&ini, without).unwrap();
+        let seen = s.get("game_seen").split(';').filter(|p| !p.contains("f.lighting=")).collect::<Vec<_>>().join(";");
+        s.set("game_seen", seen);
+        s = reopened(&s, &layer);
+        assert_eq!(s.get("simple_light"), "on");
+        write_as_play(&mut s, &layer);
+        assert_eq!(value().as_deref(), Some("simple"));
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -2035,15 +2482,14 @@ mod tests {
 
 #[cfg(test)]
 mod frame_generation_tests {
-    use super::{Values, frame_generation_on};
+    use super::{Values, fg_actual, fg_label, fg_remapped, frame_generation_on};
 
     /// With an NVIDIA card every choice is written as picked (this PC's own card does not
     /// matter: `nvidia` is given).
     #[test]
     fn every_picker_choice_names_its_generator_and_factor() {
         for generator in ["dlss", "mvfg", "fsr"] {
-            let factors: &[&str] = if generator == "fsr" { &["2x"] } else { &["2x", "3x", "4x"] };
-            for factor in factors {
+            for factor in &["2x", "3x", "4x"] {
                 let mut file = Values::new();
                 frame_generation_on(&mut file, &format!("{generator} {factor}"), true);
                 assert_eq!(file, [("frame_generator", generator.to_owned()), ("frame_generation", (*factor).to_owned())]);
@@ -2065,6 +2511,47 @@ mod frame_generation_tests {
             frame_generation_on(&mut file, choice, false);
             assert_eq!(file, [("frame_generator", generator.to_owned()), ("frame_generation", factor.to_owned())], "{choice}");
         }
+    }
+
+    #[test]
+    fn requested_is_never_rewritten_to_actual() {
+        // DLSS on a card without it, FSR/XeSS past what they make, XeSS with
+        // no runtime, any FG with no layer upscaler: actual + reason named.
+        let cases = [
+            ("dlss 2x", false, Some(false), true, true, "fsr 2x"),
+            ("dlss 4x", false, Some(false), true, true, "mvfg 4x"),
+            ("dlss 4x", true, Some(false), true, true, "dlss 4x"),
+            ("fsr 4x", false, Some(false), true, true, "fsr 2x"),
+            ("xess 4x", false, Some(false), true, true, "xess 2x"),
+            ("xess 4x", false, Some(true), true, true, "xess 4x"),
+            ("xess 4x", false, None, true, true, "xess 4x"),
+            ("xess 2x", false, Some(false), false, true, "off"),
+            ("mvfg 3x", false, Some(false), true, false, "off"),
+            ("mvfg 3x", false, Some(false), true, true, "mvfg 3x"),
+            ("off", false, Some(false), false, false, "off"),
+        ];
+        for (choice, nvidia, intel, runtime, upscaler, actual) in cases {
+            let (got, reason) = fg_actual(choice, nvidia, intel, runtime, upscaler);
+            assert_eq!(got, actual, "{choice}");
+            assert_eq!(reason.is_some(), got != choice, "{choice}: {reason:?}");
+        }
+        assert_eq!(fg_label("dlss 4x"), "DLSS 4\u{d7}");
+    }
+
+    /// A choice that will not run as picked is the one passed to the
+    /// game for disclosure; a choice that runs as picked is not.
+    #[test]
+    fn remapped_choices_are_the_ones_disclosed() {
+        assert!(fg_remapped("dlss 2x", false, false, true));
+        assert!(fg_remapped("dlss 4x", false, false, true));
+        assert!(!fg_remapped("dlss 2x", true, false, true));
+        assert!(fg_remapped("xess 3x", false, false, true));
+        assert!(!fg_remapped("xess 3x", false, true, true));
+        assert!(fg_remapped("fsr 2x", false, false, false));
+        assert!(fg_remapped("mvfg 3x", false, false, false));
+        assert!(!fg_remapped("fsr 2x", false, false, true));
+        assert!(!fg_remapped("mvfg 4x", false, false, true));
+        assert!(!fg_remapped("off", false, false, false));
     }
 }
 

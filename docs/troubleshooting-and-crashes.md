@@ -2,15 +2,20 @@
 
 Use this guide to diagnose any startup error, exit code, or mid-game crash in seconds using `Larp\logs\play.log` and `Larp\data\7952987A\crashes.log`.
 
+`play.log` is the last run's. When the launcher starts the game again after a run that crashed, or that stopped with no end mark (closed by force, a power cut, the driver taking Windows down), it first keeps that run's log as `Larp\logs\play-<date>-<time>.log` (UTC), the newest three. The first line of each entry in `crashes.log` names the build, the run and that log, the card and its driver (`play log not kept`: the game was started without the launcher):
+```text
+unix time 1797926089, process 12152, LumeGX 1.0.12 (commit 0123456789ab), run 20261222-074200, play log play-20261222-074200.log, AMD Radeon RX 5700 XT (1002:731f), driver 32.0.21045.29003
+```
+
 ---
 
 ## 1. Quick Exit Code Lookup Table
 
 | Exit Code (Decimal) | Hex Code | Meaning | Primary Fix |
 |---|---|---|---|
-| **`-2005270523`** | `0x887A0005` | `DXGI_ERROR_DEVICE_REMOVED` (GPU hung / driver reset) | **NVIDIA:** Run `larp.exe nv-profile --mb 2048` (or `1024`) as Admin.<br>**AMD / Low VRAM:** Use `series-s.cmd`, lower `stream_budget`, delete `Larp\cache`. |
+| **`-2005270523`** | `0x887A0005` | `DXGI_ERROR_DEVICE_REMOVED` (GPU hung / driver reset) | **NVIDIA:** Run `larp.exe nv-profile --mb 2048` (or `1024`) as Admin.<br>**AMD / Low VRAM:** Use `series-s.cmd`, a lighter upscaler mode or a lower resolution, delete `Larp\cache`. |
 | **`-1073741819`** | `0xC0000005` | Access Violation (most common during shader compile on **AMD RX 9060 XT / 9070 / 9070 XT**) | Update to **Enhanced v2+** (`SHA-256: 19FC9199...`), **delete `Larp\cache`**, and relaunch. |
-| **`-1073740791`** | `0xC0000409` | Intentional abort (`WaterTarget: no host copy of the texture; stopping`) | **Laptops/Dual-GPU:** Force `Larp\bin\larp.exe` to **High Performance GPU** in Windows Graphics Settings.<br>**8 GB GPUs:** Use `series-s.cmd` and set `stream_budget = 2500` in `options.ini`. |
+| **`-1073740791`** | `0xC0000409` | Intentional abort (`WaterTarget: no host copy of the texture; stopping`) | **Laptops/Dual-GPU:** Force `Larp\bin\larp.exe` to **High Performance GPU** in Windows Graphics Settings.<br>**8 GB GPUs:** Use `series-s.cmd` and a lighter upscaler mode or a lower resolution, and leave `stream_budget = auto`. |
 | **`-2147483645`** | `0x80000003` | Engine breakpoint / assertion (`int3`) | Check the `+0x...` offset in `Larp\data\7952987A\crashes.log` against **Section 3** below! (Usually missing `ttdb_graphics.ttpf` or custom `resolution` in `settings.ini`). |
 
 ---
@@ -28,7 +33,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 - **On AMD GPUs (e.g., RX 6700 XT / 6900 XT / 7000 / 9000):**
   - Launch with **`series-s.cmd`** first (Series X mode allocates significantly larger heaps and ray-tracing pools).
   - Delete `Larp\cache` after updating drivers or `larp.exe`.
-  - In `options.ini`, set `stream_budget = 2500` (for 8–12 GB cards) to prevent VRAM eviction hangs during world entry.
+  - In `options.ini`, use a lighter upscaler mode or a lower resolution (8–12 GB cards) to prevent VRAM eviction hangs during world entry. Leave `stream_budget = auto`.
   - **Removed a few seconds after entering the world, every run (`0x887A0006`):** from v1.1.8-amd the AMD build translates the pixel shaders that triggered this in another form by default (`LARP_NO_LIVE_QUADS`, #353). The log says so at start: `shader translation: killed pixels leave at the kill, not with their quad`. If that line is missing on an AMD card, the wrong build is running (the Stable `larp.exe` does not do this). The first start after updating translates the shaders and recompiles most pipelines once.
 - **On cards without mesh shaders (RX 5000 / RDNA 1), removed at the same place every time:** the run after a GPU failure records where the card stopped (device-removed data). If it stopped in a mesh program the layer runs as compute passes ("records"), that program is written to `cache\shaders\records-leave-out-learned.txt`, and from the next start its pipelines are left out: what they draw is missing there, but the place can be passed. The start log names them (`pipelines left out ... removed the device in an earlier run on this PC`). So a crash at the same spot twice (the second one with device-removed data) is usually followed by a start that goes through. `LARP_RECORDS_LEARNED=0` (launcher **Extra** field) draws them again; deleting a line of that file forgets the program. Example: entering a trailer in the first mission on an RX 5700 (`95a773fcf109943d`, an interior's stencil prepass).
 
@@ -43,14 +48,14 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
   4. If a specific new shader hash still faults on an experimental AMD driver, you can skip it via `$env:LARP_LEAVE_OUT = '<16-char-hex-hash>'`.
 
 ### C. `exit -1073740791` (`WaterTarget: no host copy of the texture; stopping`)
-- **Cause:** `larp` could not allocate the host D3D12 texture/readback copy for `WaterTarget` at startup.
+- **Cause:** `larp` could not allocate the host D3D12 texture/readback copy for `WaterTarget` at startup. Up to 1.0.11 this was also how the game ended with no usable graphics card at all; since then it stops before that with `LumeGX cannot use this PC's graphics`, each card with what it lacks, and the D3D12 runtime in use. With `no D3D12 enhanced barriers` and the runtime `bin\D3D12\D3D12Core.dll`, the card or its driver cannot run LumeGX: see [Graphics cards that cannot run it](../README.md#graphics-cards-that-cannot-run-it).
 - **At the first cutscene, it was often a GPU hang:** a removed device refuses every texture made after it, and the water's was the first. Newer builds report that case as `host GPU failure` (with the device-removed data, and DRED on for the next run), and otherwise name the refused texture and its D3D12 error on the crash line. If the card's memory was over its budget before the crash (`card memory: full` in `play.log`), lower `texture_detail` and the output resolution.
 - **Fix 1 (90% of cases — Laptops & Desktop CPUs with iGPUs like Ryzen 7000/9000 or Intel non-F):**
   - Windows routed `larp.exe` to your integrated Radeon/Intel graphics instead of your dedicated GPU!
   - Go to **Windows Settings > System > Display > Graphics**, click **Add desktop app**, browse to `Larp\bin\larp.exe`, and set it to **High Performance**.
 - **Fix 2 (Tight VRAM on 6–8 GB GPUs):**
   - Use **`series-s.cmd`** (not `series-x.cmd`).
-  - Edit `Larp\options.ini` and set `stream_budget = 2000` (or `2500`).
+  - Edit `Larp\options.ini` and use a lighter upscaler mode or a lower resolution. Leave `stream_budget = auto`.
   - Close VRAM-heavy background apps (web browsers, Wallpaper Engine, hardware-accelerated overlays).
 
 ### D. `Error: no replacement shaders: none of these folders exists`
@@ -113,6 +118,25 @@ Match the **`+0x...`** offset after `dll` to the table below:
   -join ([Security.Cryptography.SHA256]::Create().ComputeHash($b, 0, $n) | % { $_.ToString('X2') })
   ```
   A good file prints `76155065056` and `285558492EC90CBBC035953AFDFAF3DD8EEC897F732885E2D4623C912028D7A0`.
+
+### `+0x108557` or `+0x4f28e0f` — Crashes Mid-Game, at Different Moments
+- **Exact Cause:** The same damage as `+0x4da6315` above: a model whose vertices or material could not be read, because the archive it is in is damaged or was cut short. The crash record names the file (`damaged game file: ...`), and the launcher tells you after the crash.
+- **Fix:** Copy the named archive again from a complete game package.
+
+### `+0x581528d` — Crashes at Every Load of a Save
+- **Exact Cause:** The game found its list of vehicles in an archive but could not load it: one of the `.rpf` archives is damaged or cut short.
+- **Fix:** Run a **Force Recheck** on the game folder. The launcher compares the archives' sizes when you press PLAY and names one that is too short.
+
+### `0x887E0003` — Crashes at the Start or When the Graphics Device Is Made
+- **Exact Cause:** Not a game address: Windows' answer when `bin\D3D12\D3D12Core.dll` is missing or is not the version LumeGX asks for (it is often lost when only `bin\larp.exe` is copied, or removed by an antivirus).
+- **Fix:** In the launcher, press **PLAY** and let it get the file, or use **Tools > Status**.
+
+### `+0x19f4f58` — No Start: the Low 4 GB of Addresses Are Taken
+- **Exact Cause:** The game needs 185 MB below the 4 GB address. A `dxgi.dll` in `bin` (OptiScaler, ReShade) that starts the graphics driver as it loads let the driver take that space first. Newer builds keep it before they load such a file.
+- **Fix:** Update LumeGX, or start once without the `dxgi.dll`.
+
+### `0xC00000FD`, `0xC0000374` or `0xC0000409` — Ends Without an Address in the Game
+- **What they are:** a full stack, a damaged heap, and a program's own emergency stop. Newer builds write a record for the first two, and the launcher takes the third from Windows' event log. A line `another program's file: ...` in the record names a mod or overlay the crash happened in: take it out or close that program first.
 
 ### `+0x2215c35` or `+0x23cf683` — Freeze for 30 Seconds Followed by Crash
 - **Exact Cause:** The title's 30-second hang watchdog fired because the main loop stalled (usually heavy first-time shader compilation or disk I/O stall).

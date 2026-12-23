@@ -243,6 +243,7 @@ pub(crate) fn sent(queue: usize, beside: bool) {
 /// Host queue `queue` was told to wait for the other, for `why`
 /// (diagnostics).
 pub(crate) fn waited(queue: usize, why: usize) {
+    crate::objectqueue::waited(queue, why);
     #[cfg(feature = "diagnostics")]
     count(queue, 3 + why);
     #[cfg(not(feature = "diagnostics"))]
