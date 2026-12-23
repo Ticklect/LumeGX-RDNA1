@@ -296,6 +296,45 @@ fn dedup(regs: Vec<Reg>) -> Vec<Reg> {
     out
 }
 
+/// The field-register slots a list of listed loads reads ([`Field::slot`]), as a
+/// bitmask. A slot no listed load reads is never written by a query: its value
+/// would be dead on arrival, and on RDNA1 (the miss form) a live zero.
+fn load_mask(loads: &[(usize, Field)]) -> u8 {
+    loads.iter().filter_map(|&(_, f)| f.slot()).fold(0, |m, k| m | 1 << k)
+}
+
+impl Site {
+    /// Slots of the candidate's fields the body's listed loads read.
+    pub(crate) fn candidate_mask(&self) -> u8 {
+        self.body.as_ref().map_or(0, |b| load_mask(b.loads))
+    }
+}
+
+/// Slots of the committed hit's fields the listed loads after the site with
+/// ordinal `n` read: its own, and for a pair the partner's too (the loads are
+/// listed with the first of the pair, and both sites write the same registers).
+/// Diagnostics samples also read the instance index, instance ID and primitive
+/// index of the first [`SAMPLE_SITES`] sites.
+pub(crate) fn committed_mask(n: u32) -> u8 {
+    let mut first = 0;
+    for e in TABLE {
+        let len = e.sites.len() as u32;
+        if n < first + len {
+            let site = &e.sites[(n - first) as usize];
+            let mut mask = load_mask(site.loads);
+            if let Some(m) = site.pair {
+                mask |= load_mask(e.sites[m].loads);
+            }
+            if counted() && n < SAMPLE_SITES {
+                mask |= (1 << 0) | (1 << 2) | (1 << 4);
+            }
+            return mask;
+        }
+        first += len;
+    }
+    0
+}
+
 struct Entry {
     hash: u64,
     sites: &'static [Site],
@@ -321,8 +360,12 @@ pub const SLOT_RTAS: u8 = 248;
 pub const SLOT_RT_COUNTS: u8 = 252;
 /// Dwords of the [`SLOT_RT_COUNTS`] buffer.
 pub const RT_COUNTS: u32 = 4 * 64;
-/// Spare VGPRs per site with a candidate body ([`Synthetic::spares`]).
-pub(crate) const SPARES: u8 = 16;
+/// Spare VGPRs per site with a candidate body ([`Synthetic::init_regs`]): the proceed
+/// flag, the candidate's field registers and the committed hit's. Exactly those: a
+/// wider block only names registers nothing reads, which the lowering still
+/// materialises at the program's start (on a host without ray queries, as zeroes
+/// live until the site), costing VGPRs on RDNA1 for no value.
+pub(crate) const SPARES: u8 = 1 + 2 * FIELD_REGS;
 /// The samples of the committed hits, in the [`SLOT_RT_COUNTS`] buffer from this dword
 /// (after the counters and the instance pass's misses): for each of the first
 /// [`SAMPLE_SITES`] sites by ordinal, [`SITE_SAMPLES`] dwords: the count of lanes that left
@@ -435,11 +478,10 @@ pub(super) fn feed(hash: u64, f: &mut super::by_hash::Feed) -> bool {
     };
     f.u64(7);
     f.list(sites, feed_site);
-    if super::host_ray_queries() {
-        // The committed hit is asked only of a query that has one (`rayquery::ray_committed`):
-        // raised for a change to what the sites' queries make, on the hosts that trace them.
-        f.u64(1);
-    }
+    // What the sites' queries make, and where none is traced what their registers begin with:
+    // raised for a change to it. 2: only what a listed load reads is asked and zeroed, and the
+    // committed hit only of a query that has one (`rayquery::ray_committed`).
+    f.u64(if super::host_ray_queries() { 2 } else { 3 });
     if counted() {
         f.u32(first_ordinal(hash));
     }
@@ -613,20 +655,32 @@ impl Synthetic {
         Reg::V(self.spare + PROCEED)
     }
 
-    /// The candidate's field registers.
+    /// The candidate's field registers a listed load reads
+    /// ([`Site::candidate_mask`]), in slot order.
     pub(crate) fn candidate_fields(self) -> Vec<Reg> {
-        (0..FIELD_REGS).map(|k| Reg::V(self.spare + CANDIDATE_FIELDS + k)).collect()
+        let mask = site(self.site).map_or(0, |s| s.candidate_mask());
+        (0..FIELD_REGS).filter(|k| mask >> k & 1 == 1).map(|k| Reg::V(self.spare + CANDIDATE_FIELDS + k)).collect()
     }
 
-    /// The committed hit's field registers.
+    /// The committed hit's field registers a listed load reads
+    /// ([`committed_mask`]), in slot order.
     pub(crate) fn committed_fields(self) -> Vec<Reg> {
-        (0..FIELD_REGS).map(|k| Reg::V(self.fields + k)).collect()
+        let mask = committed_mask(self.site);
+        (0..FIELD_REGS).filter(|k| mask >> k & 1 == 1).map(|k| Reg::V(self.fields + k)).collect()
     }
 
-    /// The spare registers ([`SPARES`] from [`Self::spare`]): the proceed flag and the
-    /// candidate's fields ([`PROCEED`], [`CANDIDATE_FIELDS`]), then the committed hit's.
-    fn spares(self) -> Vec<Reg> {
-        (0..SPARES).map(|k| Reg::V(self.spare + k)).collect()
+    /// The spare registers zeroed at the program's start: the proceed flag, the
+    /// candidate fields a listed load reads, and the committed fields a listed
+    /// load reads where they are this site's own (for the second site of a pair
+    /// they are the first site's, whose start zeroes them; its own committed
+    /// area is then never named at all).
+    pub(crate) fn init_regs(self) -> Vec<Reg> {
+        let mut regs = vec![self.proceed()];
+        regs.extend(self.candidate_fields());
+        if self.fields == self.spare + COMMITTED_FIELDS {
+            regs.extend(self.committed_fields());
+        }
+        regs
     }
 
     /// Registers read and written (the IR's effects; a VGPR written is read too, for the
@@ -634,7 +688,7 @@ impl Synthetic {
     pub(crate) fn effects(self, lanes: u8) -> (Vec<Reg>, Vec<Reg>) {
         let Some(site) = site(self.site) else { return (Vec::new(), Vec::new()) };
         let outputs: Vec<Reg> = site.outputs.iter().map(|o| Reg::V(o.0)).collect();
-        let spares = self.spares();
+        let spares = self.init_regs();
         let candidates: Vec<Reg> = site
             .body
             .iter()
@@ -809,20 +863,28 @@ fn check_all(entry: &Entry, native: &crate::NativeProgram, p: &Program) -> Resul
         }
         let fields = match site.pair {
             Some(m) if m < k => sites[m].fields,
-            _ => spare as u8 + COMMITTED_FIELDS,
+            // (for a site with a body the check above keeps this in range; a
+            // site without one never reads it)
+            _ => u8::try_from(spare + u16::from(COMMITTED_FIELDS)).unwrap_or(0),
         };
         let (e, x) = (block_at(p, site.entry).unwrap_or(0), block_at(p, site.exit).unwrap_or(0));
         sites.push(Planned {
             ordinal: first + k as u32,
             site,
-            spare: spare as u8,
+            // (a site without a body names no spare register: its query reads
+            // and writes only its outputs, so it takes no block and does not
+            // push a later site's block up; `spare` may then be past the last
+            // VGPR, and the byte it is kept in is never read)
+            spare: u8::try_from(spare).unwrap_or(0),
             fields,
             e,
             x,
             body: range,
             vcc,
         });
-        spare += u16::from(SPARES);
+        if site.body.is_some() {
+            spare += u16::from(SPARES);
+        }
     }
     // Two sites must not share blocks.
     for a in 0..walks.len() {
@@ -3114,3 +3176,52 @@ pub(crate) fn note(hash: u64, what: &str) {
     eprintln!("RT-HOST {hash:016x}: {what}");
 }
 
+
+#[cfg(test)]
+mod spare_tests {
+    use super::*;
+
+    /// The spare block is exactly the proceed flag and the two field blocks,
+    /// and every register a synthetic names for a listed site is inside it
+    /// (the committed fields of a pair's second site aside: the first's).
+    #[test]
+    fn spares_are_exactly_the_named_registers() {
+        assert_eq!(SPARES, 1 + 2 * FIELD_REGS);
+        let mut ordinal = 0;
+        for entry in TABLE {
+            for site in entry.sites {
+                let spare = 100;
+                let fields = spare + COMMITTED_FIELDS;
+                let s = Synthetic { kind: Kind::Init, site: ordinal, spare, fields };
+                let init = s.init_regs();
+                assert_eq!(init.first(), Some(&s.proceed()));
+                assert!(init.iter().all(|r| matches!(r, Reg::V(v) if (spare..spare + SPARES).contains(v))));
+                // No register is zeroed twice, and only slots a listed load
+                // reads are named at all.
+                let mut seen = HashSet::new();
+                assert!(init.iter().all(|r| seen.insert(*r)));
+                assert_eq!(s.candidate_fields().len(), site.candidate_mask().count_ones() as usize);
+                assert_eq!(s.committed_fields().len(), committed_mask(ordinal).count_ones() as usize);
+                assert!(site.candidate_mask() >> FIELD_REGS == 0);
+                assert!(committed_mask(ordinal) >> FIELD_REGS == 0);
+                // A pair's two sites agree on the committed slots a listed
+                // load reads (listed with the first, both write them).
+                if let Some(m) = site.pair {
+                    let union = load_mask(site.loads) | load_mask(entry.sites[m].loads);
+                    assert_eq!(committed_mask(ordinal) & union, union);
+                }
+                ordinal += 1;
+            }
+        }
+        assert!(ordinal > 0);
+    }
+
+    /// The second site of a pair does not zero its own (unnamed) committed
+    /// area: the shared registers are the first site's to zero.
+    #[test]
+    fn pair_second_init_skips_its_own_committed_area() {
+        // (any listed site: the shape is what is tested, not its loads)
+        let s = Synthetic { kind: Kind::Init, site: 0, spare: 100, fields: 90 };
+        assert!(s.init_regs().iter().all(|r| !matches!(r, Reg::V(v) if *v >= 100 + COMMITTED_FIELDS)));
+    }
+}
