@@ -226,6 +226,12 @@ pub use host::{
 pub use hostmem::title_wc_heap;
 pub use uploadheaps::proxy as other_dxgi;
 pub use nodevice::no_device;
+
+/// Whether our own pass lights the title's screen probes, none of whose rays are traced then. Known once the host device is
+/// ([`no_device`]).
+pub fn probes_lit_here() -> bool {
+    screenprobes::lights()
+}
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,

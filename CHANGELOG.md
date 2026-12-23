@@ -40,6 +40,11 @@ Fixes on top of 1.0.12, most of them for faults from players' logs: textures cut
 - **LumeGX itself takes less memory on small cards.** Streamed models get the card's memory in smaller parts on cards under 10 GB, so that less is held for nothing (`LARP_GEOMETRY_CHUNK_MB`); under 7 GB fewer of the shaders drawn in earlier sessions are kept ready from the start, and the others come from the disk when they are first drawn (`LARP_DRAWN_CAP`); and RX 5000 cards under 5 GB have a buffer of 128 MB instead of 256 for the game's mesh shaders (`LARP_MESH_RECORDS_MB`). Not tested on such cards.
 - **The log says once a minute how long the game's reads waited and ran** (`dstorage: ... reads`): for a worker thread, on a processor and for the drive, and how many textures were unpacked anew. Players' logs can then show whether late models and textures come from there.
 
+### Graphics
+
+#### Fixed
+- **Blotches of light in shade no longer flicker with *Global illumination quality* at low** on cards without ray tracing. Low gave the light two sample points in each 32 x 32 pixels where medium and high have four, so surfaces beside one another took turns being without one. It now has the medium's; its other savings stay (`LARP_GI_LOW_TITLE=1`: as before). Seen in play on an RX 5700 XT: the flicker is gone at low.
+
 ## [1.0.12] - 2026-12-23
 
 Played on an RX 5700 XT with a Core i5-10600K and run on a Radeon AI PRO R9700. Many of the fixes below are for faults from players' logs that do not happen on our PCs, or for cards we do not have: "not seen in its own case yet" says that the version runs with the fix, and that nobody has met the fault with it to confirm that it is gone.

@@ -159,8 +159,9 @@ Reference, the hotel room at 13:00 with ray tracing, phone up indoors: lit room 
 ## The title's settings
 
 What the set takes from the title follows the title's settings:
-- **Global illumination quality** sets the probes: a tile of 32 pixels with 2 probes (low) or 4 (medium, high), or of 8
-  pixels with one (ultra). The pass takes the grid from the title's count of probes and the render size, at every size:
+- **Global illumination quality** sets the probes: a tile of 32 pixels with 4 probes (low, medium, high), or of 8
+  pixels with one (ultra). The title's low has 2, a saving on rays that are not traced here: light in shade flickered with
+  them, so low gets the medium's (`LARP_GI_LOW_TITLE=1`: 2 again). The pass takes the grid from the title's count of probes and the render size, at every size:
   more than 65,535 probes (ultra from about 2560 x 1440) go to the card in rows, and the probe filter's buffer grows with
   them, up to 131,072 probes; past that, unfiltered, and the log says so.
 - **Render size**: the lamps' level is taken at every size. The list of lamps and their shadow masks are known by the

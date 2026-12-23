@@ -431,6 +431,35 @@ pub fn probe_tile_follows_quality(blake3_hex: &str, base: usize) {
     }
 }
 
+/// The probes of the low global illumination quality are the medium's, in the image at `base`.
+///
+/// The title's table of qualities gives low two probes a tile where medium and high have four, and no history of the
+/// surfaces' normals: savings on the rays it traces. Where our own pass writes the probes' light no ray is traced, and two
+/// are too few: the base probe goes to another place of its tile each frame, and with one more beside it the surfaces of a
+/// tile take turns being without a probe of their own, so their light in shade jumps from frame to frame. The rest of low
+/// (its caustics, its reflections) stays. Not with ray queries, where the title's saving is one.
+/// `LARP_GI_LOW_TITLE=1` leaves the title as it is.
+pub fn gi_low_probes(blake3_hex: &str, base: usize) {
+    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    const LOW: usize = 0x6B4_D760 + 4;
+    if blake3_hex != RETAIL_BUILD
+        || !larp_gpu::probes_lit_here()
+        || std::env::var("LARP_GI_LOW_TITLE").is_ok_and(|v| v.trim() == "1")
+    {
+        return;
+    }
+    // SAFETY: the build is the one the site is of, the bytes are compared before the write, and no title code runs yet.
+    match unsafe { larp_loader::patch(base + LOW, &LOW_PROBES, &MEDIUM_PROBES) } {
+        Ok(()) => tracing::info!("hook: the low global illumination quality has the medium's probes (LARP_GI_LOW_TITLE=1 leaves its own)"),
+        Err(e) => tracing::warn!("hook: the low quality's probes at title+{LOW:#x} not changed: {e}; light in shade can flicker at low"),
+    }
+}
+
+/// Bytes 4 to 20 of a quality in the title's table: the probes of a tile, two factors (1 and 2), and four switches, the first
+/// of them the history of normals.
+const LOW_PROBES: [u8; 16] = [2, 0, 0, 0, 0, 0, 0x80, 0x3F, 0, 0, 0, 0x40, 0, 1, 0, 0];
+const MEDIUM_PROBES: [u8; 16] = [4, 0, 0, 0, 0, 0, 0x80, 0x3F, 0, 0, 0, 0x40, 1, 1, 0, 0];
+
 /// The reflections' tile lists the title shares between its two sets at full size, in the image at [`LISTS_BASE`]: three
 /// buffers and three views a set.
 const SHARED_LISTS: [(usize, usize); 2] = [(0x876_E640, 0x876_E680), (0x876_E660, 0x876_E6A0)];
@@ -510,6 +539,17 @@ pub fn gi_ultra_reflections(blake3_hex: &str, base: usize) {
 /// Start, end, start, start of each range, as the table has them.
 const ULTRA_RANGES: [[f32; 4]; 5] =
     [[1.0, 2.0, 1.0, 1.0], [1.0, 2.0, 1.0, 1.0], [0.0, 0.25, 0.0, 0.0], [0.0, 0.25, 0.0, 0.0], [0.0, 0.25, 0.0, 0.0]];
+
+#[cfg(test)]
+mod gi_low_tests {
+    use super::{LOW_PROBES, MEDIUM_PROBES};
+
+    #[test]
+    fn low_changes_its_probes_and_their_normals_alone() {
+        let changed: Vec<usize> = (0..16).filter(|&i| LOW_PROBES[i] != MEDIUM_PROBES[i]).collect();
+        assert_eq!(changed, [0, 12]);
+    }
+}
 
 #[cfg(test)]
 mod gi_ultra_tests {
