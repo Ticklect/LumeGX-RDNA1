@@ -17,6 +17,11 @@
 //! to this queue and back where they are made again for another count
 //! ([`resize`]): without frame generation nothing here runs.
 //!
+//! Nor where another program's `dxgi.dll` beside LumeGX stands before Windows'
+//! own (OptiScaler, say; [`crate::uploadheaps::proxy`]). It wraps the swap chain
+//! and draws into it, and with OptiScaler the game ended at the first presents
+//! after the buffers had gone to another queue.
+//!
 //! A queue for the presents as in AMD's FidelityFX frame generation swap chain;
 //! the picture between the queues for plain presents is from
 //! larp-more-better (GPL-3.0-or-later), which has it from AMER.
@@ -76,11 +81,20 @@ static REFUSED: AtomicBool = AtomicBool::new(false);
 /// Whether the swap chain's buffers are to be this queue's: with frame
 /// generation of the layer's own on a swap chain of its own (Intel's and AMD's
 /// have queues of theirs). Not under Wine, whose swap chain keeps the queue it
-/// was made on whatever it is told.
+/// was made on whatever it is told, and not behind another program's `dxgi.dll`.
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::fgcar::on_unless_off("LARP_FG_PRESENT_QUEUE") && !crate::host::on_wine())
-        && !REFUSED.load(Relaxed)
+    *ON.get_or_init(|| {
+        if !crate::fgcar::on_unless_off("LARP_FG_PRESENT_QUEUE") || crate::host::on_wine() {
+            return false;
+        }
+        let Some(proxy) = crate::uploadheaps::proxy() else { return true };
+        tracing::info!(
+            "frame generation: the pictures are presented from the game's own queue, as a {proxy} beside LumeGX is \
+             loaded (another program's, such as OptiScaler): with a queue of their own the game ended at the first ones"
+        );
+        false
+    }) && !REFUSED.load(Relaxed)
         && !crate::xefg::presents()
         && !crate::fsrfg::proxy()
         && crate::dlssfg::pictures_a_present() > 1
