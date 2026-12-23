@@ -1,6 +1,12 @@
-//! With frame generation, the layer's swap chain presents from a queue of its
-//! own (`LARP_FG_PRESENT_QUEUE`, on unless an off word turns it off), and the
-//! lists that put a picture into one of its buffers run there.
+//! With frame generation and `LARP_FG_PRESENT_QUEUE=1`, the layer's swap chain
+//! presents from a queue of its own, and the lists that put a picture into one
+//! of its buffers run there.
+//!
+//! Off unless an on word asks for it: the graphics queue then presents and the
+//! buffers are made again with a plain `ResizeBuffers`. It was on by default in
+//! 1.0.12, and on some players' PCs the card was lost with it (0x887A002B,
+//! access denied), on some at every start within a second of the first present.
+//! Which list writes a buffer from the wrong queue there is not known.
 //!
 //! On the title's graphics queue such a list, and the present behind it, stand
 //! in line with the title's next frame: where one of them waits for the
@@ -17,10 +23,10 @@
 //! to this queue and back where they are made again for another count
 //! ([`resize`]): without frame generation nothing here runs.
 //!
-//! Nor where another program's `dxgi.dll` beside LumeGX stands before Windows'
-//! own (OptiScaler, say; [`crate::uploadheaps::proxy`]). It wraps the swap chain
-//! and draws into it, and with OptiScaler the game ended at the first presents
-//! after the buffers had gone to another queue.
+//! Nor, though asked for, where another program's `dxgi.dll` beside LumeGX
+//! stands before Windows' own (OptiScaler, say; [`crate::uploadheaps::proxy`]).
+//! It wraps the swap chain and draws into it, and with OptiScaler the game ended
+//! at the first presents after the buffers had gone to another queue.
 //!
 //! A queue for the presents as in AMD's FidelityFX frame generation swap chain;
 //! the picture between the queues for plain presents is from
@@ -78,19 +84,24 @@ static OWN: AtomicBool = AtomicBool::new(false);
 /// They could not be given to it, or it could not be made: not tried again.
 static REFUSED: AtomicBool = AtomicBool::new(false);
 
-/// Whether the swap chain's buffers are to be this queue's: with frame
-/// generation of the layer's own on a swap chain of its own (Intel's and AMD's
-/// have queues of theirs). Not under Wine, whose swap chain keeps the queue it
+/// Whether the value of `LARP_FG_PRESENT_QUEUE` asks for the queue: an on word only.
+fn asked_for(value: Option<&std::ffi::OsStr>) -> bool {
+    crate::fgcar::opt_in("LARP_FG_PRESENT_QUEUE", value)
+}
+
+/// Whether the swap chain's buffers are to be this queue's: where asked for
+/// ([`asked_for`]), with frame generation of the layer's own on a swap chain of
+/// its own (Intel's and AMD's have queues of theirs). Not under Wine, whose swap chain keeps the queue it
 /// was made on whatever it is told, and not behind another program's `dxgi.dll`.
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if !crate::fgcar::on_unless_off("LARP_FG_PRESENT_QUEUE") || crate::host::on_wine() {
+        if !asked_for(std::env::var_os("LARP_FG_PRESENT_QUEUE").as_deref()) || crate::host::on_wine() {
             return false;
         }
         let Some(proxy) = crate::uploadheaps::proxy() else { return true };
         tracing::info!(
-            "frame generation: the pictures are presented from the game's own queue, as a {proxy} beside LumeGX is \
+            "frame generation: the pictures are presented from the game's own queue in spite of LARP_FG_PRESENT_QUEUE, as a {proxy} beside LumeGX is \
              loaded (another program's, such as OptiScaler): with a queue of their own the game ended at the first ones"
         );
         false
@@ -328,5 +339,23 @@ impl PresentQueue {
             *flown = self.run(list, (&self.drawn, after))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::asked_for;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn only_an_on_word_asks_for_the_queue() {
+        let asked = |value: &str| asked_for(Some(OsStr::new(value)));
+        assert!(!asked_for(None), "the default");
+        for value in ["1", "on", "true", "yes", "ON", " 1 ", "\"1\""] {
+            assert!(asked(value), "{value:?}");
+        }
+        for value in ["", "0", "off", "false", "no", "2", "queue"] {
+            assert!(!asked(value), "{value:?}");
+        }
     }
 }

@@ -35,8 +35,10 @@
 //! the frame before still wait; the others and the title's own picture, kept in a
 //! texture of ours, are shown at even steps from when the card has made the first,
 //! by a thread of ours ([`pacer`], [`fgpace`]).
-//! The title's present call never waits for any of it, nor does the title's
-//! work on the card: the pictures are put into the swap chain's buffers on a
+//! The title's present call never waits for any of it. The pictures go through
+//! the title's graphics queue, and those that still wait at its next present are
+//! shown out there. With `LARP_FG_PRESENT_QUEUE=1` the title's work on the card
+//! does not wait for them either: they are put into the swap chain's buffers on a
 //! queue of their own ([`crate::presentqueue`]), and what they are read from is
 //! there twice ([`Presenting::pictures_for`]), so that the next frame's
 //! generation does not wait for the last one's pictures to be shown, and so that
