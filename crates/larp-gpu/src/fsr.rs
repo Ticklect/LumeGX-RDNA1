@@ -407,6 +407,16 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, reset: bo
                 };
             }
             let sharpness = crate::sharpen::strength();
+            if title.sharpen != 0 && title.sharpness != sharpness {
+                static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !SAID.swap(true, Relaxed) {
+                    tracing::warn!(
+                        title_sharpness = title.sharpness,
+                        layer_sharpness = sharpness,
+                        "FSR: the title asks for sharpening of its own and the layer's setting replaces it (said once)"
+                    );
+                }
+            }
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());

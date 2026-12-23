@@ -628,6 +628,8 @@ unsafe extern "C" fn log(message: *const std::ffi::c_char, level: i32) {
 /// Input Resolution", XeSS 1.3 and later) holds it, the tightest first.
 fn preset(ratio: f32) -> (i32, &'static str) {
     match ratio {
+        // No ratio at all is not ultra performance.
+        r if !r.is_finite() || r <= 0.0 => (103, "quality"),
         r if r <= 1.01 => (106, "native anti-aliasing"),
         r if r <= 1.51 => (104, "ultra quality"),
         r if r <= 1.71 => (103, "quality"),
@@ -654,6 +656,9 @@ struct State {
     /// A dispatch since the context was initialised: the first resets the
     /// history.
     evaluated: bool,
+    /// Initialising was refused with these init flags: not tried again at every
+    /// frame, only for other flags or in a context made anew.
+    init_failed: Option<u32>,
 }
 
 // SAFETY: the runtime's context is used under `state`'s lock alone.
@@ -665,7 +670,10 @@ impl Drop for Runtime {
         if let Some(api) = API.get() {
             // SAFETY: a context the runtime made; no list that recorded
             // with it is still to run (each held a share).
-            unsafe { (api.destroy)(self.handle) };
+            let result = unsafe { (api.destroy)(self.handle) };
+            if result < SUCCESS {
+                tracing::warn!(result = %result_name(result), "XeSS: a context could not be destroyed");
+            }
             DESTROYED.fetch_add(1, Relaxed);
         }
     }
@@ -967,6 +975,10 @@ pub(crate) fn dispatch(
         Some(flags) => flags,
         None => {
             let flags = init_flags(ctx.flags, exposure.is_some());
+            if s.init_failed == Some(flags) {
+                SKIPPED.fetch_add(1, Relaxed);
+                return Err(());
+            }
             let params = InitParams {
                 output: ctx.output,
                 quality: ctx.quality,
@@ -990,6 +1002,7 @@ pub(crate) fn dispatch(
             let result = unsafe { guarded("initialising", api.init as usize, [runtime.handle as _, (&raw const params).cast(), std::ptr::null(), std::ptr::null()]) };
             memory("right after the XeSS context is initialised");
             if result < SUCCESS {
+                s.init_failed = Some(flags);
                 once_failed("initialising", result);
                 return Err(());
             }
@@ -1010,14 +1023,22 @@ pub(crate) fn dispatch(
     ];
     if s.velocity_scale != scale {
         // SAFETY: an initialised context.
-        unsafe { (api.velocity_scale)(runtime.handle, scale[0], scale[1]) };
+        let result = unsafe { (api.velocity_scale)(runtime.handle, scale[0], scale[1]) };
+        if result < SUCCESS {
+            once_failed("setting the velocity scale", result);
+            return Err(());
+        }
         s.velocity_scale = scale;
     }
     let multiplier =
         if d.pre_exposure.is_finite() && d.pre_exposure > 0.0 { 1.0 / d.pre_exposure } else { 1.0 };
     if s.exposure_multiplier != multiplier {
         // SAFETY: an initialised context.
-        unsafe { (api.exposure_multiplier)(runtime.handle, multiplier) };
+        let result = unsafe { (api.exposure_multiplier)(runtime.handle, multiplier) };
+        if result < SUCCESS {
+            once_failed("setting the exposure multiplier", result);
+            return Err(());
+        }
         s.exposure_multiplier = multiplier;
     }
     let jitter = if negate_jitter() { [-d.jitter[0], -d.jitter[1]] } else { d.jitter };
@@ -1124,6 +1145,8 @@ mod tests {
         assert_eq!(preset(1.0 / 0.58).0, 102); // balanced
         assert_eq!(preset(2.0).0, 102); // performance, 1/2
         assert_eq!(preset(3.0).0, 100); // ultra performance, 1/3
+        assert_eq!(preset(f32::NAN).0, 103);
+        assert_eq!(preset(0.0).0, 103);
     }
 
     /// Whoever comes while it is made waits for it and gets it; it is made once, for one taker;

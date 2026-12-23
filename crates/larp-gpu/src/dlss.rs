@@ -205,11 +205,27 @@ pub fn missing(upscaler: u32, why: &str) {
     }
 }
 
+/// The scale a request is taken as: finite requests are held to the
+/// modes' span (ultra performance to native); a request that is not a
+/// number keeps the scale already asked, rather than collapsing the
+/// render size to the grid's floor (or past the output).
+fn sanitised_scale(scale: f64, previous: f32) -> f32 {
+    if scale.is_finite() { scale.clamp(1.0 / 3.0, 1.0) as f32 } else { previous }
+}
+
 /// Asks for a render size of `scale` of the output size (to the title's
 /// grid: [`render_size`]); from any thread, taken at the title's frame
 /// reset.
 pub fn ask_scale(scale: f64) {
-    ASKED_SCALE.store((scale as f32).to_bits(), Relaxed);
+    let previous = f32::from_bits(ASKED_SCALE.load(Relaxed));
+    let taken = sanitised_scale(scale, previous);
+    if !scale.is_finite() {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(scale, kept = previous, "upscaler: a render scale that is not a number was asked; the scale already asked is kept (said once)");
+        }
+    }
+    ASKED_SCALE.store(taken.to_bits(), Relaxed);
 }
 
 /// The title's frame reset is hooked ([`resetting`] is called from it) and
@@ -298,7 +314,7 @@ pub fn status() -> String {
             said.push(larp_core::i18n::text(key).to_owned());
         }
         taken => match upscaler_of(if taken == NOT_TAKEN { asked_for() } else { taken }) {
-            DLSS => said.push(larp_core::i18n::text("status.dlss_answers").to_owned()),
+            DLSS => said.push(format!("{}{}", larp_core::i18n::text("status.dlss_answers"), if helix_core() { " (HelixSR)" } else { "" })),
             FSR => said.push(match crate::fsr::version() {
                 Some(v) => larp_core::i18n::format("status.fsr_version_answers", &[&v]),
                 None => larp_core::i18n::text("status.fsr_answers").to_owned(),
@@ -645,6 +661,19 @@ unsafe impl Sync for Ngx {}
 
 static NGX: OnceLock<Ngx> = OnceLock::new();
 
+/// The NGX core loaded is HelixSR's (`helixsr.dll`), not NVIDIA's: what
+/// answers a DLSS choice is then HelixSR, and is named as such.
+static HELIX_CORE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the core at `path` is HelixSR's, by its file's name.
+fn helix_named(path: &str) -> bool {
+    path.rsplit(['\\', '/']).next().is_some_and(|name| name.to_ascii_lowercase().contains("helixsr"))
+}
+
+pub(crate) fn helix_core() -> bool {
+    HELIX_CORE.load(Relaxed)
+}
+
 /// NGX, once [`prepare`] made it ready.
 pub(crate) fn ngx() -> Option<&'static Ngx> {
     NGX.get()
@@ -883,6 +912,7 @@ pub fn prepare() -> Result<String, String> {
             model.as_deref().unwrap_or("none: LARP_DLSS_PATH unset")
         ));
     }
+    HELIX_CORE.store(helix_named(&core), Relaxed);
     let preset = preset();
     let negate_jitter = std::env::var("LARP_DLSS_JITTER").as_deref() == Ok("negate");
     let _ = NGX.set(Ngx {
@@ -1477,6 +1507,28 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     }
     let kind = if ctx.fsr.is_some() { FSR } else if ctx.xess.is_some() { XESS } else { DLSS };
     LAST_KIND.store(kind, Relaxed);
+    {
+        // The effective internal resolution, said whenever it (or the
+        // upscaler answering) changes: the mode's name alone does not
+        // give it, the grid having rounded each side on its own.
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let packed = u64::from(kind) << 56
+            | u64::from(render[0].min(0x3FFF)) << 42
+            | u64::from(render[1].min(0x3FFF)) << 28
+            | u64::from(upscale[0].min(0x3FFF)) << 14
+            | u64::from(upscale[1].min(0x3FFF));
+        if SAID.swap(packed, Relaxed) != packed && upscale[0] > 0 && upscale[1] > 0 {
+            let pct = |a: u32, b: u32| 100.0 * f64::from(a) / f64::from(b);
+            tracing::info!(
+                upscaler = if kind == DLSS && helix_core() { "DLSS (HelixSR)" } else { name(kind) },
+                render = format_args!("{}x{}", render[0], render[1]),
+                output = format_args!("{}x{}", upscale[0], upscale[1]),
+                effective = format_args!("{:.1}% x {:.1}% of the output's sides, {:.1}% of its pixels", pct(render[0], upscale[0]), pct(render[1], upscale[1]), pct(render[0], upscale[0]) * pct(render[1], upscale[1]) / 100.0),
+                sharpening = crate::sharpen::strength(),
+                "upscaler: effective internal resolution"
+            );
+        }
+    }
     DISPATCHES.fetch_add(1, Relaxed);
     {
         let mut j = JITTER.lock().unwrap_or_else(|e| e.into_inner());
@@ -1771,6 +1823,21 @@ mod reset_ask_tests {
     use std::time::{Duration, Instant};
 
     /// Each change starts the wait again; it ends once.
+    #[test]
+    fn a_scale_that_is_not_a_number_keeps_the_scale_asked() {
+        assert_eq!(sanitised_scale(f64::NAN, 0.5), 0.5);
+        assert_eq!(sanitised_scale(f64::INFINITY, 2.0 / 3.0), (2.0 / 3.0) as f32);
+        assert_eq!(sanitised_scale(2.0, 0.5), 1.0);
+        assert_eq!(sanitised_scale(0.1, 0.5), (1.0 / 3.0) as f32);
+        assert_eq!(sanitised_scale(0.58, 0.5), 0.58f32);
+    }
+
+    #[test]
+    fn helixsr_is_known_by_its_file_and_not_by_a_folder() {
+        assert!(helix_named(r"C:\Games\bin\helixsr\HelixSR.dll"));
+        assert!(!helix_named(r"C:\Games\helixsr\_nvngx.dll"));
+    }
+
     #[test]
     fn changes_in_quick_succession_wait_for_the_last() {
         let start = Instant::now();

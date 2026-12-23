@@ -151,6 +151,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Fewer crashes when the PC runs out of memory**: LumeGX's own threads now take the memory for their stack as they start. Before, Windows could refuse it in the middle of play, which ended the game with a stack overflow.
 - **Anti-aliasing comes back when the upscaler goes back to the game's own.** With DLSS, FSR or XeSS the game's TAA is held at 0; that 0 could be taken for the game's own value, and the picture then stayed without any anti-aliasing after the switch. (Found and fixed by Ticklect.)
 - `LARP_FRAME_GENERATOR=3` (MVFG) and `LARP_UPSCALER=4` (XeSS) are taken as the documents say, `LARP_UPSCALER_SCALE` also takes a percentage, and a `LARP_KEEP_GAME_TAA` that is no yes or no is named in the log. (From Ticklect.)
+- XeSS: a refusal of its settings is noticed and said, and a context that cannot be started is not tried again at every frame. (From Ticklect.)
 
 ### Logs and reports
 
@@ -166,7 +167,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Each entry in `crashes.log` says which build wrote it**: LumeGX's version and commit, the run and its log, the card and its driver.
 - **The report of a lost graphics card tells more about a texture that was already given back**: where the game last showed it, which of its command lists used it last, and when it was let go. Only while the detailed graphics diagnostics are on, as they are by themselves after such a crash.
 - **Every wait of a second or more for a shader is named in the log**, however many came before it, and one that is still going on is named after 10 seconds.
-- **The log names the size and the memory left when the game asks for memory and gets none**, which often ends in a crash at a small fixed address. (By Ticklect.)
+- The log names the render size that an upscaler really works from, with its part of the output, each time it changes; it names HelixSR where that answers for DLSS, and says once when the game's own sharpening is replaced by the layer's. (From Ticklect.)
 
 #### Changed
 - The keys of a settings file that this version does not know are named together in a few lines, each with the known key it may have meant; before, a file of another build filled the log with a line for each. None of them is used, and all stay in the file. (From Ticklect.)
