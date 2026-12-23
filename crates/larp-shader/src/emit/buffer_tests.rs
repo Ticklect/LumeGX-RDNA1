@@ -500,6 +500,15 @@ mod gpu {
         read: Option<[u32; 2]>,
     }
 
+    /// The lanes a wave of the device may have, least to most.
+    fn waves(host: &Host) -> std::ops::RangeInclusive<u32> {
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        // SAFETY: a live device and a structure of the feature's type and size.
+        unsafe { host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o).cast(), size_of_val(&o) as u32) }
+            .expect("OPTIONS1");
+        o.WaveLaneCountMin..=o.WaveLaneCountMax
+    }
+
     /// Runs `shader` once per case (the case in its root constants) on
     /// `host`; the dword it stores, per case. The table's list (t252), the
     /// shifts (t253) and every other root view the translation declares
@@ -1211,6 +1220,11 @@ mod gpu {
         // are narrower than 32 lanes: it takes no such program.)
         let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         match device(false) {
+            // (Some chips have waves of 16 lanes only: a program that asks for
+            // 32 is refused there.)
+            Ok(host) if !waves(&host).contains(&32) => {
+                eprintln!("the card's waves are {:?} lanes wide, none of 32; skipped", waves(&host));
+            }
             Ok(host) => {
                 let got = run(&host, &build(3, 64, true), &vec![[0; 4]; 4096], None).expect("the card");
                 let wrong = got.iter().filter(|&&v| v != 0).count();
