@@ -464,7 +464,7 @@ Mudar apenas a variável indicada em cada linha. A configuração estável de um
 
 | Ordem | A | B | Decisão |
 |---|---|---|---|
-| 1. Streaming | 3.000 MB | 2.500 MB | Preferir o maior orçamento que sustente folga e regularidade. Se ambos excederem o limite, testar 2.000 MB. Conferir texturas borradas ou recargas ao girar. |
+| 1. Streaming | 3.000 MB | 2.500 MB | Preferir o maior orçamento que sustente folga e regularidade. Não baixar de 2.500 MB: com 2.000 MB o jogo recusa carregamentos por muito tempo e faltam modelos e menus. Conferir texturas borradas ou recargas ao girar. |
 | 2. Geometria | `lod_scale = 0.5` | `lod_scale = 0.25` | Comparar o percurso inteiro e contar quantos desenhos saíram. Examinar prédios, vegetação e carros distantes. Registrar o custo visual. |
 | 3. Gravação | `LARP_SUBRENDER_WORKERS=5` | `LARP_SUBRENDER_WORKERS=8` | Comparar tempo de gravação, envio pendente, mediana e P95. Testar 6 se houver ganho de um lado e piora de regularidade do outro. |
 | 4. Carga gráfica | DLSS Quality | DLSS Balanced | Manter a mesma saída, o mesmo modelo e o mesmo LOD. Ver se a fila gráfica cai e se a redução chega ao tempo total. |

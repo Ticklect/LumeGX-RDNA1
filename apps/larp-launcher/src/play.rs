@@ -171,7 +171,7 @@ fn card() -> Option<(String, f64)> {
 
 /// What a new install starts with here: the reference profile, with DLSS where it runs. On a card
 /// known to have under 7 GB, what the suggestion gives such a card (`profiles::advise`), at the
-/// reference's 30 FPS. A Reset and F10's give the same.
+/// reference's 30 FPS and FSR version. A Reset and F10's give the same.
 pub fn fresh(layer: Option<&Layer>) -> Settings {
     use crate::profiles::{Host, Pc, SMALL_CARD_GB, advised_values};
     let mut s = Settings::default();
@@ -186,6 +186,7 @@ pub fn fresh(layer: Option<&Layer>) -> Settings {
         }
         s.set("frame_rate", "30");
         s.set("frame_generation", "off");
+        s.set("fsr_version", "3.1");
     }
     s
 }
@@ -198,6 +199,25 @@ pub fn load_settings(path: &Path, layer: Option<&Layer>) -> Settings {
     s
 }
 
+/// The lowest streaming budget in MB on this card; none on one known to have under 5 GB. Below it
+/// the game's loads are refused for so long that models and menus are missing. `larp.exe` itself
+/// takes any number.
+fn budget_floor() -> Option<u64> {
+    let tiny = card().is_some_and(|c| c.1 < crate::profiles::TINY_CARD_GB);
+    (!tiny).then_some(2500)
+}
+
+/// The streaming budgets in MB to choose from on this card.
+pub fn stream_budgets() -> &'static [&'static str] {
+    const ALL: &[&str] = &["3500", "3000", "2500", "2000"];
+    if budget_floor().is_some() { &ALL[..3] } else { ALL }
+}
+
+/// Whether `budget` is a number of MB too low for this card.
+fn budget_too_low(budget: &str) -> bool {
+    budget_floor().is_some_and(|floor| budget.trim().parse::<u64>().is_ok_and(|mb| mb > 0 && mb < floor))
+}
+
 /// Values of earlier launchers as this one has them.
 fn in_use(s: &mut Settings) {
     // `D:` alone is a folder of that drive, not its top: an earlier launcher kept it so.
@@ -207,6 +227,25 @@ fn in_use(s: &mut Settings) {
     if !takes_size(s.get("resolution")) {
         s.set("resolution", "default");
     }
+    // They offered budgets the game does not run well with on this card.
+    if budget_too_low(s.get("stream_budget")) {
+        let old = s.get("stream_budget").trim().to_owned();
+        s.set("budget_raised", old);
+        s.set("stream_budget", "auto");
+    }
+}
+
+/// What the game's log says, once, of a saved streaming budget that is not used any more.
+fn budget_note(s: &mut Settings) -> Option<String> {
+    let old = s.get("budget_raised").to_owned();
+    s.set("budget_raised", "");
+    let now = s.get("stream_budget");
+    (!old.is_empty() && matches!(now, "auto" | "default")).then(|| {
+        format!(
+            "launcher       streaming budget raised: {old} MB was saved, {now} is used; under 2500 MB the game's loads are refused \
+             for long and models and menus are missing (cards of 5 GB and more)"
+        )
+    })
 }
 
 /// Takes into `s` what another window of the launcher wrote to `path` since `base`, the file as
@@ -794,9 +833,16 @@ fn mouse_to_write(s: &Settings, layer: &Layer, id: &str) -> Values {
 
 /// Writes PLAY's choices into the files of the title `id`, and notes them in `s`.
 fn write_choices(s: &mut Settings, layer: &Layer, id: &str) -> std::io::Result<()> {
-    let (file, menu) = to_write(s, layer, id);
+    let (file, mut menu) = to_write(s, layer, id);
     let mouse = mouse_to_write(s, layer, id);
     let data = layer.home.join("data").join(id);
+    // F10's own streaming budget, which goes before `auto` and the game's: too low, it is put back.
+    if matches!(s.get("stream_budget"), "auto" | "default")
+        && let Some(old) = ini_values(&data.join("menu_style.ini")).remove("stream_budget").filter(|v| budget_too_low(v))
+    {
+        menu.push(("stream_budget", String::new()));
+        s.set("budget_raised", old.trim());
+    }
     set_ini_values(&data.join("settings.ini"), &file)?;
     set_ini_values(&data.join("menu_style.ini"), &menu)?;
     if !mouse.is_empty() {
@@ -1463,6 +1509,9 @@ pub fn start(s: &mut Settings, layer: &Layer) -> anyhow::Result<std::process::Ch
     let mut err = std::fs::File::create(logs.join("play.log"))?;
     // What was chosen, at the head of the log; the game writes on behind it.
     let _ = std::io::Write::write_fmt(&mut err, format_args!("{}\n", disclosure(s, layer)));
+    if let Some(note) = budget_note(s) {
+        let _ = std::io::Write::write_fmt(&mut err, format_args!("{note}\n"));
+    }
     let out = std::fs::File::create(logs.join("play-out.log"))?;
     let mut cmd = std::process::Command::new(&layer.exe);
     cmd.args(arguments(s)).current_dir(&layer.home).stdout(out).stderr(err).creation_flags(CREATE_NO_WINDOW);
@@ -2519,7 +2568,7 @@ mod tests {
     const CHANGED: &[(&str, &str)] = &[
         ("console", "ps5-pro"), ("window_mode", "windowed"), ("resolution", "2560x1440"), ("frame_rate", "40"), ("exposure", "1"),
         ("upscaler", "fsr quality"), ("fsr_version", "newest"), ("dlss_model", "k"), ("sharpening", "0.6"), ("frame_generation", "fsr 2x"),
-        ("texture_detail", "2 levels down"), ("texture_memory", "800 MB"), ("stream_budget", "2500"), ("input", "pad"), ("keyboard", "modern"),
+        ("texture_detail", "2 levels down"), ("texture_memory", "800 MB"), ("stream_budget", "2500"), ("budget_raised", "2000"), ("input", "pad"), ("keyboard", "modern"),
         ("darner_mouse", "on"), ("mouse_sens", "1.5"), ("invert_y", "on"), ("prompts", "xbox"), ("ds_triggers", "off"), ("first_person", "on"),
         ("perf_panel", "on"), ("shader_notice", "always"), ("audio_lock", "off"), ("pipelines_at_menu", "on"), ("pipeline_wait", "8"),
         ("cpu_reuse", "off"), ("mesh_defer", "off"), ("simple_light", "on"), ("recording_threads", "5"), ("async_compute", "on"),
@@ -2639,6 +2688,64 @@ mod tests {
         }
     }
 
+    /// Under 2500 MB no streaming budget is kept on a card of 5 GB or more, or one not known,
+    /// whether the launcher saved it or F10; the game's log says so once.
+    #[test]
+    fn a_saved_streaming_budget_too_low_for_the_card_is_automatic() {
+        for (gb, kept) in [(4.0, true), (4.99, true), (5.0, false), (6.0, false), (8.0, false), (0.0, false)] {
+            CARD_GB.set(gb);
+            assert_eq!(stream_budgets().contains(&"2000"), kept, "{gb} GB");
+            assert!(stream_budgets().starts_with(&["3500", "3000", "2500"]));
+            let (d, layer, _) = played("budget-floor", true, &[]);
+            let ini = d.join("launcher.ini");
+            let menu = layer.home.join("data").join("7952987A").join("menu_style.ini");
+            let game = d.join("game").display().to_string();
+            let saved = |mb: &str| std::fs::write(&ini, format!("game_dir = {game}\nstream_budget = {mb}\n")).unwrap();
+            let sent = |s: &Settings| arguments(s).last().unwrap().clone();
+
+            saved("2000");
+            let mut s = load_settings(&ini, Some(&layer));
+            let mut base = s.clone();
+            let want = if kept { "2000" } else { "auto" };
+            assert_eq!((s.get("stream_budget"), sent(&s).as_str()), (want, want), "{gb} GB");
+            // The window saves before the start, and may be closed and opened again before it.
+            keep(&mut s, &mut base, &ini).unwrap();
+            let mut s = load_settings(&ini, Some(&layer));
+            let mut base = s.clone();
+            write_as_play(&mut s, &layer);
+            let note = budget_note(&mut s);
+            assert_eq!(note.is_none(), kept, "{gb} GB");
+            assert!(note.is_none_or(|n| n.contains("2000 MB was saved, auto is used") && n.contains("2500 MB")));
+            keep(&mut s, &mut base, &ini).unwrap();
+            let mut s = load_settings(&ini, Some(&layer));
+            assert_eq!(s.get("stream_budget"), want);
+            assert_eq!(budget_note(&mut s), None, "said once");
+
+            // Lower still, which only a file edited by hand has: no more kept than 2000.
+            saved("1500");
+            assert_eq!(load_settings(&ini, Some(&layer)).get("stream_budget"), if kept { "1500" } else { "auto" });
+            for mb in ["2500", "3000", "3500", "default", "auto"] {
+                saved(mb);
+                let mut s = load_settings(&ini, Some(&layer));
+                assert_eq!(s.get("stream_budget"), mb, "{gb} GB");
+                assert_eq!(budget_note(&mut s), None, "{gb} GB, {mb}");
+            }
+
+            // F10's own, which goes before the launcher's automatic one.
+            for (mb, stays) in [("2000", kept), ("3000", true)] {
+                saved("auto");
+                let mut s = load_settings(&ini, Some(&layer));
+                set_ini_values(&menu, &vec![("stream_budget", mb.into())]).unwrap();
+                write_as_play(&mut s, &layer);
+                assert_eq!(ini_values(&menu).get("stream_budget").is_some_and(|v| v == mb), stays, "{gb} GB, F10 {mb}");
+                assert_eq!(budget_note(&mut s).is_none(), stays);
+                write_as_play(&mut s, &layer);
+                assert_eq!(budget_note(&mut s), None, "said once");
+            }
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
     /// A small card starts lighter; any other, and one not known, as before. A launcher.ini that
     /// is there is not touched by it.
     #[test]
@@ -2655,15 +2762,14 @@ mod tests {
             assert_eq!(on(gb), reference, "{gb} GB");
         }
         let all = [
-            ("upscaler", "fsr performance"), ("fsr_version", "newest"), ("sharpening", "0.4"), ("texture_detail", "2 levels down"),
-            ("world_lod", "default"), ("simple_light", "on"),
+            ("upscaler", "fsr performance"), ("sharpening", "0.4"), ("texture_detail", "2 levels down"), ("world_lod", "default"), ("simple_light", "on"),
         ];
         for (gb, world) in [(6.0, ["60%", "50%", "50%"]), (5.0, ["60%", "50%", "50%"]), (4.0, ["40%", "25%", "25%"])] {
             let mut want = reference.clone();
             for (k, v) in all.into_iter().chain(["draw_scale", "crowd_density", "traffic_density"].into_iter().zip(world)) {
                 want.set(k, v);
             }
-            // Nothing else: 30 FPS, borderless, no frame generation, the automatic budget, Series S.
+            // Nothing else: FSR 3.1, 30 FPS, borderless, no frame generation, the automatic budget, Series S.
             assert_eq!(on(gb), want, "{gb} GB");
         }
         let ini = d.join("launcher.ini");

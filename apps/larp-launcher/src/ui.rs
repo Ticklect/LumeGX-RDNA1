@@ -1331,7 +1331,11 @@ impl App {
                 .chain(crate::play::TEXTURE_MEMORY.map(|v| (v.to_owned(), v.to_owned())))
                 .collect(),
             "texture_detail" => vec![("full".into(), t("v_full")), ("1 level down".into(), t("v_1down")), ("2 levels down".into(), t("v_2down"))],
-            "stream_budget" => vec![("auto".into(), t("v_auto")), ("default".into(), t("v_default")), ("3500".into(), "3500 MB".into()), ("3000".into(), "3000 MB".into()), ("2500".into(), "2500 MB".into()), ("2000".into(), "2000 MB".into())],
+            "stream_budget" => {
+                let mut v = vec![("auto".into(), t("v_auto")), ("default".into(), t("v_default"))];
+                v.extend(play::stream_budgets().iter().map(|mb| ((*mb).into(), format!("{mb} MB"))));
+                v
+            }
             "input" => vec![("auto".into(), t("v_auto")), ("mnk".into(), t("v_mnk")), ("pad".into(), t("v_pad"))],
             "keyboard" => vec![
                 ("classic".into(), t("v_kb_classic")),

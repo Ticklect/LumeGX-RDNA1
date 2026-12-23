@@ -23,6 +23,9 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     // The limit of the textures' memory: auto (the game's default), off or MB.
     ("texture_memory", "auto"),
     ("stream_budget", "auto"),
+    // Hidden: a saved streaming budget in MB that was too low for the card and is automatic now,
+    // until the game's log has said so (see `play::budget_floor`).
+    ("budget_raised", ""),
     ("input", "auto"),
     ("keyboard", "classic"),
     ("darner_mouse", "off"),

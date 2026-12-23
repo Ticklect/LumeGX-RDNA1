@@ -186,7 +186,7 @@ fn texture_rank(v: &str) -> u8 {
 /// install starts with (`play::fresh`).
 pub const SMALL_CARD_GB: f64 = 7.0;
 /// Below this it has less memory than the game needs: [`TINY_CARD`] over that.
-const TINY_CARD_GB: f64 = 5.0;
+pub const TINY_CARD_GB: f64 = 5.0;
 /// AURIX's world for such cards, and nothing that costs more memory. (Its upscaler is Optimized's:
 /// the launcher has no lighter mode than performance.)
 const TINY_CARD: &[(&str, &str)] =
