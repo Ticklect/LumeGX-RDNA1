@@ -981,15 +981,28 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         was,
         opt.text(to)
     );
-    if def.target == Target::Upscaler
-        && s.live
-        && let Some(taa) = s.opts.iter_mut().find(|opt| opt.def.key == "taa")
-        && taa.wanted.is_none()
-        && taa.running.is_none()
-        && taa.env.is_none()
-    {
-        taa.queued = Some(None);
-        QUEUED.store(true, std::sync::atomic::Ordering::Release);
+    if def.target == Target::Upscaler {
+        // The anti-aliasing consequence is said, not silent: an unchosen
+        // taa is forced/restored with the upscaler, a chosen one is kept
+        // exactly as chosen (super::taa_consequence).
+        if let Some(taa) = s.opts.iter().find(|opt| opt.def.key == "taa")
+            && let Some(note) = super::taa_consequence(
+                taa.written(),
+                larp_gpu::dlss::external_active(),
+                super::keep_game_taa(),
+            )
+        {
+            println!("settings       menu: {note}");
+        }
+        if s.live
+            && let Some(taa) = s.opts.iter_mut().find(|opt| opt.def.key == "taa")
+            && taa.wanted.is_none()
+            && taa.running.is_none()
+            && taa.env.is_none()
+        {
+            taa.queued = Some(None);
+            QUEUED.store(true, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 

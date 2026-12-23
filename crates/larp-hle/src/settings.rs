@@ -21,6 +21,7 @@
 mod check;
 mod extra;
 mod file;
+mod lod_restore;
 mod look;
 mod menu;
 pub(crate) mod popup;
@@ -92,7 +93,7 @@ impl Opt {
             Some(i) => self.def.choices[i].text.to_owned(),
             None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
             None if self.def.key == "taa" && larp_gpu::dlss::external_active() && !keep_game_taa() => {
-                "default (0)".to_owned()
+                "0 (forced by the external upscaler, not chosen)".to_owned()
             }
             None => match self.title {
                 Some(v) => format!("title ({})", self.number(v)),
@@ -108,9 +109,8 @@ impl Opt {
             None if let Some(ours) = self.def.target.layer_default() => {
                 let default_word = larp_core::i18n::text("menu.value.default");
                 let ours_label = match self.def.target {
-                    Target::Upscaler | Target::FrameGenerator => {
-                        larp_core::i18n::text("menu.default.dlss_or_fsr").to_owned()
-                    }
+                    Target::Upscaler => larp_core::i18n::text("menu.default.dlss_or_fsr").to_owned(),
+                    Target::FrameGenerator => larp_core::i18n::text("menu.default.generator").to_owned(),
                     _ => display_choice(self.def.target, ours),
                 };
                 format!("{default_word} ({ours_label})")
@@ -205,16 +205,29 @@ static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
 static LOD_SAID: AtomicU8 = AtomicU8::new(0);
 /// Opt-in (`LARP_KEEP_GAME_TAA=1`) to keep the title's own TAA pass enabled
 /// when DLSS, FSR, or DittoSR is active instead of bypassing it.
+/// `LARP_KEEP_GAME_TAA` as written: `Some(true/false)` for a value this
+/// option takes, `None` for one it does not (said in the log, not silently
+/// read as off -- a mistyped opt-out must not become a silent TAA 0).
+fn parse_keep_game_taa(v: &str) -> Option<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Some(true),
+        "0" | "false" | "off" | "no" => Some(false),
+        _ => None,
+    }
+}
+
 fn keep_game_taa() -> bool {
     static KEEP: OnceLock<bool> = OnceLock::new();
-    *KEEP.get_or_init(|| {
-        std::env::var("LARP_KEEP_GAME_TAA").is_ok_and(|v| {
-            let trimmed = v.trim();
-            trimmed == "1"
-                || trimmed.eq_ignore_ascii_case("true")
-                || trimmed.eq_ignore_ascii_case("on")
-                || trimmed.eq_ignore_ascii_case("yes")
-        })
+    *KEEP.get_or_init(|| match std::env::var("LARP_KEEP_GAME_TAA") {
+        Ok(v) => parse_keep_game_taa(&v).unwrap_or_else(|| {
+            tracing::warn!(
+                "settings: LARP_KEEP_GAME_TAA={v} is not a value this option takes \
+                 (1/true/on/yes or 0/false/off/no), not used: the title's TAA is \
+                 still forced to 0 under an external upscaler unless taa is chosen"
+            );
+            false
+        }),
+        Err(_) => false,
     })
 }
 
@@ -231,6 +244,161 @@ fn effective_block_value(
         return Some(0.0);
     }
     None
+}
+
+/// Where the effective `taa` value came from, for the log. The settings
+/// census (22 started runs, 17 of them at TAA 0 nobody chose) showed the
+/// forced 0 was indistinguishable from a choice in the lines that named
+/// it, and the option's text called it the default.
+fn taa_provenance(explicit: Option<f64>, external: bool, keep_taa: bool) -> &'static str {
+    match explicit {
+        Some(_) => "chosen in the settings file or the menu",
+        None if external && !keep_taa => {
+            "forced 0 by the layer, not chosen: an external upscaler answers \
+             (choose taa explicitly, or LARP_KEEP_GAME_TAA=1, to keep the title's)"
+        }
+        None if external => {
+            "the title's own, kept by LARP_KEEP_GAME_TAA under an external upscaler"
+        }
+        None => "the title's own: no external upscaler answers",
+    }
+}
+
+/// The quality census said once at load: every axis on which this run
+/// sits below the title's own picture, and whether a layer default, a
+/// forced value or a choice put it there. Disclosure only: no value is
+/// changed by this summary. The axes are read from the options as
+/// loaded, so a changed layer default is reported as it then stands
+/// (the default render scale, for one, is not assumed here).
+fn quality_census(opts: &[Opt], external: bool, keep_taa: bool) -> Vec<String> {
+    let find = |key: &str| opts.iter().find(|o| o.def.key == key);
+    let mut lines = vec![
+        "below the title's own picture only where a line says so; \
+         effective values are said again at the title's first apply"
+            .to_owned(),
+    ];
+    if let Some(o) = find("upscaler") {
+        let requested = o.written().map_or_else(|| "automatic selection (not chosen)".to_owned(), |v| o.number(v));
+        lines.push(format!("upscaler requested {requested}; {}",
+            if external { "an external upscaler is selected at load" }
+            else { "no external upscaler is active; its mode cannot change the title's render scale" }));
+    }
+    if external && let Some(o) = find("upscaler_mode") {
+        let (value, source) = match o.written() {
+            Some(v) => (Some(v), "chosen"),
+            None => (
+                o.def.target.layer_default().and_then(|text| {
+                    o.def.choices.iter().find(|c| c.text == text).map(|c| c.value)
+                }),
+                "layer default, not chosen",
+            ),
+        };
+        if let Some(v) = value {
+            let verdict = if v < 2.0 / 3.0 - 1e-4 {
+                "below the title's 0.667: a quality cut"
+            } else if v > 2.0 / 3.0 + 1e-4 {
+                "above the title's 0.667"
+            } else {
+                "the title's own 0.667"
+            };
+            lines.push(format!(
+                "upscaler_mode {} = {v:.3} ({source}): {verdict}",
+                o.number(v)
+            ));
+        }
+    }
+    if let Some(o) = find("taa") {
+        let effective = effective_block_value("taa", o.written(), external, keep_taa);
+        lines.push(format!(
+            "taa effective {}: {}",
+            effective.map_or_else(
+                || "the title's own (read at its first apply)".to_owned(),
+                |v| o.number(v)
+            ),
+            taa_provenance(o.written(), external, keep_taa)
+        ));
+    }
+    for key in [
+        "texture_detail",
+        "draw_scale",
+        "crowd_density",
+        "traffic_density",
+        "lod_scale",
+        "grass_lod",
+    ] {
+        let Some(o) = find(key) else { continue };
+        let Some(v) = o.written() else { continue };
+        let cut = if key == "texture_detail" { v > 0.0 } else { v < 1.0 - 1e-4 };
+        if cut {
+            lines.push(format!(
+                "{key} {} (chosen): below the title's own, a quality cut",
+                o.number(v)
+            ));
+        }
+    }
+    if let Some(o) = find("frame_generation")
+        && let Some(v) = o.written()
+        && v > 0.0
+    {
+        lines.push(format!(
+            "frame_generation {} (chosen): generated pictures between the title's \
+             frames; the title's frame rate is unchanged",
+            o.number(v)
+        ));
+    }
+    lines.push(
+        "layer defaults where unchosen are otherwise at the title's own picture: \
+         textures full, draw, crowd and traffic 100%, sharpening off (the title \
+         sharpens neither), frame generation off, vignette, film grain and lens \
+         flares on; every unchosen field of the title's block is the title's value"
+            .to_owned(),
+    );
+    lines
+}
+
+/// Whether an apply may learn the title's own value of `key` from the block.
+/// For `taa` only the first apply may: later blocks can carry the 0 this
+/// layer forced under an external upscaler (or a value the user chose and
+/// then unchose), and learning that back as "the title's" would restore
+/// TAA 0 -- no anti-aliasing at all -- when the user switches back to the
+/// title's own upscaler. The first-read value is the title's, kept.
+fn learn_title(key: &str, first: bool, known: bool, draw_scale_guarded: bool) -> bool {
+    if key == "taa" && known {
+        return false;
+    }
+    first || !known || !draw_scale_guarded
+}
+
+/// The value a queued unchosen `taa` is given when neither the layer nor a
+/// remembered title value supplies one and no external upscaler answers:
+/// on (1), never a leftover forced 0. Only reachable before the title's
+/// first apply has been seen; the title's own value replaces it then.
+fn taa_restored(key: &str, external_upscaler_active: bool) -> Option<f64> {
+    (key == "taa" && !external_upscaler_active).then_some(1.0)
+}
+
+/// What an upscaler change does to anti-aliasing, for the log: an explicit
+/// `taa` choice is always preserved, so say what preserving it means; an
+/// unchosen one is forced, so say that instead of letting TAA 0 be silent.
+pub(super) fn taa_consequence(
+    explicit: Option<f64>,
+    external: bool,
+    keep_taa: bool,
+) -> Option<&'static str> {
+    match explicit {
+        Some(v) if v <= 0.0 && !external => Some(
+            "taa stays 0 as chosen: with the title's own upscaler that is no temporal anti-aliasing",
+        ),
+        Some(v) if v > 0.0 && external => Some(
+            "taa stays on as chosen, over the external upscaler's own temporal filtering (double filtering can soften the picture)",
+        ),
+        Some(_) => None,
+        None if external && !keep_taa => Some(
+            "taa is unchosen, so it is forced to 0 while the external upscaler answers (choose taa, or LARP_KEEP_GAME_TAA=1, to keep the title's)",
+        ),
+        None if external => Some("taa is unchosen and kept as the title's (LARP_KEEP_GAME_TAA)"),
+        None => Some("taa is unchosen, so the title's own value is restored"),
+    }
 }
 
 /// Whether the F10 settings menu overlay is currently open (lock-free read).
@@ -324,7 +492,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                 .iter()
                 .find(|c| c.text.eq_ignore_ascii_case(t))
                 .map(|c| c.value)
-                .or_else(|| t.parse::<f64>().ok().filter(|v| (0.33..=1.0).contains(v)))
+                .or_else(|| parse_scale_env(t, 0.33, 1.0))
         }
         Target::Field { .. } => text
             .trim()
@@ -339,6 +507,9 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "0" if s.target == Target::Upscaler => Some(0.0),
             "1" => Some(1.0),
             "2" => Some(2.0),
+            // The numbers the layer itself uses: XeSS 4, MVFG 3.
+            "4" if s.target == Target::Upscaler => Some(4.0),
+            "3" if s.target == Target::FrameGenerator => Some(3.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -430,7 +601,7 @@ fn ours(target: Target, value: Option<f64>) {
             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
-        Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
+        Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(2.0 / 3.0)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::Borderless => larp_gpu::ask_borderless(value.map(|v| v >= 0.5)),
@@ -496,7 +667,8 @@ fn ours_status(target: Target) -> String {
         Target::Borderless => larp_gpu::borderless_status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
-        Target::CrowdDensity | Target::TrafficDensity => crate::population::status(),
+        Target::CrowdDensity => crate::population::status_for(true),
+        Target::TrafficDensity => crate::population::status_for(false),
         Target::Language
         | Target::FirstPerson
         | Target::DarnerMouse
@@ -597,6 +769,299 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
     None
 }
 
+/// A key as comparisons see it: lower case, every run of characters that
+/// are not letters or digits one `_`, none at either end. So
+/// `Upscaler-Mode`, `upscaler mode` and `upscaler_mode` are one key.
+fn normalised_key(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    for c in key.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.is_empty() && !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    out.trim_end_matches('_').to_owned()
+}
+
+/// How many single-character edits turn `a` into `b` (Levenshtein).
+fn edit_distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut next = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            next.push((row[j] + cost).min(row[j + 1] + 1).min(next[j] + 1));
+        }
+        row = next;
+    }
+    row[b.len()]
+}
+
+/// The known key an unknown one most likely meant, for a warning only:
+/// the suggestion is never applied, the unknown key stays ignored and
+/// the option keeps whatever it already had. A key that is a known one
+/// but for case or separators, the menu label of one written as a key
+/// (another build's file: `texture_distance_all` for the option this
+/// build keys `tex_lod_scale_global` and labels "Texture distance,
+/// all"), a whole trailing part of one (`sharpening` for
+/// `upscaler_sharpening`), or within a few edits of exactly one known
+/// key or label is suggested; anything further, or as close to two
+/// known keys as to one (`shadow_quality`), suggests nothing rather
+/// than guess. `known` is each option's key and label.
+fn suggest_key<'a>(
+    unknown: &str,
+    known: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Option<&'a str> {
+    let want = normalised_key(unknown);
+    if want.is_empty() {
+        return None;
+    }
+    let known: Vec<(&'a str, String, String)> = known
+        .into_iter()
+        .map(|(k, label)| (k, normalised_key(k), normalised_key(label)))
+        .collect();
+    if let Some((k, _, _)) = known
+        .iter()
+        .find(|(_, n, label)| *n == want || *label == want)
+    {
+        return Some(k);
+    }
+    // A whole trailing part of exactly one known key.
+    let suffix: Vec<&'a str> = known
+        .iter()
+        .filter(|(_, n, _)| {
+            n.len() > want.len()
+                && n.ends_with(&want)
+                && n.as_bytes()[n.len() - want.len() - 1] == b'_'
+        })
+        .map(|(k, _, _)| *k)
+        .collect();
+    if suffix.len() == 1 {
+        return Some(suffix[0]);
+    }
+    if suffix.len() > 1 {
+        return None;
+    }
+    // A few edits from exactly one known key or label, starting with
+    // the same letter: without that, another build's `hud_scale` is
+    // two edits from `lod_scale` and would be offered as its typo.
+    // The allowance grows with the key, so a short key is not matched
+    // to a different short one.
+    let allowance = (want.len() / 4).clamp(1, 3);
+    let mut best: Option<(usize, &'a str)> = None;
+    let mut tied = false;
+    for (k, n, label) in &known {
+        let near = |candidate: &str| {
+            if candidate.as_bytes().first() == want.as_bytes().first() {
+                edit_distance(&want, candidate)
+            } else {
+                usize::MAX
+            }
+        };
+        let d = near(n).min(near(label));
+        if d > allowance {
+            continue;
+        }
+        match best {
+            Some((bd, _)) if d > bd => {}
+            Some((bd, _)) if d == bd => tied = true,
+            _ => {
+                best = Some((d, k));
+                tied = false;
+            }
+        }
+    }
+    if tied { None } else { best.map(|(_, k)| k) }
+}
+
+/// The unknown keys of a settings file as warning lines: how many there
+/// were in all, then each distinct key once with the lines it was on
+/// and, where one is close, the known key it may have meant. A file
+/// from another build can carry dozens; one line each buried the rest
+/// of the start-up log, and none of them was applied either way.
+fn unknown_key_warnings(path: &Path, unknown: &[(usize, String)]) -> Vec<String> {
+    if unknown.is_empty() {
+        return Vec::new();
+    }
+    let mut distinct: Vec<(&str, Vec<usize>)> = Vec::new();
+    for (line, key) in unknown {
+        match distinct.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, lines)) => lines.push(*line),
+            None => distinct.push((key, vec![*line])),
+        }
+    }
+    let known = || SETTINGS.iter().map(|s| (s.key, s.label));
+    let named: Vec<String> = distinct
+        .iter()
+        .map(|(key, lines)| {
+            let lines: Vec<String> = lines.iter().map(usize::to_string).collect();
+            match suggest_key(key, known()) {
+                Some(meant) => format!(
+                    "`{key}` (line {}; did you mean `{meant}`? not applied)",
+                    lines.join(", ")
+                ),
+                None => format!("`{key}` (line {})", lines.join(", ")),
+            }
+        })
+        .collect();
+    let mut out = vec![format!(
+        "settings: {}: {} unknown key{} ignored ({} distinct); no value from them is used, and a suggestion is never applied for you",
+        path.display(),
+        unknown.len(),
+        if unknown.len() == 1 { "" } else { "s" },
+        distinct.len()
+    )];
+    // A few to a line, so the whole list stays in the log without one
+    // line running to the length of the file it came from.
+    for chunk in named.chunks(6) {
+        out.push(format!(
+            "settings: unknown keys ignored: {}",
+            chunk.join(", ")
+        ));
+    }
+    out
+}
+
+/// What a load ignored or overrode, for the effective summary.
+#[derive(Default)]
+struct Ignored {
+    unknown: usize,
+    /// Unknown keys left at `default`: an older build's option asking
+    /// for nothing, counted but not named.
+    unknown_at_default: usize,
+    invalid_values: usize,
+    strays: usize,
+    /// A key given again further down: the last one counts.
+    duplicates: usize,
+    /// Environment variables set for an option but not a value it
+    /// takes, so not used (each already warned about where read).
+    rejected_env: usize,
+}
+
+/// The effective settings of this run as start-up lines: where every
+/// option's value came from (the environment, which wins over the
+/// file; the file; the layer's default; the title's own), the layer
+/// defaults in force, and what was ignored. Nothing here is clamped:
+/// a value an option does not take is refused whole and the default
+/// or the title's own value stands, so the counts say what was
+/// refused rather than a number it was pulled back to.
+fn effective_summary(opts: &[Opt], ignored: &Ignored) -> Vec<String> {
+    let from_env: Vec<String> = opts
+        .iter()
+        .filter_map(|o| {
+            o.env.as_ref().map(|(t, _)| {
+                let over = if o.wanted.is_some() {
+                    ", over the file's value"
+                } else {
+                    ""
+                };
+                format!(
+                    "{}={t} ({}{over})",
+                    o.def.key,
+                    o.def.env.unwrap_or_default()
+                )
+            })
+        })
+        .collect();
+    let from_file = opts
+        .iter()
+        .filter(|o| o.env.is_none() && o.wanted.is_some())
+        .count();
+    let layer_defaults: Vec<String> = opts
+        .iter()
+        .filter(|o| o.env.is_none() && o.wanted.is_none())
+        .filter_map(|o| {
+            o.def
+                .target
+                .layer_default()
+                .map(|d| format!("{}={d}", o.def.key))
+        })
+        .collect();
+    let title_own = opts
+        .iter()
+        .filter(|o| o.env.is_none() && o.wanted.is_none() && o.def.target.layer_default().is_none())
+        .count();
+    let mut out = vec![format!(
+        "settings       effective: {} options: {} from the environment, {from_file} from the file, {} at the layer's default, {title_own} left to the title's own value (read at its first apply)",
+        opts.len(),
+        from_env.len(),
+        layer_defaults.len()
+    )];
+    if !from_env.is_empty() {
+        out.push(format!(
+            "settings       effective, fixed by the environment (wins over the file): {}",
+            from_env.join(", ")
+        ));
+    }
+    if std::env::var_os("LARP_KEEP_GAME_TAA").is_some() {
+        out.push(format!(
+            "settings       effective, environment: LARP_KEEP_GAME_TAA is set, the title's TAA {}",
+            if keep_game_taa() {
+                "is kept under an external upscaler"
+            } else {
+                "is not kept (not a value that asks for it)"
+            }
+        ));
+    }
+    if !layer_defaults.is_empty() {
+        out.push(format!(
+            "settings       effective, layer defaults in force: {}",
+            layer_defaults.join(", ")
+        ));
+    }
+    out.push(format!(
+        "settings       ignored, none of it applied and nothing clamped (a refused value leaves the default or the title's own standing): {} unknown key{} ({} of them at default), {} invalid value{}, {} line{} that is not `key = value`, {} duplicate key{} (the last counts), {} environment variable{} set to a value its option does not take",
+        ignored.unknown,
+        if ignored.unknown == 1 { "" } else { "s" },
+        ignored.unknown_at_default,
+        ignored.invalid_values,
+        if ignored.invalid_values == 1 { "" } else { "s" },
+        ignored.strays,
+        if ignored.strays == 1 { "" } else { "s" },
+        ignored.duplicates,
+        if ignored.duplicates == 1 { "" } else { "s" },
+        ignored.rejected_env,
+        if ignored.rejected_env == 1 { "" } else { "s" },
+    ));
+    out
+}
+
+/// The load log's upscaler line: the ask, the mode as inherited or chosen,
+/// and the effective render scale numerically for whatever mode that is
+/// (not only quality's gloss), so a support log never has to guess whether
+/// a lower render scale was chosen or inherited, or what it renders at.
+fn upscaler_log_line(opts: &[Opt]) -> String {
+    let shown = |key: &str| {
+        opts.iter().find(|o| o.def.key == key).map_or_else(
+            || "default".to_owned(),
+            |o| match &o.env {
+                Some((text, _)) => format!("{text} ({})", o.def.env.unwrap_or_default()),
+                None => o.text(o.wanted),
+            },
+        )
+    };
+    // The mode's effective scale: the environment's number, else the chosen
+    // choice's, else the layer default's choice (quality, 2/3).
+    let scale = opts.iter().find(|o| o.def.key == "upscaler_mode").and_then(|o| match &o.env {
+        Some((_, v)) => Some(*v),
+        None => match o.wanted {
+            Some(i) => o.def.choices.get(i).map(|c| c.value),
+            None => o.def.target.layer_default().and_then(|d| o.def.choices.iter().find(|c| c.text == d)).map(|c| c.value),
+        },
+    });
+    let scale = scale.map_or_else(|| "unknown".to_owned(), |v| format!("{v:.3}"));
+    format!(
+        "upscaler       asked: {}; mode: {} (render scale {scale} of the output size each side; \
+         quality = 0.667 is the layer default; this scale is used only if an external upscaler runs); \
+         while DLSS/FSR/XeSS answers the title's TAA is automatically 0 unless taa is chosen or LARP_KEEP_GAME_TAA=1; \
+         if the upscaler asked for cannot load, the next ready one answers at the same scale and the menu and log say so",
+        shown("upscaler"),
+        shown("upscaler_mode"),
+    )
+}
+
 pub fn load(path: PathBuf) {
     let text = match read_text(&path) {
         Ok(text) => text,
@@ -645,34 +1110,77 @@ pub fn load(path: PathBuf) {
             env: env(def),
         })
         .collect();
-    for line in file.strays() {
+    let mut ignored = Ignored::default();
+    let strays: Vec<usize> = file.strays().collect();
+    ignored.strays = strays.len();
+    if !strays.is_empty() {
+        let lines: Vec<String> = strays.iter().map(usize::to_string).collect();
         tracing::warn!(
-            "settings: {} line {line}: not a `key = value` line, ignored",
-            path.display()
+            "settings: {}: {} line{} not a `key = value` line, ignored (line {})",
+            path.display(),
+            strays.len(),
+            if strays.len() == 1 { "" } else { "s" },
+            lines.join(", ")
         );
     }
+    // Unknown keys are gathered and warned about together below, with
+    // a did-you-mean where one is close: a file from another build can
+    // carry dozens, and a warning each buried the start-up log. None
+    // of them is applied, suggestion or not.
+    let mut unknown: Vec<(usize, String)> = Vec::new();
+    let mut seen: Vec<&str> = Vec::new();
     for e in file.entries() {
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
-            tracing::warn!(
-                "settings: {} line {}: unknown key `{}`, ignored",
-                path.display(),
-                e.line,
-                e.key
-            );
+            ignored.unknown += 1;
+            if e.value.eq_ignore_ascii_case("default") {
+                // An older build's option left at its default asks
+                // for nothing (`check` takes it the same way):
+                // counted in the summary, not named.
+                ignored.unknown_at_default += 1;
+            } else {
+                unknown.push((e.line, e.key.to_owned()));
+            }
             continue;
         };
+        if seen.contains(&e.key) {
+            ignored.duplicates += 1;
+        } else {
+            seen.push(e.key);
+        }
         match parse(o.def, e.value) {
             Some(pick) => o.wanted = pick,
-            None => tracing::warn!(
-                "settings: {} line {}: `{}` is not a value of {} ({}), ignored",
-                path.display(),
-                e.line,
-                e.value,
-                e.key,
-                file::values(o.def)
-            ),
+            None => {
+                ignored.invalid_values += 1;
+                tracing::warn!(
+                    "settings: {} line {}: `{}` is not a value of {} ({}), ignored",
+                    path.display(),
+                    e.line,
+                    e.value,
+                    e.key,
+                    file::values(o.def)
+                );
+            }
         }
     }
+    for line in unknown_key_warnings(&path, &unknown) {
+        tracing::warn!("{line}");
+    }
+    // A variable set for an option but not a value it takes was
+    // warned about where it was read (`env`); count it here so the
+    // summary can say the file's or the default's value stands.
+    ignored.rejected_env = opts
+        .iter()
+        .filter(|o| {
+            o.env.is_none()
+                && o.def.env.is_some_and(|var| {
+                    std::env::var_os(var).is_some()
+                        || (matches!(o.def.target, Target::OutputSize { .. })
+                            && ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE"]
+                                .iter()
+                                .any(|name| std::env::var_os(name).is_some()))
+                })
+        })
+        .count();
     for o in &mut opts {
         o.running = o.wanted;
         if o.def.target != Target::Language || o.written().is_some() {
@@ -696,7 +1204,7 @@ pub fn load(path: PathBuf) {
         "settings       {}: {}{}",
         path.display(),
         if set.is_empty() {
-            "every option at default (the title's own values)".to_owned()
+            "every option at default (title fields at the title's values; the layer's options at the layer defaults named in the file)".to_owned()
         } else {
             format!(
                 "{} of {} options set: {}",
@@ -711,6 +1219,17 @@ pub fn load(path: PathBuf) {
             format!("; fixed by the environment: {}", fixed.join(", "))
         }
     );
+    for line in quality_census(
+        &opts,
+        larp_gpu::dlss::external_active(),
+        keep_game_taa(),
+    ) {
+        println!("settings       quality census: {line}");
+    }
+    // The effective upscaler ask, always (see `upscaler_log_line`): what renders, at what scale, and
+    // what happens to the title's TAA, so a support log never has to guess
+    // whether a lower render scale was chosen or inherited.
+    println!("{}", upscaler_log_line(&opts));
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
         let given = match (&o.env, o.running) {
             (Some((_, v)), _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
@@ -718,6 +1237,9 @@ pub fn load(path: PathBuf) {
             (None, None) => "the title's own, its saved setting".to_owned(),
         };
         println!("resolution     the title's output size this run: {given}");
+    }
+    for line in effective_summary(&opts, &ignored) {
+        println!("{line}");
     }
     let mut loaded = State {
         path,
@@ -1226,10 +1748,12 @@ pub unsafe fn applying(block: *mut u8) {
         };
         match effective_block_value(o.def.key, o.written(), external_upscaler, keep_taa) {
             None => {
-                if first
-                    || o.title.is_none()
-                    || !(draw_scale.is_some() && is_draw_scale_controlled(o.def.key))
-                {
+                if learn_title(
+                    o.def.key,
+                    first,
+                    o.title.is_some(),
+                    draw_scale.is_some() && is_draw_scale_controlled(o.def.key),
+                ) {
                     o.title = Some(was);
                 }
             }
@@ -1240,8 +1764,16 @@ pub unsafe fn applying(block: *mut u8) {
                 // SAFETY: as above, and writable (the caller).
                 unsafe { put(block, o.def.target, v) };
                 if first {
+                    let note = if o.def.key == "taa" {
+                        format!(
+                            "; {}",
+                            taa_provenance(o.written(), external_upscaler, keep_taa)
+                        )
+                    } else {
+                        String::new()
+                    };
                     ours.push(format!(
-                        "{} {} (the title's {})",
+                        "{} {} (the title's {}){note}",
                         o.def.key,
                         o.number(v),
                         o.number(was)
@@ -1262,6 +1794,43 @@ pub unsafe fn applying(block: *mut u8) {
             ours.push(format!("draw_scale {}%", (scale * 100.0).round() as u32));
         }
     }
+    // Opt-in LOD restoration (`lod_restore`): floor is the chosen cut
+    // (explicit `lod_scale`, else the `draw_scale`-derived value), cap the
+    // title's own. Armed here so the hold and the block agree from the
+    // first apply; the governor then steps the hold live in `asking`.
+    // Opted out, nothing here changes (the draw_scale component still
+    // bypasses the hold — a known gap left for a separate decision, as
+    // closing it alone would make the cut bite harder).
+    if lod_restore::enabled() {
+        let lod_opt = s.opts.iter().find(|o| o.def.key == "lod_scale");
+        let title = lod_opt.and_then(|o| o.title).unwrap_or(1.0);
+        let floor = lod_opt.and_then(|o| o.written()).or_else(|| {
+            draw_scale.map(|scale| {
+                if title > 0.0 { (title * scale).clamp(0.15, 4.0) } else { title }
+            })
+        });
+        if let Some(floor) = floor {
+            let target_ms = s
+                .opts
+                .iter()
+                .find(|o| o.def.key == "frame_rate")
+                .and_then(|o| o.written().or(o.title))
+                .filter(|v| *v > 0.0)
+                .map_or(1000.0 / 30.0, |v| 1000.0 / v);
+            if let Some(effective) = lod_restore::arm(floor, title, target_ms) {
+                lod_want(Some(effective));
+                if let Some(o) = lod_opt {
+                    // SAFETY: the caller's block, as above.
+                    unsafe { put(block, o.def.target, effective) };
+                }
+                if first {
+                    ours.push(format!(
+                        "lod_restore auto: lod_scale {effective} held, toward the title's {title}"
+                    ));
+                }
+            }
+        }
+    }
     if first {
         println!(
             "settings       the title's first settings apply: {}",
@@ -1278,6 +1847,16 @@ pub unsafe fn applying(block: *mut u8) {
             .filter_map(|o| Some(format!("{} {}", o.def.key, o.number(o.title?))))
             .collect();
         println!("settings       the graphics preset the title loaded: {}", own.join(", "));
+        if let Some(o) = s.opts.iter().find(|o| o.def.key == "taa") {
+            let effective =
+                effective_block_value("taa", o.written(), external_upscaler, keep_taa).or(o.title);
+            println!(
+                "settings       quality census, effective: taa {} (the title's {}): {}",
+                effective.map_or_else(|| "unknown".to_owned(), |v| o.number(v)),
+                o.title.map_or_else(|| "unknown".to_owned(), |v| o.number(v)),
+                taa_provenance(o.written(), external_upscaler, keep_taa)
+            );
+        }
     }
 }
 
@@ -1319,6 +1898,9 @@ pub unsafe fn updating(manager: usize) {
 pub unsafe fn asking(manager: usize) {
     // (before any return: a frame that hands nothing over still corrects the
     // scale the title's LOD start-up or its subsystem init replaced)
+    if let Some(effective) = lod_restore::tick() {
+        lod_want(Some(effective));
+    }
     lod_scale_once();
     #[cfg(feature = "diagnostics")]
     count::asked();
@@ -1378,10 +1960,23 @@ pub unsafe fn asking(manager: usize) {
                 keep_taa,
             )
             .or(o.title)
+            .or_else(|| taa_restored(o.def.key, external_upscaler))
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
-            given.push(format!("{}={}", o.def.key, o.number(v)));
+            let note = if o.def.key == "taa" {
+                format!(
+                    " ({})",
+                    taa_provenance(
+                        pick.map(|i| o.def.choices[i].value),
+                        external_upscaler,
+                        keep_taa
+                    )
+                )
+            } else {
+                String::new()
+            };
+            given.push(format!("{}={}{note}", o.def.key, o.number(v)));
             if is_draw_scale_controlled(o.def.key) && pick.is_none() {
                 recalc_draw_scale = true;
             }
@@ -1433,10 +2028,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inherited_and_chosen_modes_read_differently() {
+        let def = SETTINGS.iter().find(|s| s.key == "upscaler_mode").expect("upscaler_mode");
+        let opt = Opt { def, wanted: None, running: None, queued: None, title: None, env: None };
+        assert_eq!(opt.text(None), "default (quality)");
+        let perf = def.choices.iter().position(|c| c.text == "performance").unwrap();
+        assert_eq!(opt.text(Some(perf)), "performance");
+        assert_eq!(parse(def, "default"), Some(None));
+        assert_eq!(parse(def, "performance"), Some(Some(perf)));
+        let quality = def.choices.iter().position(|c| c.text == "quality").unwrap();
+        assert_eq!(parse(def, "quality"), Some(Some(quality)));
+        assert_eq!(parse(def, "blurry"), None);
+    }
+
+    #[test]
+    fn the_upscaler_log_line_names_the_effective_scale() {
+        let opts = |mode: Option<&str>, env: Option<(String, f64)>| {
+            SETTINGS.iter().map(|def| Opt {
+                def,
+                wanted: if def.key == "upscaler_mode" {
+                    mode.and_then(|m| def.choices.iter().position(|c| c.text == m))
+                } else { None },
+                running: None, queued: None, title: None,
+                env: if def.key == "upscaler_mode" { env.clone() } else { None },
+            }).collect::<Vec<_>>()
+        };
+        let inherited = upscaler_log_line(&opts(None, None));
+        assert!(inherited.contains("mode: default (quality)"), "{inherited}");
+        assert!(inherited.contains("render scale 0.667"), "{inherited}");
+        assert!(inherited.contains("TAA is automatically 0"), "{inherited}");
+        let chosen = upscaler_log_line(&opts(Some("performance"), None));
+        assert!(chosen.contains("mode: performance"), "{chosen}");
+        assert!(chosen.contains("render scale 0.500"), "the chosen mode's own scale, not quality's gloss: {chosen}");
+        let env = upscaler_log_line(&opts(None, Some(("0.58".to_owned(), 0.58))));
+        assert!(env.contains("render scale 0.580"), "{env}");
+        assert!(env.contains("LARP_"), "the env source is named: {env}");
+    }
+
+    #[test]
     fn taa_bypass_follows_external_upscaler_and_explicit_overrides() {
         // Default TAA is bypassed to 0 when an external upscaler (DLSS/FSR/DittoSR) is active.
         assert_eq!(effective_block_value("taa", None, true, false), Some(0.0));
-        // Title's own upscaler leaves TAA untouched so the title's default (1) applies.
+        // Title's own upscaler leaves TAA untouched so the title's own value applies.
         assert_eq!(effective_block_value("taa", None, false, false), None);
         // Explicit user choice (menu or options.ini) always wins over automatic bypass.
         assert_eq!(effective_block_value("taa", Some(1.0), true, false), Some(1.0));
@@ -1445,6 +2078,85 @@ mod tests {
         assert_eq!(effective_block_value("taa", None, true, true), None);
         // Other settings are unaffected.
         assert_eq!(effective_block_value("sharpen", None, true, false), None);
+    }
+
+    #[test]
+    fn quality_census_names_forced_taa_and_chosen_cuts() {
+        let opt = |key: &str, text: Option<&str>| {
+            let def = SETTINGS.iter().find(|s| s.key == key).expect(key);
+            let pick = text.map(|t| def.choices.iter().position(|c| c.text == t).expect(t));
+            Opt { def, wanted: pick, running: pick, queued: None, title: None, env: None }
+        };
+        let opts = vec![
+            opt("upscaler", None),
+            opt("upscaler_mode", None),
+            opt("taa", None),
+            opt("texture_detail", Some("1 level down")),
+            opt("draw_scale", Some("60%")),
+            opt("crowd_density", None),
+            opt("traffic_density", None),
+            opt("frame_generation", Some("2x")),
+        ];
+        let lines = quality_census(&opts, true, false).join("\n");
+        assert!(
+            lines.contains("taa effective 0: forced 0 by the layer, not chosen"),
+            "{lines}"
+        );
+        assert!(lines.contains("texture_detail 1 level down (chosen)"), "{lines}");
+        assert!(lines.contains("draw_scale 60% (chosen)"), "{lines}");
+        // The default mode is reported as it stands, cut or parity.
+        assert!(lines.contains("upscaler_mode"), "{lines}");
+        assert!(!lines.contains("crowd_density"), "{lines}");
+        let inactive = quality_census(&opts, false, false).join("\n");
+        assert!(!inactive.contains("upscaler_mode"));
+        assert!(inactive.contains("no external upscaler is active"));
+        let opts = vec![opt("taa", Some("1"))];
+        let lines = quality_census(&opts, true, false).join("\n");
+        assert!(lines.contains("taa effective 1: chosen"), "{lines}");
+        assert_eq!(
+            taa_provenance(None, false, false),
+            "the title's own: no external upscaler answers"
+        );
+    }
+
+    #[test]
+    fn a_forced_taa_zero_is_never_learned_back_as_the_titles() {
+        assert!(learn_title("taa", true, false, false));
+        assert!(!learn_title("taa", false, true, false));
+        assert!(!learn_title("taa", true, true, false));
+        assert!(learn_title("motion_blur", false, true, false));
+        assert!(!learn_title("lod_scale", false, true, true));
+    }
+
+    #[test]
+    fn unchosen_taa_restores_on_without_an_external_upscaler() {
+        assert_eq!(taa_restored("taa", false), Some(1.0));
+        assert_eq!(taa_restored("taa", true), None);
+        assert_eq!(taa_restored("motion_blur", false), None);
+    }
+
+    #[test]
+    fn keep_game_taa_values_are_taken_or_named_not_silently_off() {
+        for v in ["1", " true ", "ON", "yes"] {
+            assert_eq!(parse_keep_game_taa(v), Some(true), "{v}");
+        }
+        for v in ["0", "false", "off", "No"] {
+            assert_eq!(parse_keep_game_taa(v), Some(false), "{v}");
+        }
+        for v in ["", "2", "keep", "enabled"] {
+            assert_eq!(parse_keep_game_taa(v), None, "{v}");
+        }
+    }
+
+    #[test]
+    fn an_upscaler_change_says_what_it_does_to_taa() {
+        assert!(taa_consequence(Some(0.0), false, false).unwrap().contains("no temporal"));
+        assert!(taa_consequence(Some(1.0), true, false).unwrap().contains("double filtering"));
+        assert_eq!(taa_consequence(Some(0.0), true, false), None);
+        assert_eq!(taa_consequence(Some(2.0), false, false), None);
+        assert!(taa_consequence(None, true, false).unwrap().contains("forced to 0"));
+        assert!(taa_consequence(None, true, true).unwrap().contains("kept"));
+        assert!(taa_consequence(None, false, false).unwrap().contains("restored"));
     }
 
     #[test]
@@ -1470,6 +2182,171 @@ mod tests {
         assert_eq!(parse_scale_env("-0.5", 0.0, 1.50), None);
         assert_eq!(parse_scale_env("NaN", 0.0, 1.50), None);
         assert_eq!(parse_scale_env("abc", 0.0, 1.50), None);
+    }
+
+    #[test]
+    fn a_suggestion_is_a_close_known_key_or_label_and_never_a_guess() {
+        let known = || SETTINGS.iter().map(|s| (s.key, s.label));
+        // Case and separators alone.
+        assert_eq!(suggest_key("Upscaler-Mode", known()), Some("upscaler_mode"));
+        assert_eq!(suggest_key("FRAME RATE", known()), Some("frame_rate"));
+        // Another build's label written as a key.
+        assert_eq!(
+            suggest_key("texture_distance_all", known()),
+            Some("tex_lod_scale_global")
+        );
+        assert_eq!(
+            suggest_key("object_detail_distance", known()),
+            Some("lod_scale")
+        );
+        assert_eq!(
+            suggest_key("people_texture_limit", known()),
+            Some("ped_max_texture_quality")
+        );
+        assert_eq!(
+            suggest_key("decoration_texture_shift", known()),
+            Some("decoration_resolution_shift")
+        );
+        assert_eq!(
+            suggest_key("texture_distance_far_1", known()),
+            Some("tex_lod_scale_slod1")
+        );
+        assert_eq!(
+            suggest_key("vehicle_texture_limit", known()),
+            Some("vehicle_max_texture_quality")
+        );
+        assert_eq!(
+            suggest_key("texture_level_bias", known()),
+            Some("manual_mip_bias")
+        );
+        // A whole trailing part of one key, and a near miss of one.
+        assert_eq!(
+            suggest_key("sharpening", known()),
+            Some("upscaler_sharpening")
+        );
+        assert_eq!(suggest_key("upscaler_mod", known()), Some("upscaler_mode"));
+        assert_eq!(
+            suggest_key("upscaler_sharpener", known()),
+            Some("upscaler_sharpening")
+        );
+        assert_eq!(suggest_key("lod_scal", known()), Some("lod_scale"));
+        // Another build's options and inventions: nothing close, no guess.
+        for unknown in [
+            "hud_scale",
+            "hdr_peak_nits",
+            "overlay_opacity",
+            "turbo_mode",
+            "pipeline_cache_dir",
+            "",
+        ] {
+            assert_eq!(suggest_key(unknown, known()), None, "{unknown}");
+        }
+        // As close to two keys as to one: no guess between them.
+        assert_eq!(suggest_key("shadow_quality", known()), None);
+        // Every known key is itself, never a suggestion of another.
+        for s in SETTINGS {
+            assert_eq!(suggest_key(s.key, known()), Some(s.key), "{}", s.key);
+        }
+    }
+
+    #[test]
+    fn unknown_keys_are_warned_about_together_once_each() {
+        let unknown: Vec<(usize, String)> = (0..34)
+            .map(|i| (i + 2, format!("other_{i}")))
+            .chain([
+                (40, "upscaler_mod".to_owned()),
+                (41, "upscaler_mod".to_owned()),
+            ])
+            .collect();
+        let lines = unknown_key_warnings(Path::new("settings.ini"), &unknown);
+        // The count, then six distinct keys to a line: 36 entries,
+        // 35 distinct, in seven lines rather than thirty-six.
+        assert_eq!(lines.len(), 1 + 35_usize.div_ceil(6));
+        assert!(
+            lines[0].contains("36 unknown keys ignored (35 distinct)"),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[0].contains("never applied"), "{}", lines[0]);
+        let all = lines.join("\n");
+        assert!(
+            all.contains("`upscaler_mod` (line 40, 41; did you mean `upscaler_mode`? not applied)"),
+            "{all}"
+        );
+        assert!(all.contains("`other_33` (line 35)"), "{all}");
+        assert!(unknown_key_warnings(Path::new("settings.ini"), &[]).is_empty());
+    }
+
+    #[test]
+    fn the_effective_summary_names_every_provenance_and_refusal() {
+        let find = |key: &str| SETTINGS.iter().find(|s| s.key == key).expect(key);
+        let pick = |key: &str, text: &str| find(key).choices.iter().position(|c| c.text == text);
+        let opts = vec![
+            // Fixed by the environment over a value in the file.
+            Opt {
+                def: find("upscaler_mode"),
+                wanted: pick("upscaler_mode", "quality"),
+                running: pick("upscaler_mode", "quality"),
+                queued: None,
+                title: None,
+                env: Some(("performance".to_owned(), 0.5)),
+            },
+            // From the file.
+            Opt {
+                def: find("lod_scale"),
+                wanted: pick("lod_scale", "0.5"),
+                running: pick("lod_scale", "0.5"),
+                queued: None,
+                title: None,
+                env: None,
+            },
+            // At the layer's default, and left to the title's own.
+            Opt {
+                def: find("texture_detail"),
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            },
+            Opt {
+                def: find("taa"),
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            },
+        ];
+        let ignored = Ignored {
+            unknown: 5,
+            unknown_at_default: 2,
+            invalid_values: 1,
+            strays: 1,
+            duplicates: 1,
+            rejected_env: 1,
+        };
+        let lines = effective_summary(&opts, &ignored);
+        let all = lines.join("\n");
+        assert!(
+            all.contains("4 options: 1 from the environment, 1 from the file, 1 at the layer's default, 1 left to the title's own"),
+            "{all}"
+        );
+        assert!(
+            all.contains("upscaler_mode=performance (LARP_UPSCALER_SCALE, over the file's value)"),
+            "{all}"
+        );
+        assert!(
+            all.contains("layer defaults in force: texture_detail=full"),
+            "{all}"
+        );
+        assert!(all.contains("nothing clamped"), "{all}");
+        assert!(
+            all.contains(
+                "5 unknown keys (2 of them at default), 1 invalid value, 1 line that is not `key = value`, 1 duplicate key (the last counts), 1 environment variable set to a value its option does not take"
+            ),
+            "{all}"
+        );
     }
 
     #[test]

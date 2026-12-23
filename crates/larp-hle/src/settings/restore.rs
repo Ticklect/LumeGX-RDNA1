@@ -1,8 +1,10 @@
 //! "Restore": the F10 menu's two ways back. One puts back the values this
 //! session started with (what the launcher's profile and `settings.ini` gave
 //! at launch, kept once in [`Snapshot`] when the settings were loaded); the
-//! other puts back the built-in defaults (the title's own values for the
-//! options, the first value of each start option).
+//! other puts back the built-in defaults (the title's own values for its
+//! fields, the layer's stated defaults for its own options -- DLSS/FSR/XeSS
+//! at the quality render scale among them -- and the first value of each
+//! start option).
 //!
 //! Both go through the paths of a manual change (`menu::change` for the
 //! options, `extra::set` for the start options), so an option that changes

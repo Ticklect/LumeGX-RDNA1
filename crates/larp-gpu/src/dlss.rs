@@ -37,6 +37,20 @@
 //! freed (the cascade shadows' shader instance, for one). Raised on the
 //! render thread at its frame's begin, the request is there at the first test.
 //!
+//! A context's buffers do not outlive a change of mode, scale or size
+//! (`LARP_UPSCALER_CONTEXT_RELEASE=0` leaves them as they were). At a frame
+//! reset that takes a different upscaler or scale, every live context lets
+//! go of what holds card memory (the DLSS/HelixSR feature, the FSR or XeSS
+//! runtime context, the sharpening copy, the XeSS sanitiser texture) before
+//! the title makes its targets and context again, so the old and the new
+//! are not resident together; a context the title keeps and dispatches
+//! again makes its buffers anew at that dispatch, at the sizes it asks
+//! then. A context made into a slot that still holds a live one releases
+//! the old one first, before the new is made, instead of losing it. What a
+//! host list that already recorded a dispatch holds is let go only once
+//! that list has run and is reset: that share is the safety of the recorded
+//! work, and no release here reaches past it.
+//!
 //! NGX is called by function pointer from the driver's core library
 //! (`_nvngx.dll`), not linked: nothing of NVIDIA's is part of this program.
 //! Its parameter maps are a C++ interface, called through its table of
@@ -71,7 +85,9 @@ const DEFAULT: u32 = u32::MAX;
 /// What is asked for: the upscaler, and the render size as a part of the
 /// output size (an `f32`'s bits).
 static ASKED_UPSCALER: AtomicU32 = AtomicU32::new(DEFAULT);
-static ASKED_SCALE: AtomicU32 = AtomicU32::new(0x3F00_0000);
+/// The render scale asked for before the settings say: quality (2/3, the
+/// title's own render scale), never a lower mode chosen silently.
+static ASKED_SCALE: AtomicU32 = AtomicU32::new(0x3F2A_AAAB); // f32 bits of 2/3
 
 /// What the title is answered with: the scale's bits, the upscaler above
 /// them ([`UPSCALER_SHIFT`]); nothing until the title first asks.
@@ -81,6 +97,90 @@ const UPSCALER_SHIFT: u32 = 32;
 
 /// Why DLSS and FSR, by their number less one, cannot answer in this run.
 static MISSING: [OnceLock<String>; 4] = [const { OnceLock::new() }; 4];
+
+/// How many times a frame reset has taken a different upscaler or scale
+/// ([`resetting`]). A context whose buffers were let go, or whose making
+/// was refused, is tried again only in a later generation than the one it
+/// failed in, so a refusal (no card memory, a removed device) is not
+/// retried every frame and a change is a fresh chance.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// The generation of the last change taken ([`GENERATION`]).
+pub(crate) fn generation() -> u64 {
+    GENERATION.load(Relaxed)
+}
+
+/// Whether a context's buffers are let go on a change (module comment):
+/// `LARP_UPSCALER_CONTEXT_RELEASE=0` or `off` leaves them held as before,
+/// for an A/B of the release itself. Read once.
+pub(crate) fn context_release() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| release_asked(std::env::var("LARP_UPSCALER_CONTEXT_RELEASE").ok().as_deref()))
+}
+
+/// [`context_release`] of a value given: everything but `0` and `off`.
+fn release_asked(value: Option<&str>) -> bool {
+    !matches!(value.map(str::trim), Some(v) if v == "0" || v.eq_ignore_ascii_case("off"))
+}
+
+/// The pixels of a size.
+fn area(size: [u32; 2]) -> u64 {
+    u64::from(size[0]) * u64::from(size[1])
+}
+
+/// Whether buffers made for `made_for` are worth making again for the
+/// smaller `asked`: only at a dispatch that resets the history anyway (a
+/// mode or scale change, not a frame's dynamic size), only with the
+/// release on, and only once the asked area is under half of what the
+/// buffers hold, so cycling either side of a small change does not remake
+/// them every frame. The picture is the same either way; what is saved is
+/// the card memory of the larger buffers.
+pub(crate) fn shrink_worthwhile(made_for: [u32; 2], asked: [u32; 2], reset: bool, release: bool) -> bool {
+    reset && release && area(asked) < area(made_for).div_ceil(2)
+}
+
+/// The contexts the title has made and not yet destroyed, by the pointer
+/// [`create_context`] wrote into its slot. The registry is what tells a
+/// registered context from an unknown handle on explicit destruction. A change
+/// can find all live contexts to release their buffers; creation never reads the out-slot.
+#[derive(Default)]
+struct LiveContexts {
+    ids: Vec<usize>,
+}
+
+impl LiveContexts {
+    fn add(&mut self, id: usize) {
+        if id != 0 && !self.ids.contains(&id) {
+            self.ids.push(id);
+        }
+    }
+
+    /// Whether `id` was live, taking it out.
+    fn remove(&mut self, id: usize) -> bool {
+        match self.ids.iter().position(|&live| live == id) {
+            Some(at) => {
+                self.ids.swap_remove(at);
+                true
+            }
+            None => false,
+        }
+    }
+
+    #[cfg(test)]
+    fn contains(&self, id: usize) -> bool {
+        self.ids.contains(&id)
+    }
+}
+
+/// The live contexts ([`LiveContexts`]). Held while their buffers are let
+/// go at a change: a destroy on another thread takes its context out under
+/// this lock before dropping it, so a context being released here cannot
+/// be dropped under the release, and one already destroyed is not found.
+static LIVE: Mutex<LiveContexts> = Mutex::new(LiveContexts { ids: Vec::new() });
+
+/// Since the start: rejected destroys and buffers released at a mode change.
+static NOT_LIVE: AtomicU64 = AtomicU64::new(0);
+static RELEASED_AT_CHANGE: AtomicU64 = AtomicU64::new(0);
 
 /// The title's request for its frame reset (`g_frame_reset_request`, a
 /// byte), as an address; 0 where the reset is not hooked, and what is asked
@@ -123,15 +223,61 @@ fn upscaler_of(taken: u64) -> u32 {
     (taken >> UPSCALER_SHIFT) as u32
 }
 
-/// The upscaler asked for, as it can answer: the default is DLSS where it
-/// is ready, else FSR where it is, else the title's own; one asked that is
-/// not ready leaves the title's own ([`status`] says why).
-fn asked_upscaler() -> u32 {
-    match ASKED_UPSCALER.load(Relaxed) {
-        DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
-        u if ready(u) => u,
-        _ => OWN,
+/// Which upscaler answers for `asked`, given which are ready: the one
+/// asked for where it is ready; the default, and one asked for that is not
+/// ready (its runtime would not load), fall to the next ready of DLSS,
+/// FSR, XeSS -- FSR first after an explicit ask, as it is the one every
+/// card here can run -- and only then to the title's own. The title's own
+/// asked for explicitly is always honoured. [`status`] and the frame-reset
+/// log name the substitution, so it is never silent.
+fn pick_upscaler(asked: u32, ready: impl Fn(u32) -> bool) -> u32 {
+    match asked {
+        OWN => OWN,
+        u if u != DEFAULT && ready(u) => u,
+        DEFAULT => [DLSS, FSR, XESS].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
+        u => [FSR, DLSS, XESS].into_iter().find(|&c| c != u && ready(c)).unwrap_or(OWN),
     }
+}
+
+/// The substitution last warned about, `asked << 8 | answering` (0: none):
+/// the warning is once per distinct substitution, however it is first
+/// noticed -- the title's first question ([`taken`]) or a frame reset
+/// ([`resetting`]) -- so a support log always names it exactly once.
+static WARNED_SUBSTITUTION: AtomicU32 = AtomicU32::new(0);
+
+/// Whether warning about `asked` answered by `answering` is due, given
+/// the substitution already warned about ([`WARNED_SUBSTITUTION`]'s
+/// encoding): only an explicit ask answered by another upscaler, and
+/// only once per distinct pair. The default resolving to whatever is
+/// ready, and explicit OWN, are not substitutions.
+fn substitution_to_warn(asked: u32, answering: u32, already: u32) -> Option<u32> {
+    if matches!(asked, DLSS | FSR | XESS) && answering != asked {
+        let pair = asked << 8 | answering;
+        (pair != already).then_some(pair)
+    } else {
+        None
+    }
+}
+
+/// Warns once where what was asked for is answered by another upscaler.
+fn note_substitution(taken: u64) {
+    let wanted = ASKED_UPSCALER.load(Relaxed);
+    let answering = upscaler_of(taken);
+    let previous = WARNED_SUBSTITUTION.load(Relaxed);
+    if let Some(pair) = substitution_to_warn(wanted, answering, previous)
+        && WARNED_SUBSTITUTION.compare_exchange(previous, pair, Relaxed, Relaxed).is_ok()
+    {
+        tracing::warn!(
+            asked = name(wanted),
+            answering = name(answering),
+            scale = f32::from_bits(taken as u32),
+            "upscaler: the one asked for is not ready, so this one answers instead at the same render scale"
+        );
+    }
+}
+
+fn asked_upscaler() -> u32 {
+    pick_upscaler(ASKED_UPSCALER.load(Relaxed), ready)
 }
 
 fn asked_for() -> u64 {
@@ -154,11 +300,27 @@ pub fn missing(upscaler: u32, why: &str) {
     }
 }
 
+/// The scale a request is taken as: finite requests are held to the
+/// modes' span (ultra performance to native); a request that is not a
+/// number keeps the scale already asked, rather than collapsing the
+/// render size to the grid's floor (or past the output).
+fn sanitised_scale(scale: f64, previous: f32) -> f32 {
+    if scale.is_finite() { scale.clamp(1.0 / 3.0, 1.0) as f32 } else { previous }
+}
+
 /// Asks for a render size of `scale` of the output size (to the title's
 /// grid: [`render_size`]); from any thread, taken at the title's frame
 /// reset.
 pub fn ask_scale(scale: f64) {
-    ASKED_SCALE.store((scale as f32).to_bits(), Relaxed);
+    let previous = f32::from_bits(ASKED_SCALE.load(Relaxed));
+    let taken = sanitised_scale(scale, previous);
+    if !scale.is_finite() {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(scale, kept = previous, "upscaler: a render scale that is not a number was asked; the scale already asked is kept (said once)");
+        }
+    }
+    ASKED_SCALE.store(taken.to_bits(), Relaxed);
 }
 
 /// The title's frame reset is hooked ([`resetting`] is called from it) and
@@ -205,7 +367,7 @@ pub fn status() -> String {
             said.push(larp_core::i18n::text(key).to_owned());
         }
         taken => match upscaler_of(if taken == NOT_TAKEN { asked_for() } else { taken }) {
-            DLSS => said.push(larp_core::i18n::text("status.dlss_answers").to_owned()),
+            DLSS => said.push(format!("{}{}", larp_core::i18n::text("status.dlss_answers"), if helix_core() { " (HelixSR)" } else { "" })),
             FSR => said.push(match crate::fsr::version() {
                 Some(v) => larp_core::i18n::format("status.fsr_version_answers", &[&v]),
                 None => larp_core::i18n::text("status.fsr_answers").to_owned(),
@@ -222,7 +384,12 @@ pub fn status() -> String {
 fn taken() -> u64 {
     let asked = asked_for();
     match TAKEN.compare_exchange(NOT_TAKEN, asked, Relaxed, Relaxed) {
-        Ok(_) => asked,
+        Ok(_) => {
+            // The title's first question may fix a substitution before any
+            // frame reset could log it: warn here, once.
+            note_substitution(asked);
+            asked
+        }
         Err(taken) => taken,
     }
 }
@@ -277,13 +444,54 @@ pub fn resetting() {
     crate::slotfree::frame_reset();
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
+    if was != NOT_TAKEN && was != asked {
+        crate::retention::mode_change(
+            name(upscaler_of(was)),
+            f32::from_bits(was as u32),
+            name(upscaler_of(asked)),
+            f32::from_bits(asked as u32),
+        );
+    }
     if was != asked {
+        // A different upscaler or scale: the old buffers go before the
+        // title makes its targets and context again (module comment), and
+        // a making refused in the old generation may be tried in the new.
+        let generation = GENERATION.fetch_add(1, Relaxed) + 1;
+        let released = if context_release() { release_live_buffers() } else { 0 };
         tracing::info!(
             upscaler = name(upscaler_of(asked)),
             scale = f32::from_bits(asked as u32),
+            generation,
+            buffers_released = released,
             "upscaler: the settings' choice taken at the title's frame reset"
         );
     }
+    // Even where the reset takes what was already taken (the substitution
+    // was fixed at the title's first question), the log names it once.
+    note_substitution(asked);
+}
+
+/// Every live context lets go of its buffers, and the sharpening copy and
+/// the XeSS sanitiser texture with them: how many holders had something to
+/// let go. The contexts themselves stay the title's to destroy or dispatch
+/// again (then their buffers are made anew); what a recorded list holds
+/// stays until that list has run (module comment).
+fn release_live_buffers() -> u64 {
+    let mut released = 0;
+    {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        for &id in &live.ids {
+            // SAFETY: a context `create_context` made and the title has not
+            // destroyed: destroying takes it out of the registry under this
+            // lock before dropping it, and the lock is held here.
+            let ctx = unsafe { &*(id as *const Context) };
+            released += u64::from(ctx.release_buffers());
+        }
+    }
+    released += u64::from(crate::sharpen::release_copy());
+    released += u64::from(crate::xess::release_sanitizer());
+    RELEASED_AT_CHANGE.fetch_add(released, Relaxed);
+    released
 }
 
 /// DLSS or FSR answers in place of the title's own upscaler (for the
@@ -296,7 +504,16 @@ pub fn answers() -> bool {
 /// `height`: each side the scale taken of the output's, to the nearest
 /// line of the title's grid ([`GRID`]) that is not past the output's.
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
+    render_size_for(f64::from(f32::from_bits(taken() as u32)), width, height)
+}
+
+/// [`render_size`] for a named scale. The grid rounds each side on its
+/// own, so the effective scale of a side can lie either side of the
+/// mode's (balanced at 1920x1080 renders 1120x624: 58.3% by 57.8%),
+/// and native at an output off the grid renders below it (1366 wide
+/// renders 1360). What is disclosed is this size, not the mode's name.
+fn render_size_for(scale: f64, width: i32, height: i32) -> (i32, i32) {
+    let scale = if scale.is_finite() { scale.clamp(0.0, 1.0) } else { 0.0 };
     let side = |output: i32| {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
@@ -514,6 +731,13 @@ unsafe impl Send for Ngx {}
 unsafe impl Sync for Ngx {}
 
 static NGX: OnceLock<Ngx> = OnceLock::new();
+/// The NGX core loaded is HelixSR's (`helixsr.dll`), not NVIDIA's: what
+/// answers a DLSS choice is then HelixSR, and is named as such.
+static HELIX_CORE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn helix_core() -> bool {
+    HELIX_CORE.load(Relaxed)
+}
 
 /// NGX, once [`prepare`] made it ready.
 pub(crate) fn ngx() -> Option<&'static Ngx> {
@@ -753,6 +977,7 @@ pub fn prepare() -> Result<String, String> {
             model.as_deref().unwrap_or("none: LARP_DLSS_PATH unset")
         ));
     }
+    HELIX_CORE.store(core.to_ascii_lowercase().contains("helixsr"), Relaxed);
     let preset = preset();
     let negate_jitter = std::env::var("LARP_DLSS_JITTER").as_deref() == Ok("negate");
     let _ = NGX.set(Ngx {
@@ -830,6 +1055,27 @@ struct Context {
     fsr: Option<crate::fsr::Context>,
     /// Made for XeSS: the runtime's side ([`crate::xess`]).
     xess: Option<crate::xess::Context>,
+}
+
+impl Context {
+    /// Lets go of what holds card memory: the DLSS/HelixSR feature, or the
+    /// FSR or XeSS runtime context. Whether anything was held. The context
+    /// stays usable: its next dispatch makes the buffers anew at the sizes
+    /// that dispatch asks (a refused making is then tried again too). What
+    /// a recorded list holds of the old buffers is let go by that list
+    /// once it has run, not here.
+    fn release_buffers(&self) -> bool {
+        // A refusal was of the old sizes or the old card-memory state.
+        *self.refused.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let feature = self.feature.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let had_feature = feature.is_some();
+        // Dropped outside the feature lock: releasing a feature takes NGX's
+        // lock, which a dispatch making one also takes.
+        drop(feature);
+        let fsr = self.fsr.as_ref().is_some_and(crate::fsr::Context::release);
+        let xess = self.xess.as_ref().is_some_and(crate::xess::Context::release);
+        had_feature || fsr || xess
+    }
 }
 
 /// Since the start: features made and released, the detour's answers that
@@ -987,8 +1233,30 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         once_unknown("create", header_type(desc));
         return FFX_UNKNOWN_DESCTYPE;
     }
+    // This is an output parameter: its bytes need not be initialised.
+    // Only destroy_context may take the caller's previous handle out of LIVE.
+    let mut stand_in = false;
     let upscaler = match upscaler_of(taken()) {
-        OWN => [DLSS, FSR, XESS].into_iter().find(|&u| ready(u)).unwrap_or(DLSS),
+        OWN => match [DLSS, FSR, XESS].into_iter().find(|&u| ready(u)) {
+            Some(u) => u,
+            None => {
+                // Nothing can answer, yet the title took the FidelityFX
+                // path and does not test the result: a context must still
+                // be written (a null one is dereferenced), so DLSS stands
+                // in and its dispatches refuse. Say so plainly instead of
+                // letting the log claim DLSS answers, once however many
+                // contexts the title remakes.
+                stand_in = true;
+                static WARNED: AtomicBool = AtomicBool::new(false);
+                if !WARNED.swap(true, Relaxed) {
+                    tracing::warn!(
+                        "upscaler: no DLSS, FSR or XeSS is ready, but the title made a FidelityFX context; \
+                         dispatches will refuse and the picture will not be upscaled"
+                    );
+                }
+                DLSS
+            }
+        },
         u => u,
     };
     let (mut fsr, mut xess) = (None, None);
@@ -1015,7 +1283,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         xess,
     };
     tracing::info!(
-        upscaler = name(upscaler),
+        upscaler = if stand_in { "none (DLSS stand-in; dispatches refuse)" } else { name(upscaler) },
         flags = format_args!("{:#x}", ctx.flags),
         hdr = ctx.flags & FFX_HDR != 0,
         depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0,
@@ -1024,8 +1292,17 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         max_upscale = format_args!("{}x{}", ctx.max_upscale[0], ctx.max_upscale[1]),
         "upscaler: the title made its FidelityFX context"
     );
+    // A stand-in is not a DLSS generation: name it as such so retention
+    // accounting does not attribute VRAM to a context that refuses.
+    crate::retention::context_created(
+        if stand_in { "none (DLSS stand-in)" } else { name(upscaler) },
+        ctx.max_render,
+        ctx.max_upscale,
+    );
+    let made = Box::into_raw(Box::new(ctx));
+    LIVE.lock().unwrap_or_else(|e| e.into_inner()).add(made as usize);
     // SAFETY: the title's slot for the context.
-    unsafe { context.write(Box::into_raw(Box::new(ctx)).cast()) };
+    unsafe { context.write(made.cast()) };
     code
 }
 
@@ -1039,8 +1316,25 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     if ctx.is_null() {
         return FFX_PARAMETER;
     }
-    // SAFETY: made by `create_context`; the title destroys it once.
+    // Only a live context of ours is dropped: a second destroy, or a slot
+    // holding something else, frees nothing (and cannot free ours twice).
+    // Taking it out under the registry lock first is what keeps a change
+    // releasing buffers ([`release_live_buffers`]) from finding it here.
+    if !LIVE.lock().unwrap_or_else(|e| e.into_inner()).remove(ctx as usize) {
+        NOT_LIVE.fetch_add(1, Relaxed);
+        tracing::warn!(
+            context = format_args!("{:#x}", ctx as usize),
+            "upscaler: a context destroyed that is not live (destroyed already, or not ours); nothing freed"
+        );
+        // SAFETY: the title's slot.
+        unsafe { context.write(std::ptr::null_mut()) };
+        return FFX_PARAMETER;
+    }
+    // SAFETY: made by `create_context` and live until taken out above; the
+    // title destroys it once. Its buffers go with it, but for what a
+    // recorded list holds until it has run.
     drop(unsafe { Box::from_raw(ctx.cast::<Context>()) });
+    crate::retention::context_destroyed();
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
     tracing::debug!("upscaler: the title destroyed its FidelityFX context");
@@ -1164,8 +1458,33 @@ fn perf_quality(ratio: f32) -> i32 {
         r if r >= 0.65 => 2,  // MaxQuality (0.667)
         r if r >= 0.57 => 1,  // Balanced (0.58)
         r if r >= 0.49 => 0,  // MaxPerf (0.5)
-        _ => 3,               // UltraPerformance (0.333)
+        r if r.is_finite() && r > 0.0 => 3, // UltraPerformance (0.333)
+        // No ratio at all is not ultra performance: the title's own
+        // render scale (quality) is the honest middle.
+        _ => 2,
     }
+}
+
+/// Whether a feature made for `made_render` to `made_output` (finding the
+/// exposure itself where `made_auto_exposure`) serves a dispatch asking
+/// `render` to `output`: the same output, a render no larger than it was
+/// made for, the exposure it was made for, and not so much smaller at a
+/// resetting dispatch that its buffers are worth remaking smaller
+/// ([`shrink_worthwhile`]).
+fn feature_fits(made_render: [u32; 2], made_output: [u32; 2], made_auto_exposure: bool, render: [u32; 2], output: [u32; 2], auto_exposure: bool, reset: bool, release: bool) -> bool {
+    made_output == output
+        && render[0] <= made_render[0]
+        && render[1] <= made_render[1]
+        && (made_auto_exposure || !auto_exposure)
+        && !shrink_worthwhile(made_render, render, reset, release)
+}
+
+/// The perf-quality of a dispatch's own render size against its output:
+/// the smaller side's ratio (the grid rounds the sides apart), of the
+/// size actually rendered, not of the largest the context allows.
+fn perf_quality_of(render: [u32; 2], output: [u32; 2]) -> i32 {
+    let ratio = (render[0] as f32 / output[0].max(1) as f32).min(render[1] as f32 / output[1].max(1) as f32);
+    perf_quality(ratio)
 }
 
 /// Makes a feature on `list` for a render size up to `render` and an output
@@ -1177,8 +1496,19 @@ fn make_feature(
     render: [u32; 2],
     output: [u32; 2],
     auto_exposure: bool,
+    actual: [u32; 2],
 ) -> Option<Feature> {
     let _zone = larp_tracy::zone!("upscaler: make the feature");
+    // Ordered, preflighted burst (crate::commitmem::preflight): the
+    // feature is made at the first dispatch that needs it -- world
+    // entry. No retry here: NGX creation records into the title's list,
+    // so a second attempt on the same list is not known-safe; the
+    // preflight release and the named failure below are the guard.
+    let _guard =
+        crate::commitmem::preflight(
+            "DLSS feature creation",
+            crate::commitmem::context_estimate(output),
+        );
     let mut params = std::ptr::null_mut();
     // SAFETY: the export; it writes the map's pointer.
     let result = unsafe { (ngx.allocate)(&mut params) };
@@ -1187,7 +1517,7 @@ fn make_feature(
         return None;
     }
     let map = Map { params, layout: ngx.layout };
-    let quality = perf_quality(render[0] as f32 / output[0].max(1) as f32);
+    let quality = perf_quality_of(actual, output);
     let mut flags = 0;
     if ctx.flags & FFX_HDR != 0 {
         flags |= DLSS_IS_HDR;
@@ -1239,6 +1569,7 @@ fn make_feature(
     if !succeeded(result) || handle.is_null() {
         // SAFETY: a map from `allocate`.
         unsafe { (ngx.destroy)(params) };
+        crate::commitmem::failed("the DLSS feature");
         once_failed("creating the feature", result);
         return None;
     }
@@ -1344,6 +1675,28 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     }
     let kind = if ctx.fsr.is_some() { FSR } else if ctx.xess.is_some() { XESS } else { DLSS };
     LAST_KIND.store(kind, Relaxed);
+    {
+        // The effective internal resolution, said whenever it (or the
+        // upscaler answering) changes: the mode's name alone does not
+        // give it, the grid having rounded each side on its own.
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let packed = u64::from(kind) << 56
+            | u64::from(render[0].min(0x3FFF)) << 42
+            | u64::from(render[1].min(0x3FFF)) << 28
+            | u64::from(upscale[0].min(0x3FFF)) << 14
+            | u64::from(upscale[1].min(0x3FFF));
+        if SAID.swap(packed, Relaxed) != packed && upscale[0] > 0 && upscale[1] > 0 {
+            let pct = |a: u32, b: u32| 100.0 * f64::from(a) / f64::from(b);
+            tracing::info!(
+                upscaler = if kind == DLSS && helix_core() { "DLSS (HelixSR)" } else { name(kind) },
+                render = format_args!("{}x{}", render[0], render[1]),
+                output = format_args!("{}x{}", upscale[0], upscale[1]),
+                effective = format_args!("{:.1}% x {:.1}% of the output's sides, {:.1}% of its pixels", pct(render[0], upscale[0]), pct(render[1], upscale[1]), pct(render[0], upscale[0]) * pct(render[1], upscale[1]) / 100.0),
+                sharpening = crate::sharpen::strength(),
+                "upscaler: effective internal resolution"
+            );
+        }
+    }
     DISPATCHES.fetch_add(1, Relaxed);
     {
         let mut j = JITTER.lock().unwrap_or_else(|e| e.into_inner());
@@ -1382,6 +1735,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
     }
     if let Some(xess) = &ctx.xess {
+        // Its buffers made anew first if a change let them go, or this
+        // dispatch asks sizes they were not made for: outside the list's
+        // state, as making them builds pipelines.
+        crate::xess::ensure(xess, render, upscale, reset);
         let mut code = FFX_ERROR;
         let mut ran = false;
         crate::list::with_state(title_list, |list, state| {
@@ -1471,7 +1828,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
         let raw = list.list().as_raw();
-        let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
+        // The feature is made for the render size asked, not the context's
+        // largest: its buffers then hold no more than the picture needs,
+        // and a later larger render remakes it (the fits test below). With
+        // the release off it is made for the largest, as before.
+        let wanted_render = if context_release() { render } else { [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])] };
         // The feature for these sizes, made on this list if it is not yet.
         // NGX's creation records into the list (`make_feature`), failed or
         // not: the list's state is NGX's from then on.
@@ -1481,10 +1842,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             // With no exposure texture the feature finds the exposure.
             let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
             let fits = slot.as_ref().is_some_and(|f| {
-                f.output == upscale
-                    && render[0] <= f.render[0]
-                    && render[1] <= f.render[1]
-                    && (f.auto_exposure || !auto_exposure)
+                feature_fits(f.render, f.output, f.auto_exposure, render, upscale, auto_exposure, reset, context_release())
             });
             let asked = (wanted_render, upscale, auto_exposure);
             let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
@@ -1496,7 +1854,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 made_here = true;
                 let made = {
                     let _held = lock();
-                    make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure)
+                    make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, render)
                 };
                 *refused = made.is_none().then_some(asked);
                 let feature = made.map(Arc::new);
@@ -1607,7 +1965,8 @@ pub(crate) fn report(frames: f64) {
          with nothing recorded (no host list or resource), {:.2} without an exposure texture; {fsr}; {xess}; queries {:.2} \
          phase counts, {:.2} jitters, {:.2} memory, {:.2} other; jitter passed {jitter}; pre-exposure passed {pre}; \
          last render {}x{}, output {}x{}; since the start {} DLSS features made, {} released, {} mode picks answered \
-         with FidelityFX",
+         with FidelityFX, {} destroys of a context not live, {} buffers let go at \
+         a change (generation {})",
         per(&EVALUATED),
         per(&FAILED),
         per(&RESETS),
@@ -1624,5 +1983,174 @@ pub(crate) fn report(frames: f64) {
         CREATED.load(Relaxed),
         RELEASED.load(Relaxed),
         FORCED.load(Relaxed),
+        NOT_LIVE.load(Relaxed),
+        RELEASED_AT_CHANGE.load(Relaxed),
+        GENERATION.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod context_release_tests {
+    use super::*;
+
+    #[test]
+    fn the_release_is_on_but_for_zero_and_off() {
+        assert!(release_asked(None));
+        assert!(release_asked(Some("1")));
+        assert!(release_asked(Some("on")));
+        assert!(!release_asked(Some("0")));
+        assert!(!release_asked(Some(" off ")));
+        assert!(!release_asked(Some("OFF")));
+    }
+
+    #[test]
+    fn a_live_context_is_found_once() {
+        let mut live = LiveContexts::default();
+        live.add(0);
+        live.add(16);
+        live.add(16);
+        live.add(32);
+        assert!(live.contains(16));
+        assert_eq!(live.ids.len(), 2);
+        // Cycling a slot: the old is taken out and freed once, a second
+        // destroy of it finds nothing, the new one is live in its place.
+        assert!(live.remove(16));
+        assert!(!live.remove(16));
+        live.add(48);
+        assert!(live.contains(32) && live.contains(48));
+        assert!(!live.remove(64));
+    }
+
+    #[test]
+    fn a_feature_fits_its_sizes_and_not_a_change() {
+        // The same sizes, and a smaller render within them.
+        assert!(feature_fits([1280, 720], [1920, 1080], true, [1280, 720], [1920, 1080], true, false, true));
+        assert!(feature_fits([1280, 720], [1920, 1080], true, [960, 540], [1920, 1080], false, false, true));
+        // Another output, a larger render, or an exposure texture gone
+        // where the feature was not made to find the exposure itself.
+        assert!(!feature_fits([1280, 720], [1920, 1080], true, [1280, 720], [2560, 1440], true, false, true));
+        assert!(!feature_fits([960, 540], [1920, 1080], true, [1280, 720], [1920, 1080], true, false, true));
+        assert!(!feature_fits([1280, 720], [1920, 1080], false, [1280, 720], [1920, 1080], true, false, true));
+    }
+
+    #[test]
+    fn shrinking_is_worthwhile_only_at_a_reset_and_under_half() {
+        // A scale change that resets the history: 1920x1072 buffers for a
+        // 640x368 picture are remade; without the reset they are kept, so
+        // a dynamic size does not remake them frame to frame.
+        assert!(!shrink_worthwhile([u32::MAX; 2], [u32::MAX; 2], true, true));
+        assert!(shrink_worthwhile([1920, 1072], [640, 368], true, true));
+        assert!(!shrink_worthwhile([1920, 1072], [640, 368], false, true));
+        assert!(!shrink_worthwhile([1920, 1072], [640, 368], true, false));
+        // A small step down keeps the buffers either way.
+        assert!(!shrink_worthwhile([1280, 720], [1120, 624], true, true));
+        assert!(!feature_fits([1920, 1072], [1920, 1080], true, [640, 368], [1920, 1080], true, true, true));
+        assert!(feature_fits([1920, 1072], [1920, 1080], true, [640, 368], [1920, 1080], true, false, true));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_asked_upscaler_that_is_not_ready_falls_to_a_ready_one() {
+        // Person 2's case: XeSS asked, its runtime would not load, FSR ready.
+        assert_eq!(pick_upscaler(XESS, |u| u == FSR), FSR);
+        assert_eq!(pick_upscaler(DLSS, |u| u == XESS), XESS);
+        assert_eq!(pick_upscaler(FSR, |u| u == DLSS), DLSS);
+        // Nothing ready: the title's own, not a pretend context.
+        assert_eq!(pick_upscaler(XESS, |_| false), OWN);
+    }
+
+    #[test]
+    fn the_default_considers_xess_and_explicit_own_is_honoured() {
+        assert_eq!(pick_upscaler(DEFAULT, |u| u == XESS), XESS);
+        assert_eq!(pick_upscaler(DEFAULT, |_| true), DLSS);
+        assert_eq!(pick_upscaler(DEFAULT, |_| false), OWN);
+        assert_eq!(pick_upscaler(OWN, |_| true), OWN);
+        assert_eq!(pick_upscaler(FSR, |_| true), FSR);
+    }
+
+    #[test]
+    fn the_fallback_order_is_pinned_for_every_ready_set() {
+        // Ready bits: 1=DLSS, 2=FSR, 4=XeSS.
+        let pick = |asked: u32, bits: u32| pick_upscaler(asked, |u| match u {
+            DLSS => bits & 1 != 0,
+            FSR => bits & 2 != 0,
+            XESS => bits & 4 != 0,
+            _ => false,
+        });
+        // Default: DLSS, else FSR, else XeSS, else the title's own.
+        for (bits, want) in [(7, DLSS), (6, FSR), (5, DLSS), (4, XESS), (3, DLSS), (2, FSR), (1, DLSS), (0, OWN)] {
+            assert_eq!(pick(DEFAULT, bits), want, "default, ready={bits:03b}");
+        }
+        // Explicit ask not ready: FSR first (every RDNA1 card runs it),
+        // then DLSS, then XeSS, then the title's own -- same scale.
+        assert_eq!(pick(XESS, 0b011), FSR, "FSR before DLSS after a failed ask");
+        assert_eq!(pick(XESS, 0b001), DLSS);
+        assert_eq!(pick(FSR, 0b101), DLSS, "DLSS before XeSS");
+        assert_eq!(pick(DLSS, 0b110), FSR);
+        assert_eq!(pick(DLSS, 0b100), XESS);
+        assert_eq!(pick(FSR, 0), OWN);
+        for asked in [DLSS, FSR, XESS] {
+            assert_eq!(pick(asked, 0b111), asked, "a ready explicit ask is honoured");
+        }
+        assert_eq!(pick(OWN, 0b111), OWN, "explicit OWN is never substituted");
+        assert_eq!(pick(OWN, 0), OWN);
+    }
+
+    #[test]
+    fn a_substitution_warns_once_however_it_is_first_noticed() {
+        // Taken-first path: the pair is due once, then never again.
+        let pair = substitution_to_warn(XESS, FSR, 0).expect("XeSS answered by FSR warns");
+        assert_eq!(substitution_to_warn(XESS, FSR, pair), None, "not twice");
+        // A different substitution later is a new warning.
+        assert!(substitution_to_warn(XESS, OWN, pair).is_some());
+        // Not substitutions: the ask answered, explicit OWN, the default.
+        assert_eq!(substitution_to_warn(FSR, FSR, 0), None);
+        assert_eq!(substitution_to_warn(OWN, FSR, 0), None);
+        assert_eq!(substitution_to_warn(DEFAULT, FSR, 0), None);
+    }
+
+    #[test]
+    fn the_default_render_scale_is_quality() {
+        // 2/3, the title's own render scale; not performance (0.5).
+        assert!((f32::from_bits(ASKED_SCALE.load(Relaxed)) - 2.0 / 3.0).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod parameter_tests {
+    use super::*;
+
+    #[test]
+    fn a_scale_that_is_not_a_number_keeps_the_scale_asked() {
+        assert_eq!(sanitised_scale(f64::NAN, 0.5), 0.5);
+        assert_eq!(sanitised_scale(f64::INFINITY, 2.0 / 3.0), (2.0 / 3.0) as f32);
+        assert_eq!(sanitised_scale(2.0, 0.5), 1.0);
+        assert_eq!(sanitised_scale(0.1, 0.5), (1.0 / 3.0) as f32);
+        assert_eq!(sanitised_scale(0.58, 0.5), 0.58f32);
+    }
+
+    #[test]
+    fn the_grid_rounds_each_side_on_its_own() {
+        assert_eq!(render_size_for(2.0 / 3.0, 1920, 1080), (1280, 720));
+        assert_eq!(render_size_for(0.58, 1920, 1080), (1120, 624));
+        assert_eq!(render_size_for(1.0, 1366, 768), (1360, 768));
+        assert_eq!(render_size_for(1.0 / 3.0, 3840, 2160), (1280, 720));
+        assert_eq!(render_size_for(f64::NAN, 1920, 1080), (16, 16));
+    }
+
+    #[test]
+    fn perf_quality_follows_the_smaller_side_of_the_actual_render() {
+        assert_eq!(perf_quality_of([1920, 1080], [1920, 1080]), 5);
+        assert_eq!(perf_quality_of([1280, 720], [1920, 1080]), 2);
+        assert_eq!(perf_quality_of([1120, 624], [1920, 1080]), 1);
+        assert_eq!(perf_quality_of([960, 540], [1920, 1080]), 0);
+        assert_eq!(perf_quality_of([640, 360], [1920, 1080]), 3);
+        // A wide-but-short render is not DLAA by its width alone.
+        assert_eq!(perf_quality_of([1920, 540], [1920, 1080]), 0);
+        assert_eq!(perf_quality(f32::NAN), 2);
+    }
 }

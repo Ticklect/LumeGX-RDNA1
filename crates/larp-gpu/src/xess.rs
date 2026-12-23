@@ -326,9 +326,21 @@ impl Sanitizer {
     }
 }
 
+static SANITIZER: OnceLock<Option<Sanitizer>> = OnceLock::new();
+
+/// Lets go of the sanitiser's texture on a change of mode or scale
+/// (`crate::dlss::resetting`): whether there was one. A list that recorded
+/// with it holds its own share until it has run; the next dispatch that
+/// needs it makes it again at that dispatch's size.
+pub(crate) fn release_sanitizer() -> bool {
+    match SANITIZER.get() {
+        Some(Some(pass)) => pass.clean.lock().unwrap_or_else(|e| e.into_inner()).take().is_some(),
+        _ => false,
+    }
+}
+
 fn sanitizer(device: &ID3D12Device) -> Option<&'static Sanitizer> {
-    static PASS: OnceLock<Option<Sanitizer>> = OnceLock::new();
-    PASS.get_or_init(|| match Sanitizer::new(device) {
+    SANITIZER.get_or_init(|| match Sanitizer::new(device) {
         Ok(s) => Some(s),
         Err(e) => {
             tracing::warn!("XeSS: HDR color sanitizer unavailable ({e}); passing raw color to XeSS");
@@ -459,6 +471,10 @@ pub fn version() -> Option<String> {
 static CREATED: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 static DESTROYED: AtomicU64 = AtomicU64::new(0);
+/// Since the start: title shares let go on a change or a resize, and
+/// runtime contexts made anew at a dispatch after one.
+static RELEASED: AtomicU64 = AtomicU64::new(0);
+static RECREATED: AtomicU64 = AtomicU64::new(0);
 static EVALUATED: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
@@ -510,10 +526,29 @@ pub fn prepare() -> Result<String, String> {
 }
 
 /// XeSS can answer: [`prepare`] found the runtime and the card takes it.
-/// The first call loads it (larp loads XeSS only once it is asked for, so
-/// a run that never picks it never touches Intel's runtime).
+/// Asked per frame by the fallback chain, so the answer is cached in a
+/// bool (no `Result` clone) and the runtime is not even probed where its
+/// library is absent: a run that never picks XeSS, and has no Intel
+/// runtime beside the game, never touches it. Where the library is
+/// present, the first call that could fall back to XeSS loads it (the
+/// disclosure in the log/menu names it when it answers). A runtime
+/// installed mid-run is picked up at the next start, as a failed
+/// [`prepare`] already was for the rest of the run.
 pub fn ready() -> bool {
-    prepare().is_ok()
+    static PRESENT: OnceLock<bool> = OnceLock::new();
+    static READY: OnceLock<bool> = OnceLock::new();
+    if let Some(&ready) = READY.get() {
+        return ready;
+    }
+    if !*PRESENT.get_or_init(|| library_path().is_ok()) {
+        return false;
+    }
+    // Not answered for good before the host device is made, as in
+    // [`prepare`]: the next ask may come once it is.
+    if crate::host::host().is_none() {
+        return false;
+    }
+    *READY.get_or_init(|| prepare().is_ok())
 }
 
 /// The runtime is loaded (a [`prepare`] went well); never loads it.
@@ -617,6 +652,8 @@ unsafe extern "C" fn log(message: *const std::ffi::c_char, level: i32) {
 /// Input Resolution", XeSS 1.3 and later) holds it, the tightest first.
 fn preset(ratio: f32) -> (i32, &'static str) {
     match ratio {
+        // No ratio at all is not ultra performance.
+        r if !r.is_finite() || r <= 0.0 => (103, "quality"),
         r if r <= 1.01 => (106, "native anti-aliasing"),
         r if r <= 1.51 => (104, "ultra quality"),
         r if r <= 1.71 => (103, "quality"),
@@ -643,6 +680,11 @@ struct State {
     /// A dispatch since the context was initialised: the first resets the
     /// history.
     evaluated: bool,
+    /// Initialising was refused in this generation
+    /// ([`crate::dlss::generation`]) at these init flags: not tried again
+    /// until a change, or a dispatch whose exposure texture asks other
+    /// flags, instead of at every frame.
+    init_failed: Option<(u64, u32)>,
 }
 
 // SAFETY: the runtime's context is used under `state`'s lock alone.
@@ -654,21 +696,132 @@ impl Drop for Runtime {
         if let Some(api) = API.get() {
             // SAFETY: a context the runtime made; no list that recorded
             // with it is still to run (each held a share).
-            unsafe { (api.destroy)(self.handle) };
+            let result = unsafe { (api.destroy)(self.handle) };
+            if result < SUCCESS {
+                tracing::warn!(result = %result_name(result), "XeSS: a context could not be destroyed");
+            }
             DESTROYED.fetch_add(1, Relaxed);
         }
     }
 }
 
-/// The XeSS side of a context the title made: none where the runtime
-/// refused it.
-pub(crate) struct Context {
-    runtime: Option<Arc<Runtime>>,
-    /// The title's create flags, largest render size and output size.
+/// What a runtime context is made for: the title's create flags, largest
+/// render size and output size, and the quality preset of their ratio.
+#[derive(Clone, Copy)]
+struct Shape {
     flags: u32,
     max_render: [u32; 2],
     output: [u32; 2],
     quality: i32,
+}
+
+impl Shape {
+    fn new(flags: u32, max_render: [u32; 2], output: [u32; 2]) -> Shape {
+        let ratio =
+            (output[0] as f32 / max_render[0].max(1) as f32).max(output[1] as f32 / max_render[1].max(1) as f32);
+        Shape { flags, max_render, output, quality: preset(ratio).0 }
+    }
+}
+
+/// The XeSS side of a context the title made. The runtime's context is let
+/// go on a change of mode or scale ([`Context::release`], from
+/// `crate::dlss::resetting`) and made anew before the next dispatch that
+/// asks for it ([`ensure`]), at that dispatch's sizes, so the old buffers
+/// and the new are not resident together and a context the title keeps
+/// across a change still answers.
+pub(crate) struct Context {
+    inner: Mutex<Inner>,
+}
+
+struct Inner {
+    runtime: Option<Arc<Runtime>>,
+    shape: Shape,
+    /// The generation ([`crate::dlss::generation`]) in which making the
+    /// runtime context was last refused: not tried again until a change.
+    refused_generation: Option<u64>,
+}
+
+impl Context {
+    /// Lets go of the runtime context and its buffers: whether there was
+    /// one. What a recorded list holds stays until that list has run.
+    pub(crate) fn release(&self) -> bool {
+        let runtime = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.refused_generation = None;
+            inner.runtime.take()
+        };
+        let had = runtime.is_some();
+        if had {
+            RELEASED.fetch_add(1, Relaxed);
+        }
+        // Dropped outside the lock: destroying a context is the runtime's
+        // call, and a dispatch making one again waits on the lock alone.
+        drop(runtime);
+        had
+    }
+
+    /// The runtime context and the shape it was made for, where there is
+    /// one.
+    fn runtime(&self) -> Option<(Arc<Runtime>, Shape)> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.runtime.clone().map(|runtime| (runtime, inner.shape))
+    }
+}
+
+/// The runtime context for a dispatch asking `render` to `upscale`, made
+/// anew where a change let it go, where it was made for other sizes than
+/// the dispatch asks (another output, or a render past its largest), or
+/// where its buffers are far larger than a resetting dispatch needs
+/// ([`crate::dlss::shrink_worthwhile`]). Called before the dispatch is
+/// recorded, as making it builds pipelines. A refusal is latched for the
+/// generation: the dispatch then records nothing, as a refused context's
+/// always has, until the next change.
+pub(crate) fn ensure(ctx: &Context, render: [u32; 2], upscale: [u32; 2], reset: bool) {
+    let release = crate::dlss::context_release();
+    let mut inner = ctx.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if inner.runtime.is_some() {
+        let shape = inner.shape;
+        let fits = upscale == shape.output
+            && render[0] <= shape.max_render[0]
+            && render[1] <= shape.max_render[1];
+        let shrink = crate::dlss::shrink_worthwhile(shape.max_render, render, reset, release)
+            || crate::dlss::shrink_worthwhile(shape.output, upscale, reset, release);
+        if !release || (fits && !shrink) {
+            return;
+        }
+        let max_render = if crate::dlss::shrink_worthwhile(shape.max_render, render, reset, release) {
+            render
+        } else {
+            [shape.max_render[0].max(render[0]), shape.max_render[1].max(render[1])]
+        };
+        inner.shape = Shape::new(shape.flags, max_render, upscale);
+        // The title's share goes before the new context is made; a
+        // recorded list's share keeps the old one until it has run.
+        drop(inner.runtime.take());
+        RELEASED.fetch_add(1, Relaxed);
+    } else if inner.refused_generation == Some(crate::dlss::generation()) {
+        return;
+    } else if release {
+        let shape = inner.shape;
+        let max_render =
+            [shape.max_render[0].max(render[0]), shape.max_render[1].max(render[1])];
+        inner.shape = Shape::new(shape.flags, max_render, upscale);
+    }
+    match make_runtime(&inner.shape) {
+        Ok(runtime) => {
+            inner.refused_generation = None;
+            RECREATED.fetch_add(1, Relaxed);
+            inner.runtime = Some(runtime);
+        }
+        Err(why) => {
+            inner.refused_generation = Some(crate::dlss::generation());
+            REFUSED.fetch_add(1, Relaxed);
+            tracing::error!(
+                "XeSS: the title's upscaler context was not made again: {why}; its dispatches record nothing \
+                 until the next change of mode or scale"
+            );
+        }
+    }
 }
 
 /// The init flags for the title's create flags, with or without the
@@ -703,26 +856,63 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         // SAFETY: a field of the title's description.
         unsafe { desc.add(offset).cast::<u32>().read_unaligned() }
     };
-    let flags = read(0x10);
-    let max_render = [read(0x14), read(0x18)];
-    let output = [read(0x1C), read(0x20)];
-    let ratio = (output[0] as f32 / max_render[0].max(1) as f32).max(output[1] as f32 / max_render[1].max(1) as f32);
-    let (quality, quality_name) = preset(ratio);
-    let mut ctx = Context { runtime: None, flags, max_render, output, quality };
-    let refused = |why: String| {
-        REFUSED.fetch_add(1, Relaxed);
-        tracing::error!("XeSS: the title's upscaler context was not made: {why}; its dispatches record nothing");
-    };
+    let shape = Shape::new(read(0x10), [read(0x14), read(0x18)], [read(0x1C), read(0x20)]);
+    match make_runtime(&shape) {
+        Ok(runtime) => (
+            Context {
+                inner: Mutex::new(Inner {
+                    runtime: Some(runtime),
+                    shape,
+                    refused_generation: None,
+                }),
+            },
+            FFX_OK,
+        ),
+        Err(why) => {
+            REFUSED.fetch_add(1, Relaxed);
+            tracing::error!(
+                "XeSS: the title's upscaler context was not made: {why}; its dispatches record nothing"
+            );
+            (
+                Context {
+                    inner: Mutex::new(Inner {
+                        runtime: None,
+                        shape,
+                        // Not tried again at every dispatch: a change of
+                        // mode or scale is the next chance.
+                        refused_generation: Some(crate::dlss::generation()),
+                    }),
+                },
+                FFX_ERROR,
+            )
+        }
+    }
+}
+
+/// A runtime context made for `shape`, its pipelines built now (blocking,
+/// as at the title's start or reset). Err: why not.
+fn make_runtime(shape: &Shape) -> Result<Arc<Runtime>, String> {
     let (Some(api), Some(host)) = (API.get(), crate::host::host()) else {
-        refused("no XeSS runtime or host device".to_owned());
-        return (ctx, FFX_ERROR);
+        return Err("no XeSS runtime or host device".to_owned());
     };
+    // Ordered, preflighted burst (crate::commitmem::preflight): context
+    // creation plus the blocking pipeline build below, one at a time.
+    let guard = crate::commitmem::preflight(
+        "XeSS context creation",
+        crate::commitmem::context_estimate(shape.output),
+    );
     let mut handle: Handle = std::ptr::null_mut();
     // SAFETY: the host device and an out pointer.
-    let result = unsafe { (api.create)(host.device.as_raw(), &mut handle) };
+    let mut result = unsafe { (api.create)(host.device.as_raw(), &mut handle) };
+    if (result < SUCCESS || handle.is_null()) && guard.retry_worth_it() {
+        crate::commitmem::release_for_retry("XeSS context creation");
+        handle = std::ptr::null_mut();
+        // SAFETY: as above; the failed attempt made no context.
+        result = unsafe { (api.create)(host.device.as_raw(), &mut handle) };
+    }
     if result < SUCCESS || handle.is_null() {
-        refused(format!("the runtime refused it ({})", result_name(result)));
-        return (ctx, FFX_ERROR);
+        crate::commitmem::failed("the XeSS context");
+        return Err(format!("the runtime refused it ({})", result_name(result)));
     }
     // SAFETY: the context just made; a callback that lives for the program.
     unsafe { (api.logging)(handle, 2, Some(log)) };
@@ -731,21 +921,30 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     // The pipelines for the flags the first dispatch most likely asks (no
     // exposure texture where the title asks for auto exposure), built
     // before the title's first frame needs them.
-    let predicted = init_flags(flags, flags & FFX_AUTO_EXPOSURE == 0);
+    let predicted = init_flags(shape.flags, shape.flags & FFX_AUTO_EXPOSURE == 0);
     let started = std::time::Instant::now();
     // SAFETY: a context the runtime made, no pipeline library.
     let built = unsafe { (api.build)(handle, std::ptr::null_mut(), true, predicted) };
     tracing::info!(
-        flags = format_args!("{flags:#x}"),
-        max_render = format_args!("{}x{}", max_render[0], max_render[1]),
-        output = format_args!("{}x{}", output[0], output[1]),
-        preset = quality_name,
+        flags = format_args!("{:#x}", shape.flags),
+        max_render = format_args!("{}x{}", shape.max_render[0], shape.max_render[1]),
+        output = format_args!("{}x{}", shape.output[0], shape.output[1]),
+        preset = preset(
+            (shape.output[0] as f32 / shape.max_render[0].max(1) as f32)
+                .max(shape.output[1] as f32 / shape.max_render[1].max(1) as f32)
+        )
+        .1,
+        ratio = format_args!(
+            "{:.3}x",
+            (shape.output[0] as f32 / shape.max_render[0].max(1) as f32)
+                .max(shape.output[1] as f32 / shape.max_render[1].max(1) as f32)
+        ),
         pipelines = %result_name(built),
         build_ms = started.elapsed().as_millis() as u64,
         "XeSS: the title's upscaler context made"
     );
-    ctx.runtime = Some(runtime);
-    (ctx, FFX_OK)
+    drop(guard);
+    Ok(runtime)
 }
 
 fn once_failed(what: &str, result: i32) {
@@ -792,11 +991,14 @@ pub(crate) fn dispatch(
     d: &Dispatch,
 ) -> Result<(), ()> {
     let _zone = larp_tracy::zone!("upscaler: XeSS execute");
-    let (Some(api), Some(runtime)) = (API.get(), ctx.runtime.as_ref()) else {
+    let (Some(api), Some((runtime, shape))) = (API.get(), ctx.runtime()) else {
         SKIPPED.fetch_add(1, Relaxed);
         return Err(());
     };
-    if d.upscale != ctx.output || d.render[0] > ctx.max_render[0] || d.render[1] > ctx.max_render[1] {
+    // [`ensure`] has made the context anew for these sizes where the
+    // release is on; with it off, a dispatch asking other sizes than the
+    // context was made for records nothing, as before.
+    if d.upscale != shape.output || d.render[0] > shape.max_render[0] || d.render[1] > shape.max_render[1] {
         SKIPPED.fetch_add(1, Relaxed);
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -805,7 +1007,7 @@ pub(crate) fn dispatch(
                 upscale = format_args!("{}x{}", d.upscale[0], d.upscale[1]),
                 made_for = format_args!(
                     "{}x{} to {}x{}",
-                    ctx.max_render[0], ctx.max_render[1], ctx.output[0], ctx.output[1]
+                    shape.max_render[0], shape.max_render[1], shape.output[0], shape.output[1]
                 ),
                 "XeSS: a dispatch asks sizes the context was not made for; nothing recorded (said once; counted)"
             );
@@ -838,10 +1040,14 @@ pub(crate) fn dispatch(
     let flags = match s.initialised {
         Some(flags) => flags,
         None => {
-            let flags = init_flags(ctx.flags, exposure.is_some());
+            let flags = init_flags(shape.flags, exposure.is_some());
+            if s.init_failed == Some((crate::dlss::generation(), flags)) {
+                SKIPPED.fetch_add(1, Relaxed);
+                return Err(());
+            }
             let params = InitParams {
-                output: ctx.output,
-                quality: ctx.quality,
+                output: shape.output,
+                quality: shape.quality,
                 flags,
                 creation_node_mask: 1,
                 visible_node_mask: 1,
@@ -856,15 +1062,32 @@ pub(crate) fn dispatch(
                     host.log_video_memory(when);
                 }
             };
+            // The world-entry burst itself: init allocates the temp
+            // heaps (null above) at the first dispatch, beside world
+            // streaming and any stacked proxy's own burst. Preflight,
+            // ordered, retried once after a release under tight commit.
+            let guard = crate::commitmem::preflight(
+                "XeSS context initialisation at the first dispatch",
+                crate::commitmem::context_estimate(shape.output),
+            );
             memory("right before the XeSS context is initialised");
             // SAFETY: a context the runtime made and parameters alive for
             // the call.
-            let result = unsafe { (api.init)(runtime.handle, &params) };
+            let mut result = unsafe { (api.init)(runtime.handle, &params) };
+            if result < SUCCESS && guard.retry_worth_it() {
+                crate::commitmem::release_for_retry("XeSS context initialisation");
+                // SAFETY: as above; a failed init leaves it uninitialised.
+                result = unsafe { (api.init)(runtime.handle, &params) };
+            }
+            drop(guard);
             memory("right after the XeSS context is initialised");
             if result < SUCCESS {
+                s.init_failed = Some((crate::dlss::generation(), flags));
+                crate::commitmem::failed("the XeSS context initialisation");
                 once_failed("initialising", result);
                 return Err(());
             }
+            s.init_failed = None;
             tracing::info!(
                 init_flags = format_args!("{flags:#x}"),
                 exposure_texture = flags & EXPOSURE_SCALE_TEXTURE != 0,
@@ -882,14 +1105,22 @@ pub(crate) fn dispatch(
     ];
     if s.velocity_scale != scale {
         // SAFETY: an initialised context.
-        unsafe { (api.velocity_scale)(runtime.handle, scale[0], scale[1]) };
+        let result = unsafe { (api.velocity_scale)(runtime.handle, scale[0], scale[1]) };
+        if result < SUCCESS {
+            once_failed("setting the velocity scale", result);
+            return Err(());
+        }
         s.velocity_scale = scale;
     }
     let multiplier =
         if d.pre_exposure.is_finite() && d.pre_exposure > 0.0 { 1.0 / d.pre_exposure } else { 1.0 };
     if s.exposure_multiplier != multiplier {
         // SAFETY: an initialised context.
-        unsafe { (api.exposure_multiplier)(runtime.handle, multiplier) };
+        let result = unsafe { (api.exposure_multiplier)(runtime.handle, multiplier) };
+        if result < SUCCESS {
+            once_failed("setting the exposure multiplier", result);
+            return Err(());
+        }
         s.exposure_multiplier = multiplier;
     }
     let jitter = if negate_jitter() { [-d.jitter[0], -d.jitter[1]] } else { d.jitter };
@@ -975,13 +1206,15 @@ pub(crate) fn report(frames: f64) -> String {
     let per = |v: &AtomicU64| v.swap(0, Relaxed) as f64 / frames;
     format!(
         "XeSS {:.2} executed, {:.2} failed, {:.2} with nothing recorded; since the start {} contexts made, {} \
-         destroyed, {} refused",
+         destroyed, {} refused, {} shares released on a change, {} made anew at a dispatch",
         per(&EVALUATED),
         per(&FAILED),
         per(&SKIPPED),
         CREATED.load(Relaxed),
         DESTROYED.load(Relaxed),
         REFUSED.load(Relaxed),
+        RELEASED.load(Relaxed),
+        RECREATED.load(Relaxed),
     )
 }
 
@@ -996,6 +1229,8 @@ mod tests {
         assert_eq!(preset(1.0 / 0.58).0, 102); // balanced
         assert_eq!(preset(2.0).0, 102); // performance, 1/2
         assert_eq!(preset(3.0).0, 100); // ultra performance, 1/3
+        assert_eq!(preset(f32::NAN).0, 103);
+        assert_eq!(preset(0.0).0, 103);
     }
 
     #[test]

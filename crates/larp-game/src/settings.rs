@@ -88,15 +88,15 @@ impl Target {
     pub const fn layer_default(self) -> Option<&'static str> {
         match self {
             Target::Field { .. } | Target::OutputSize { .. } => None,
-            Target::Upscaler => Some("DLSS where the card has it, else FSR"),
-            Target::UpscalerScale => Some("performance"),
+            Target::Upscaler => Some("DLSS where the card has it, else FSR, else XeSS"),
+            Target::UpscalerScale => Some("quality"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::Borderless => Some("as the window is (Alt+Enter switches)"),
             Target::Reflex => Some("on"),
             Target::AntiLag2 => Some("off"),
             Target::FrameGeneration => Some("off"),
-            Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
+            Target::FrameGenerator => Some("DLSS where it can generate, else FSR, else MVFG"),
             Target::TextureDetail => Some("full"),
             Target::Language => Some("English"),
             Target::FirstPerson => Some("off"),
@@ -287,7 +287,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "resolution",
         page: Page::Picture,
         label: "Resolution",
-        about: "Output size the title renders at: its window, its back buffers and the targets sized from the output (the render size is a part of it).",
+        about: "Output size the picture is upscaled to (not the render size, which is a part of it while an upscaler answers): its window, its back buffers and the targets sized from the output (the render size is a part of it).",
         // video.resolutionFullscreen: frame_settings_fill_device_cfg copies
         // it into the device config and takes the mode of that size from
         // the title's own fixed list (these five sizes; one not in it
@@ -323,7 +323,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "What upscales the picture: NVIDIA DLSS, or AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or Intel XeSS (any card, with libxess.dll in xess\\), in place of the title's own, which renders at two thirds of the output size (off).",
+        about: "What upscales the picture: NVIDIA DLSS, or AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or Intel XeSS (any card, with libxess.dll in xess\\), in place of the title's own, which renders at two thirds of the output size (off). The default is DLSS where the card has it, else FSR, else XeSS, at the quality render scale (0.667, as the title); while one of them answers, the title's TAA is automatically 0 unless set explicitly. If the one asked for cannot load, the next ready one answers and the log and menu say so.",
         target: Target::Upscaler,
         choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("xess", 4.0)],
         when: When::Reset,
@@ -333,7 +333,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Render size while DLSS or FSR upscales, each side as a part of the output's: native 1 (the upscaler only smooths edges: FSR native AA, DLAA), quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
+        about: "Render size while DLSS, FSR, XeSS or HelixSR upscales, each side as a part of the output's: native 1 (the upscaler only smooths edges: FSR native AA, DLAA), quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels. The default is quality (0.667), the render scale the title itself uses; a lower mode renders fewer pixels for speed and is never chosen for you.",
         target: Target::UpscalerScale,
         choices: &[
             c("native", 1.0),
@@ -349,7 +349,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_sharpening",
         page: Page::Picture,
         label: "Upscaler sharpening",
-        about: "Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling's under DLSS, none with the title's own upscaler. The title's own sharpening never runs with an upscaler.",
+        about: "Sharpening of the upscaled picture: FSR's own (RCAS) under FSR, NVIDIA Image Scaling's under DLSS, HelixSR and XeSS, none with the title's own upscaler. The same strength is not the same amount on each: RCAS and NIS scale it differently. The title's own sharpening never runs with an upscaler.",
         target: Target::Sharpening,
         choices: &[
             c("off", 0.0),
@@ -405,7 +405,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x; FSR makes one, MVFG up to three). Needs DLSS or FSR upscaling.",
+        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x; FSR makes one, DLSS and MVFG up to three; XeSS frame generation is chosen in the launcher). Needs DLSS or FSR upscaling.",
         target: Target::FrameGeneration,
         choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0)],
         when: When::Now,
@@ -485,7 +485,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "crowd_density",
         page: Page::Picture,
         label: "Crowd density",
-        about: "Scales ambient pedestrian and scenario spawn density live (0% to 150%) to reduce AI, skinning, and draw CPU load in busy areas. Game build 1.0.2.1 only.",
+        about: "Scales ambient pedestrian and scenario spawn density live (0% to 150%). 100% is the title's own density; below it is a cut (fewer peds to simulate, skin and draw), above it spawns more while the desired-active cap stays at 100%. The status line shows the effective value against the title's. Game build 1.0.2.1 only.",
         target: Target::CrowdDensity,
         choices: DENSITY_SCALE,
         when: When::Now,
@@ -495,7 +495,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "traffic_density",
         page: Page::Picture,
         label: "Traffic density",
-        about: "Scales road and parked vehicle spawn density live (0% to 150%) to reduce simulation and draw CPU load. Game build 1.0.2.1 only.",
+        about: "Scales road and parked vehicle spawn density live (0% to 150%). 100% is the title's own density; below it is a cut (fewer vehicles to simulate and draw). The status line shows the effective value against the title's. Game build 1.0.2.1 only.",
         target: Target::TrafficDensity,
         choices: DENSITY_SCALE,
         when: When::Now,
@@ -505,7 +505,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "scaling_mode",
         page: Page::Picture,
         label: "Render scale (title's)",
-        about: "The title's own render size as a part of the output size; while DLSS or FSR upscales its size is used instead.",
+        about: "The title's own render size as a part of the output size; while DLSS, FSR or XeSS upscales, the upscaler mode's size is used instead.",
         // advancedGraphics.scalingMode: frame_render_ratio_by_mode_q.
         target: field(0x594, Kind::I32),
         choices: &[
@@ -528,7 +528,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "taa",
         page: Page::Picture,
         label: "Temporal anti-aliasing",
-        about: "The title's temporal anti-aliasing: 0 turns it off, above 0 on (1 is the title's default; automatically 0 when DLSS, FSR, or DittoSR is active unless overridden here or by LARP_KEEP_GAME_TAA=1).",
+        about: "The title's temporal anti-aliasing: 0 turns it off, above 0 on (the title's own value is read at its first apply and said in the log; left unchosen it is forced to 0, not chosen, while DLSS, FSR, XeSS or DittoSR answers, unless LARP_KEEP_GAME_TAA=1).",
         // graphics.taa: frame_settings_apply_sharpen_taa_fsr (> 0, == 1).
         target: field(0x4CC, Kind::I32),
         choices: &[c("0", 0.0), c("1", 1.0), c("2", 2.0)],
@@ -710,3 +710,163 @@ pub const SETTINGS: &[Setting] = &[
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
     untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_upscaler_mode_is_quality_not_performance() {
+        assert_eq!(Target::UpscalerScale.layer_default(), Some("quality"));
+        let mode = SETTINGS.iter().find(|s| s.key == "upscaler_mode").expect("upscaler_mode");
+        let quality = mode.choices.iter().find(|c| c.text == "quality").expect("quality choice");
+        assert!((quality.value - 2.0 / 3.0).abs() < 1e-9, "quality is the title's own 2/3 render scale");
+    }
+
+    #[test]
+    fn quality_is_the_titles_own_render_scale_and_the_abouts_disclose_it() {
+        let find = |key: &str| SETTINGS.iter().find(|s| s.key == key).expect(key);
+        let title = find("scaling_mode").choices.iter().find(|c| c.text == "2/3").expect("the title's 2/3 row");
+        let (a, b) = title.text.split_once('/').unwrap();
+        let title_scale: f64 = a.parse::<f64>().unwrap() / b.parse::<f64>().unwrap();
+        let mode = find("upscaler_mode");
+        let default = mode.target.layer_default().expect("a layer default");
+        let resolved = mode.choices.iter().find(|c| c.text == default).expect("the layer default is one of the choices");
+        assert_eq!(resolved.text, "quality");
+        assert!((resolved.value - title_scale).abs() < 1e-9, "default {} != title scale {title_scale}", resolved.value);
+        assert!(resolved.value > 0.5, "never the old performance default");
+        let up = find("upscaler").about;
+        assert!(up.contains("0.667") && up.contains("TAA"), "{up}");
+        let mode_about = mode.about;
+        assert!(mode_about.contains("default is quality") && mode_about.contains("0.667"), "{mode_about}");
+    }
+
+    fn setting(key: &str) -> &'static Setting {
+        SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("no setting {key}"))
+    }
+
+    #[test]
+    fn keys_are_unique_and_well_formed() {
+        let mut seen = Vec::new();
+        for s in SETTINGS {
+            assert!(!seen.contains(&s.key), "{} twice", s.key);
+            seen.push(s.key);
+            assert!(
+                !s.key.is_empty()
+                    && s.key.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+                "{} is not an ini key",
+                s.key
+            );
+            assert!(!s.label.is_empty() && !s.about.is_empty(), "{} needs its words", s.key);
+            assert!(!s.choices.is_empty(), "{} offers nothing", s.key);
+            let mut texts = Vec::new();
+            for choice in s.choices {
+                assert!(!texts.contains(&choice.text), "{}: {} twice", s.key, choice.text);
+                texts.push(choice.text);
+                assert!(choice.value.is_finite(), "{}: {} is not a number", s.key, choice.text);
+                // `default` is the file's word for leaving the title's (or the layer's) value;
+                // no choice may also be called that, or the two could not be told apart.
+                assert_ne!(choice.text, "default", "{}", s.key);
+            }
+        }
+    }
+
+    #[test]
+    fn field_offsets_lie_in_the_block_and_do_not_overlap() {
+        let width = |kind: Kind| match kind {
+            Kind::Bool => 1,
+            Kind::U32 | Kind::I32 | Kind::F32 => 4,
+        };
+        let mut ranges: Vec<(usize, usize, &str)> = Vec::new();
+        for s in SETTINGS {
+            match s.target {
+                Target::Field { at, kind } => ranges.push((at, at + width(kind), s.key)),
+                Target::OutputSize { width_at, height_at } => {
+                    assert_ne!(width_at, height_at, "{}", s.key);
+                    ranges.push((width_at, width_at + 4, s.key));
+                    ranges.push((height_at, height_at + 4, s.key));
+                }
+                _ => {}
+            }
+        }
+        assert!(!ranges.is_empty());
+        for &(start, end, key) in &ranges {
+            assert!(end <= BLOCK_SIZE, "{key} at {start:#x}..{end:#x} is past the block");
+        }
+        ranges.sort_unstable();
+        for pair in ranges.windows(2) {
+            assert!(
+                pair[0].1 <= pair[1].0,
+                "{} ({:#x}..{:#x}) overlaps {} ({:#x}..{:#x})",
+                pair[0].2,
+                pair[0].0,
+                pair[0].1,
+                pair[1].2,
+                pair[1].0,
+                pair[1].1
+            );
+        }
+    }
+
+    #[test]
+    fn env_vars_are_unique_and_the_layer_defaults_are_named() {
+        let mut vars = Vec::new();
+        for s in SETTINGS {
+            if let Some(var) = s.env {
+                assert!(var.starts_with("LARP_"), "{}: {var}", s.key);
+                assert!(!vars.contains(&var), "{var} sets two options");
+                vars.push(var);
+            }
+            // A title field's default is the title's own value (nothing to name); every one of
+            // the layer's own options must say what its default does, for the file and the menu.
+            match s.target {
+                Target::Field { .. } | Target::OutputSize { .. } => {
+                    assert_eq!(s.target.layer_default(), None, "{}", s.key)
+                }
+                _ => assert!(
+                    s.target.layer_default().is_some_and(|d| !d.is_empty()),
+                    "{} does not name its layer default",
+                    s.key
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn a_size_survives_being_one_number() {
+        for (w, h) in [(3840, 2160), (2560, 1440), (1920, 1080), (1280, 720), (0, 0), (65535, 65535)] {
+            assert_eq!(size_of(size(w, h)), (w, h));
+        }
+        // The resolution choices' texts are the sizes their values hold.
+        for choice in setting("resolution").choices {
+            let (w, h) = size_of(choice.value);
+            assert_eq!(choice.text, format!("{w}x{h}"));
+        }
+    }
+
+    #[test]
+    fn the_scales_run_the_way_their_names_say() {
+        // Upscaler modes, sharpest first: each renders fewer pixels than the one before.
+        let modes = setting("upscaler_mode").choices;
+        let names: Vec<&str> = modes.iter().map(|c| c.text).collect();
+        assert_eq!(names, ["native", "quality", "balanced", "performance", "ultra performance"]);
+        assert!(modes.windows(2).all(|w| w[0].value > w[1].value));
+        assert_eq!(modes[0].value, 1.0);
+        assert!((modes[1].value - 2.0 / 3.0).abs() < 1e-12, "quality is the title's two thirds");
+
+        // Texture detail: full, then levels down, in order.
+        let textures = setting("texture_detail").choices;
+        assert_eq!(
+            textures.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(),
+            [("full", 0.0), ("1 level down", 1.0), ("2 levels down", 2.0)]
+        );
+
+        // The world-load scales rise step by step and pass through 100% = the title's own.
+        for key in ["draw_scale", "crowd_density", "traffic_density"] {
+            let choices = setting(key).choices;
+            assert!(choices.windows(2).all(|w| w[0].value < w[1].value), "{key}");
+            let full = choices.iter().find(|c| c.text == "100%").expect("100% is offered");
+            assert_eq!(full.value, 1.0, "{key}");
+        }
+    }
+}

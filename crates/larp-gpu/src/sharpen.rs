@@ -251,8 +251,21 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
+static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+
+/// Lets go of the copy of the output on a change of mode or scale
+/// (`crate::dlss::resetting`): whether there was one. A list that recorded
+/// the pass holds its own share until it has run (`HostList::keep`); the
+/// next pass makes the copy again at that output's size, so a copy made
+/// for a larger output is not kept through a smaller mode.
+pub(crate) fn release_copy() -> bool {
+    match PASS.get() {
+        Some(Some(pass)) => pass.copy.lock().unwrap_or_else(|e| e.into_inner()).take().is_some(),
+        _ => false,
+    }
+}
+
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| Pass::new(device).map_err(|e| give_up(format!("its heap or root signature ({e})"))).ok())
         .as_ref()
 }
@@ -541,7 +554,7 @@ pub(crate) fn report(frames: f64) {
         return;
     }
     tracing::debug!(
-        "  sharpening (NIS on DLSS's picture) per frame: {:.2} passes; strength {:.2}; since the start {} copies of the \
+        "  sharpening (NIS on DLSS's or XeSS's picture) per frame: {:.2} passes; strength {:.2}; since the start {} copies of the \
          output made{}",
         PASSES.swap(0, Relaxed) as f64 / frames,
         strength(),

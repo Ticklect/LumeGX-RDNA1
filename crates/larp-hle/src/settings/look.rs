@@ -1377,7 +1377,8 @@ fn pick_text(opt: &super::Opt, pick: super::Pick) -> String {
     match pick.or_else(|| default_choice(opt)) {
         Some(i) => choice_text(opt, i),
         None => match opt.def.target {
-            Target::Upscaler | Target::FrameGenerator => t("look.value.dlss_or_fsr").to_owned(),
+            Target::Upscaler => t("look.value.dlss_or_fsr").to_owned(),
+            Target::FrameGenerator => t("look.value.generator").to_owned(),
             Target::Borderless => t("look.value.window").to_owned(),
             _ if opt.def.key == "taa" && larp_gpu::dlss::external_active() && !super::keep_game_taa() => {
                 format!("{} ({})", t("menu.choice.auto"), t("menu.choice.off"))
@@ -1439,9 +1440,9 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
         "upscaler_mode" => {
             let r = match &opt.env {
                 Some((_, v)) => *v,
-                None => pick.map_or(0.5, |i| opt.def.choices[i].value),
+                None => pick.or_else(|| default_choice(opt)).map_or(2.0 / 3.0, |i| opt.def.choices[i].value),
             };
-            let side = |x: u32| (((x as f64 * r) / 16.0).round() as u32 * 16).max(16);
+            let side = |x: u32| grid_side(x, r);
             Some((side(w), side(h)))
         }
         _ => None,
@@ -1450,6 +1451,14 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
         Some((a, b)) => format!("{text} · {a} × {b}"),
         None => text,
     }
+}
+
+/// One side of the render size the menu shows for an output side `x` at
+/// scale `r`: the title's 16-pixel grid, never past the output side
+/// (`larp_gpu::dlss::render_size` is the same arithmetic; the menu must
+/// not promise a render size the layer will not ask for).
+fn grid_side(x: u32, r: f64) -> u32 {
+    ((((x as f64 * r) / 16.0).round() as u32).min(x / 16) * 16).max(16)
 }
 
 /// Shows the menu as it stands in the new look, from the next present on.
@@ -2322,6 +2331,47 @@ fn paint_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_default_mode_row_shows_the_quality_render_size() {
+        let mut s = crate::settings::test_state();
+        for o in &mut s.opts {
+            if o.def.key == "resolution" {
+                o.wanted = o.def.choices.iter().position(|c| c.text == "1920x1080");
+            }
+        }
+        let opt = opt_of(&s, "upscaler_mode").expect("upscaler_mode");
+        // Inherited (pick None): 2/3 of 1920x1080, not performance's 960x540.
+        assert_eq!(with_size(&s, opt, None, "default (quality)".into()), "default (quality) \u{b7} 1280 \u{d7} 720");
+        let perf = opt.def.choices.iter().position(|c| c.text == "performance");
+        // 540 rounds to the 16-pixel grid: 544.
+        assert_eq!(with_size(&s, opt, perf, "performance".into()), "performance \u{b7} 960 \u{d7} 544");
+    }
+
+    #[test]
+    fn choosing_quality_writes_default_and_other_modes_write_themselves() {
+        // picks(): the default choice's row is None, so the file gets
+        // `default` for explicit quality too (existing design, codified so
+        // a change is deliberate; ini/log/UI disclose the default);
+        // every other mode is a real pick that round-trips as chosen.
+        let s = crate::settings::test_state();
+        let opt = opt_of(&s, "upscaler_mode").expect("upscaler_mode");
+        let quality = default_choice(opt).expect("quality is the default choice");
+        assert_eq!(opt.def.choices[quality].text, "quality");
+        let rows = picks(opt);
+        assert_eq!(rows.len(), opt.def.choices.len());
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(*row, (i != quality).then_some(i), "row {i}");
+        }
+    }
+
+    #[test]
+    fn the_menu_render_size_never_passes_the_output() {
+        assert_eq!(grid_side(1920, 0.58), 1120);
+        assert_eq!(grid_side(1080, 0.58), 624);
+        assert_eq!(grid_side(1366, 1.0), 1360);
+        assert_eq!(grid_side(1930, 1.0), 1920);
+    }
 
     /// Every part the mouse can press at every size: on the picture, the arrows and the value over
     /// their row, and the row under the mouse the one whose name is there.

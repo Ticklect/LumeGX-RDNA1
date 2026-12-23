@@ -158,15 +158,124 @@ impl Drop for Runtime {
     }
 }
 
-/// The FSR side of a context the title made: the runtime's, if it made one.
+/// What a runtime context is made for: the title's create flags and
+/// largest sizes, and the version of the headers its description came from.
+#[derive(Clone, Copy)]
+struct Shape {
+    flags: u32,
+    max_render: [u32; 2],
+    max_upscale: [u32; 2],
+    version: Option<u32>,
+}
+
+/// The FSR side of a context the title made. The runtime's context is let
+/// go on a change of mode or scale ([`Context::release`], from
+/// `crate::dlss::resetting`) and made anew at the next dispatch that asks
+/// for it ([`Context::ensure`]), at that dispatch's sizes, so the old
+/// buffers and the new are not resident together and a context the title
+/// keeps across a change still answers.
 pub(crate) struct Context {
+    inner: Mutex<Inner>,
+}
+
+struct Inner {
     runtime: Option<Arc<Runtime>>,
+    shape: Shape,
+    /// The generation ([`crate::dlss::generation`]) in which making the
+    /// runtime context was last refused: not tried again until a change.
+    refused_generation: Option<u64>,
+}
+
+impl Context {
+    /// Lets go of the runtime context and its buffers: whether there was
+    /// one. What a recorded list holds stays until that list has run.
+    pub(crate) fn release(&self) -> bool {
+        let runtime = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.refused_generation = None;
+            inner.runtime.take()
+        };
+        let had = runtime.is_some();
+        if had {
+            RELEASED.fetch_add(1, Relaxed);
+        }
+        // Dropped outside the lock: destroying a context is the runtime's
+        // call, and a dispatch making one again waits on the lock alone.
+        drop(runtime);
+        had
+    }
+
+    /// The runtime context for a dispatch asking `render` to `upscale`,
+    /// made anew where a change let it go, where it was made for smaller
+    /// sizes than the dispatch asks, or where its buffers are far larger
+    /// than a resetting dispatch needs ([`crate::dlss::shrink_worthwhile`]).
+    /// None where the runtime refused it in this generation: the dispatch
+    /// then records nothing, as a refused context's always has.
+    fn ensure(&self, render: [u32; 2], upscale: [u32; 2], reset: bool) -> Option<Arc<Runtime>> {
+        let release = crate::dlss::context_release();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.runtime.is_some() {
+            let shape = inner.shape;
+            let too_small = render[0] > shape.max_render[0]
+                || render[1] > shape.max_render[1]
+                || upscale[0] > shape.max_upscale[0]
+                || upscale[1] > shape.max_upscale[1];
+            let shrink = crate::dlss::shrink_worthwhile(shape.max_render, render, reset, release)
+                || crate::dlss::shrink_worthwhile(shape.max_upscale, upscale, reset, release);
+            if !release || (!too_small && !shrink) {
+                return inner.runtime.clone();
+            }
+            // Made again at the sizes asked: grown where the dispatch asks
+            // more than the buffers hold, shrunk where it asks far less.
+            let fit = |made: [u32; 2], asked: [u32; 2]| {
+                if crate::dlss::shrink_worthwhile(made, asked, reset, release) {
+                    asked
+                } else {
+                    [made[0].max(asked[0]), made[1].max(asked[1])]
+                }
+            };
+            inner.shape.max_render = fit(shape.max_render, render);
+            inner.shape.max_upscale = fit(shape.max_upscale, upscale);
+            // The title's share goes before the new context is made; a
+            // recorded list's share keeps the old one until it has run.
+            drop(inner.runtime.take());
+            RELEASED.fetch_add(1, Relaxed);
+        } else if inner.refused_generation == Some(crate::dlss::generation()) {
+            return None;
+        } else if release {
+            inner.shape.max_render =
+                [inner.shape.max_render[0].max(render[0]), inner.shape.max_render[1].max(render[1])];
+            inner.shape.max_upscale =
+                [inner.shape.max_upscale[0].max(upscale[0]), inner.shape.max_upscale[1].max(upscale[1])];
+        }
+        match make_runtime(&inner.shape) {
+            Ok(runtime) => {
+                inner.refused_generation = None;
+                RECREATED.fetch_add(1, Relaxed);
+                inner.runtime = Some(runtime.clone());
+                Some(runtime)
+            }
+            Err((why, result)) => {
+                inner.refused_generation = Some(crate::dlss::generation());
+                REFUSED.fetch_add(1, Relaxed);
+                tracing::error!(
+                    result,
+                    "FSR: the title's upscaler context was not made again: {why}; its dispatches record nothing                      until the next change of mode or scale"
+                );
+                None
+            }
+        }
+    }
 }
 
 /// Since the start: contexts made and destroyed, and refused.
 static CREATED: AtomicU64 = AtomicU64::new(0);
 static DESTROYED: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
+/// Since the start: title shares let go on a change or a resize, and
+/// runtime contexts made anew at a dispatch after one.
+static RELEASED: AtomicU64 = AtomicU64::new(0);
+static RECREATED: AtomicU64 = AtomicU64::new(0);
 /// Since the last report: dispatches recorded, failed, and with nothing
 /// recorded (no host list, resource or context).
 static EVALUATED: AtomicU64 = AtomicU64::new(0);
@@ -220,18 +329,54 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let _zone = larp_tracy::zone!("upscaler: FSR context");
     // SAFETY: the title's description of this type.
     let title = unsafe { desc.cast::<CreateUpscale>().read_unaligned() };
-    let refused = |why: &str, result: u32| {
-        REFUSED.fetch_add(1, Relaxed);
-        tracing::error!(
-            result,
-            "FSR: the title's upscaler context was not made: {why}; its dispatches record nothing and the output keeps \
-             what it had"
-        );
-        (Context { runtime: None }, if result == ffx::OK { ffx::ERROR } else { result })
+    let shape = Shape {
+        flags: title.flags,
+        max_render: title.max_render,
+        max_upscale: title.max_upscale,
+        version: title_version(desc),
     };
-    let Some(api) = ffx::api() else { return refused("no FidelityFX runtime", ffx::ERROR) };
-    let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
-    let version = title_version(desc);
+    match make_runtime(&shape) {
+        Ok(runtime) => (
+            Context {
+                inner: Mutex::new(Inner {
+                    runtime: Some(runtime),
+                    shape,
+                    refused_generation: None,
+                }),
+            },
+            ffx::OK,
+        ),
+        Err((why, result)) => {
+            REFUSED.fetch_add(1, Relaxed);
+            tracing::error!(
+                result,
+                "FSR: the title's upscaler context was not made: {why}; its dispatches record nothing and the \
+                 output keeps what it had"
+            );
+            (
+                Context {
+                    inner: Mutex::new(Inner {
+                        runtime: None,
+                        shape,
+                        // Not tried again at every dispatch: a change of
+                        // mode or scale is the next chance.
+                        refused_generation: Some(crate::dlss::generation()),
+                    }),
+                },
+                if result == ffx::OK { ffx::ERROR } else { result },
+            )
+        }
+    }
+}
+
+/// A runtime context made for `shape`: the title's flags and sizes, its
+/// version description, the host device's backend in place of its
+/// console's, and a message callback of ours (the title gives none). Err:
+/// why not, and the runtime's result.
+fn make_runtime(shape: &Shape) -> Result<Arc<Runtime>, (&'static str, u32)> {
+    let api = ffx::api().ok_or(("no FidelityFX runtime", ffx::ERROR))?;
+    let mut backend = ffx::backend().ok_or(("no host device", ffx::ERROR))?;
+    let version = shape.version;
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
     let mut override_desc = std::env::var("LARP_FSR_VERSION")
         .ok()
@@ -259,9 +404,9 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     }
     let mut create = CreateUpscale {
         header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
-        flags: title.flags,
-        max_render: title.max_render,
-        max_upscale: title.max_upscale,
+        flags: shape.flags,
+        max_render: shape.max_render,
+        max_upscale: shape.max_upscale,
         message: Some(message as Message),
     };
     let mut context: ffx::Context = std::ptr::null_mut();
@@ -272,26 +417,40 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
             host.log_video_memory(when);
         }
     };
+    // Ordered, preflighted burst (crate::commitmem::preflight).
+    let guard =
+        crate::commitmem::preflight(
+            "FSR context creation",
+            crate::commitmem::context_estimate(shape.max_upscale),
+        );
     memory("right before the FSR context is made");
     // SAFETY: the runtime's call with a chain of our descriptions, alive
     // for the call.
-    let result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
+    let mut result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
+    if (result != ffx::OK || context.is_null()) && guard.retry_worth_it() {
+        crate::commitmem::release_for_retry("FSR context creation");
+        context = std::ptr::null_mut();
+        // SAFETY: as above; the failed attempt made no context.
+        result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
+    }
+    drop(guard);
     memory("right after the FSR context is made");
     if result != ffx::OK || context.is_null() {
-        return refused("the runtime refused it", result);
+        crate::commitmem::failed("the FSR context");
+        return Err(("the runtime refused it", result));
     }
     CREATED.fetch_add(1, Relaxed);
     let running = ffx::provider(&mut context);
     tracing::info!(
-        flags = format_args!("{:#x}", title.flags),
-        max_render = format_args!("{}x{}", title.max_render[0], title.max_render[1]),
-        max_upscale = format_args!("{}x{}", title.max_upscale[0], title.max_upscale[1]),
+        flags = format_args!("{:#x}", shape.flags),
+        max_render = format_args!("{}x{}", shape.max_render[0], shape.max_render[1]),
+        max_upscale = format_args!("{}x{}", shape.max_upscale[0], shape.max_upscale[1]),
         headers = version.map_or("none".to_owned(), |v| format!("{}.{}.{}", v >> 22, (v >> 12) & 0x3FF, v & 0xFFF)),
         runs = running.as_deref().unwrap_or("?"),
         "FSR: the title's upscaler context made"
     );
     *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = running;
-    (Context { runtime: Some(Arc::new(Runtime { context: Mutex::new(context) })) }, ffx::OK)
+    Ok(Arc::new(Runtime { context: Mutex::new(context) }))
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and
@@ -300,7 +459,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
 /// None: not passed (no runtime context, or another query), for
 /// [`crate::dlss::query`] to answer.
 pub(crate) fn query(ctx: &Context, desc: *mut u8) -> Option<u32> {
-    let runtime = ctx.runtime.as_ref()?;
+    let runtime = ctx.inner.lock().unwrap_or_else(|e| e.into_inner()).runtime.clone()?;
     let api = ffx::api()?;
     // SAFETY: the title's description, its header first.
     let kind = unsafe { desc.cast::<Header>().read_unaligned() }.kind;
@@ -358,7 +517,9 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     // SAFETY: the title's description of this type.
     let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
     let Some(api) = ffx::api() else { return ffx::ERROR };
-    let Some(runtime) = ctx.runtime.clone() else {
+    // Made anew first where a change let it go or this dispatch asks
+    // other sizes than it was made for.
+    let Some(runtime) = ctx.ensure(title.render, title.upscale, title.reset != 0) else {
         SKIPPED.fetch_add(1, Relaxed);
         return ffx::ERROR;
     };
@@ -403,6 +564,16 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 };
             }
             let sharpness = crate::sharpen::strength();
+            if title.sharpen != 0 && title.sharpness != sharpness {
+                static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !SAID.swap(true, Relaxed) {
+                    tracing::warn!(
+                        title_sharpness = title.sharpness,
+                        layer_sharpness = sharpness,
+                        "FSR: the title asks for sharpening of its own and the layer's setting replaces it (said once)"
+                    );
+                }
+            }
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
@@ -467,13 +638,15 @@ pub(crate) fn report(frames: f64) -> String {
     let per = |v: &AtomicU64| v.swap(0, Relaxed) as f64 / frames;
     format!(
         "FSR {:.2} dispatched, {:.2} failed, {:.2} with nothing recorded (no host list, resource or context); since \
-         the start {} contexts made, {} destroyed, {} refused",
+         the start {} contexts made, {} destroyed, {} refused, {} shares released on a change, {} made anew at a dispatch",
         per(&EVALUATED),
         per(&FAILED),
         per(&SKIPPED),
         CREATED.load(Relaxed),
         DESTROYED.load(Relaxed),
         REFUSED.load(Relaxed),
+        RELEASED.load(Relaxed),
+        RECREATED.load(Relaxed),
     )
 }
 
