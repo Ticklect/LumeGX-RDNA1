@@ -39,22 +39,24 @@ unsafe impl Sync for DirectArgs {}
 
 /// The [`DirectArgs`] table. `LARP_MESH_DIRECT_BATCH=0` turns direct dispatch batching off.
 pub(crate) fn direct_args() -> Option<&'static DirectArgs> {
-    static MADE: OnceLock<Option<DirectArgs>> = OnceLock::new();
-    MADE.get_or_init(|| {
+    static MADE: crate::oom::OnceRetry<DirectArgs> = crate::oom::OnceRetry::new();
+    MADE.get_or_try(|| {
         if std::env::var("LARP_MESH_DIRECT_BATCH").is_ok_and(|v| v.trim() == "0") {
-            return None;
+            return crate::oom::Attempt::Off;
         }
-        let host = crate::host::host()?;
-        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, u64::from(DIRECT_ROWS) * 12)?;
+        let Some(host) = crate::host::host() else { return crate::oom::Attempt::Failed };
+        let Some((buffer, data)) = host.upload_buffer(crate::hostmem::Pool::Upload, u64::from(DIRECT_ROWS) * 12)
+        else {
+            return crate::oom::Attempt::Failed;
+        };
         crate::host::name(&buffer, || "mesh records: direct dispatch arguments".to_owned());
         // SAFETY: `data` maps the whole new buffer, DIRECT_ROWS rows of three u32.
         let rows = unsafe { std::slice::from_raw_parts_mut(data.cast::<u32>(), DIRECT_ROWS as usize * 3) };
         for (k, row) in rows.chunks_exact_mut(3).enumerate() {
             row.copy_from_slice(&[k as u32, 1, 1]);
         }
-        Some(DirectArgs(buffer))
+        crate::oom::Attempt::Made(DirectArgs(buffer))
     })
-    .as_ref()
 }
 
 /// Bytes of the whole buffer (both halves with [`halves_on`]).
@@ -69,66 +71,71 @@ pub(crate) fn halves_on() -> bool {
     *ON.get_or_init(|| !std::env::var("LARP_MESH_HALVES").is_ok_and(|v| v.trim() == "0"))
 }
 
-/// Bytes of one half (or the whole buffer): `LARP_MESH_RECORDS_MB` (16 to 1024), else 128 MiB (64 before:
-/// on an RX 5700 XT a quarter of the street's parts were records' extra parts, run whether their
-/// groups were there or not, which 128 MiB left out, play32: its compute passes 11.5 to 5.2 ms a
-/// frame, the whole card's 70 to 59). A part of a dispatch
-/// takes as many groups as fit.
+/// Capacity of one half (or the whole buffer). Only an explicit override
+/// may reduce it: not every direct or indirect draw can split into more parts.
 fn half_bytes() -> u64 {
-    let mb = std::env::var("LARP_MESH_RECORDS_MB")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map_or(128, |mb| mb.clamp(16, 1024));
-    mb << 20
+    let asked = std::env::var("LARP_MESH_RECORDS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+    crate::cardmem::mesh_half_bytes(asked)
 }
 
-/// The records' buffer, made on first use; none if the host gives no memory for it (said once).
-pub(crate) fn records() -> Option<&'static Records> {
-    static MADE: OnceLock<Option<Records>> = OnceLock::new();
-    MADE.get_or_init(|| {
-        let host = crate::host::host()?;
-        let size = bytes();
-        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: size,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            ..Default::default()
-        };
-        let mut made: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a buffer (buffers start common: each list promotes it to
-        // unordered access at its first use).
-        let r = unsafe {
-            host.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                D3D12_RESOURCE_STATE_COMMON,
-                None,
-                &mut made,
-            )
-        };
-        let buffer = match (r, made) {
-            (Ok(()), Some(b)) => b,
-            (r, _) => {
-                tracing::warn!(error = ?r.err(), size, "mesh records: no buffer, mesh dispatches are dropped");
-                return None;
+/// Only cache an allocation of the requested capacity. Some draws cannot
+/// split at all, and others hit the indirect part limit; silently retaining
+/// an undersized buffer would discard their geometry even after pressure ends.
+/// OnceRetry backs off and asks for the same capacity again on a later use.
+fn make_records(what: &'static str, size: u64) -> crate::oom::Attempt<Records> {
+    let Some(host) = crate::host::host() else { return crate::oom::Attempt::Failed };
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation of a buffer (buffers start common: each list promotes it to
+    // unordered access at its first use).
+    let r = unsafe {
+        host.device.CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut made,
+        )
+    };
+    match (r, made) {
+        (Ok(()), Some(buffer)) => {
+            crate::hostmem::committed(crate::hostmem::Pool::Bind, &heap, &buffer);
+            crate::host::note_buffer(what, &buffer, size);
+            crate::host::name(&buffer, || what.to_owned());
+            // SAFETY: a plain query of a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            tracing::info!(mib = size >> 20, "{what}: full-capacity buffer made");
+            crate::oom::Attempt::Made(Records { buffer, gpu, bytes: size })
+        }
+        (r, _) => {
+            let error = r.err();
+            if error.as_ref().is_some_and(|e| crate::oom::is_oom_code(e.code().0)) {
+                crate::oom::note_failure(what, size);
             }
-        };
-        crate::hostmem::committed(crate::hostmem::Pool::Bind, &heap, &buffer);
-        crate::host::note_buffer("mesh records", &buffer, size);
-        crate::host::name(&buffer, || "mesh records".to_owned());
-        // SAFETY: a plain query of a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        tracing::info!(mib = size >> 20, "mesh records: buffer made");
-        Some(Records { buffer, gpu, bytes: size })
-    })
-    .as_ref()
+            tracing::warn!(?error, mib = size >> 20, "{what}: required buffer unavailable; retrying after backoff");
+            crate::oom::Attempt::Failed
+        }
+    }
+}
+
+/// The records' buffer, made on first use and asked for again after a
+/// refusal (`crate::oom`); none only while the host gives no memory
+/// for the requested capacity.
+pub(crate) fn records() -> Option<&'static Records> {
+    static MADE: crate::oom::OnceRetry<Records> = crate::oom::OnceRetry::new();
+    MADE.get_or_try(|| make_records("mesh records", bytes()))
 }
 
 /// Whether parts of mesh dispatches take places of their own in the records' buffer
@@ -148,17 +155,37 @@ pub(crate) fn ring_on() -> bool {
     })
 }
 
-/// Parts placed in the ring and those of them that waited (a list's first, or the ring going
-/// round), for the line every few thousand parts.
-static PLACED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Parts placed in the ring, those of them that waited (a list's first, or the ring going
+/// round), the record bytes they placed between them (the footprint their compute passes
+/// write and their draws read, an upper bound on both: a group writes its declared
+/// components for the vertices it counts, not the whole record), the furthest byte a part
+/// reached: for the line every few thousand parts. The batched
+/// path places its parts on the card (`crate::indirect` `mesh_records_batch_args`) and is
+/// counted by [`batched`] instead, so this is the non-batched share only; between two lines
+/// and the frame count, bytes a frame and the ring's high-water mark follow, which is what
+/// a smaller buffer or a denser record would have to be weighed against on the card.
+static PLACED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// A part took its place in the ring ([`ring_on`]); `waited`: with a barrier before it.
-pub(crate) fn placed(waited: bool) {
+/// A part of `bytes` record bytes took its place at `at` in the ring ([`ring_on`]) of a
+/// buffer of `buffer_bytes`; `waited`: with a barrier before it.
+pub(crate) fn placed(waited: bool, at: u64, bytes: u64, buffer_bytes: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     let n = PLACED[0].fetch_add(1, Relaxed) + 1;
     let w = PLACED[1].fetch_add(u64::from(waited), Relaxed) + u64::from(waited);
+    let placed_bytes = PLACED[2].fetch_add(bytes, Relaxed) + bytes;
+    // The ring's place after this part (256-aligned, as `records_place`
+    // advances it): the high-water a smaller buffer would have to hold.
+    let reach = at.saturating_add(bytes).next_multiple_of(256);
+    let high = PLACED[3].fetch_max(reach, Relaxed).max(reach);
     if n == 1_000 || n % 200_000 == 0 {
-        tracing::info!(parts = n, waited = w, "mesh records: parts placed in the ring, those after a barrier");
+        tracing::info!(
+            parts = n,
+            waited = w,
+            placed_mib = placed_bytes >> 20,
+            high_water_mib = high >> 20,
+            buffer_mib = buffer_bytes >> 20,
+            "mesh records: parts placed in the ring, those after a barrier, record bytes placed, furthest byte reached"
+        );
     }
 }
 
@@ -194,55 +221,15 @@ fn index_bytes() -> u64 {
     mb << 20
 }
 
-/// The index list's buffer ([`indexed_on`]), made on first use; none if the host gives no
-/// memory for it (said once). Between mesh dispatches it is in the common state: a part's
-/// compute pass writes it as an unordered access view, its draw reads it as the index buffer,
-/// and the dispatch leaves it common again ([`transition`]).
+/// The index list's buffer ([`indexed_on`]), made on first use and
+/// asked for again at the same capacity after a refusal
+/// ([`make_records`]). Between mesh dispatches it is in the common
+/// state: a part's compute pass writes it as an unordered access view,
+/// its draw reads it as the index buffer, and the dispatch leaves it
+/// common again ([`transition`]).
 pub(crate) fn indices() -> Option<&'static Records> {
-    static MADE: OnceLock<Option<Records>> = OnceLock::new();
-    MADE.get_or_init(|| {
-        let host = crate::host::host()?;
-        let size = index_bytes();
-        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: size,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            ..Default::default()
-        };
-        let mut made: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a buffer, in the common state.
-        let r = unsafe {
-            host.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                D3D12_RESOURCE_STATE_COMMON,
-                None,
-                &mut made,
-            )
-        };
-        let buffer = match (r, made) {
-            (Ok(()), Some(b)) => b,
-            (r, _) => {
-                tracing::warn!(error = ?r.err(), size, "mesh records: no index list buffer, mesh dispatches that write one are dropped");
-                return None;
-            }
-        };
-        crate::hostmem::committed(crate::hostmem::Pool::Bind, &heap, &buffer);
-        crate::host::note_buffer("mesh record indices", &buffer, size);
-        crate::host::name(&buffer, || "mesh record indices".to_owned());
-        // SAFETY: a plain query of a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        tracing::info!(mib = size >> 20, "mesh records: index list buffer made");
-        Some(Records { buffer, gpu, bytes: size })
-    })
-    .as_ref()
+    static MADE: crate::oom::OnceRetry<Records> = crate::oom::OnceRetry::new();
+    MADE.get_or_try(|| make_records("mesh record indices", index_bytes()))
 }
 
 /// A transition of `r`'s buffer, whole, from `before` to `after` (`None` if they are the same).
@@ -449,9 +436,10 @@ pub(crate) fn batch_signature(root: &ID3D12RootSignature, param: u32, draw: bool
 /// Command signature for a batched dispatch or draw with no root argument. If the device refuses
 /// it, batches fall back to the signatures with one.
 pub(crate) fn plain_signature(draw: bool) -> Option<ID3D12CommandSignature> {
-    static MADE: OnceLock<[Option<ID3D12CommandSignature>; 2]> = OnceLock::new();
-    MADE.get_or_init(|| {
-        let make = |draw: bool| {
+    static MADE: [crate::oom::OnceRetry<ID3D12CommandSignature>; 2] =
+        [crate::oom::OnceRetry::new(), crate::oom::OnceRetry::new()];
+    MADE[usize::from(draw)]
+        .get_or_try(|| {
             let arg = D3D12_INDIRECT_ARGUMENT_DESC {
                 Type: if draw { D3D12_INDIRECT_ARGUMENT_TYPE_DRAW } else { D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH },
                 ..Default::default()
@@ -463,16 +451,21 @@ pub(crate) fn plain_signature(draw: bool) -> Option<ID3D12CommandSignature> {
                 NodeMask: 0,
             };
             let mut s: Option<ID3D12CommandSignature> = None;
+            let Some(host) = crate::host::host() else { return crate::oom::Attempt::Failed };
             // SAFETY: a description of one argument and no root signature.
-            let r = unsafe { crate::host::host()?.device.CreateCommandSignature(&desc, None, &mut s) };
-            if let Err(e) = r {
-                tracing::warn!(%e, draw, "mesh records: no signature without a root argument, batches set the place as one");
+            let r = unsafe { host.device.CreateCommandSignature(&desc, None, &mut s) };
+            match (r, s) {
+                (Ok(()), Some(s)) => crate::oom::Attempt::Made(s),
+                (r, _) => {
+                    if r.as_ref().err().is_some_and(|e| crate::oom::is_oom_code(e.code().0)) {
+                        crate::oom::note_failure("a plain command signature", 0);
+                    }
+                    tracing::warn!(error = ?r.err(), draw, "mesh records: no signature without a root argument yet, batches set the place as one until asked for again");
+                    crate::oom::Attempt::Failed
+                }
             }
-            s
-        };
-        [make(false), make(true)]
-    })[usize::from(draw)]
-    .clone()
+        })
+        .cloned()
 }
 
 /// Barrier between a batch's clamps and its passes, which read the place words.
@@ -513,16 +506,19 @@ pub(crate) fn compute_to_compute(list: &crate::host::HostList) {
 
 /// Batches run and the executions in them, and those whose clamp could not be
 /// recorded (dropped), for a line every 1,000 batches.
-static BATCHES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+static BATCHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// A batch of `n` executions ran, `dropped` of them without a clamp.
-pub(crate) fn batched(n: usize, dropped: usize) {
+/// A batch of `n` executions ran, `dropped` of them without a clamp,
+/// `coalesced` ExecuteIndirect calls saved by running consecutive records
+/// under identical state in one call (`crate::draw` `exec_run`).
+pub(crate) fn batched(n: usize, dropped: usize, coalesced: usize) {
     use std::sync::atomic::Ordering::Relaxed;
     let b = BATCHES[0].fetch_add(1, Relaxed) + 1;
     let all = BATCHES[1].fetch_add(n as u64, Relaxed) + n as u64;
     let lost = BATCHES[2].fetch_add(dropped as u64, Relaxed) + dropped as u64;
+    let saved = BATCHES[3].fetch_add(coalesced as u64, Relaxed) + coalesced as u64;
     if b == 1 || b % 20_000 == 0 {
-        tracing::info!(batches = b, executions = all, without_a_clamp = lost, "mesh records: batches run so far");
+        tracing::info!(batches = b, executions = all, without_a_clamp = lost, coalesced_calls_saved = saved, "mesh records: batches run so far");
     }
 }
 

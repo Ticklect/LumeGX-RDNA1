@@ -577,6 +577,19 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
+/// Whether the title's pipeline `this` was left out by policy
+/// (`left_out`: on a host without ray queries, the ray-traced
+/// reflection hit-shading bins and the like), so no host pipeline will
+/// ever be made for it in this run and its draws and dispatches are
+/// already dropped. The verdict is set where the pipeline is refused:
+/// in `Pending::make`, or in the queue's cancellation of a left-out
+/// pipeline that never reaches `make` (cold-wait). False while it is
+/// still being made, and for a pipeline refused or untranslated:
+/// those are not policy.
+pub(crate) fn policy_left_out(this: This) -> bool {
+    !this.is_null() && pipeline(this).host.policy_left_out()
+}
+
 #[repr(C)]
 struct Pipeline {
     object: Object,
@@ -606,7 +619,9 @@ fn pipeline<'a>(this: This) -> &'a Pipeline {
 }
 
 /// List method: logs each pipeline's shaders the first time a list binds
-/// it, so a run lists the shaders its frames need first.
+/// it, so a run lists the shaders its frames need first, and promotes it
+/// ahead of the background rest (`make::promote`): the bind is the first
+/// word that a draw is coming, a pass or a list before the draw itself.
 pub(crate) fn bound(this: This) {
     if this.is_null() {
         return;
@@ -621,6 +636,9 @@ pub(crate) fn bound(this: This) {
     }
     if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
+    }
+    if !p.builder {
+        make::promote(&p.host);
     }
     let frame = crate::frame::current();
     for shader in &p.shaders {
@@ -669,6 +687,61 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 /// Host pipelines queued and not made yet.
 pub(crate) fn making() -> u64 {
     make::waiting()
+}
+
+/// Queue split for the diagnostics summary ([`make::queue_snapshot`]):
+/// requested, first lane, rest, making now, waiting total.
+pub(crate) fn queue_snapshot() -> [u64; 5] {
+    make::queue_snapshot()
+}
+
+/// Why a command of `this` has no host pipeline, as a release
+/// counter (G2-01, counters helper): one cached reason byte read, no
+/// string, no waiting, no shader-name scan. Intentional policy
+/// left-outs (each `left_out` arm by name) are told apart from lost
+/// work (being made, untranslated, host-refused) — the split the
+/// 532-974 dropped indirect a frame need. `indirect` picks the
+/// counter domain; one command, one primary counter.
+pub(crate) fn drop_reason(this: This, indirect: bool) -> larp_core::diag::C {
+    use larp_core::diag::C;
+    if this.is_null() {
+        return if indirect { C::IndLostNoPipeline } else { C::NoHostNoneSet };
+    }
+    if is_skipped(this) {
+        return if indirect { C::IndPolicy } else { C::NoHostPolicy };
+    }
+    let p = pipeline(this);
+    if p.builder {
+        return if indirect { C::IndBuilder } else { C::NoHostBuilder };
+    }
+    if let Some(c) = larp_core::diag::reason_counter(make::reason_code(&p.host), indirect) {
+        return c;
+    }
+    match make::made_state(&p.host) {
+        1 => {
+            if indirect {
+                C::IndLostBeingMade
+            } else {
+                C::NoHostBeingMade
+            }
+        }
+        // Refused but no cached reason (made before the cache, or a
+        // path that did not set it): named as such, must stay ~0.
+        2 => {
+            if indirect {
+                C::IndNoHost
+            } else {
+                C::NoHostRefused
+            }
+        }
+        _ => {
+            if indirect {
+                C::IndOther
+            } else {
+                C::NoHostOther
+            }
+        }
+    }
 }
 
 /// Host pipelines, for the performance panel: made (compiled by the

@@ -85,6 +85,15 @@ pub(super) fn known(key: &str) -> Option<u32> {
     with(|times| times.ms.get(key).copied())
 }
 
+/// The milliseconds the pipeline with `key` took where a time is known
+/// for it, here or where the shipped list was gathered; `None` where
+/// only the estimate by size would say. A known time means it was made
+/// before, so a blob most likely stands for it (`super::make`'s
+/// warm-known tier).
+pub(super) fn known_or_shipped(key: &str) -> Option<u32> {
+    known(key).or_else(|| super::shipped::list().ms.get(key).copied())
+}
+
 /// Writes the file if a time is new (the writer of `super::blobs`).
 pub(super) fn save() {
     let Some(dir) = super::blobs::dir() else { return };

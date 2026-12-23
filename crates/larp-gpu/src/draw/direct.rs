@@ -7,11 +7,11 @@
 use std::sync::Arc;
 
 use super::{Counts, HostList, Lasts, Reads, State, Who, entries_in, entry_kind, hold_fed};
-use crate::tabledirect::{self as td, Duties, Pub, Why};
+use crate::tabledirect::{self as td, Duties, Pub, PublishReason, Why};
 use crate::tablefill::{self, Described};
 
-/// The chunk `State::list_views` keeps the raw view of the buffer of published lists under
-/// (no buffer of a list's scratch memory is at 1).
+/// The chunk marker for the shared arena. Its view belongs to the live host heap,
+/// not the state's scratch-view map (no scratch buffer is at 1).
 pub(super) const ARENA: usize = 1;
 
 /// A draw state's part: its page of the buffer, the pages the host list holds for it, the
@@ -184,17 +184,6 @@ impl State {
         self.direct_hold(list, &span).then_some((span.offset, to))
     }
 
-    /// The slot of the raw view of the buffer of published lists in `host`, kept with the
-    /// state's views of chunks.
-    pub(super) fn arena_view(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap) -> Option<u32> {
-        if let Some(&view) = self.list_views.get(&(heap_key, ARENA)) {
-            return Some(view);
-        }
-        let view = td::view_in(host)?;
-        self.list_views.insert((heap_key, ARENA), view);
-        Some(view)
-    }
-
     /// The table at `table` (descriptor `first` of `heap`), bound at root parameter `slot`
     /// of graphics or compute, read through its published list by a stage that reads `reads`
     /// of it: where. `Err` with why it is built as before; nothing the bind does is left
@@ -215,13 +204,23 @@ impl State {
         if !plan.half_dwords(table_plan).is_empty() {
             return Err(Why::Halves);
         }
-        self.arena_view(heap_key, host).ok_or(Why::Room)?;
+        td::view_in(host).ok_or(Why::Room)?;
         let (p, mut duties) = match described {
             Described::Transient(layout) => {
                 let at = &mut self.table_slots[usize::from(compute)][usize::from(slot)].direct;
                 let duties = std::mem::take(&mut at.duties);
                 match at.published.take() {
-                    Some(p) if p.moved == now.moved && p.heap == heap_key && p.table == table && p.layout == layout => (p, duties),
+                    Some(p) if p.moved() == now.moved && p.heap == heap_key && p.table == table && p.layout == layout => (p, duties),
+                    // Only the moved count moved since this fill's list was published:
+                    // revalidate it against its own entries (`tabledirect::revalidate`)
+                    // instead of publishing the fill again. A list that had already
+                    // begun on it is begun again, so its looked-at-again and exception
+                    // words and its owed work are a republication's.
+                    Some(p) if p.heap == heap_key && p.table == table && p.layout == layout
+                        && td::revalidate(&p, described, table, heap, now.moved) =>
+                    {
+                        (p, duties)
+                    }
                     // The fill's first bind, on the thread that records it (the list is live):
                     // its one pass. Or a staged slot may have moved since: published again.
                     // The records read are the fill's as the build at this bind would read them:
@@ -247,7 +246,14 @@ impl State {
                         let mut doing = Doing { state: self, list, host, heap_key, table, first, in_heap };
                         let mut resolve = |e: u32| td::Work::resolve(&mut doing, e, reads.has(e & tablefill::INDEX), None);
                         let completion = td::Completion { fits: &fits, resolve: &mut resolve, at };
-                        let again = td::publish(described, table, heap, 0, false, Some(completion))?;
+                        let reason = match &was {
+                            None => PublishReason::TransientFirst,
+                            Some(p) if p.heap == heap_key && p.table == table && p.layout == layout => {
+                                PublishReason::TransientMoved
+                            }
+                            Some(_) => PublishReason::Other,
+                        };
+                        let again = td::publish(described, table, heap, 0, false, Some(completion), reason, was.as_deref())?;
                         if was.is_some() {
                             td::add(td::C::Republished, 1);
                         }
@@ -266,7 +272,18 @@ impl State {
                 let mark = tablefill::mark(i);
                 match self.direct.persistent.remove(&i) {
                     Some((p, d)) if p.current(mark, now.moved, table, heap_key) => (p, d),
-                    other => (td::persistent(i, table, heap, now.moved)?, other.map(|o| o.1).unwrap_or_default()),
+                    // Moved-only staleness of the list this state bound last:
+                    // revalidate it in place, begun again if this list had begun
+                    // on it (as the transient arm above).
+                    Some((p, d)) if mark == (p.writes, false) && p.table == table && p.heap == heap_key
+                        && td::revalidate(&p, described, table, heap, now.moved) =>
+                    {
+                        (p, d)
+                    }
+                    other => {
+                        let tried = other.as_ref().map(|o| o.0.id);
+                        (td::persistent(i, table, heap, now.moved, tried)?, other.map(|o| o.1).unwrap_or_default())
+                    }
                 }
             }
             Described::None => return Err(Why::NoList),
@@ -314,6 +331,7 @@ impl State {
                 return Err(Why::SlotAlone);
             }
         }
+        duties.observe_epoch(now.moved);
         let key = (p.id, list.id(), self.live.serial(), self.part, heap_key);
         let counts = (now.buffers, now.textures, now.objects);
         let reading = td::Reading { bits: reads.bits, writes: plan.write_bits(table_plan), picks: reads.picks };

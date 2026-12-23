@@ -376,6 +376,44 @@ fn a_list_closed_with_the_pool_busy_is_recorded_by_its_own_thread() {
 }
 
 #[test]
+fn a_long_list_is_recorded_in_chunks_in_its_order() {
+    // Past the chunk size twice over: sealed and recorded beside the
+    // writing, in chunks no submission waits whole for, and every call
+    // still recorded once, in order, paged or not.
+    let script = |f: &Fake| {
+        begin(f, 0x77);
+        calls(f, 0..1300);
+        settle(f.this(), &f.on);
+        f.mark(1);
+        calls(f, 1300..1500);
+        close(f);
+        submit(f);
+    };
+    let want = whole(false, script);
+    let mark = want.iter().position(|r| matches!(r, Rec::Mark(1))).unwrap();
+    assert!(
+        want[..mark]
+            .iter()
+            .filter(|r| !matches!(r, Rec::Reset(..)))
+            .count()
+            >= 1300,
+        "the calls before the look at the host side"
+    );
+    same(&whole(true, script), &want, "paged, in chunks");
+    let f = fake(true);
+    one_list(1500)(f);
+    let chain = f.on.chain.lock().unwrap();
+    assert!(chain.jobs.len() >= 3, "{} chunks", chain.jobs.len());
+    assert!(
+        chain.jobs.iter().all(|job| job.calls <= 600),
+        "no chunk is the whole list: {:?}",
+        chain.jobs.iter().map(|job| job.calls).collect::<Vec<_>>()
+    );
+    assert!(chain.jobs.iter().all(|job| job.state_now() == DONE));
+    assert!(!f.on.pending());
+}
+
+#[test]
 fn paged_lists_record_what_unpaged_lists_record() {
     let want = whole(false, one_list(600));
     assert!(want.len() > 600);
@@ -600,8 +638,14 @@ fn a_list_of_the_layer_is_written_down_through_its_real_methods() {
             );
         }
     }
-    close(this);
+    // Still open: closing is the first point at which this list can finish.
     assert!(on.pending());
+    assert_eq!(close(this), 0);
+    // A short tail can be recorded inline, or a pool worker can finish it
+    // before we get here. Completed must mean the real methods already ran.
+    if !on.pending() {
+        assert_eq!(crate::list::test_counts(this), (60, 60));
+    }
     settle_lists(&[this], 0, 0);
     assert!(!on.pending());
     assert_eq!(crate::list::test_counts(this), (60, 60));
@@ -682,7 +726,7 @@ fn lists_record_into_host_lists_on_the_card_beside_their_producers() {
     unsafe {
         std::env::set_var("LARP_D3D12_DEBUG", "1");
     }
-    crate::host::on_failure(|text| {
+    crate::host::on_failure(|text, _code| {
         eprintln!("host failure: {text}");
         std::process::exit(3)
     });

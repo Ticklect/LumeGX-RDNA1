@@ -116,14 +116,7 @@ fn host_values(hash: &mut blake3::Hasher) {
     // So are the switches a translation reads: without them here a
     // run with a translator switch set is served the translations an
     // earlier run of the same executable cached with the switch unset.
-    for name in larp_shader::SWITCHES {
-        hash.update(name.as_bytes());
-        hash.update(b"=");
-        if let Some(value) = std::env::var_os(name) {
-            hash.update(value.as_encoded_bytes());
-        }
-        hash.update(&[0]);
-    }
+    hash_switches(hash, |name| std::env::var_os(name));
     // And which clean-up passes ran over the translated code.
     // And `LARP_NO_LIVE_QUADS` as it comes out on this host, an AMD card's default included
     // (the host device is made by now): nothing when it takes no program, so the keys of
@@ -154,6 +147,9 @@ fn host_values(hash: &mut blake3::Hasher) {
     if larp_shader::emit::legacy_mul_plain() {
         hash.update(b"LARP_LEGACY_MUL_PLAIN=1");
     }
+    if larp_shader::emit::packed_record_exports() {
+        hash.update(b"LARP_RDNA1_PACKED_EXPORT=1");
+    }
     if larp_shader::emit::trim_guards() {
         hash.update(b"LARP_TRIM_GUARDS=1");
     }
@@ -179,6 +175,23 @@ fn host_values(hash: &mut blake3::Hasher) {
         u8::from(larp_shader::emit::ps_nonuniform_first_lane()),
         u8::from(crate::pipeline::mesh_records_on()),
     ]);
+}
+
+/// Every switch in [`larp_shader::SWITCHES`] with the value `get` gives
+/// it, into `hash`: toggling any one of them (unset against set, or one
+/// value against another) changes the digest, so a run with a switch the
+/// other way never reuses the translations cached without it. Adding a
+/// name to the list changes every digest once, which is the one-time
+/// retranslation that completes the key.
+fn hash_switches(hash: &mut blake3::Hasher, get: impl Fn(&str) -> Option<std::ffi::OsString>) {
+    for name in larp_shader::SWITCHES {
+        hash.update(name.as_bytes());
+        hash.update(b"=");
+        if let Some(value) = get(name) {
+            hash.update(value.as_encoded_bytes());
+        }
+        hash.update(&[0]);
+    }
 }
 
 /// The digest (hex) of this host's translation settings ([`host_values`]):
@@ -1415,6 +1428,24 @@ mod tests {
         // A form the translator now refuses fails too.
         let refused = |_: Form, _: &[u8]| -> Result<Entry, String> { Err("no".into()) };
         assert!(!kept_holds(Form::MeshRecords, b"c", &kept, refused));
+    }
+
+    #[test]
+    fn toggling_any_switch_changes_the_key() {
+        let digest = |set: Option<&str>| {
+            let mut hash = blake3::Hasher::new();
+            hash_switches(&mut hash, |name| (Some(name) == set).then(|| std::ffi::OsString::from("0")));
+            *hash.finalize().as_bytes()
+        };
+        let unset = digest(None);
+        // Every switch, the three that were missing from the key among
+        // them: set against unset keys apart.
+        for name in larp_shader::SWITCHES {
+            assert_ne!(digest(Some(name)), unset, "{name} toggled, key unchanged");
+        }
+        for name in ["LARP_CASCADE_POINT", "LARP_RECORDS_CORNER_WEIGHTS", "LARP_RECORDS_VS_BY_USE"] {
+            assert!(larp_shader::SWITCHES.contains(&name), "{name} not keyed");
+        }
     }
 
     #[test]

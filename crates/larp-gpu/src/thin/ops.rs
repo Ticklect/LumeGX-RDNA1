@@ -249,7 +249,6 @@ impl Ops {
     }
 
     /// The bytes the vectors hold room for.
-    #[cfg(test)]
     pub(super) fn capacity_bytes(&self) -> usize {
         self.ops.capacity() * size_of::<Op>()
             + self.words.capacity() * 8
@@ -265,7 +264,6 @@ impl Ops {
     }
 
     /// Emptied, and room past `bytes` given back.
-    #[cfg(test)]
     pub(super) fn clear_within(&mut self, bytes: usize) {
         self.clear();
         if self.capacity_bytes() > bytes {

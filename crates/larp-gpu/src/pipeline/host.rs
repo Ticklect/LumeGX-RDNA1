@@ -14,6 +14,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::PCSTR;
 
+mod live_records;
+
 use super::{Shader, Translated};
 use crate::host::host;
 
@@ -726,6 +728,8 @@ pub(crate) struct HostPipeline {
 /// group, by the [`HostPipeline`] that holds it.
 pub(crate) struct MeshRecords {
     pub(crate) cs: HostPipeline,
+    // The table only keeps a Weak. No driver object outlives ordinary graphics owners.
+    _live_cs: Option<Arc<NativeCs>>,
     pub(crate) record_bytes: u32,
     pub(crate) corners: u32,
     /// False with `LARP_SKINNED_RECORDS=compute` for a skinned mesh program: the compute pass
@@ -800,11 +804,40 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+type NativeCs = (ID3D12PipelineState, ID3D12RootSignature);
+static LIVE_RECORDS: live_records::LiveCache<NativeCs, 64> = live_records::LiveCache::new();
+static REUSE_COUNTS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+pub(super) fn records_cs_reuse_counts() -> [u64; 2] {
+    use std::sync::atomic::Ordering::Relaxed;
+    std::array::from_fn(|i| REUSE_COUNTS[i].load(Relaxed))
+}
+
+fn reuse_records_cs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RECORDS_CS_REUSE").is_ok_and(|v| v.trim() == "1"))
+}
+
+struct RecordBuild {
+    share: bool,
+    native: Option<Arc<NativeCs>>,
+}
+
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
+        Self::new_impl(shaders, g, quad, true)
+    }
+
+    /// Probe the driver's real cache time, not an in-process reuse hit.
+    pub(super) fn probe(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
+        Self::new_impl(shaders, g, false, false)
+    }
+
+    fn new_impl(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool, may_share: bool) -> Option<HostPipeline> {
         // The host's own time in it (`super::make::host_time`): less the translations and the
         // host's creation calls this thread makes meanwhile.
         let began = std::time::Instant::now();
@@ -814,9 +847,9 @@ impl HostPipeline {
         let made = if let Some(ms) = shaders.iter().find(|s| s.stage == "mesh")
             && ms.translated().is_some_and(|t| t.host.stage == larp_shader::HwStage::Cs)
         {
-            Self::records(ms, shaders, g, quad)
+            Self::records(ms, shaders, g, quad, may_share && reuse_records_cs() && !super::lost::makes_all())
         } else {
-            Self::make(shaders, g, quad, false)
+            Self::make(shaders, g, quad, None)
         };
         super::make::host_time(
             began.elapsed(),
@@ -833,6 +866,7 @@ impl HostPipeline {
         shaders: &[Arc<Shader>],
         g: Option<&GraphicsState>,
         quad: bool,
+        share_cs: bool,
     ) -> Option<HostPipeline> {
         let Some(g) = g else {
             return refuse("graphics state not kept (plain description)", shaders);
@@ -847,7 +881,8 @@ impl HostPipeline {
                 return None;
             }
         };
-        let cs = Self::make(std::slice::from_ref(ms), None, false, true)?;
+        let mut records = RecordBuild { share: share_cs, native: None };
+        let cs = Self::make(std::slice::from_ref(ms), None, false, Some(&mut records))?;
         // `LARP_SKINNED_RECORDS=ps`: a pixel program of the tester's in place of the title's.
         let own_ps = super::make::skinned_own_pixel(shaders).map(own_pixel);
         let ps = if let Some(own) = own_ps.as_ref() {
@@ -925,18 +960,27 @@ impl HostPipeline {
         });
         let mut stages = vec![vs];
         stages.extend(ps.cloned());
-        let mut draw = Self::make(&stages, Some(&g.for_records()), quad, false)?;
+        let mut draw = Self::make(&stages, Some(&g.for_records()), quad, None)?;
         draw.mesh = true;
         draw.name = format!("{shaders:?} as records");
         draw.records = Some(Box::new(MeshRecords {
             cs,
+            _live_cs: records.native,
             record_bytes: layout.record_bytes(),
             corners: layout.corners(),
             draw: !super::make::skinned_draw_skipped(shaders),
             writes_indices,
             indexed,
         }));
-        tracing::debug!(?shaders, record_bytes = layout.record_bytes(), "mesh records: pipeline made");
+        let (vertex_components, prim_components) = layout.components();
+        tracing::debug!(
+            ?shaders,
+            record_bytes = layout.record_bytes(),
+            corners = layout.corners(),
+            vertex_components,
+            prim_components,
+            "mesh records: pipeline made"
+        );
         Some(draw)
     }
 
@@ -946,7 +990,7 @@ impl HostPipeline {
         shaders: &[Arc<Shader>],
         g: Option<&GraphicsState>,
         quad: bool,
-        records_cs: bool,
+        records_cs: Option<&mut RecordBuild>,
     ) -> Option<HostPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
@@ -954,7 +998,7 @@ impl HostPipeline {
         super::blobs::label(format!("{shaders:?}"));
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
-            [cs] if cs.stage == "compute" || records_cs => Some(cs),
+            [cs] if cs.stage == "compute" || records_cs.is_some() => Some(cs),
             _ => None,
         };
         if compute.is_none()
@@ -1154,11 +1198,28 @@ impl HostPipeline {
         } else {
             denied_stages(&visible)
         };
-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some(), deny) {
-            Ok(root) => root,
+        let root_blob = match serialized_root(&params, &samplers, compute.is_some(), deny) {
+            Ok(bytes) => bytes,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
                 return None;
+            }
+        };
+        // Normal creation still validates the root before loading the code. An
+        // eligible records-CS hit reuses its exact native root as well as its PSO.
+        let create_root = || -> windows::core::Result<ID3D12RootSignature> {
+            // SAFETY: the serialized bytes remain live for CreateRootSignature.
+            unsafe { host.device.CreateRootSignature(0, &root_blob) }
+        };
+        let root = if records_cs.as_ref().is_some_and(|r| r.share) {
+            None
+        } else {
+            match create_root() {
+                Ok(root) => Some(root),
+                Err(e) => {
+                    tracing::warn!(error = %e, ?shaders, "host root signature: refused");
+                    return None;
+                }
             }
         };
         // Each stage's code, held until the pipeline is made (`super::kept`).
@@ -1173,27 +1234,50 @@ impl HostPipeline {
             })
         };
         if compute.is_some() {
-            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                // SAFETY: a borrowed pointer the description never releases.
-                pRootSignature: unsafe { std::mem::transmute_copy(&root) },
-                CS: code(0),
-                ..Default::default()
-            };
             let name = super::blobs::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let made = super::blobs::pipeline(
-                &name,
-                "compute",
-                // SAFETY: the description points at live data; the cached
-                // blob outlives the call.
-                |cached| unsafe {
-                    host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
-                },
-            );
-            let pso = match made {
-                Ok(pso) => pso,
+            let create = |root: &ID3D12RootSignature| {
+                let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    // SAFETY: transmute the borrowed COM value (not a reference
+                    // to the reference). The description never releases it.
+                    pRootSignature: unsafe { std::mem::transmute_copy(root) },
+                    CS: code(0),
+                    ..Default::default()
+                };
+                super::blobs::pipeline(
+                    &name,
+                    "compute",
+                    // SAFETY: the description points at live data; the cached
+                    // blob outlives the call.
+                    |cached| unsafe {
+                        host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+                    },
+                )
+            };
+            let made = if let Some(records) = records_cs.filter(|r| r.share) {
+                // All inputs of this D3D12 compute descriptor are represented here:
+                // exact device, root bytes and this immutable DXIL allocation. The
+                // cache hint is not shader state; other descriptor fields are defaults.
+                // Share ONLY the native pair: each variant still builds its own Stage
+                // and binding plan, VS/PS, and draw PSO just as without this switch.
+                use windows::core::Interface;
+                LIVE_RECORDS.get_or_build(host.device.as_raw() as usize, &codes[0], &root_blob, || {
+                    let root = create_root()?;
+                    create(&root).map(|pso| (pso, root))
+                }).map(|(native, hit)| {
+                    REUSE_COUNTS[usize::from(hit)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let pair = (native.0.clone(), native.1.clone());
+                    records.native = Some(native);
+                    pair
+                })
+            } else {
+                let root = root?;
+                create(&root).map(|pso| (pso, root))
+            };
+            let (pso, root) = match made {
+                Ok(pair) => pair,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                     host.log_messages();
@@ -1221,6 +1305,7 @@ impl HostPipeline {
                 records: None,
             });
         }
+        let root = root?; // only a records compute pipeline defers root creation
         let Some(g) = g else {
             return refuse("graphics state not kept (plain description)", shaders);
         };
@@ -1864,13 +1949,12 @@ pub(crate) fn denied_stages(visible: &[D3D12_SHADER_VISIBILITY]) -> D3D12_ROOT_S
     deny
 }
 
-fn root_signature(
-    device: &ID3D12Device,
+fn serialized_root(
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
     deny: D3D12_ROOT_SIGNATURE_FLAGS,
-) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+) -> windows::core::Result<Vec<u8>> {
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
@@ -1909,7 +1993,7 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        Ok(bytes.to_vec())
     }
 }
 

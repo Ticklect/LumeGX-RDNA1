@@ -29,18 +29,52 @@
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
 //!
+//! The rest (not asked for, not of the first lane) is governed beside the
+//! title ([`governor_allowance`]): on a host of eight logical processors or
+//! fewer, in play, one worker at a time and at most about half of one
+//! processor's time, the deferrable tiers (warm-known graphics, compute no
+//! dispatch asked for in earlier runs) left for the menu; on sixteen or
+//! more, four workers, so a backlog of thousands drains in minutes rather
+//! than beside the whole session; at the menu and while loading, more
+//! again. Within the rest, likelihood orders it ([`classify_rest`]): what a
+//! bind or an ask points at first ([`promote`], siblings of asked
+//! pipelines), then what earlier runs drew or dispatched, ordinary
+//! graphics, and the deferrable tiers last, the longest expected compile
+//! first within a tier. Stale entries (superseded in their lane, and
+//! undispatched compute still queued after ten minutes in play) are
+//! cancelled and counted, never made: a later bind, draw or dispatch
+//! queues such a pipeline again, ahead of the rest, so cancelling costs
+//! no picture, only the warming nobody used. What the title asks for is
+//! never governed, deferred or cancelled.
+//!
 //! With `LARP_PIPELINE_HOLD=drawn` ([`hold_drawn`]) the title is held only
 //! for the pipelines draws and dispatches of earlier runs asked for (the
 //! drawn list, `LARP_KEEP_DRAWN`, and the dispatched list), queued ahead of
 //! the rest ([`Queue`]'s first lane), those that take longest first
 //! (`super::took`). The rest is made after the hold, beside the title, by
-//! fewer workers at a lower priority ([`role`]), and before its end only
+//! the governor's allowance of workers at a lower priority, and before its end only
 //! where it takes no processor from the last ones held for ([`rest_workers`]).
+//!
+//! Cold first uses beside that queue (`LARP_PIPELINE_COLD_WAIT`, on unless
+//! `off`): what a draw or dispatch asks for is made in likelihood order, not
+//! the order asked ([`ask_rank`]: work whose loss lasts first, longest
+//! expected first; then scene draws expected inside their leave-out budget,
+//! shortest first; shadow and other kept work; slow leavable draws last,
+//! shortest first). With an unbounded wait, a title thread waiting for a worker helps
+//! make short asked-for graphics pipelines instead of idling
+//! ([`help_while_waiting`]), a leavable draw whose pipeline was warmed and
+//! released is made from its blob on the asking thread rather than queued
+//! behind the rest, and a pipeline left out by design is cancelled where it
+//! is queued instead of taking a worker and a place in the hold's count.
+//! First-use waits are counted by class and length either way
+//! ([`note_cold_wait`]), so the switch can be A/B'd from the log. This
+//! orders and bounds waits only: no pipeline is dropped that was not
+//! already left out, and no leave-out class is widened.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use super::Shader;
@@ -84,6 +118,35 @@ pub(crate) struct Pending {
     left: AtomicU64,
     /// Not made because it has a blob ([`super::lost`]).
     passed: AtomicBool,
+    /// Milliseconds its making is expected to take ([`expected_ms`]), set
+    /// when it is queued in the first lane or asked for; 0 until then.
+    expected_ms: AtomicU32,
+    /// Its rank among those asked for ([`ask_rank`]); set at the ask.
+    ask_rank: AtomicU8,
+    /// It was bumped to the front of those asked for ([`bump`]) since it
+    /// was last queued from nothing.
+    bumped: AtomicBool,
+    /// Cached drop reason (`larp_core::diag::reason` code, PR-1):
+    /// set once when left out or refused, read per dropped command.
+    /// 0 = not cached (still being made, or made).
+    reason: AtomicU8,
+    /// Left out by design and cancelled where it was queued ([`queue`]):
+    /// its answer stands in `made`, and it is queued no more.
+    cancelled: AtomicBool,
+    /// Left out by policy ([`left_out`]): no host pipeline is ever made
+    /// for it in this run, so its draws and dispatches are already
+    /// dropped. Set at one of two sites, whichever refuses it first:
+    /// in [`Pending::make`], before `made` is set to `None` there, and
+    /// in [`queue`]'s cancellation of a left-out pipeline, after its
+    /// `made.set(None)` has succeeded (that pipeline never reaches
+    /// `make`, so the verdict must be set where it is cancelled; and
+    /// only after the set succeeds, so a racing make that produced a
+    /// real pipeline is never fast-rejected). Read by the indirect
+    /// fast path (`crate::indirectfast`). Never set for a pipeline
+    /// that is merely refused, untranslated, or still being made:
+    /// verdict true means left out by policy, no host pipeline this
+    /// run.
+    policy_left_out: AtomicBool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -96,6 +159,14 @@ impl Pending {
     /// Its host pipeline, if it is made.
     pub(crate) fn made_now(&self) -> Option<&HostPipeline> {
         self.made.get()?.as_deref()
+    }
+
+    /// Whether it was left out by policy ([`left_out`]), so no host
+    /// pipeline will ever be made for it in this run. Set in
+    /// [`Pending::make`] or in [`queue`]'s left-out cancellation,
+    /// whichever refuses it first (see the field).
+    pub(crate) fn policy_left_out(&self) -> bool {
+        self.policy_left_out.load(Ordering::Relaxed)
     }
 
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
@@ -117,6 +188,12 @@ impl Pending {
             leavable: OnceLock::new(),
             left: AtomicU64::new(0),
             passed: AtomicBool::new(false),
+            expected_ms: AtomicU32::new(0),
+            ask_rank: AtomicU8::new(4),
+            bumped: AtomicBool::new(false),
+            reason: AtomicU8::new(0),
+            cancelled: AtomicBool::new(false),
+            policy_left_out: AtomicBool::new(false),
         }
     }
 
@@ -141,6 +218,12 @@ impl Pending {
             leavable: OnceLock::new(),
             left: AtomicU64::new(0),
             passed: AtomicBool::new(false),
+            expected_ms: AtomicU32::new(0),
+            ask_rank: AtomicU8::new(4),
+            bumped: AtomicBool::new(false),
+            reason: AtomicU8::new(0),
+            cancelled: AtomicBool::new(false),
+            policy_left_out: AtomicBool::new(false),
         }
     }
 
@@ -160,12 +243,15 @@ impl Pending {
         if self.made.get().is_some() {
             return;
         }
-        if let Some(why) = left_out(&self.shaders) {
+        if let Some((code, why)) = left_out_reason(&self.shaders) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
+            self.reason.store(code, Ordering::Relaxed);
+            // The verdict the indirect fast path reads: this decision is
+            // a function of the run's switches and the host's caps, both
+            // fixed for the run, so it cannot be unmade later.
+            self.policy_left_out.store(true, Ordering::Relaxed);
             let _ = self.made.set(None);
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
+            notify_completion(self);
             return;
         }
         let host = || match &self.base {
@@ -206,9 +292,7 @@ impl Pending {
                 !asked
             };
             if released {
-                let (lock, done) = &DONE;
-                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-                done.notify_all();
+                notify_completion(self);
                 return;
             }
             made = host();
@@ -227,6 +311,22 @@ impl Pending {
             asked
         };
         if keep {
+            if made.is_none() {
+                // Genuinely lost, split once: a shader that does not
+                // translate vs the host refusing the pipeline.
+                let untranslated = self
+                    .shaders
+                    .iter()
+                    .any(|s| matches!(s.translated.get(), Some(None)));
+                self.reason.store(
+                    if untranslated {
+                        larp_core::diag::reason::UNTRANSLATED
+                    } else {
+                        larp_core::diag::reason::HOST_REFUSED
+                    },
+                    Ordering::Relaxed,
+                );
+            }
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
             let _ = self.made.set(made.map(Box::new));
@@ -235,9 +335,7 @@ impl Pending {
             drop(made);
         }
         {
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
+            notify_completion(self);
         }
         self.say_left_out();
         #[cfg(feature = "diagnostics")]
@@ -404,6 +502,38 @@ pub(crate) fn note_dropped(p: &Pending) {
     );
 }
 
+/// Whether `p`'s host pipeline is made, being made, or refused: the
+/// release drop-reason classification (G2-01), without the waiting
+/// [`ready`] does and without allocating a reason string.
+/// The cached drop-reason code (0 = none cached).
+pub(crate) fn reason_code(p: &Pending) -> u8 {
+    p.reason.load(Ordering::Relaxed)
+}
+
+pub(crate) fn made_state(p: &Pending) -> u8 {
+    match p.made.get() {
+        Some(Some(_)) => 0,
+        None => 1,
+        Some(None) => 2,
+    }
+}
+
+/// Queue split snapshot for the five-second diagnostics summary
+/// (G6-01/02): requested entries, first-lane entries, rest entries,
+/// pipelines being made now, and the waiting total. Lane lengths can
+/// include stale entries a title thread claimed (passed over by
+/// [`Queue::pop`]); the waiting total is the exact count.
+pub(crate) fn queue_snapshot() -> [u64; 5] {
+    let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    [
+        queue.requested.len() as u64,
+        queue.first.len() as u64,
+        queue.rest.len() as u64,
+        making_now(),
+        waiting(),
+    ]
+}
+
 /// Why a pipeline has no host pipeline (diagnostics): its shaders that do
 /// not translate, else "refused" or "being made"; `None` if it has one.
 #[cfg(feature = "diagnostics")]
@@ -511,8 +641,8 @@ fn dispatched_list() -> &'static HashSet<String> {
 ///   and the compute pipelines dispatches of earlier runs asked for (of
 ///   2,682; all of them while none is listed), and what the title asks for
 ///   meanwhile. The rest is made after the hold, beside the title,
-///   by fewer workers at a lower priority ([`role`],
-///   `LARP_PIPELINE_BACKGROUND_THREADS`). A draw with one of them not made
+///   under the governor ([`governor_allowance`],
+///   `LARP_PIPELINE_BACKGROUND_THREADS` to fix its count). A draw with one of them not made
 ///   yet asks for it ahead of the rest and waits for it as with `all`
 ///   ([`ready`]); one that can be is left out for a frame instead where
 ///   `LARP_PIPELINE_WAIT_MS` asks for it ([`leave_out_wait`]).
@@ -534,7 +664,7 @@ fn hold_drawn() -> bool {
     *ON.get_or_init(|| {
         if hold_none() {
             tracing::info!(
-                background_workers = background_workers(),
+                background_workers = ?background_workers(),
                 "pipelines: the title is held for no pipeline, each draw and dispatch waits for its own, the rest is \
                  made in the background (LARP_PIPELINE_HOLD=none)"
             );
@@ -560,7 +690,7 @@ fn hold_drawn() -> bool {
             drawn,
             dispatched,
             every_compute_pipeline = dispatched == 0,
-            background_workers = background_workers(),
+            background_workers = ?background_workers(),
             "pipelines: the title is held for the pipelines draws and dispatches of earlier runs asked for, the \
              rest is made after it in the background (LARP_PIPELINE_HOLD=drawn)"
         );
@@ -585,19 +715,179 @@ fn parse_hold_none(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim().eq_ignore_ascii_case("none"))
 }
 
-/// `LARP_PIPELINE_BACKGROUND_THREADS` (1 to 32, default 2): the workers
-/// that make the rest after a `drawn` hold ([`role`]). Beside them one
-/// worker makes only what the title waits for.
-fn background_workers() -> usize {
-    static COUNT: OnceLock<usize> = OnceLock::new();
-    *COUNT.get_or_init(|| parse_background_workers(std::env::var("LARP_PIPELINE_BACKGROUND_THREADS").ok().as_deref()))
+/// `LARP_PIPELINE_BACKGROUND_THREADS` (1 to 32): how many workers may make
+/// the rest at once, whatever the governor would allow
+/// ([`governor_allowance`]). Unset, the governor chooses by the host's
+/// logical processors and whether the title is in play; a fixed two was
+/// wrong at both ends measured: on 4 cores/8 threads two lowest-priority
+/// compilers still take SMT siblings, cache and driver locks from every
+/// frame, and on 8 cores/16 threads two drained a 12,152-deep queue at
+/// single-digit pipelines a second beside a whole session.
+fn background_workers() -> Option<usize> {
+    static COUNT: OnceLock<Option<usize>> = OnceLock::new();
+    *COUNT.get_or_init(|| {
+        let asked = parse_background_workers(std::env::var("LARP_PIPELINE_BACKGROUND_THREADS").ok().as_deref());
+        if let Some(n) = asked {
+            tracing::info!(background_workers = n, "pipelines: the rest is made by this many workers at once, whatever the governor would allow (LARP_PIPELINE_BACKGROUND_THREADS)");
+        }
+        asked
+    })
 }
 
-fn parse_background_workers(value: Option<&str>) -> usize {
-    value.and_then(|v| v.trim().parse::<usize>().ok()).map_or(BACKGROUND_WORKERS, |n| n.clamp(1, 32))
+fn parse_background_workers(value: Option<&str>) -> Option<usize> {
+    value.and_then(|v| v.trim().parse::<usize>().ok()).map(|n| n.clamp(1, 32))
 }
 
+/// The background workers of before the governor, and with it off
+/// (`LARP_PIPELINE_GOVERNOR=off`, for an A/B on one PC).
 const BACKGROUND_WORKERS: usize = 2;
+
+/// Whether the drain governor stands (`LARP_PIPELINE_GOVERNOR=off` turns
+/// the budgeting, the deferral and the stale cancellation off; the
+/// ordering and the promotions stay, as they cost no processor).
+fn governor_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_governor(std::env::var("LARP_PIPELINE_GOVERNOR").ok().as_deref());
+        tracing::info!(on, processors = crate::threadpol::usable_processors(), "pipelines: the background drain governor (LARP_PIPELINE_GOVERNOR=off: the fixed background workers of before)");
+        on
+    })
+}
+
+fn parse_governor(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "no"))
+}
+
+/// What the governor allows the rest now: how many workers may make it at
+/// once, the share of one processor it may take over time (permille;
+/// `None`: no time budget beyond the concurrency), and whether the
+/// deferrable tiers ([`DEFER_TIER`]) may be taken at all.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Allowance {
+    concurrency: usize,
+    duty_permille: Option<u32>,
+    deferrable: bool,
+}
+
+/// The allowance for a host of `processors` logical processors, in play or
+/// at its menu/loading (`in_play` false, [`in_play`]), held at its menu
+/// for the queue or not (`holding`), with the explicit `asked` worker
+/// count if one was given. Asked-for and first-lane work is never under
+/// this: any worker takes it at once, so a draw that waits still finds
+/// the whole pool, and the workers no longer end after a hold only to be
+/// wanted again at a menu.
+fn governor_allowance(processors: usize, in_play: bool, holding: bool, asked: Option<usize>, on: bool) -> Allowance {
+    if holding {
+        // Held at the menu for these pipelines: every worker, as before.
+        // Beside a `drawn` hold's last held-for, [`rest_now`] still says
+        // how much of the rest runs.
+        return Allowance { concurrency: 32, duty_permille: None, deferrable: true };
+    }
+    if let Some(n) = asked {
+        return Allowance { concurrency: n, duty_permille: None, deferrable: true };
+    }
+    if !on {
+        return Allowance { concurrency: BACKGROUND_WORKERS, duty_permille: None, deferrable: true };
+    }
+    if !in_play {
+        // The menu and loading: the title has little to do, drain hard.
+        // Capped where the driver's compiles start to slow each other.
+        return Allowance { concurrency: (processors / 2).clamp(4, 8), duty_permille: None, deferrable: true };
+    }
+    match processors {
+        // 4 cores/8 threads and under: one compiler, about half of one
+        // processor over time, and nothing deferrable. The rest waits
+        // for a menu; what play actually asks for jumps it.
+        ..=8 => Allowance { concurrency: 1, duty_permille: Some(500), deferrable: false },
+        9..=15 => Allowance { concurrency: 2, duty_permille: None, deferrable: true },
+        // 8 cores/16 threads and over: spare processors exist; using
+        // them ends the contention window instead of stretching it.
+        _ => Allowance { concurrency: 4, duty_permille: None, deferrable: true },
+    }
+}
+
+/// The allowance now, by the host and the title's phase.
+fn allowance_now() -> Allowance {
+    governor_allowance(crate::threadpol::usable_processors(), in_play(), holding_input(), background_workers(), governor_on())
+}
+
+/// The governor's time budget as a debt: a rest compile charges what it
+/// took, the debt is forgiven at the duty rate, and no rest compile
+/// starts while debt stands. Charged on completion, so a pass-over that
+/// took nothing costs nothing; capped, so one compile of a minute does
+/// not pause the rest for two.
+struct Governor {
+    debt_ms: f64,
+    at: Option<Instant>,
+    /// The last allowance said in the log, with the phase it was of.
+    said: Option<(Allowance, bool)>,
+}
+
+static GOVERNOR: Mutex<Governor> = Mutex::new(Governor { debt_ms: 0.0, at: None, said: None });
+
+/// The most debt one compile may leave (ms): at half a processor, a
+/// pause of about four seconds after the longest compiles.
+const GOVERNOR_DEBT_CAP_MS: f64 = 2_000.0;
+/// The most credit idleness may bank (ms of debt below zero), so a long
+/// menu does not buy a burst in play.
+const GOVERNOR_CREDIT_CAP_MS: f64 = 500.0;
+
+impl Governor {
+    /// Forgives debt for the time since it was last looked at, at
+    /// `duty_permille` of one processor.
+    fn forgive(&mut self, now: Instant, duty_permille: u32) {
+        if let Some(at) = self.at {
+            let ms = now.duration_since(at).as_secs_f64() * 1000.0;
+            self.debt_ms = (self.debt_ms - ms * f64::from(duty_permille) / 1000.0).max(-GOVERNOR_CREDIT_CAP_MS);
+        }
+        self.at = Some(now);
+    }
+
+    fn may_start(&mut self, now: Instant, allowance: Allowance) -> bool {
+        match allowance.duty_permille {
+            None => true,
+            Some(duty) => {
+                self.forgive(now, duty);
+                self.debt_ms <= 0.0
+            }
+        }
+    }
+
+    fn charge(&mut self, now: Instant, allowance: Allowance, took: Duration) {
+        if let Some(duty) = allowance.duty_permille {
+            self.forgive(now, duty);
+            self.debt_ms = (self.debt_ms + took.as_secs_f64() * 1000.0).min(GOVERNOR_DEBT_CAP_MS);
+        }
+    }
+}
+
+/// Whether a rest compile may start now under the time budget, saying a
+/// change of allowance in the log (the queue's depth then).
+fn governor_may_start(allowance: Allowance) -> bool {
+    let mut governor = GOVERNOR.lock().unwrap_or_else(|e| e.into_inner());
+    let phase = (allowance, in_play());
+    if governor.said != Some(phase) {
+        governor.said = Some(phase);
+        tracing::info!(
+            processors = crate::threadpol::usable_processors(),
+            in_play = phase.1,
+            rest_workers_at_once = allowance.concurrency,
+            duty_permille = ?allowance.duty_permille,
+            deferrable = allowance.deferrable,
+            queued = waiting(),
+            "pipelines: the background drain governor's allowance"
+        );
+    }
+    governor.may_start(Instant::now(), allowance)
+}
+
+/// A rest compile took `took`: charged to the time budget where one stands.
+fn governor_charge(took: Duration) {
+    let allowance = allowance_now();
+    if allowance.duty_permille.is_some() {
+        GOVERNOR.lock().unwrap_or_else(|e| e.into_inner()).charge(Instant::now(), allowance, took);
+    }
+}
 
 /// Each worker's own thread handle (`OpenThread`, as a number; 0: none),
 /// by its index, never closed: a handle closed and its number taken again
@@ -644,41 +934,33 @@ fn raise_maker(p: &Pending) {
     }
 }
 
-/// What a pipeline worker makes ([`role`]).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Role {
-    /// Anything queued.
-    Any,
-    /// What the title asks for, and the first lane: not the rest.
-    Foreground,
-    /// Nothing: the worker ends.
-    Leave,
+// Pending is stable in its Arc. Shared stripes keep completion signalling
+// bounded in memory, without waking every unrelated pipeline waiter.
+type Completion = (Mutex<()>, Condvar);
+const COMPLETION_STRIPES: usize = 64;
+static DONE: [Completion; COMPLETION_STRIPES] =
+    [const { (Mutex::new(()), Condvar::new()) }; COMPLETION_STRIPES];
+
+fn completion(p: &Pending) -> &'static Completion {
+    let addr = std::ptr::from_ref(p).addr();
+    &DONE[((addr >> 5) ^ (addr >> 12)) % COMPLETION_STRIPES]
 }
 
-/// What worker `index` of `workers` makes: anything while the title is
-/// held, and with an `all` hold. After a `drawn` hold (`after_drawn`) worker
-/// 0 makes only what the title asks for and the first lane, so a draw that
-/// waits finds a worker free; the next `background` make the rest too (at a
-/// lower priority, `workers`), up to [`MORE_ASKED`] more do as worker 0 (a
-/// turn of the camera asks for several at once, and a draw left out meanwhile
-/// is not made by the title's thread); the others end. A single worker makes
-/// anything.
-fn role(index: usize, workers: usize, background: usize, after_drawn: bool) -> Role {
-    if !after_drawn || workers < 2 {
-        return Role::Any;
-    }
-    match index {
-        0 => Role::Foreground,
-        i if i <= background => Role::Any,
-        i if i <= background + MORE_ASKED => Role::Foreground,
-        _ => Role::Leave,
-    }
+fn notify_completion(p: &Pending) {
+    let (lock, done) = completion(p);
+    // A waiter checks made while holding the same mutex before it parks.
+    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    done.notify_all();
 }
 
-const MORE_ASKED: usize = 3;
-
-/// Signalled whenever a worker has made a pipeline.
-static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+/// The next reason for a required waiter to run without a notification.
+/// Only an uncapped waiter may help other jobs. Otherwise the deadline
+/// and the existing long-wait report are its only timers.
+fn next_wait(elapsed: Duration, max: Option<Duration>, next_report: Duration, poll_help: bool) -> Duration {
+    let until = max.map_or(next_report, |cap| cap.min(next_report));
+    let left = until.saturating_sub(elapsed);
+    if poll_help { left.min(Duration::from_millis(5)) } else { left }
+}
 
 /// Waiting allowed per title frame, over all threads.
 const WAIT_BUDGET: Duration = Duration::from_millis(500);
@@ -691,13 +973,25 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
+/// The governor's counts, said in its log line and at the drain's end:
+/// rest pipelines made by workers and their time, stale entries cancelled
+/// in their lane, undispatched compute cancelled after standing queued in
+/// play, and promotions (at a bind, of a sibling, by an ask).
+static REST_MADE: AtomicU64 = AtomicU64::new(0);
+static REST_MS: AtomicU64 = AtomicU64::new(0);
+static CANCELLED_STALE: AtomicU64 = AtomicU64::new(0);
+static CANCELLED_AGED: AtomicU64 = AtomicU64::new(0);
+static PROMOTED_BIND: AtomicU64 = AtomicU64::new(0);
+static PROMOTED_SIBLING: AtomicU64 = AtomicU64::new(0);
+static PROMOTED_ASK: AtomicU64 = AtomicU64::new(0);
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
-    if p.asked.load(Ordering::Relaxed) == u64::MAX
-        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-    {
+    let first_ask = p.asked.load(Ordering::Relaxed) == u64::MAX
+        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+    if first_ask {
         if let Some(base) = &p.base {
             // The next start makes the variant with its pipeline ([`listed`]).
             super::created::note_quad(&base.key);
@@ -713,17 +1007,41 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     if p.made.get().is_none() {
+        let began = Instant::now();
+        let state = p.queue_state.load(Ordering::Relaxed);
         start(p, REQUESTED);
         raise_maker(p);
+        if first_ask {
+            // What shares its pixel, mesh or compute program is likely
+            // asked soon (a camera turn, the next material): ahead of
+            // the rest, behind everything actually asked for.
+            promote_siblings(p, SIBLINGS_PROMOTED);
+            say_not_left_out(p);
+        }
         if let Some(budget) = leave_out_wait(p) {
             // Once: a compile of a second would cost every frame of it the wait.
             if p.asked.load(Ordering::Relaxed) == frame {
-                wait_budgeted(p, frame, budget);
+                // Warmed and released, it is made again from its blob in
+                // milliseconds: on this thread, not behind the queue for a
+                // worker the budget may not outlast. One a worker has
+                // taken already is waited for as before.
+                if !(cold_wait_on()
+                    && !p.computes()
+                    && (p.warmed.load(Ordering::Relaxed) || p.passed.load(Ordering::Relaxed))
+                    && claim(p))
+                {
+                    wait_budgeted(p, frame, budget);
+                } else {
+                    CLAIMED_WARM.fetch_add(1, Ordering::Relaxed);
+                    make_here(p);
+                }
             }
             if p.made.get().is_none() {
                 p.left.fetch_add(1, Ordering::Relaxed);
+                larp_core::diag::add(larp_core::diag::C::PipeLeftOut, 1);
             }
-        } else if waits_for_all() {
+        } else if waits_for_all() || !p.can_be_left_out() {
+            // Required compute and persistent writes cannot be recovered by redrawing next frame.
             wait_for(p, frame);
         } else if let Some(cap) = lasting_live_wait(p, frame) {
             wait_live(p, frame, cap);
@@ -734,6 +1052,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             } else if p.made.get().is_none() && p.draws_shadows() {
                 wait_shadow(p, frame);
             }
+        }
+        let waited = began.elapsed();
+        if waited >= Duration::from_millis(1) && in_play() {
+            note_cold_wait(p, waited, p.made.get().is_some(), state);
         }
     }
     p.made.get()?.as_deref()
@@ -776,9 +1098,11 @@ impl LeaveOut {
     }
 }
 
-/// Two frames at 60: most pipelines the driver has the code of are made by then, and a frame
-/// this late is hardly seen.
-const AUTO_WAIT: Duration = Duration::from_millis(33);
+/// One frame at 60, about a third of one at the frame rates the RDNA1
+/// logs show: most pipelines the driver has the code of are made by then,
+/// and a draw left out past it is drawn again next frame. (It was two
+/// frames; a hand-set 8 ms in one log lost no frame to it.)
+const AUTO_WAIT: Duration = Duration::from_millis(16);
 
 /// What `LARP_PIPELINE_WAIT_MS` asks for. Read once.
 fn wait_asked() -> LeaveOut {
@@ -805,6 +1129,282 @@ pub(super) fn leaves_out_where_slow() -> bool {
 fn leave_out_wait(p: &Pending) -> Option<Duration> {
     let budget = pipeline_wait_budget()?;
     (in_play() && p.can_be_left_out()).then_some(budget)
+}
+
+/// A first ask in play for a pipeline whose draws cannot be left out,
+/// where a wait budget stands for those that can: said (the first few,
+/// then at powers of two), and waited for as before. There is no
+/// quality-preserving fallback to bound this wait with: dropping a
+/// dispatch, a shadow caster, a reflection or a bake loses work later
+/// frames read and do not redraw, so the bound applies only where the
+/// fallback is the same draw next frame ([`Pending::can_be_left_out`]).
+/// What bounds these instead is that they are asked for ahead of the
+/// whole rest, their maker is raised, and their siblings were promoted
+/// at the bind and the ask ([`promote`], [`promote_siblings`]), so the
+/// compile is usually already running or done.
+fn say_not_left_out(p: &Pending) {
+    if pipeline_wait_budget().is_none() || !in_play() || p.can_be_left_out() {
+        return;
+    }
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let nth = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+    if nth <= 16 || nth.is_power_of_two() {
+        tracing::info!(
+            compute = p.computes(),
+            lasting = p.lasting(),
+            shadows = p.draws_shadows(),
+            queued = waiting(),
+            nth,
+            "pipeline: first asked in play and not left out (dropping it would lose work later frames \
+             read); queued ahead of the rest and waited for"
+        );
+    }
+}
+
+/// A list first binds `p` (`super::bound`): ahead of the rest it goes,
+/// behind everything a draw or dispatch actually asked for, and its
+/// siblings with it ([`promote_siblings`]). A bind is usually a draw in
+/// the same list or an earlier pass (shadow, depth, cull), so the compile
+/// gets that much of a head start instead of beginning at the draw that
+/// blocks on it; a pipeline bound and never drawn costs one compile the
+/// rest would have done anyway. Once per pipeline (the caller's first
+/// bind), and a single atomic check where it is made already.
+pub(crate) fn promote(p: &Arc<Pending>) {
+    if p.made.get().is_some() || p.shaders.is_empty() || super::skipped_shader(&p.shaders).is_some() {
+        return;
+    }
+    let before = p.queue_state.load(Ordering::Relaxed);
+    // Not one of the first lane: it stands ahead of the rest already, and
+    // promoting it would put it under the governor with the rest.
+    if (before == QUEUED && !p.first.load(Ordering::Relaxed)) || before == NOT_QUEUED {
+        start(p, PREFETCH);
+        if p.queue_state.load(Ordering::Relaxed) == PREFETCH {
+            PROMOTED_BIND.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    // Fewer than at an ask: a bind is a weaker word, and a scene cut
+    // binds hundreds in a frame.
+    promote_siblings(p, 2);
+}
+
+/// The rest by the pixel, mesh or compute program it shares: what an ask
+/// or a bind promotes beside itself ([`promote_siblings`]). Weak, and
+/// only of the rest: a pipeline of the first lane needs no promotion.
+/// The vertex program is left out: half the title shares a handful, and
+/// they say nothing about what is drawn next.
+struct Siblings {
+    list: Vec<std::sync::Weak<Pending>>,
+    /// Where the next look starts, so a program shared by thousands is
+    /// walked over successive asks, not rescanned from the top each time.
+    cursor: usize,
+}
+
+static SIBLINGS: Mutex<Option<HashMap<String, Siblings>>> = Mutex::new(None);
+
+/// The programs of `p` that name its siblings.
+fn sibling_programs(p: &Pending) -> impl Iterator<Item = &str> {
+    p.shaders.iter().filter(|s| matches!(s.stage, "pixel" | "mesh" | "compute")).map(|s| s.hash.as_str())
+}
+
+/// `p` joined the rest: remembered under its programs for promotion.
+fn index_sibling(p: &Arc<Pending>) {
+    let mut held = SIBLINGS.lock().unwrap_or_else(|e| e.into_inner());
+    let by_program = held.get_or_insert_with(HashMap::new);
+    for hash in sibling_programs(p) {
+        by_program
+            .entry(hash.to_owned())
+            .or_insert_with(|| Siblings { list: Vec::new(), cursor: 0 })
+            .list
+            .push(Arc::downgrade(p));
+    }
+}
+
+/// How many siblings one ask or bind promotes, and how many entries of a
+/// program's list it looks at to find them: a camera turn asks for
+/// several pipelines at once, each promoting a few, and no recording
+/// thread walks a list of thousands.
+const SIBLINGS_PROMOTED: usize = 8;
+const SIBLINGS_LOOKED_AT: usize = 128;
+
+/// Promotes up to `cap` of the rest that share a program with `p` ahead
+/// of the rest ([`PREFETCH`]), behind everything asked for.
+fn promote_siblings(p: &Arc<Pending>, cap: usize) {
+    let mut candidates: Vec<Arc<Pending>> = Vec::new();
+    {
+        let mut held = SIBLINGS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(by_program) = held.as_mut() else { return };
+        for hash in sibling_programs(p) {
+            let Some(siblings) = by_program.get_mut(hash) else { continue };
+            let len = siblings.list.len();
+            if len == 0 {
+                continue;
+            }
+            let mut looked = 0;
+            while looked < SIBLINGS_LOOKED_AT.min(len) && candidates.len() < cap {
+                let at = siblings.cursor % len;
+                siblings.cursor = at + 1;
+                looked += 1;
+                if let Some(sibling) = siblings.list[at].upgrade()
+                    && !Arc::ptr_eq(&sibling, p)
+                    && sibling.queue_state.load(Ordering::Relaxed) == QUEUED
+                    && sibling.made.get().is_none()
+                    && !candidates.iter().any(|c| Arc::ptr_eq(c, &sibling))
+                {
+                    candidates.push(sibling);
+                }
+            }
+            if candidates.len() >= cap {
+                break;
+            }
+        }
+    }
+    for sibling in candidates {
+        start(&sibling, PREFETCH);
+        if sibling.queue_state.load(Ordering::Relaxed) == PREFETCH {
+            PROMOTED_SIBLING.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// `LARP_PIPELINE_COLD_WAIT`: the cold first-use ordering, helping and
+/// cancellation at the head of this module. On unless `off`/`0`; off is the
+/// order asked, waits that only wait, and left-out pipelines queued to be
+/// refused by a worker. The wait counts ([`note_cold_wait`]) are kept
+/// either way, for the A/B.
+fn cold_wait_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_cold_wait(std::env::var("LARP_PIPELINE_COLD_WAIT").ok().as_deref());
+        tracing::info!(on, "pipelines: cold first-use ordering and helping (LARP_PIPELINE_COLD_WAIT=off: as before)");
+        on
+    })
+}
+
+fn parse_cold_wait(value: Option<&str>) -> bool {
+    !value.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+}
+
+/// A leavable draw expected inside this is a quick win among those asked
+/// for: made before shadow and other kept work, it is drawn this frame for
+/// a delay no kept pipeline can feel (about the leave-out budget).
+const QUICK_LEAVABLE_MS: u32 = 32;
+
+/// Where `p`, asked for now and expected to take `expected` ms, stands
+/// among those asked for ([`Queue::push`]), likeliest to matter first:
+///
+/// 1. lasting work (a dispatch, the bake): dropped, its loss is kept by
+///    later frames, so it is never left to wait behind a draw that can be
+///    left out for a frame; longest expected first, so the tail of a cold
+///    burst is begun while the other workers clear the short ones.
+/// 2. leavable scene draws expected within [`QUICK_LEAVABLE_MS`], shortest
+///    first: the most of them drawn inside the frame's leave-out budget.
+/// 3. shadow draws (a caster dropped stays missing from a kept map), then
+/// 4. other kept work (reflections and the like), longest first as 1.
+/// 5. slow leavable draws, shortest first: they are left out meanwhile,
+///    which a frame redraws, and shortest first ends the pop-in of the
+///    most of them soonest once the kept work is made.
+fn ask_rank(p: &Pending, expected: u32) -> u8 {
+    rank_of(p.lasting(), p.draws_shadows(), p.can_be_left_out(), expected)
+}
+
+fn rank_of(lasting: bool, shadow: bool, leavable: bool, expected: u32) -> u8 {
+    match (lasting, shadow, leavable) {
+        (true, _, _) => 1,
+        (_, _, true) if expected <= QUICK_LEAVABLE_MS => 2,
+        (_, true, _) => 3,
+        (_, _, true) => 5,
+        _ => 4,
+    }
+}
+
+/// Whether those of `rank` go longest expected first ([`ask_rank`]); the
+/// leavable ranks go shortest first.
+fn longest_first(rank: u8) -> bool {
+    matches!(rank, 1 | 3 | 4)
+}
+
+/// First-use waits in play by class (lasting, shadow, leavable, other) and
+/// length (<4, <16, <50, <250, <1000 ms, longer), their milliseconds, and
+/// those that ended with the pipeline still not made; the queue state the
+/// pipeline stood in when first asked for; and what the cold-wait work did:
+/// pipelines a waiting thread helped make and their milliseconds, leavable
+/// pipelines made from their blob on the asking thread, pipelines left out
+/// by design cancelled where queued, and stale queue entries passed over.
+static COLD_WAITS: [AtomicU64; 24] = [const { AtomicU64::new(0) }; 24];
+static COLD_MS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static COLD_LEFT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static COLD_STATE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static HELPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static CLAIMED_WARM: AtomicU64 = AtomicU64::new(0);
+static CANCELLED_LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+static STALE_ENTRIES: AtomicU64 = AtomicU64::new(0);
+
+fn cold_class(p: &Pending) -> usize {
+    if p.lasting() {
+        0
+    } else if p.draws_shadows() {
+        1
+    } else if p.can_be_left_out() {
+        2
+    } else {
+        3
+    }
+}
+
+fn cold_bucket(waited: Duration) -> usize {
+    [4, 16, 50, 250, 1000].iter().position(|&ms| waited < Duration::from_millis(ms)).unwrap_or(5)
+}
+
+/// Counts a first-use wait in play ([`ready`]) and says the counts at most
+/// every 30 s while they grow: the cold cohort's waits by what could not be
+/// dropped, which the queue-depth lines alone do not say.
+fn note_cold_wait(p: &Pending, waited: Duration, made: bool, state: u8) {
+    let class = cold_class(p);
+    COLD_WAITS[class * 6 + cold_bucket(waited)].fetch_add(1, Ordering::Relaxed);
+    COLD_MS[class].fetch_add(waited.as_millis() as u64, Ordering::Relaxed);
+    if !made {
+        COLD_LEFT[class].fetch_add(1, Ordering::Relaxed);
+    }
+    if let Some(at) = COLD_STATE.get(usize::from(state)) {
+        at.fetch_add(1, Ordering::Relaxed);
+    }
+    static SAID: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(30) {
+        return;
+    }
+    *said = Some(Instant::now());
+    drop(said);
+    let by_class = |counts: &[AtomicU64; 24]| {
+        ["lasting", "shadow", "leavable", "other"]
+            .iter()
+            .enumerate()
+            .map(|(c, name)| {
+                let buckets: Vec<String> =
+                    counts[c * 6..c * 6 + 6].iter().map(|n| n.load(Ordering::Relaxed).to_string()).collect();
+                format!("{name} [{}] {} ms, {} left", buckets.join("/"), COLD_MS[c].load(Ordering::Relaxed), COLD_LEFT[c].load(Ordering::Relaxed))
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    tracing::info!(
+        waits = %by_class(&COLD_WAITS),
+        state_at_ask = format_args!(
+            "not queued {}/queued {}/prefetch {}/asked {}/making {}",
+            COLD_STATE[0].load(Ordering::Relaxed),
+            COLD_STATE[1].load(Ordering::Relaxed),
+            COLD_STATE[2].load(Ordering::Relaxed),
+            COLD_STATE[3].load(Ordering::Relaxed),
+            COLD_STATE[4].load(Ordering::Relaxed)
+        ),
+        helped = HELPED[0].load(Ordering::Relaxed),
+        helped_ms = HELPED[1].load(Ordering::Relaxed),
+        claimed_warm = CLAIMED_WARM.load(Ordering::Relaxed),
+        cancelled_left_out = CANCELLED_LEFT_OUT.load(Ordering::Relaxed),
+        stale_entries = STALE_ENTRIES.load(Ordering::Relaxed),
+        being_made = waiting(),
+        "pipelines: cold first-use waits in play by class and length (<4/<16/<50/<250/<1000/longer ms), since the start"
+    );
 }
 
 /// Whether the world runs: its render phases are built (where this build's are known) and the
@@ -897,19 +1497,10 @@ fn made_so_far() -> u64 {
 /// "host pipelines: all made" line).
 static SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Waits for `p` until it is made: on this thread if no worker has taken
-/// it, else until the worker is done. The watchdog is fed meanwhile
-/// ([`feeder`]).
-///
-/// A compute pipeline is made here too, not put at the front of the queue
-/// for a worker: in one cold run a thread that waited hid the title's next
-/// dispatch, so one pipeline was made at a time (240 compute
-/// pipelines, one or two in flight, 7 of the 8 workers idle). With every
-/// pipeline queued at creation ([`created`]) the workers are all busy, and
-/// a pipeline put at the front waited for one of them to come free; made
-/// here, the title's next need is a compiler of its own beside the
-/// workers. (The budgeted waits leave compute to the workers: a compile
-/// can take many seconds, and those waits can end.)
+/// Wait for a required pipeline, feeding the watchdog when available. With
+/// a configured deadline only pool workers enter the driver. With no cap
+/// the requester may claim the target, or help another short graphics job
+/// instead of idling behind the worker compiling its target.
 fn wait_for(p: &Arc<Pending>, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait until made");
     feeder();
@@ -938,12 +1529,40 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         make_here(p);
     } else {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
-        let (lock, done) = &DONE;
-        let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut said = Duration::from_secs(60);
+        let mut helps = 0;
         while p.made.get().is_none() {
-            held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
-            if started.elapsed() >= said {
+            if wait_over(started.elapsed(), pipeline_wait_max()) {
+                // Recheck after the clock: normal completion at the deadline
+                // wins. No synthetic PSO and no silent loss of required work.
+                if p.made.get().is_some() {
+                    break;
+                }
+                crate::host::fail_pipeline(format_args!(
+                    "pipeline {} is still pending after {} s; ending the run rather than omitting its draw or dispatch",
+                    p.key, started.elapsed().as_secs()
+                ));
+            }
+            // A worker is making it and this thread would only idle, in a
+            // cold burst for seconds: make short asked-for graphics
+            // pipelines meanwhile ([`help_while_waiting`]), checking for
+            // this one between each. Never while the workers are held
+            // back for the driver probe ([`Alone`]), whose few makes must
+            // stand alone, and never a compute pipeline, whose compile
+            // could hold this thread long past this pipeline's making.
+            if cold_wait_on()
+                && helps < HELP_MOST
+                && started.elapsed() >= HELP_AFTER
+                && !HOLD_BACK.load(Ordering::Relaxed)
+                && help_while_waiting(p)
+            {
+                helps += 1;
+                continue;
+            }
+            let cap = pipeline_wait_max();
+            let poll_help = cap.is_none() && cold_wait_on() && helps < HELP_MOST;
+            until_made(p, next_wait(started.elapsed(), cap, said, poll_help));
+            if p.made.get().is_none() && started.elapsed() >= said {
                 said *= 2;
                 tracing::warn!(
                     s = started.elapsed().as_secs(),
@@ -985,6 +1604,36 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     } else {
         IN_WAIT.fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+/// A wait this long with a worker making the pipeline is a cold one worth
+/// helping in; shorter, the worker is nearly done and the queue's own order
+/// should stand. One wait helps at most [`HELP_MOST`] pipelines, each
+/// expected within [`HELP_EXPECTED_MS`], so helping cannot turn one wait
+/// into an unbounded compile shift on a title thread.
+const HELP_AFTER: Duration = Duration::from_millis(25);
+const HELP_MOST: u32 = 32;
+const HELP_EXPECTED_MS: u32 = 250;
+
+/// Makes one short asked-for or first-lane graphics pipeline on this
+/// waiting thread ([`Queue::pop_help`]); whether there was one. What it
+/// makes is work a draw or dispatch already asked for or the hold is for,
+/// so it is likelier needed soon than anything of the rest, and every one
+/// made is one fewer cold wait behind this one.
+fn help_while_waiting(target: &Arc<Pending>) -> bool {
+    if !inline_compiles_allowed(pipeline_wait_max()) {
+        return false;
+    }
+    let job = {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        queue.pop_help(target)
+    };
+    let Some(job) = job else { return false };
+    let began = Instant::now();
+    make_here(&job);
+    HELPED[0].fetch_add(1, Ordering::Relaxed);
+    HELPED[1].fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
+    true
 }
 
 /// Waits for pipelines in play since the last line: how many, how many the waiting thread made
@@ -1107,16 +1756,46 @@ fn feeder() {
     STARTED.call_once(|| {
         let spawned = std::thread::Builder::new().name("larp-watchdog-feed".into()).spawn(|| {
             let mut fed = false;
+            // When pipelines last finished being made, for the stall
+            // bound below: feeding while nothing finishes masks a hung
+            // compiler or driver for good.
+            let mut progress = FINISHED.load(Ordering::Relaxed) + made_so_far();
+            let mut progressed = Instant::now();
+            let mut stall_said = false;
             loop {
                 std::thread::sleep(Duration::from_millis(500));
                 let at = HEARTBEAT.load(Ordering::Relaxed);
-                if at != 0
-                    && (queue_feeds()
-                        || IN_WAIT.load(Ordering::Relaxed) != 0
-                        || AT_PHASES.load(Ordering::Relaxed)
-                        || CARD_WAITS.load(Ordering::Relaxed) != 0
-                        || feeds_always())
-                {
+                let now_progress = FINISHED.load(Ordering::Relaxed) + made_so_far();
+                if now_progress != progress {
+                    progress = now_progress;
+                    progressed = Instant::now();
+                    stall_said = false;
+                }
+                // A card wait has its own bound (`host::wait_card`) and
+                // validation frames say nothing the watchdog should
+                // judge; those feed regardless. Queue and pipeline
+                // waits feed only while pipelines finish: past the
+                // bound (and a minute's grace for the bounded waits
+                // themselves to give up) the watchdog is left to end a
+                // run whose compiles are hung, said once.
+                let always = CARD_WAITS.load(Ordering::Relaxed) != 0 || feeds_always();
+                let for_pipelines = queue_feeds()
+                    || IN_WAIT.load(Ordering::Relaxed) != 0
+                    || AT_PHASES.load(Ordering::Relaxed);
+                if !for_pipelines {
+                    progressed = Instant::now();
+                }
+                let stalled = for_pipelines && !always && feed_stalled(progressed.elapsed(), pipeline_wait_max());
+                if stalled && !stall_said {
+                    stall_said = true;
+                    tracing::error!(
+                        s = progressed.elapsed().as_secs(),
+                        being_made = waiting(),
+                        "title's watchdog: no pipeline has finished in this long; it is no \
+                         longer fed for the queue (LARP_PIPELINE_WAIT_MAX_S=0 feeds however long)"
+                    );
+                }
+                if at != 0 && (always || (for_pipelines && !stalled)) {
                     // SAFETY: the heartbeat of this build of the title
                     // (`larp_loader::watchdog_heartbeat`), an aligned
                     // 8-byte value in its mapped data; the title only
@@ -1212,12 +1891,24 @@ fn queue_feeds() -> bool {
 ///   quarter of any long stretch.
 const LASTING_BANK: Duration = Duration::from_secs(8);
 
-/// Puts `p`, asked for and not taken by a worker yet, at the front of the queue.
+/// Puts `p`, asked for and not taken by a worker yet, at the front of the
+/// queue: once for this queueing. A lasting or shadow wait asks again
+/// every frame its pipeline is not made, and each ask used to queue
+/// another duplicate at the front: the lane grew without bound behind a
+/// slow compile, every pop scanned the stale entries, and the last
+/// bumped went first. The entry further back is passed over (and counted
+/// stale, [`STALE_ENTRIES`]) once a worker has taken the front one.
 fn bump(p: &Arc<Pending>) {
+    if p.bumped.swap(true, Ordering::Relaxed) {
+        return;
+    }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
         // The entry further back is passed over once a worker has taken it.
-        queue.requested.push_front(p.clone());
+        // `bumped` was claimed above, so the queue inserts unconditionally.
+        queue.bump(p, false);
+    } else {
+        p.bumped.store(false, Ordering::Relaxed);
     }
 }
 
@@ -1241,9 +1932,12 @@ fn bump(p: &Arc<Pending>) {
 /// and no worker has taken it ([`Queue::pop`] passes it over then); whether
 /// it did.
 fn claim(p: &Pending) -> bool {
+    if !inline_compiles_allowed(pipeline_wait_max()) {
+        return false;
+    }
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let state = p.queue_state.load(Ordering::Relaxed);
-    if state != QUEUED && state != REQUESTED {
+    if state != QUEUED && state != PREFETCH && state != REQUESTED {
         return false;
     }
     p.queue_state.store(MAKING, Ordering::Relaxed);
@@ -1262,12 +1956,95 @@ fn make_here(p: &Pending) {
     finished(p);
 }
 
+/// With a deadline all compiles run on the worker pool. Rust cannot
+/// interrupt a synchronous driver call; the deadline bounds the caller's
+/// wait, not the driver's compile or the subsequent failure reporting.
+fn inline_compiles_allowed(max: Option<Duration>) -> bool {
+    max.is_none()
+}
+
+/// Maximum wait for a required pipeline and maximum period without worker
+/// progress during preload. An explicit zero selects unbounded waits.
+fn parse_pipeline_wait_max(value: Option<&str>) -> Option<Duration> {
+    match value.map(str::trim) {
+        None | Some("") => Some(Duration::from_secs(300)),
+        Some("0") => None,
+        Some(v) => v
+            .parse::<u64>()
+            .ok()
+            .map(|s| Duration::from_secs(s.max(10)))
+            .or(Some(Duration::from_secs(300))),
+    }
+}
+
+fn pipeline_wait_max() -> Option<Duration> {
+    static MAX: OnceLock<Option<Duration>> = OnceLock::new();
+    *MAX.get_or_init(|| parse_pipeline_wait_max(std::env::var("LARP_PIPELINE_WAIT_MAX_S").ok().as_deref()))
+}
+
+/// Whether a pipeline wait that has lasted `elapsed` is over its bound
+/// ([`parse_pipeline_wait_max`]); no bound, never.
+fn wait_over(elapsed: Duration, max: Option<Duration>) -> bool {
+    max.is_some_and(|max| elapsed >= max)
+}
+
+/// Whether the watchdog has been fed for pipelines for `elapsed` with
+/// nothing finishing, past the bound and a minute's grace for the
+/// bounded waits to give up first ([`feeder`]).
+fn feed_stalled(elapsed: Duration, max: Option<Duration>) -> bool {
+    max.is_some_and(|max| elapsed >= max.saturating_add(Duration::from_secs(60)))
+}
+
+/// A panic's message, for the line that says a pipeline was not made.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s
+    } else {
+        "no message"
+    }
+}
+
+/// Pipelines whose making panicked and was contained ([`make_timed`]).
+static PANICKED: AtomicU64 = AtomicU64::new(0);
+
 /// Makes `p`, and keeps what it took: for the next start's order, and for the line at the hold's
 /// end (`super::took`).
+///
+/// A panic in the making (the translator, the host's creation) is
+/// contained here, where every making passes: uncontained it killed
+/// the worker (or the title thread that claimed the pipeline), left
+/// `made` unset and the queue state at making for good, and every
+/// draw that waited for it stood in [`wait_for`] with the watchdog
+/// fed for it — a hang nothing said. Contained, the pipeline stands
+/// as not made, as a host refusal does: its draws and dispatches are
+/// dropped, said here with the panic, the worker goes on to the next
+/// pipeline, and no placeholder is drawn in its place. (A hang inside
+/// the driver's compile is not a panic; the bounded waits and the
+/// feeder's stall bound report it; they cannot interrupt the driver.)
 fn make_timed(p: &Pending, of_rest: bool) {
     let (began, began_ms, driver) = (Instant::now(), held_ms(), super::blobs::creation_here_us());
     super::lost::here();
-    p.make();
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.make())) {
+        PANICKED.fetch_add(1, Ordering::Relaxed);
+        tracing::error!(
+            pipeline = %p.key,
+            panic = panic_message(&*payload),
+            shaders = ?p.shaders,
+            "pipeline: its making panicked; it stands as not made and its draws and \
+             dispatches are dropped"
+        );
+        // The diag drop-reason cache: a panicked making is a refusal,
+        // not an unnamed one.
+        p.reason.store(larp_core::diag::reason::HOST_REFUSED, Ordering::Relaxed);
+        if p.made.get().is_none() {
+            let _ = p.made.set(None);
+        }
+        p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        notify_completion(p);
+    }
+    larp_core::diag::compile_done(began.elapsed().as_micros() as u64);
     let us = super::blobs::creation_here_us() - driver;
     if let Some(how) = super::lost::here() {
         let from_blob = how == super::lost::How::Blob;
@@ -1385,7 +2162,7 @@ static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 /// Waits until `p` is made or `left` has passed.
 fn until_made(p: &Pending, left: Duration) {
     let started = Instant::now();
-    let (lock, done) = &DONE;
+    let (lock, done) = completion(p);
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() {
         let rest = left.saturating_sub(started.elapsed());
@@ -1446,12 +2223,72 @@ fn quad_history_of(value: Option<&str>) -> bool {
 /// shaders is skipped (`LARP_SKIP_PIPELINES`).
 fn queue(p: &Arc<Pending>) {
     // One made and released already has its blob: its first draw makes it.
-    if p.warmed.load(Ordering::Relaxed) {
+    if p.warmed.load(Ordering::Relaxed) || p.cancelled.load(Ordering::Relaxed) {
+        return;
+    }
+    // Left out by design (the ray-traced reflections on a card without ray
+    // queries, the fog's local lights, a crash workaround: about a
+    // thousand pipelines): cancelled here, where it is queued, with the
+    // same answer a worker would have given it. It takes no worker, no
+    // place in the hold's count and no wait at its first draw, and nothing
+    // that would have been drawn is lost: it was never going to be made.
+    if cold_wait_on()
+        && p.made.get().is_none()
+        && p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED
+        && let Some((code, why)) = left_out_cached(p)
+    {
+        if p.made.set(None).is_ok() {
+            // The verdict the indirect fast path reads: cancelled here,
+            // `make` will never run to set it. After the set succeeds,
+            // not before, so a racing make that produced a real
+            // pipeline cannot be fast-rejected in the window.
+            p.policy_left_out.store(true, Ordering::Relaxed);
+            // The diag drop-reason cache too: `make` will never run to
+            // set it, and cancelled drops must split by arm, not land
+            // in the refused-without-reason bucket.
+            p.reason.store(code, Ordering::Relaxed);
+            p.cancelled.store(true, Ordering::Relaxed);
+            let nth = CANCELLED_LEFT_OUT.fetch_add(1, Ordering::Relaxed) + 1;
+            if nth <= 16 || nth.is_power_of_two() {
+                tracing::info!(pipeline = %p.key, reason = why, nth, "pipeline: left out, cancelled where queued");
+            }
+            notify_completion(p);
+        }
         return;
     }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
         start(p, QUEUED);
     }
+}
+
+/// [`left_out`] by shader, remembered: every pipeline the title creates
+/// and the list names is asked at [`queue`], on the creating and listing
+/// threads, and pipelines share their shaders many times over, so the
+/// name scans in [`left_out`] are done once a shader, not once a pipeline.
+/// Every reason there is a property of one shader, so asking shader by
+/// shader gives the same answer.
+fn left_out_cached(p: &Pending) -> Option<(u8, &'static str)> {
+    static CACHE: RwLock<Option<HashMap<String, Option<(u8, &'static str)>>>> = RwLock::new(None);
+    for shader in &p.shaders {
+        let key = format!("{} {}", shader.stage, shader.hash);
+        let known = CACHE.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|c| c.get(&key).copied());
+        let why = match known {
+            Some(why) => why,
+            None => {
+                let why = left_out_reason(std::slice::from_ref(shader));
+                CACHE
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_or_insert_with(HashMap::new)
+                    .insert(key, why);
+                why
+            }
+        };
+        if why.is_some() {
+            return why;
+        }
+    }
+    None
 }
 
 /// At the title's creation of a pipeline: the one with its key, queued for
@@ -1615,7 +2452,7 @@ fn probe_driver(list: &[super::created::Listed], stored: &mut super::created::Li
         tries += 1;
         let driver = super::blobs::creation_here_us();
         super::lost::here();
-        drop(HostPipeline::new(&p.shaders, p.graphics.as_deref(), false));
+        drop(HostPipeline::probe(&p.shaders, p.graphics.as_deref()));
         let took = Duration::from_micros(super::blobs::creation_here_us() - driver);
         // Only what the driver has seen before says something.
         if super::lost::here().is_some_and(|how| how != super::lost::How::New) && super::lost::tried(ms, took) {
@@ -1698,8 +2535,8 @@ fn held_ms() -> u64 {
     HELD_FROM.get().map_or(0, |at| at.elapsed().as_millis() as u64)
 }
 
-/// A `drawn` hold is over ([`hold_drawn`]): the workers take their roles
-/// after it ([`role`]).
+/// A `drawn` hold is over ([`hold_drawn`]): the governor's in-play
+/// allowance stands after it, once the world runs ([`in_play`]).
 static DRAWN_RELEASED: AtomicBool = AtomicBool::new(false);
 
 /// Whether the title gets no input yet: from its first creation of a
@@ -1748,12 +2585,37 @@ pub fn wait_until_all_made() {
     let waiting = counted.load(Ordering::Relaxed);
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
+    // Bounded by progress, not by the queue's size: a batch of tens of
+    // thousands finishes some every second, so standing this long with
+    // nothing finishing is a hung compiler, not a big batch. Giving up
+    // is said; draws then wait for their pipelines boundedly
+    // ([`wait_for`]); a required draw is not lost to a preload timeout.
+    let mut preload_timed_out = false;
+    let mut progress = FINISHED.load(Ordering::Relaxed);
+    let mut progressed = Instant::now();
     while counted.load(Ordering::Relaxed) > 0 {
         std::thread::sleep(Duration::from_millis(50));
+        let now = FINISHED.load(Ordering::Relaxed);
+        if now != progress {
+            progress = now;
+            progressed = Instant::now();
+        } else if wait_over(progressed.elapsed(), pipeline_wait_max()) {
+            tracing::error!(
+                s = progressed.elapsed().as_secs(),
+                still_queued = counted.load(Ordering::Relaxed),
+                "pipelines: nothing has finished in this long; the title is no longer held \
+                 for them (LARP_PIPELINE_WAIT_MAX_S=0 waits however long)"
+            );
+            preload_timed_out = true;
+            break;
+        }
     }
     AT_PHASES.store(false, Ordering::Relaxed);
     if !PHASES_DONE.swap(true, Ordering::Relaxed) {
         summary("the world's start");
+    }
+    if preload_timed_out {
+        return; // already reported above; do not announce a completed preload
     }
     if drawn {
         tracing::info!(
@@ -1782,6 +2644,7 @@ static FIRST_FINISHED: AtomicU64 = AtomicU64::new(0);
 
 /// `p` left the queue made.
 fn finished(p: &Pending) {
+    p.bumped.store(false, Ordering::Relaxed);
     FINISHED.fetch_add(1, Ordering::Relaxed);
     if p.first.swap(false, Ordering::Relaxed) {
         FIRST_FINISHED.fetch_add(1, Ordering::Relaxed);
@@ -1793,6 +2656,51 @@ fn finished(p: &Pending) {
     if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
         say_drained();
     }
+}
+
+/// The governor's line, on the progress thread's timer: the queue's depth
+/// by lane and tier, the drain since the last line, and the cancelled
+/// and promoted counts. A backlog's depth alone said nothing of whether
+/// it was draining, what it was made of, or what play actually asked
+/// for out of it.
+fn say_governor(since: &mut (Instant, u64)) {
+    let (at, finished) = *since;
+    let now = Instant::now();
+    let made = FINISHED.load(Ordering::Relaxed);
+    *since = (now, made);
+    if WAITING.load(Ordering::Relaxed) == 0 && made == finished {
+        return;
+    }
+    let (requested, first, tiers) = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).depths();
+    let allowance = allowance_now();
+    let [records_cs_created, records_cs_reused] = super::host::records_cs_reuse_counts();
+    let secs = now.duration_since(at).as_secs_f64();
+    tracing::info!(
+        queued = WAITING.load(Ordering::Relaxed),
+        requested,
+        first_lane = first,
+        rest_prefetch = tiers[usize::from(TIER_PREFETCH)],
+        rest_likely = tiers[usize::from(TIER_LIKELY)],
+        rest_graphics = tiers[usize::from(TIER_GRAPHICS)],
+        rest_warm_known = tiers[usize::from(TIER_WARM_KNOWN)],
+        rest_undispatched_compute = tiers[usize::from(TIER_UNDISPATCHED_COMPUTE)],
+        rest_making = REST_MAKING.load(Ordering::Relaxed),
+        rest_workers_at_once = allowance.concurrency,
+        duty_permille = ?allowance.duty_permille,
+        deferrable = allowance.deferrable,
+        in_play = in_play(),
+        records_cs_created,
+        records_cs_reused,
+        drain_per_s = %format!("{:.1}", made.saturating_sub(finished) as f64 / secs.max(0.001)),
+        rest_made = REST_MADE.load(Ordering::Relaxed),
+        rest_worker_s = %format!("{:.1}", REST_MS.load(Ordering::Relaxed) as f64 / 1000.0),
+        cancelled_stale = CANCELLED_STALE.load(Ordering::Relaxed),
+        cancelled_aged = CANCELLED_AGED.load(Ordering::Relaxed),
+        promoted_at_bind = PROMOTED_BIND.load(Ordering::Relaxed),
+        promoted_siblings = PROMOTED_SIBLING.load(Ordering::Relaxed),
+        promoted_by_ask = PROMOTED_ASK.load(Ordering::Relaxed),
+        "pipelines: the background drain governor"
+    );
 }
 
 /// Starts the thread that shows the queue's progress across the top of
@@ -1819,8 +2727,14 @@ fn progress() {
         // After a `drawn` hold: when it ended, and all that was finished then.
         let mut background: Option<(Instant, u64)> = None;
         let mut idle_since: Option<Instant> = None;
+        // The governor's line and stale sweep, every half minute.
+        let mut governor_since = (Instant::now(), FINISHED.load(Ordering::Relaxed));
         loop {
             std::thread::sleep(Duration::from_millis(250));
+            if governor_since.0.elapsed() >= Duration::from_secs(30) {
+                cancel_stale();
+                say_governor(&mut governor_since);
+            }
             // Before the hold can end: with an `all` hold what the driver lost is waited for too.
             let settled = WAITING.load(Ordering::Relaxed) == 0 && LISTED_QUEUED.load(Ordering::Relaxed);
             if (!super::lost::makes_all() || make_passed_over() == 0) && settled {
@@ -1861,7 +2775,7 @@ fn progress() {
                     if drawn {
                         {
                             // Under the queue's lock, then every worker
-                            // looks at its role again ([`next`]).
+                            // looks at the governor allowance again ([`next`]).
                             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             DRAWN_RELEASED.store(true, Ordering::Relaxed);
                             AVAILABLE.notify_all();
@@ -1871,7 +2785,7 @@ fn progress() {
                             made,
                             held_ms = held_ms(),
                             made_in_the_background = WAITING.load(Ordering::Relaxed),
-                            background_workers = background_workers(),
+                            background_workers = ?background_workers(),
                             "pipelines: those drawn and dispatched before are made, the title gets its input \
                              (LARP_PIPELINE_HOLD=drawn)"
                         );
@@ -2120,30 +3034,81 @@ fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
 
 /// Where a pipeline stands with the makers.
 const NOT_QUEUED: u8 = 0;
-/// Listed, or created by the title, and asked for by nothing yet.
+/// Listed, or created by the title, and asked for by nothing yet: of the
+/// first lane or of the rest ([`Queue`]).
 const QUEUED: u8 = 1;
+/// A bind, or an ask for a sibling, points at it ([`promote`]): ahead of
+/// the rest, behind everything asked for.
+const PREFETCH: u8 = 2;
 /// A draw or dispatch asks for it now ([`ready`]): ahead of the queued.
-const REQUESTED: u8 = 2;
-const MAKING: u8 = 3;
+const REQUESTED: u8 = 3;
+const MAKING: u8 = 4;
 
-/// The workers' queue: what a draw or dispatch asks for, then the first
+/// The rest's tiers, likeliest first ([`classify_rest`]): promoted at a
+/// bind or beside an ask; drawn or dispatched in earlier runs (with a
+/// `none` hold, where there is no first lane) and quad mask variants
+/// queued because a draw asked for one; ordinary graphics; graphics a
+/// compile time is known for, which a blob on disk most likely passes
+/// over; and compute no dispatch asked for in earlier runs. From
+/// [`DEFER_TIER`] the governor may leave a tier for the menu in play.
+const TIER_PREFETCH: u8 = 0;
+const TIER_LIKELY: u8 = 1;
+const TIER_GRAPHICS: u8 = 2;
+const TIER_WARM_KNOWN: u8 = 3;
+const TIER_UNDISPATCHED_COMPUTE: u8 = 4;
+const DEFER_TIER: u8 = TIER_WARM_KNOWN;
+const TIERS: usize = 5;
+
+/// How long undispatched compute may stand queued in play before it is
+/// cancelled as stale ([`cancel_stale`]): a dispatch that has not come
+/// in ten minutes is not coming soon, and if it comes it queues the
+/// pipeline again ahead of the rest.
+const STALE_AFTER: Duration = Duration::from_secs(600);
+
+/// The workers' queue: what a draw or dispatch asks for, in likelihood
+/// order ([`ask_rank`]; the order asked where that is off), then the first
 /// lane (a `drawn` hold's, [`hold_drawn`]; empty with an `all` hold), the
-/// longest first, then the rest in the order queued.
+/// longest first, then the rest by likelihood tier and, within a tier,
+/// the longest expected first. It was the rest in the order queued: a
+/// queue of 12,152 at a session's end drained its head whatever it was,
+/// undispatched compute at seconds each and pass-overs included, while
+/// what a camera turn was about to need waited behind all of it.
 ///
-/// The longest first because the title waits for the last to end: a compile
-/// of a minute begun when most else is made holds it for all of that.
+/// The longest first within a tier because a compile begun late holds
+/// its first draw for all of it, and begun early it is ready.
 struct Queue {
     /// By the milliseconds expected (`super::took`), then in the order queued.
     first: BTreeMap<(Reverse<u32>, u64), Arc<Pending>>,
     /// Entries `first` has had.
     firsts: u64,
-    queued: VecDeque<Arc<Pending>>,
-    requested: VecDeque<Arc<Pending>>,
+    /// The rest: by tier, then the milliseconds expected, then the order
+    /// queued; and when it was queued, for the stale sweep. An entry
+    /// whose pipeline has since been promoted or claimed is stale and is
+    /// cancelled as a worker passes it ([`Queue::pop`]).
+    rest: BTreeMap<(u8, Reverse<u32>, u64), (Arc<Pending>, Instant)>,
+    /// Entries `rest` has had.
+    rests: u64,
+    /// Those asked for: by rank ([`ask_rank`], 0 for a bumped one), then
+    /// the milliseconds expected (longest or shortest first by rank,
+    /// [`longest_first`]), then in the order asked.
+    requested: BTreeMap<(u8, i64, u64), Arc<Pending>>,
+    /// Entries `requested` has had.
+    requests: u64,
 }
 
-/// The first entry `lane` gives that still stands at `state`, taken off it.
+/// The first entry `lane` gives that still stands at `state`, taken off
+/// it; the stale ones before it (claimed by a title thread, superseded by
+/// a bump or a promotion) are cancelled and counted, in both the
+/// governor's and the cold-wait counts, which name the same pass-overs.
 fn take_at(mut lane: impl FnMut() -> Option<Arc<Pending>>, state: u8) -> Option<Arc<Pending>> {
-    std::iter::from_fn(&mut lane).find(|p| p.queue_state.load(Ordering::Relaxed) == state)
+    std::iter::from_fn(&mut lane).find(|p| {
+        let stands = p.queue_state.load(Ordering::Relaxed) == state;
+        if !stands {
+            CANCELLED_STALE.fetch_add(1, Ordering::Relaxed);
+            STALE_ENTRIES.fetch_add(1, Ordering::Relaxed);
+        }
+        stands
+    })
 }
 
 impl Queue {
@@ -2151,51 +3116,204 @@ impl Queue {
         Self {
             first: BTreeMap::new(),
             firsts: 0,
-            queued: VecDeque::new(),
-            requested: VecDeque::new(),
+            rest: BTreeMap::new(),
+            rests: 0,
+            requested: BTreeMap::new(),
+            requests: 0,
         }
     }
 
-    /// Queues a pipeline (in the first lane if `first`, the milliseconds it is
-    /// expected to take, and counted in it then: [`Pending::first`]), or puts
-    /// a queued one among those asked for. Returns whether it is new to the
-    /// queue, or `None` if nothing changed.
-    fn push(&mut self, p: &Arc<Pending>, priority: u8, first: Option<u32>) -> Option<bool> {
+    /// Queues a pipeline (in the first lane if `first`, the milliseconds
+    /// it is expected to take, and counted in it then:
+    /// [`Pending::first`]; in the rest at `rest`'s tier and expected
+    /// time), or puts a queued one among those promoted or asked for.
+    /// Returns whether it is new to the queue, or `None` if nothing
+    /// changed.
+    fn push(&mut self, p: &Arc<Pending>, priority: u8, first: Option<u32>, rest: Option<(u8, u32)>) -> Option<bool> {
         let prev = p.queue_state.load(Ordering::Relaxed);
         if prev >= priority {
             return None;
         }
+        if prev == NOT_QUEUED {
+            p.bumped.store(false, Ordering::Relaxed);
+        }
         p.queue_state.store(priority, Ordering::Relaxed);
         if priority == REQUESTED {
-            self.requested.push_back(p.clone());
+            self.requests += 1;
+            let rank = p.ask_rank.load(Ordering::Relaxed);
+            let expected = i64::from(p.expected_ms.load(Ordering::Relaxed));
+            let order = if longest_first(rank) { -expected } else { expected };
+            self.requested.insert((rank, order, self.requests), p.clone());
         } else if let Some(ms) = first {
+            p.expected_ms.store(ms, Ordering::Relaxed);
             p.first.store(true, Ordering::Relaxed);
             self.firsts += 1;
             self.first.insert((Reverse(ms), self.firsts), p.clone());
         } else {
-            self.queued.push_back(p.clone());
+            let (tier, ms) = rest.unwrap_or((TIER_GRAPHICS, 0));
+            self.rests += 1;
+            self.rest.insert((tier, Reverse(ms), self.rests), (p.clone(), Instant::now()));
         }
         Some(prev == NOT_QUEUED)
     }
 
     /// The next to make, and whether it is of the rest (not asked for, not
-    /// of the first lane); of the rest only if `rest`.
-    fn pop(&mut self, rest: bool) -> Option<(Arc<Pending>, bool)> {
-        // A requested entry can have been claimed by a title thread ([`claim`]);
-        // a queued one can have been asked for since, and claimed.
-        let asked = take_at(|| self.requested.pop_front(), REQUESTED);
-        let (p, of_rest) = match asked.or_else(|| take_at(|| self.first.pop_first().map(|(_, p)| p), QUEUED)) {
+    /// of the first lane); of the rest only if `rest`, and of its
+    /// deferrable tiers only if `deferrable` too.
+    fn pop(&mut self, rest: bool, deferrable: bool) -> Option<(Arc<Pending>, bool)> {
+        // A requested entry can have been claimed by a title thread
+        // ([`claim`]); a queued one can have been asked for since, and
+        // claimed. Stale entries are cancelled as they are passed.
+        let asked = take_at(|| self.requested.pop_first().map(|(_, p)| p), REQUESTED);
+        let first = asked.or_else(|| take_at(|| self.first.pop_first().map(|(_, p)| p), QUEUED));
+        let (p, of_rest) = match first {
             Some(p) => (p, false),
-            None if rest => (take_at(|| self.queued.pop_front(), QUEUED)?, true),
+            None if rest => (self.pop_rest(deferrable)?, true),
             None => return None,
         };
         p.queue_state.store(MAKING, Ordering::Relaxed);
+        p.bumped.store(false, Ordering::Relaxed);
         Some((p, of_rest))
+    }
+
+    /// The head of the rest a worker may take now, cancelling the stale
+    /// entries before it. Tiers sort first, so where the head stands in a
+    /// deferrable tier and those may not be taken, nothing behind it may
+    /// either.
+    fn pop_rest(&mut self, deferrable: bool) -> Option<Arc<Pending>> {
+        loop {
+            let (&(tier, _, _), _) = self.rest.first_key_value()?;
+            if tier >= DEFER_TIER && !deferrable {
+                return None;
+            }
+            let (_, (p, _)) = self.rest.pop_first()?;
+            if matches!(p.queue_state.load(Ordering::Relaxed), QUEUED | PREFETCH) {
+                return Some(p);
+            }
+            CANCELLED_STALE.fetch_add(1, Ordering::Relaxed);
+            STALE_ENTRIES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Cancels undispatched compute queued since before `now - age`:
+    /// taken off the rest and stood as not queued and warmed, so its
+    /// creation queues it no more and a bind, draw or dispatch queues it
+    /// again ahead of the rest ([`promote`], [`ready`]). What was
+    /// cancelled, for the counts. Under the queue's lock, where an ask
+    /// queues, so the two cannot pass each other.
+    fn cancel_aged(&mut self, now: Instant, age: Duration) -> Vec<Arc<Pending>> {
+        // The tier sorts first. Do not walk unrelated graphics/prefetch
+        // entries holding the same queue lock that a first-use ask needs.
+        let tier = TIER_UNDISPATCHED_COMPUTE;
+        let stale: Vec<(u8, Reverse<u32>, u64)> = self
+            .rest
+            .range((tier, Reverse(u32::MAX), 0)..=(tier, Reverse(0), u64::MAX))
+            .filter(|(_, (p, queued))| {
+                p.queue_state.load(Ordering::Relaxed) == QUEUED && now.duration_since(*queued) >= age
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        stale
+            .into_iter()
+            .filter_map(|key| self.rest.remove(&key).map(|(p, _)| p))
+            .inspect(|p| {
+                p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                p.warmed.store(true, Ordering::Relaxed);
+                p.bumped.store(false, Ordering::Relaxed);
+            })
+            .collect()
+    }
+
+    /// How deep each lane and tier stands, stale entries included: for
+    /// the governor's log line.
+    fn depths(&self) -> (usize, usize, [usize; TIERS]) {
+        let mut tiers = [0; TIERS];
+        for (tier, _, _) in self.rest.keys() {
+            if let Some(depth) = tiers.get_mut(usize::from(*tier)) {
+                *depth += 1;
+            }
+        }
+        (self.requested.len(), self.first.len(), tiers)
+    }
+
+    /// Puts `p` ahead of everything asked for ([`bump`]); with `once`, only
+    /// the first bump of a queueing inserts an entry.
+    fn bump(&mut self, p: &Arc<Pending>, once: bool) {
+        if once && p.bumped.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        self.requests += 1;
+        let order = -i64::from(p.expected_ms.load(Ordering::Relaxed));
+        self.requested.insert((0, order, self.requests), p.clone());
+    }
+
+    /// The next short graphics pipeline a waiting title thread may help
+    /// make ([`help_while_waiting`]): asked for first, then of the first
+    /// lane, in each lane's order, skipping compute pipelines and those
+    /// expected to take over [`HELP_EXPECTED_MS`] (they stay for the
+    /// workers, whose wait they cannot lengthen), and never `target`
+    /// itself, which a worker is making. The scan is capped, so a lane of
+    /// thousands is not walked on a title thread.
+    fn pop_help(&mut self, target: &Arc<Pending>) -> Option<Arc<Pending>> {
+        const SCAN: usize = 128;
+        let helpable = |p: &Arc<Pending>| {
+            !Arc::ptr_eq(p, target)
+                && !p.computes()
+                && p.expected_ms.load(Ordering::Relaxed) <= HELP_EXPECTED_MS
+        };
+        let key = self
+            .requested
+            .iter()
+            .take(SCAN)
+            .find(|(_, p)| p.queue_state.load(Ordering::Relaxed) == REQUESTED && helpable(p))
+            .map(|(key, _)| *key);
+        if let Some(key) = key {
+            let p = self.requested.remove(&key)?;
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            return Some(p);
+        }
+        let key = self
+            .first
+            .iter()
+            .take(SCAN)
+            .find(|(_, p)| p.queue_state.load(Ordering::Relaxed) == QUEUED && helpable(p))
+            .map(|(key, _)| *key)?;
+        let p = self.first.remove(&key)?;
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        Some(p)
     }
 }
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
+
+/// The milliseconds `p` is expected to take (`super::took`), its own or
+/// its base pipeline's time where one is known.
+fn expected_ms(p: &Pending) -> u32 {
+    let keys = std::iter::once(p).chain(p.base.as_deref()).map(Pending::key);
+    super::took::expected(keys, p.shaders.iter().map(|s| (s.stage, s.container.bytes().len())))
+}
+
+/// Where `p` stands in the rest, and the milliseconds it is expected to
+/// take: its likelihood of being asked for, by what earlier runs drew
+/// and dispatched and what is known of its compile. A quad mask variant
+/// is queued only where a draw asked for one or its targets say one is
+/// likely; compute no dispatch asked for is the slowest warming there
+/// is, kept for ever once made, and the likeliest never to be used.
+fn classify_rest(p: &Pending) -> (u8, u32) {
+    let tier = if p.base.is_some() {
+        TIER_LIKELY
+    } else if p.computes() {
+        if dispatched_list().contains(&p.key) { TIER_LIKELY } else { TIER_UNDISPATCHED_COMPUTE }
+    } else if drawn_before(&p.key) {
+        TIER_LIKELY
+    } else if super::took::known_or_shipped(&p.key).is_some() {
+        TIER_WARM_KNOWN
+    } else {
+        TIER_GRAPHICS
+    };
+    (tier, expected_ms(p))
+}
 
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
@@ -2206,31 +3324,104 @@ fn start(p: &Arc<Pending>, priority: u8) {
         return;
     }
     if !workers() {
+        if !inline_compiles_allowed(pipeline_wait_max()) {
+            crate::host::fail_pipeline(format_args!("no pipeline compiler worker could start; a bounded wait cannot safely compile inline"));
+        }
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
-            p.make();
+            make_timed(p, false);
         }
         return;
     }
-    let first = (priority == QUEUED && hold_drawn() && p.first_lane()).then(|| {
-        let keys = std::iter::once(&**p).chain(p.base.as_deref()).map(Pending::key);
-        super::took::expected(keys, p.shaders.iter().map(|s| (s.stage, s.container.bytes().len())))
-    });
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(new) = queue.push(p, priority, first) {
-        if new {
+    let first = (priority == QUEUED && hold_drawn() && p.first_lane()).then(|| expected_ms(p));
+    let rest = match (priority, first) {
+        (QUEUED, None) => Some(classify_rest(p)),
+        (PREFETCH, _) => Some((TIER_PREFETCH, expected_ms(p))),
+        _ => None,
+    };
+    let (changed, index) = {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let before = p.queue_state.load(Ordering::Relaxed);
+        if priority == REQUESTED && before < REQUESTED {
+            // Ranked once, at the ask ([`ask_rank`]), under the queue's
+            // lock so a second ask cannot re-rank an entry already in
+            // the lane; where the cold-wait work is off, every ask ranks
+            // alike and the order asked stands.
+            if cold_wait_on() {
+                let expected = expected_ms(p);
+                p.expected_ms.store(expected, Ordering::Relaxed);
+                p.ask_rank.store(ask_rank(p, expected), Ordering::Relaxed);
+            } else {
+                p.expected_ms.store(0, Ordering::Relaxed);
+                p.ask_rank.store(1, Ordering::Relaxed);
+            }
+        }
+        let changed = queue.push(p, priority, first, rest);
+        // Publish the accounting before an already-awake worker can claim
+        // and finish this entry (finished clears p.first and decrements both).
+        if changed == Some(true) {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
             if p.first.load(Ordering::Relaxed) {
                 FIRST_WAITING.fetch_add(1, Ordering::Relaxed);
             }
         }
-        // After a `drawn` hold not every worker makes everything ([`role`]):
-        // one woken that may not take this would leave it waiting.
+        if changed.is_some() && priority == REQUESTED && matches!(before, QUEUED | PREFETCH) {
+            PROMOTED_ASK.fetch_add(1, Ordering::Relaxed);
+        }
+        // Of the rest and new to it: remembered for sibling promotion.
+        let index = changed == Some(true) && priority == QUEUED && first.is_none();
+        (changed, index)
+    };
+    if let Some(new) = changed {
+        if priority == REQUESTED {
+            // Includes promotions of an already queued/prefetched
+            // pipeline (PROMOTED_ASK above is that subset).
+            larp_core::diag::add(larp_core::diag::C::PipeRequested, 1);
+        }
+        if new {
+            larp_core::diag::add(larp_core::diag::C::PipeQueuedNew, 1);
+        }
+        // After a `drawn` hold not every worker may take the rest (the
+        // governor): one woken that may not would leave this waiting.
+        // The workers also look again on a timer ([`next`]), for the
+        // allowance's changes.
         if DRAWN_RELEASED.load(Ordering::Relaxed) {
             AVAILABLE.notify_all();
         } else {
             AVAILABLE.notify_one();
         }
     }
+    if index {
+        index_sibling(p);
+    }
+}
+
+/// Cancels the stale rest ([`Queue::cancel_aged`]) where the governor
+/// stands and the title is in play, and counts it: how many. Called on
+/// the progress thread's timer, not on a recording thread.
+fn cancel_stale() -> usize {
+    if !governor_on() || background_workers().is_some() || !in_play() {
+        return 0;
+    }
+    let cancelled = {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        queue.cancel_aged(Instant::now(), STALE_AFTER)
+    };
+    let count = cancelled.len();
+    if count > 0 {
+        CANCELLED_AGED.fetch_add(count as u64, Ordering::Relaxed);
+        for _ in &cancelled {
+            if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+                say_drained();
+            }
+        }
+        tracing::info!(
+            cancelled = count,
+            queued = waiting(),
+            "pipelines: undispatched compute stood queued in play past its stale age and is cancelled; \
+             a dispatch queues it again ahead of the rest"
+        );
+    }
+    count
 }
 
 /// Workers making one of the rest now.
@@ -2267,20 +3458,31 @@ fn look_again() {
     AVAILABLE.notify_all();
 }
 
-/// The next pipeline worker `index` of `workers` makes ([`role`]), and
-/// whether it is of the rest; `None` when the worker is to end.
-fn next(index: usize, workers: usize) -> Option<(Arc<Pending>, bool)> {
+/// The next pipeline a worker makes, and whether it is of the rest.
+/// Asked-for and first-lane work any worker takes at once; the rest only
+/// as the governor allows ([`governor_allowance`]: how many at once, the
+/// time budget, the deferrable tiers), and during a `drawn` hold only as
+/// [`rest_now`] allows beside the last held for. The workers stay for
+/// the run, parked where the governor allows them nothing: they used to
+/// end after a hold, which left a menu later in the session, and a host
+/// with processors to spare, with the fixed few. They look again on a
+/// timer, as the allowance changes with the title's phase and the time
+/// budget refills with no queue change to wake them.
+fn next() -> (Arc<Pending>, bool) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        let role = role(index, workers, background_workers(), DRAWN_RELEASED.load(Ordering::Relaxed));
-        if role == Role::Leave {
-            return None;
-        }
-        if let Some(job) = queue.pop(role == Role::Any && rest_now()) {
+        let allowance = allowance_now();
+        let rest = REST_MAKING.load(Ordering::Relaxed) < allowance.concurrency
+            && rest_now()
+            && governor_may_start(allowance);
+        if let Some(job) = queue.pop(rest, allowance.deferrable) {
             REST_MAKING.fetch_add(usize::from(job.1), Ordering::Relaxed);
-            return Some(job);
+            return job;
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        queue = AVAILABLE
+            .wait_timeout(queue, Duration::from_millis(250))
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
     }
 }
 
@@ -2396,21 +3598,17 @@ fn workers() -> bool {
                             slot.store(h.0 as usize, Ordering::Relaxed);
                         }
                     }
-                    // Lower still for the rest after a `drawn` hold, beside
-                    // the title's world ([`hold_drawn`]); `None` once a title
+                    // Lower still for the rest in play, beside the
+                    // title's world; at the menu it drains at below
+                    // normal, as the first lane does. `None` once a title
                     // thread raised it ([`WORKER_RAISED`]).
                     let mut lowest = Some(false);
                     loop {
                         let asked = Instant::now();
-                        let Some((p, of_rest)) = next(i, workers) else {
-                            WORKERS.fetch_sub(1, Ordering::Relaxed);
-                            tracing::debug!(worker = i, "host pipeline workers: one ends after the drawn hold");
-                            return;
-                        };
+                        let (p, of_rest) = next();
                         // (nor from the last ones the title is held for)
                         let low = of_rest
-                            && (DRAWN_RELEASED.load(Ordering::Relaxed)
-                                || (holding_for_first() && FIRST_WAITING.load(Ordering::Relaxed) != 0));
+                            && (in_play() || (holding_for_first() && FIRST_WAITING.load(Ordering::Relaxed) != 0));
                         if WORKER_RAISED.get(i).is_some_and(|r| r.swap(false, Ordering::Relaxed)) {
                             lowest = None;
                         }
@@ -2431,8 +3629,20 @@ fn workers() -> bool {
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         make_timed(&p, of_rest);
+                        if of_rest {
+                            REST_MADE.fetch_add(1, Ordering::Relaxed);
+                            REST_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
+                            governor_charge(began.elapsed());
+                        }
                         REST_MAKING.fetch_sub(usize::from(of_rest), Ordering::Relaxed);
                         BUSY.fetch_sub(1, Ordering::Relaxed);
+                        if of_rest {
+                            // A governor slot stands free: a parked
+                            // worker may take the next of the rest now,
+                            // not on its timer.
+                            let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                            AVAILABLE.notify_one();
+                        }
                         p.maker.store(0, Ordering::Relaxed);
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
@@ -2481,10 +3691,21 @@ fn say_drained() {
             shadow_wait_ms = SHADOW_WAIT_MS.load(Ordering::Relaxed),
             created_graphics = CREATED[0].load(Ordering::Relaxed),
             created_compute = CREATED[1].load(Ordering::Relaxed),
+            helped_by_waiting_threads = HELPED[0].load(Ordering::Relaxed),
+            helped_ms = HELPED[1].load(Ordering::Relaxed),
+            claimed_warm = CLAIMED_WARM.load(Ordering::Relaxed),
+            cancelled_left_out = CANCELLED_LEFT_OUT.load(Ordering::Relaxed),
+            stale_entries = STALE_ENTRIES.load(Ordering::Relaxed),
             short_wait_episodes = SHORT[0].load(Ordering::Relaxed),
             short_wait_episode_ms = SHORT[1].load(Ordering::Relaxed),
             watchdog_feeds = FEEDS.load(Ordering::Relaxed),
             resident_gb = format_args!("{:.1}", crate::host::private_resident() as f64 / 1e9),
+            rest_made = REST_MADE.load(Ordering::Relaxed),
+            cancelled_stale = CANCELLED_STALE.load(Ordering::Relaxed),
+            cancelled_aged = CANCELLED_AGED.load(Ordering::Relaxed),
+            promoted_at_bind = PROMOTED_BIND.load(Ordering::Relaxed),
+            promoted_siblings = PROMOTED_SIBLING.load(Ordering::Relaxed),
+            promoted_by_ask = PROMOTED_ASK.load(Ordering::Relaxed),
             workers_waiting_s = WORKER_NS[0].load(Ordering::Relaxed) / 1_000_000_000,
             workers_making_s = WORKER_NS[1].load(Ordering::Relaxed) / 1_000_000_000,
             translating_s = super::TRANSLATION_NS[0].load(Ordering::Relaxed) / 1_000_000_000,
@@ -2954,69 +4175,77 @@ fn say_left_out() {
 }
 
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
+    left_out_reason(shaders).map(|(_, why)| why)
+}
+
+/// As [`left_out`], with the cached reason code for the drop counters
+/// (PR-1): one code per arm, so dropped indirect splits intentional
+/// policy from lost work by name.
+fn left_out_reason(shaders: &[Arc<Shader>]) -> Option<(u8, &'static str)> {
+    use larp_core::diag::reason;
     say_left_out();
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
-        return Some("named in LARP_LEAVE_OUT");
+        return Some((reason::NAMED, "named in LARP_LEAVE_OUT"));
     }
     if let Some(s) = shaders.iter().find(|s| amd_leave_out().iter().any(|h| s.hash.eq_ignore_ascii_case(h))) {
-        return Some(amd_leave_out_why(&s.hash.to_ascii_lowercase()));
+        return Some((reason::AMD_MESH, amd_leave_out_why(&s.hash.to_ascii_lowercase())));
     }
     if named_left_out(shaders) {
-        return Some("its mesh program's name holds a part LARP_LEAVE_OUT_NAMED names");
+        return Some((reason::NAMED, "its mesh program's name holds a part LARP_LEAVE_OUT_NAMED names"));
     }
     if amd_glass_left_out(shaders) {
-        return Some("AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)");
+        return Some((reason::GLASS, "AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)"));
     }
     if mirror_prepass_left_out(shaders) {
-        return Some("mirror stencil prepass on a host without mesh shaders: its records' page fault (LARP_MIRROR_PREPASS=1 keeps it)");
+        return Some((reason::MIRROR, "mirror stencil prepass on a host without mesh shaders: its records' page fault (LARP_MIRROR_PREPASS=1 keeps it)"));
     }
     if probe_rays_left_out(shaders) {
-        return Some("screen probe rays on a card without ray tracing: they all miss (LARP_SCREEN_PROBE_RAYS=1 keeps them)");
+        return Some((reason::PROBE_RAYS, "screen probe rays on a card without ray tracing: they all miss (LARP_SCREEN_PROBE_RAYS=1 keeps them)"));
     }
     if screen_probe_rays_left_out(shaders) {
-        return Some("screen probe rays on a card without ray tracing: our pass writes their filters' outputs (LARP_SCREEN_PROBES=title keeps them)");
+        return Some((reason::PROBE_RAYS, "screen probe rays on a card without ray tracing: our pass writes their filters' outputs (LARP_SCREEN_PROBES=title keeps them)"));
     }
     if fog_local_lights_left_out(shaders) {
-        return Some("the fog's local lights: 4.3 ms a frame for lamp glow in the fog (LARP_FOG_LOCAL_LIGHTS=1 keeps it)");
+        return Some((reason::FOG_LOCAL, "the fog's local lights: 4.3 ms a frame for lamp glow in the fog (LARP_FOG_LOCAL_LIGHTS=1 keeps it)"));
     }
     if decal_cut_left_out(shaders) {
-        return Some("decal cut on a host without mesh shaders: its page fault (LARP_DECAL_CUT=1 keeps it)");
+        return Some((reason::DECAL_CUT, "decal cut on a host without mesh shaders: its page fault (LARP_DECAL_CUT=1 keeps it)"));
     }
     if learned_records_left_out(shaders) {
-        return Some(
+        return Some((reason::LEARNED,
             "its mesh program run as records removed the device in an earlier run on this PC \
              (records-leave-out-learned.txt; LARP_RECORDS_LEARNED=0 keeps it)",
-        );
+        ));
     }
     if rt_resolve_left_out(shaders) {
-        return Some(
+        return Some((reason::RT_RESOLVE,
             "a ray-traced reflection's hit shading on a host without ray tracing: there are no hits, it shaded the \
              stale hits of other scenes into reflections (LARP_RT_RESOLVES=1 keeps it)",
-        );
+        ));
     }
     if shadow_rays_left_out(shaders) {
-        return Some(
+        return Some((reason::SHADOW_RAYS,
             "the local lights' shadow rays on a host without ray tracing: every ray misses, and a miss \
              overwrote the shadow map's result as lit (LARP_SHADOW_RAYS=1 keeps it)",
-        );
+        ));
     }
     if ssr_left_out(shaders) {
-        return Some(
+        return Some((reason::SSR,
             "screen-space reflections of opaque surfaces on a host without ray tracing: their raw hits made white \
              specks on floors indoors (LARP_SSR=1 keeps them)",
-        );
+        ));
     }
     if fog_volumes_left_out(shaders) {
-        return Some(
+        return Some((reason::FOG_VOLUMES,
             "the fog volumes' proxies on a host without ray tracing: the haze in houses lit up as if no wall held \r
              the sun back and a window in view turned the room white (LARP_FOG_VOLUMES=1 keeps them)",
-        );
+        ));
     }
     if skinned_left_out(shaders) {
-        return Some(
+        return Some((reason::SKINNED,
             "skinned mesh program on a host without mesh shaders: its records' draw hung the GPU \
              (LARP_SKINNED_RECORDS=1 keeps it)",
-        );
+        ));
     }
     None
 }
@@ -3166,7 +4395,7 @@ mod tests {
     }
 
     fn drained(queue: &mut Queue, rest: bool) -> Vec<(String, bool)> {
-        std::iter::from_fn(|| queue.pop(rest)).map(|(p, of_rest)| (p.shaders[0].hash.clone(), of_rest)).collect()
+        std::iter::from_fn(|| queue.pop(rest, true)).map(|(p, of_rest)| (p.shaders[0].hash.clone(), of_rest)).collect()
     }
 
     fn named(list: &[(&str, bool)]) -> Vec<(String, bool)> {
@@ -3229,31 +4458,78 @@ mod tests {
 
     #[test]
     fn background_workers_parse_within_1_to_32() {
-        assert_eq!(parse_background_workers(None), BACKGROUND_WORKERS);
-        assert_eq!(parse_background_workers(Some("x")), BACKGROUND_WORKERS);
-        assert_eq!(parse_background_workers(Some(" 4 ")), 4);
-        assert_eq!(parse_background_workers(Some("0")), 1);
-        assert_eq!(parse_background_workers(Some("99")), 32);
+        // Unset or unreadable: no count asked for, the governor chooses.
+        assert_eq!(parse_background_workers(None), None);
+        assert_eq!(parse_background_workers(Some("x")), None);
+        assert_eq!(parse_background_workers(Some(" 4 ")), Some(4));
+        assert_eq!(parse_background_workers(Some("0")), Some(1));
+        assert_eq!(parse_background_workers(Some("99")), Some(32));
     }
 
     #[test]
-    fn workers_take_their_roles_only_after_a_drawn_hold() {
-        // During any hold, and with an `all` hold, every worker makes anything.
-        for i in 0..12 {
-            assert_eq!(role(i, 12, 2, false), Role::Any);
-        }
-        // After a `drawn` hold: one for what the title waits for, two for
-        // the rest as well, three more for what it asks for, the others end.
-        assert_eq!(role(0, 12, 2, true), Role::Foreground);
-        assert_eq!(role(1, 12, 2, true), Role::Any);
-        assert_eq!(role(2, 12, 2, true), Role::Any);
-        assert_eq!(role(3, 12, 2, true), Role::Foreground);
-        assert_eq!(role(5, 12, 2, true), Role::Foreground);
-        assert_eq!(role(6, 12, 2, true), Role::Leave);
-        assert_eq!(role(11, 12, 2, true), Role::Leave);
-        // A single worker makes anything; more asked than there are, all stay.
-        assert_eq!(role(0, 1, 2, true), Role::Any);
-        assert_eq!(role(1, 2, 5, true), Role::Any);
+    fn the_governor_budgets_small_hosts_in_play_and_drains_on_big_ones() {
+        let of = |processors, in_play| governor_allowance(processors, in_play, false, None, true);
+        // 4 cores/8 threads in play: one at a time, half a processor,
+        // nothing deferrable. The i3 log's two compilers beside play go.
+        assert_eq!(of(8, true), Allowance { concurrency: 1, duty_permille: Some(500), deferrable: false });
+        assert_eq!(of(4, true).concurrency, 1);
+        // Between: two, deferrable last but taken.
+        assert_eq!(of(12, true), Allowance { concurrency: 2, duty_permille: None, deferrable: true });
+        // 8 cores/16 threads in play: four, so a five-figure backlog
+        // drains in minutes instead of beside the session.
+        assert_eq!(of(16, true), Allowance { concurrency: 4, duty_permille: None, deferrable: true });
+        assert_eq!(of(32, true).concurrency, 4);
+        // The menu and loading drain harder on every host, capped where
+        // the driver's compiles slow each other.
+        assert_eq!(of(8, false).concurrency, 4);
+        assert_eq!(of(16, false).concurrency, 8);
+        assert_eq!(of(64, false).concurrency, 8);
+        assert!(of(8, false).deferrable && of(8, false).duty_permille.is_none());
+        // An asked-for count and the governor off both stand as asked.
+        assert_eq!(governor_allowance(8, true, false, Some(3), true).concurrency, 3);
+        assert_eq!(
+            governor_allowance(16, true, false, None, false),
+            Allowance { concurrency: BACKGROUND_WORKERS, duty_permille: None, deferrable: true }
+        );
+        // Held at the menu, every worker makes the rest, as before.
+        assert_eq!(governor_allowance(8, false, true, None, true).concurrency, 32);
+        assert!(!parse_governor(Some("off")) && !parse_governor(Some("0")));
+        assert!(parse_governor(None) && parse_governor(Some("on")));
+    }
+
+    #[test]
+    fn the_time_budget_pauses_the_rest_and_a_pass_over_costs_nothing() {
+        let allowance = governor_allowance(8, true, false, None, true);
+        let t0 = Instant::now();
+        let mut governor = Governor { debt_ms: 0.0, at: None, said: None };
+        assert!(governor.may_start(t0, allowance));
+        // A 400 ms compile at half a processor: no next start for about
+        // 800 ms, then one stands.
+        governor.charge(t0, allowance, Duration::from_millis(400));
+        assert!(!governor.may_start(t0 + Duration::from_millis(400), allowance));
+        assert!(governor.may_start(t0 + Duration::from_millis(801), allowance));
+        // A pass-over charges nothing worth pausing for.
+        governor.charge(t0 + Duration::from_millis(801), allowance, Duration::ZERO);
+        assert!(governor.may_start(t0 + Duration::from_millis(801), allowance));
+        // The longest compile leaves only the capped debt.
+        governor.charge(t0 + Duration::from_millis(801), allowance, Duration::from_secs(79));
+        assert!(!governor.may_start(t0 + Duration::from_millis(801 + 3_999), allowance));
+        assert!(governor.may_start(t0 + Duration::from_millis(801 + 4_001), allowance));
+        // Idleness banks only the capped credit: no burst after a menu.
+        let later = t0 + Duration::from_secs(3600);
+        assert!(governor.may_start(later, allowance));
+        assert!(governor.debt_ms >= -GOVERNOR_CREDIT_CAP_MS);
+    }
+
+    #[test]
+    fn required_wait_preserves_the_deadline_reports_and_uncapped_help() {
+        let ms = Duration::from_millis;
+        assert_eq!(next_wait(ms(10), Some(ms(1000)), ms(60_000), false), ms(990));
+        assert_eq!(next_wait(ms(995), Some(ms(1000)), ms(60_000), false), ms(5));
+        assert_eq!(next_wait(ms(1000), Some(ms(1000)), ms(60_000), false), ms(0));
+        assert_eq!(next_wait(ms(59_995), Some(ms(120_000)), ms(60_000), false), ms(5));
+        assert_eq!(next_wait(ms(10), None, ms(60_000), true), ms(5));
+        assert_eq!(next_wait(ms(10), None, ms(60_000), false), ms(59_990));
     }
 
     #[test]
@@ -3261,15 +4537,15 @@ mod tests {
         let mut queue = Queue::new();
         let [r1, f1, r2, f2] =
             [pending("vertex", "r1"), pending("compute", "f1"), pending("vertex", "r2"), pending("vertex", "f2")];
-        assert_eq!(queue.push(&r1, QUEUED, None), Some(true));
-        assert_eq!(queue.push(&f1, QUEUED, Some(0)), Some(true));
-        assert_eq!(queue.push(&r2, QUEUED, None), Some(true));
-        assert_eq!(queue.push(&f2, QUEUED, Some(0)), Some(true));
+        assert_eq!(queue.push(&r1, QUEUED, None, None), Some(true));
+        assert_eq!(queue.push(&f1, QUEUED, Some(0), None), Some(true));
+        assert_eq!(queue.push(&r2, QUEUED, None, None), Some(true));
+        assert_eq!(queue.push(&f2, QUEUED, Some(0), None), Some(true));
         assert!(f1.first.load(Ordering::Relaxed) && f2.first.load(Ordering::Relaxed));
         assert!(!r1.first.load(Ordering::Relaxed) && !r2.first.load(Ordering::Relaxed));
         // Queued again changes nothing; asked for, it goes ahead of all.
-        assert_eq!(queue.push(&r1, QUEUED, None), None);
-        assert_eq!(queue.push(&r2, REQUESTED, None), Some(false));
+        assert_eq!(queue.push(&r1, QUEUED, None, None), None);
+        assert_eq!(queue.push(&r2, REQUESTED, None, None), Some(false));
         // A worker for the foreground takes no part of the rest.
         assert_eq!(drained(&mut queue, false), named(&[("r2", false), ("f1", false), ("f2", false)]));
         assert_eq!(drained(&mut queue, true), named(&[("r1", true)]));
@@ -3281,7 +4557,7 @@ mod tests {
         let mut queue = Queue::new();
         let list = [("a", 0), ("b", 900), ("c", 110_000), ("d", 900), ("e", 0)];
         for (name, ms) in list {
-            assert_eq!(queue.push(&pending("compute", name), QUEUED, Some(ms)), Some(true));
+            assert_eq!(queue.push(&pending("compute", name), QUEUED, Some(ms), None), Some(true));
         }
         let order: Vec<String> = drained(&mut queue, false).into_iter().map(|(name, _)| name).collect();
         assert_eq!(order, ["c", "b", "d", "a", "e"]);
@@ -3304,10 +4580,10 @@ mod tests {
         for (i, &(s, ms)) in list.iter().enumerate() {
             let p = pending("compute", &format!("held {i}"));
             seconds.insert(p.key.clone(), s);
-            queue.push(&p, QUEUED, Some(ms));
+            queue.push(&p, QUEUED, Some(ms), None);
         }
         for i in 0..rest {
-            queue.push(&pending("vertex", &format!("rest {i}")), QUEUED, None);
+            queue.push(&pending("vertex", &format!("rest {i}")), QUEUED, None, None);
         }
         // When each worker is done, and whether with one of the rest; those with nothing to take
         // look again whenever one is done.
@@ -3317,7 +4593,7 @@ mod tests {
             for w in 0..workers {
                 let of_rest = busy.iter().flatten().filter(|b| b.1).count();
                 if busy[w].is_none()
-                    && let Some((p, rest)) = queue.pop(of_rest < limit(held))
+                    && let Some((p, rest)) = queue.pop(of_rest < limit(held), true)
                 {
                     busy[w] = Some((now + seconds.get(&p.key).copied().unwrap_or(0.0019), rest));
                 }
@@ -3375,16 +4651,238 @@ mod tests {
     }
 
     #[test]
+    fn the_rest_goes_by_likelihood_then_the_longest_expected() {
+        let mut queue = Queue::new();
+        // Queued in the worst order: undispatched compute first, as the
+        // title's creations and the list gave them.
+        let rest = [
+            ("compute-never", TIER_UNDISPATCHED_COMPUTE, 9_000),
+            ("warm", TIER_WARM_KNOWN, 9_000),
+            ("graphics-short", TIER_GRAPHICS, 10),
+            ("graphics-long", TIER_GRAPHICS, 5_000),
+            ("likely", TIER_LIKELY, 10),
+            ("bound", TIER_PREFETCH, 10),
+        ];
+        for (name, tier, ms) in rest {
+            let priority = if tier == TIER_PREFETCH { PREFETCH } else { QUEUED };
+            assert_eq!(queue.push(&pending("pixel", name), priority, None, Some((tier, ms))), Some(true));
+        }
+        assert_eq!(queue.depths(), (0, 0, [1, 1, 2, 1, 1]));
+        // In play on a small host the deferrable tiers are left standing.
+        let mut order = Vec::new();
+        while let Some((p, of_rest)) = queue.pop(true, false) {
+            assert!(of_rest);
+            order.push(p.shaders[0].hash.clone());
+        }
+        assert_eq!(order, ["bound", "likely", "graphics-long", "graphics-short"]);
+        assert_eq!(queue.depths().2, [0, 0, 0, 1, 1]);
+        // At the menu they drain, warm-known before undispatched compute.
+        let order: Vec<String> = drained(&mut queue, true).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(order, ["warm", "compute-never"]);
+    }
+
+    #[test]
+    fn a_promotion_overtakes_the_rest_but_not_an_ask() {
+        let mut queue = Queue::new();
+        let [rest, bound, asked] = [pending("pixel", "rest"), pending("pixel", "bound"), pending("pixel", "asked")];
+        for p in [&rest, &bound, &asked] {
+            assert_eq!(queue.push(p, QUEUED, None, Some((TIER_GRAPHICS, 0))), Some(true));
+        }
+        // Bound: ahead of the rest. Asked: ahead of the bound. The stale
+        // rest entries of both are cancelled as a worker passes them.
+        assert_eq!(queue.push(&bound, PREFETCH, None, Some((TIER_PREFETCH, 0))), Some(false));
+        assert_eq!(queue.push(&asked, REQUESTED, None, None), Some(false));
+        let stale = CANCELLED_STALE.load(Ordering::Relaxed);
+        assert_eq!(
+            drained(&mut queue, true),
+            named(&[("asked", false), ("bound", true), ("rest", true)])
+        );
+        assert!(CANCELLED_STALE.load(Ordering::Relaxed) >= stale + 2);
+    }
+
+    #[test]
+    fn stale_undispatched_compute_is_cancelled_and_queues_again_on_an_ask() {
+        let mut queue = Queue::new();
+        let [compute, graphics] = [pending("compute", "never"), pending("pixel", "scene")];
+        assert_eq!(
+            queue.push(&compute, QUEUED, None, Some((TIER_UNDISPATCHED_COMPUTE, 9_000))),
+            Some(true)
+        );
+        assert_eq!(queue.push(&graphics, QUEUED, None, Some((TIER_WARM_KNOWN, 9_000))), Some(true));
+        // Not yet stale, then stale: only the undispatched compute goes,
+        // stood as warmed so a creation queues it no more.
+        assert!(queue.cancel_aged(Instant::now(), STALE_AFTER).is_empty());
+        let cancelled = queue.cancel_aged(Instant::now() + STALE_AFTER, STALE_AFTER);
+        assert_eq!(cancelled.len(), 1);
+        assert!(Arc::ptr_eq(&cancelled[0], &compute));
+        assert_eq!(compute.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert!(compute.warmed.load(Ordering::Relaxed));
+        assert_eq!(queue.depths().2, [0, 0, 0, 1, 0]);
+        // A dispatch queues it again, ahead of the rest, as new.
+        assert_eq!(queue.push(&compute, REQUESTED, None, None), Some(true));
+        assert_eq!(drained(&mut queue, true), named(&[("never", false), ("scene", true)]));
+    }
+
+    #[test]
+    fn stale_sweep_tier_bounds_cover_both_extreme_duration_keys() {
+        let mut q = Queue::new();
+        let lower = pending("pixel", "still wanted");
+        let zero = pending("compute", "zero");
+        let long = pending("compute", "long");
+        let asked = pending("compute", "actually requested");
+        q.push(&lower, QUEUED, None, Some((TIER_WARM_KNOWN, 0)));
+        for (p, ms) in [(&zero, 0), (&long, u32::MAX), (&asked, 1)] {
+            q.push(p, QUEUED, None, Some((TIER_UNDISPATCHED_COMPUTE, ms)));
+        }
+        q.push(&asked, REQUESTED, None, None);
+        let gone = q.cancel_aged(Instant::now(), Duration::ZERO);
+        assert_eq!(gone.len(), 2);
+        assert!(gone.iter().any(|p| Arc::ptr_eq(p, &zero)));
+        assert!(gone.iter().any(|p| Arc::ptr_eq(p, &long)));
+        assert_eq!(drained(&mut q, true), named(&[("actually requested", false), ("still wanted", true)]));
+    }
+
+    #[test]
+    fn cold_wait_is_on_unless_turned_off() {
+        for value in [None, Some(""), Some("1"), Some("on")] {
+            assert!(parse_cold_wait(value), "{value:?}");
+        }
+        for value in [Some("0"), Some("off"), Some(" OFF ")] {
+            assert!(!parse_cold_wait(value), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn asked_for_work_ranks_by_what_its_loss_keeps() {
+        // Lasting first whatever it is expected to take; a quick leavable
+        // draw before shadow and other kept work; a slow one after them.
+        assert_eq!(rank_of(true, false, false, 5_000), 1);
+        assert_eq!(rank_of(false, false, true, QUICK_LEAVABLE_MS), 2);
+        assert_eq!(rank_of(false, true, false, 100), 3);
+        assert_eq!(rank_of(false, false, false, 100), 4);
+        assert_eq!(rank_of(false, false, true, QUICK_LEAVABLE_MS + 1), 5);
+        assert!(longest_first(1) && longest_first(3) && longest_first(4));
+        assert!(!longest_first(2) && !longest_first(5));
+        assert_eq!([1, 4, 16, 50, 250, 2_300].map(|ms| cold_bucket(Duration::from_millis(ms))), [0, 1, 2, 3, 4, 5]);
+    }
+
+    /// A cold burst asked in the worst order is made in likelihood order:
+    /// lasting longest first, quick leavable shortest first, then shadow,
+    /// other kept, slow leavable shortest first. A bump goes ahead of all,
+    /// once.
+    #[test]
+    fn asked_for_pipelines_are_made_in_likelihood_order() {
+        let mut queue = Queue::new();
+        let asked = |queue: &mut Queue, name: &str, rank: u8, expected: u32| {
+            let p = pending("vertex", name);
+            p.ask_rank.store(rank, Ordering::Relaxed);
+            p.expected_ms.store(expected, Ordering::Relaxed);
+            assert_eq!(queue.push(&p, REQUESTED, None, None), Some(true));
+            p
+        };
+        asked(&mut queue, "slow leavable 900", 5, 900);
+        asked(&mut queue, "other kept 100", 4, 100);
+        asked(&mut queue, "quick leavable 30", 2, 30);
+        let lasting_short = asked(&mut queue, "lasting 100", 1, 100);
+        asked(&mut queue, "shadow 50", 3, 50);
+        asked(&mut queue, "lasting 5000", 1, 5_000);
+        asked(&mut queue, "quick leavable 5", 2, 5);
+        asked(&mut queue, "slow leavable 100", 5, 100);
+        queue.bump(&lasting_short, true);
+        queue.bump(&lasting_short, true);
+        let order: Vec<String> = drained(&mut queue, false).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(
+            order,
+            [
+                "lasting 100",
+                "lasting 5000",
+                "quick leavable 5",
+                "quick leavable 30",
+                "shadow 50",
+                "other kept 100",
+                "slow leavable 100",
+                "slow leavable 900",
+            ]
+        );
+    }
+
+    /// A waiting thread helps with short asked-for graphics only: not the
+    /// pipeline it waits for, no compute, nothing expected long.
+    #[test]
+    fn helping_takes_short_graphics_only() {
+        let mut queue = Queue::new();
+        let target = pending("compute", "target");
+        let asked = |queue: &mut Queue, stage: &'static str, name: &str, expected: u32| {
+            let p = pending(stage, name);
+            p.ask_rank.store(if stage == "compute" { 1 } else { 4 }, Ordering::Relaxed);
+            p.expected_ms.store(expected, Ordering::Relaxed);
+            queue.push(&p, REQUESTED, None, None);
+            p
+        };
+        asked(&mut queue, "compute", "compute 10", 10);
+        asked(&mut queue, "vertex", "graphics 5000", 5_000);
+        let short = asked(&mut queue, "vertex", "graphics 100", 100);
+        let helped = queue.pop_help(&target).expect("a short graphics pipeline");
+        assert!(Arc::ptr_eq(&helped, &short));
+        assert_eq!(helped.queue_state.load(Ordering::Relaxed), MAKING);
+        assert!(queue.pop_help(&target).is_none());
+        // The rest stays for the workers, in rank order.
+        let order: Vec<String> = drained(&mut queue, false).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(order, ["compute 10", "graphics 5000"]);
+    }
+
+    #[test]
     fn queue_without_a_first_lane_keeps_the_order_queued() {
         let mut queue = Queue::new();
         let [a, b, c] = [pending("vertex", "a"), pending("compute", "b"), pending("vertex", "c")];
         for p in [&a, &b, &c] {
-            assert_eq!(queue.push(p, QUEUED, None), Some(true));
+            assert_eq!(queue.push(p, QUEUED, None, None), Some(true));
         }
-        assert_eq!(queue.push(&c, REQUESTED, None), Some(false));
+        assert_eq!(queue.push(&c, REQUESTED, None, None), Some(false));
         // A title thread claimed `a` meanwhile: passed over.
         a.queue_state.store(MAKING, Ordering::Relaxed);
         assert_eq!(drained(&mut queue, true), named(&[("c", false), ("b", true)]));
+    }
+}
+
+#[cfg(test)]
+mod wait_bound_tests {
+    use super::*;
+
+    #[test]
+    fn only_uncapped_waits_may_enter_the_driver_inline() {
+        assert!(!inline_compiles_allowed(Some(Duration::from_secs(300))));
+        assert!(!inline_compiles_allowed(Some(Duration::ZERO)));
+        assert!(inline_compiles_allowed(None));
+        assert!(!feed_stalled(Duration::from_secs(30), Some(Duration::MAX)));
+    }
+
+    #[test]
+    fn the_pipeline_wait_bound_is_long_by_default_and_off_only_by_name() {
+        assert_eq!(parse_pipeline_wait_max(None), Some(Duration::from_secs(300)));
+        assert_eq!(parse_pipeline_wait_max(Some("")), Some(Duration::from_secs(300)));
+        assert_eq!(parse_pipeline_wait_max(Some("0")), None);
+        assert_eq!(parse_pipeline_wait_max(Some(" 120 ")), Some(Duration::from_secs(120)));
+        assert_eq!(parse_pipeline_wait_max(Some("1")), Some(Duration::from_secs(10)));
+        assert_eq!(parse_pipeline_wait_max(Some("soon")), Some(Duration::from_secs(300)));
+        // The slowest single compile seen, and a cold wait, are waited out.
+        assert!(!wait_over(Duration::from_secs(79), parse_pipeline_wait_max(None)));
+        assert!(wait_over(Duration::from_secs(300), parse_pipeline_wait_max(None)));
+        assert!(!wait_over(Duration::from_secs(86_400), None));
+        // The feeder gives the bounded waits a minute to give up first.
+        assert!(!feed_stalled(Duration::from_secs(300), parse_pipeline_wait_max(None)));
+        assert!(feed_stalled(Duration::from_secs(360), parse_pipeline_wait_max(None)));
+        assert!(!feed_stalled(Duration::from_secs(86_400), None));
+    }
+
+    #[test]
+    fn a_contained_panics_message_is_said() {
+        let payload: Box<dyn std::any::Any + Send> = Box::new("the translator stood still");
+        assert_eq!(panic_message(&*payload), "the translator stood still");
+        let payload: Box<dyn std::any::Any + Send> = Box::new(String::from("host creation"));
+        assert_eq!(panic_message(&*payload), "host creation");
+        let payload: Box<dyn std::any::Any + Send> = Box::new(7_u32);
+        assert_eq!(panic_message(&*payload), "no message");
     }
 }
 

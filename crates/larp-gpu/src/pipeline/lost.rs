@@ -309,6 +309,16 @@ pub(super) fn made(compute: bool, how: How, took: Duration) {
     // others)
     let compile = took >= COMPILE_FROM && (how != How::Blob || MAKE_ALL.load(Relaxed));
     if compute {
+        // Compute compiles are the slowest on RDNA1 and never left out,
+        // but one this long in play still says the driver's compiles are
+        // slow, so the draws that can be are left out meanwhile. The
+        // counted verdict stays the graphics one it was.
+        if took >= SLOW_IN_PLAY && super::make::in_play() && !SLOW_HOST.swap(true, Relaxed) && super::make::leaves_out_where_slow() {
+            tracing::info!(
+                ms = took.as_millis() as u64,
+                "pipelines: this driver takes long to compile a compute pipeline in play, from now on a draw that can be is left out meanwhile (LARP_PIPELINE_WAIT_MS)"
+            );
+        }
         return;
     }
     if compile {

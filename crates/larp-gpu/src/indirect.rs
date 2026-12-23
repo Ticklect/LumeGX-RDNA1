@@ -99,7 +99,9 @@ RWStructuredBuffer<uint> alloc : register(u2);
 static const uint PLACES = 16;
 // Bit 9 of has_count: a whole batch in one dispatch, one record a thread.
 // Per record: args offset, count offset, has count, place index, groups a
-// part, corners, bytes a group.
+// part, corners, bytes a group, and the word in dst_args its batched
+// record is written at (its place in the batch, so a batch's records lie
+// in the batch's order however its clamps are grouped).
 StructuredBuffer<uint> fold : register(t2);
 static const uint FOLD_WORDS = 8;
 // Each group charges the budget once: the costs of its records go here,
@@ -156,6 +158,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint cn = corners;
     uint rbb = rb;
     bool fold_live = true;
+    uint dst_word = id.x * BATCH_WORDS;
     if (folded && id.x < records) {
         uint t = id.x * FOLD_WORDS;
         my_args = fold[t];
@@ -163,6 +166,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         pp = fold[t + 4u];
         cn = fold[t + 5u];
         rbb = fold[t + 6u];
+        dst_word = fold[t + 7u];
         if ((fold[t + 2u] & 1u) != 0) {
             fold_live = count_buf[fold[t + 1u] / 4u] > 0u;
         }
@@ -324,7 +328,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // every record): as nothing.
         if (batched && id.x < records) {
             alloc[PLACES + sp] = 0u;
-            uint b = id.x * BATCH_WORDS;
+            uint b = dst_word;
             dst_args[b] = ring_lo; dst_args[b + 1u] = ring_hi; dst_args[b + 2u] = 0u; dst_args[b + 3u] = 0u; dst_args[b + 4u] = 0u;
             dst_args[b + 5u] = ring_lo; dst_args[b + 6u] = ring_hi; dst_args[b + 7u] = cn; dst_args[b + 8u] = 0u;
             dst_args[b + 9u] = 0u; dst_args[b + 10u] = 0u; dst_args[b + 11u] = 0u;
@@ -398,7 +402,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 }
             }
             alloc[PLACES + sp] = lo - ring_lo;
-            uint b = id.x * BATCH_WORDS;
+            uint b = dst_word;
             dst_args[b] = lo; dst_args[b + 1u] = hi; dst_args[b + 2u] = n; dst_args[b + 3u] = 1u; dst_args[b + 4u] = 1u;
             dst_args[b + 5u] = lo; dst_args[b + 6u] = hi; dst_args[b + 7u] = cn; dst_args[b + 8u] = n;
             dst_args[b + 9u] = 0u; dst_args[b + 10u] = 0u; dst_args[b + 11u] = 0u;
@@ -453,16 +457,20 @@ unsafe impl Send for Clamp {}
 unsafe impl Sync for Clamp {}
 
 fn clamp() -> Option<&'static Clamp> {
-    static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
-    CLAMP
-        .get_or_init(|| match make() {
-            Ok(c) => Some(c),
-            Err(e) => {
-                tracing::warn!(error = %e, "no argument clamp: indirect execution dropped");
-                None
+    // A refusal (want of memory at a first use under pressure, no host
+    // yet) is not kept for the run: indirect execution is dropped only
+    // until the next attempt is due (`crate::oom`).
+    static CLAMP: crate::oom::OnceRetry<Clamp> = crate::oom::OnceRetry::new();
+    CLAMP.get_or_try(|| match make() {
+        Ok(c) => crate::oom::Attempt::Made(c),
+        Err(e) => {
+            if crate::oom::is_oom_code(e.code().0) {
+                crate::oom::note_failure("the argument clamp's pipeline", 0);
             }
-        })
-        .as_ref()
+            tracing::warn!(error = %e, "no argument clamp yet: indirect execution dropped until it is asked for again");
+            crate::oom::Attempt::Failed
+        }
+    })
 }
 
 /// The clamp's pipeline: one of our own that any run can make, for what
@@ -691,11 +699,15 @@ pub(crate) fn mesh_place(k: Option<usize>) -> Option<u64> {
 }
 
 /// The batched records' allocation words (word 0: the bytes of the ring a
-/// batch has taken), made on first use: 64 KiB, zeroed by D3D12.
+/// batch has taken), made on first use: 64 KiB, zeroed by D3D12. A
+/// refusal is retried after a backoff, not kept for the run
+/// (`crate::oom`); while there is none, a batched clamp is not recorded
+/// at all ([`record_passes`]), never recorded against the budget buffer
+/// in its place.
 fn alloc_gpu() -> Option<u64> {
-    static MADE: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
-    MADE.get_or_init(|| {
-        let host = host()?;
+    static MADE: crate::oom::OnceRetry<(ID3D12Resource, u64)> = crate::oom::OnceRetry::new();
+    MADE.get_or_try(|| {
+        let Some(host) = host() else { return crate::oom::Attempt::Failed };
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -713,13 +725,18 @@ fn alloc_gpu() -> Option<u64> {
         let r = unsafe {
             host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
         };
-        let buffer = r.ok().and(made)?;
+        let Some(buffer) = r.as_ref().ok().and(made) else {
+            if r.as_ref().err().is_some_and(|e| crate::oom::is_oom_code(e.code().0)) {
+                crate::oom::note_failure("the batched records' allocation words", 1 << 16);
+            }
+            tracing::warn!(error = ?r.err(), "mesh records: no batch allocation words yet, batched records dropped until asked for again");
+            return crate::oom::Attempt::Failed;
+        };
         crate::host::name(&buffer, || "mesh records' batch allocation".to_owned());
         // SAFETY: a plain query of a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        Some((buffer, gpu))
+        crate::oom::Attempt::Made((buffer, gpu))
     })
-    .as_ref()
     .map(|(_, gpu)| *gpu)
 }
 
@@ -808,9 +825,62 @@ fn fold_on() -> bool {
     *ON.get_or_init(|| !std::env::var("LARP_MESH_CLAMP_FOLD").is_ok_and(|v| v.trim() == "0"))
 }
 
+/// `LARP_MESH_CLAMP_GLOBAL=0` folds only consecutive records sharing buffers
+/// (the default). Global grouping is opt-in: a finite budget can admit a
+/// different record if interleaved groups run in a different order. On, every record whose
+/// arguments and count live in the same buffers shares one clamp dispatch,
+/// however the batch interleaves them.
+fn fold_global() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_MESH_CLAMP_GLOBAL").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The groups of a batch's records that share one folded clamp dispatch:
+/// indices into `keys` (each record's source buffer and count buffer, or
+/// None where the record cannot be clamped), in the batch's order within a
+/// group, groups in the order their first record appears. A record with no
+/// count buffer joins a group of its source buffer whatever count buffer
+/// the group reads (the fold table says per record whether it has one).
+/// With `global` false only a consecutive run groups, as before: a record
+/// that cannot be clamped, another source buffer, or a second count buffer
+/// ends the run.
+fn fold_groups(keys: &[Option<(u64, Option<u64>)>], global: bool) -> Vec<Vec<usize>> {
+    let mut groups: Vec<(u64, Option<u64>, Vec<usize>)> = Vec::new();
+    for (i, key) in keys.iter().enumerate() {
+        let Some((src, count)) = *key else { continue };
+        let joins = |g: &(u64, Option<u64>, Vec<usize>)| {
+            g.0 == src && (g.1.is_none() || count.is_none() || g.1 == count)
+        };
+        let at = if global {
+            groups.iter().position(joins)
+        } else {
+            // The last group, and only while the run is unbroken.
+            groups.len().checked_sub(1).filter(|&g| groups[g].2.last() == Some(&(i - 1)) && joins(&groups[g]))
+        };
+        match at {
+            Some(g) => {
+                if groups[g].1.is_none() {
+                    groups[g].1 = count;
+                }
+                groups[g].2.push(i);
+            }
+            None => groups.push((src, count, vec![i])),
+        }
+    }
+    groups.into_iter().map(|(_, _, members)| members).collect()
+}
+
 /// Clamps a batch's records in as few dispatches as possible: records whose arguments (and
-/// counts) live in the same buffers share one dispatch. Same output as
-/// [`mesh_records_batch_args`] per record; None where a record can't be clamped.
+/// counts) live in the same buffers share one dispatch ([`fold_groups`]).
+/// Same output as [`mesh_records_batch_args`] per record; None where a
+/// record can't be clamped. Grouping changes nothing a record's clamp
+/// writes: each thread reads its own record and count, writes its own
+/// place in the batch's argument block (the fold table's last word) and
+/// its own place word; the ring places and the budget are taken by atomics
+/// between dispatches unordered, as they were between the consecutive
+/// runs. The batch's argument block is taken whole, in the batch's order,
+/// so consecutive records' arguments stay consecutive for the executions
+/// that follow ([`crate::draw`] `State::flush_mesh`).
 pub(crate) fn mesh_batch_clamps(
     list: &HostList,
     items: &[FoldItem<'_>],
@@ -854,50 +924,57 @@ pub(crate) fn mesh_batch_clamps(
             Some((src_gpu, args_off, count_gpu, count_off, has))
         })
         .collect();
+    let keys: Vec<Option<(u64, Option<u64>)>> = addressed
+        .iter()
+        .map(|a| a.map(|(src, _, count, _, has)| (src, has.then_some(count))))
+        .collect();
+    // The whole batch's arguments in one block, in the batch's order. If
+    // the block cannot be had, the consecutive grouping below takes a
+    // block a run, as before, and loses only the runs it cannot place.
+    let block = fold_global()
+        .then(|| list.indirect_slot(BATCH_RECORD_BYTES * items.len() as u64))
+        .flatten();
+    let groups = fold_groups(&keys, block.is_some());
+    let most = most_record_groups();
     let mut passes: Vec<Pass> = Vec::new();
-    let mut i = 0;
-    while i < items.len() {
-        let Some((src_gpu, ..)) = addressed[i] else {
-            i += 1;
-            continue;
+    for members in &groups {
+        let n = members.len();
+        let (src_gpu, run_count) = match keys[members[0]] {
+            Some((src, count)) => (src, count),
+            None => continue,
         };
-        // Find the run of records sharing buffers.
-        let mut run_count: Option<u64> = None;
-        let mut j = i;
-        while j < items.len() {
-            let Some((s, _, count_gpu, _, has)) = addressed[j] else { break };
-            if s != src_gpu || (has && run_count.is_some_and(|r| r != count_gpu)) {
-                break;
-            }
-            if has {
-                run_count = Some(count_gpu);
-            }
-            j += 1;
-        }
-        let n = j - i;
-        let (Some((dst, at)), Some((table, words))) =
-            (list.indirect_slot(BATCH_RECORD_BYTES * n as u64), list.scratch((n * FOLD_WORDS * 4) as u64))
-        else {
-            i = j;
+        // A group whose first records have no count buffer takes the count
+        // buffer of a later one (the table says which records read it).
+        let run_count = run_count.or_else(|| members.iter().find_map(|&i| keys[i].and_then(|(_, c)| c)));
+        let placed = match &block {
+            Some((dst, at)) => Some((dst.clone(), *at)),
+            None => list.indirect_slot(BATCH_RECORD_BYTES * n as u64),
+        };
+        let (Some((dst, at)), Some((table, words))) = (placed, list.scratch((n * FOLD_WORDS * 4) as u64)) else {
             continue;
         };
         // SAFETY: `n * FOLD_WORDS` words of upload memory the list holds until it is reset.
         let table_words = unsafe { std::slice::from_raw_parts_mut(words.cast::<u32>(), n * FOLD_WORDS) };
-        for (m, it) in items[i..j].iter().enumerate() {
-            let Some((_, args_off, _, count_off, has)) = addressed[i + m] else { continue };
+        for (m, &i) in members.iter().enumerate() {
+            let it = &items[i];
+            let Some((_, args_off, _, count_off, has)) = addressed[i] else { continue };
+            // Where this record's arguments go, in words from the block's
+            // start: its place in the batch with the whole block, its
+            // place in the run without.
+            let place = if block.is_some() { i } else { m };
             table_words[m * FOLD_WORDS..(m + 1) * FOLD_WORDS].copy_from_slice(&[
                 args_off,
                 count_off,
                 u32::from(has),
                 it.k.min(PLACE_WORDS - 1) as u32,
-                it.sizes.0.min(most_record_groups()),
+                it.sizes.0.min(most),
                 it.sizes.1,
                 it.sizes.2,
-                0,
+                (place * (BATCH_RECORD_BYTES / 4) as usize) as u32,
             ]);
-            out[i + m] = Some((dst.clone(), at + BATCH_RECORD_BYTES * m as u64));
+            out[i] = Some((dst.clone(), at + BATCH_RECORD_BYTES * place as u64));
         }
-        let first = &items[i];
+        let first = &items[members[0]];
         let constants = [
             10,
             first.stride,
@@ -905,7 +982,7 @@ pub(crate) fn mesh_batch_clamps(
             0,
             RECORDS | RECORDS_BATCHED | RECORDS_FOLDED,
             0,
-            first.sizes.0.min(most_record_groups()),
+            first.sizes.0.min(most),
             first.sizes.1,
             1,
             first.sizes.2,
@@ -917,9 +994,12 @@ pub(crate) fn mesh_batch_clamps(
         // SAFETY: a live D3D12 buffer resource.
         let dst_gpu = unsafe { dst.GetGPUVirtualAddress() } + at;
         passes.push((src_gpu, run_count.unwrap_or(src_gpu), dst_gpu, constants, n as u32, table));
-        i = j;
     }
-    record_passes(c, &list.list(), budget, &passes);
+    if !record_passes(c, &list.list(), budget, &passes) {
+        // Nothing was recorded (no allocation buffer for a batched
+        // clamp): no record of the batch may run from its scratch.
+        return (0..items.len()).map(|_| None).collect();
+    }
     out
 }
 
@@ -1117,7 +1197,13 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         l.SetComputeRootUnorderedAccessView(4, budget);
-        l.SetComputeRootUnorderedAccessView(5, alloc_gpu().unwrap_or(budget));
+        // The check writes no allocation word (its mode is neither
+        // batched nor a batch start, `alloc_for_passes`), so the budget
+        // bound there is a dummy the shader never touches, not a
+        // fallback the clamp writes through.
+        let alloc = alloc_for_passes(&[(0, 0, 0, constants, 1, 0)], alloc_gpu(), budget)
+            .expect("the check mode writes no allocation word");
+        l.SetComputeRootUnorderedAccessView(5, alloc);
         l.SetComputeRoot32BitConstants(0, CONSTANTS as u32, constants.as_ptr().cast(), 0);
         l.SetComputeRootShaderResourceView(1, src_gpu);
         l.SetComputeRootShaderResourceView(2, src_gpu);
@@ -1239,8 +1325,7 @@ fn record_clamp_at(
         ring_bytes,
         spare,
     ];
-    record_passes(c, l, budget, &[(src_gpu, count_gpu, dst_gpu, constants, records, src_gpu)]);
-    true
+    record_passes(c, l, budget, &[(src_gpu, count_gpu, dst_gpu, constants, records, src_gpu)])
 }
 
 /// One pass of the clamp: the source, count (or table) and destination
@@ -1248,44 +1333,107 @@ fn record_clamp_at(
 /// The last address is the fold table (unused when not folded).
 type Pass = (u64, u64, u64, [u32; CONSTANTS], u32, u64);
 
+/// Whether a clamp pass with these constants writes the allocation
+/// buffer (`alloc` in the source): a batched records pass (its place
+/// taken from `alloc[0]`, each record's place written to
+/// `alloc[PLACES + k]`) or a batch's start (`alloc[0]`/`alloc[1]` back
+/// to the ring's start). Every other mode leaves `alloc` untouched:
+/// those are the only writes to it in the source.
+fn pass_writes_alloc(constants: &[u32; CONSTANTS]) -> bool {
+    let how = constants[4];
+    how & BATCH_START != 0 || (how & RECORDS != 0 && how & RECORDS_BATCHED != 0)
+}
+
+/// The address to bind as the clamp's allocation UAV for `passes`, given
+/// the allocation buffer's address if it could be made. Without it, a
+/// pass that writes the allocation words has nowhere to write them:
+/// `None`, and the caller records nothing. (Binding the budget buffer
+/// there instead, as this did, had the batched clamp `InterlockedAdd`
+/// budget word 0 and write place addresses over budget words 16 on:
+/// the counters that bound execution, corrupted exactly when the card
+/// could not make a 64 KiB buffer.) A pass that writes no allocation
+/// word binds the budget as a dummy the shader never touches, so plain
+/// clamps still run with no allocation buffer.
+fn alloc_for_passes(passes: &[Pass], alloc: Option<u64>, budget: u64) -> Option<u64> {
+    match alloc {
+        Some(alloc) => Some(alloc),
+        None if passes.iter().any(|pass| pass.4 > 0 && pass_writes_alloc(&pass.3)) => None,
+        None => Some(budget),
+    }
+}
+
+/// Batched clamp passes dropped for want of the allocation buffer
+/// ([`alloc_for_passes`]), since the start.
+pub(crate) static ALLOC_MISSING_DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Records `passes` into `l`, the passes alone (the caller orders them,
-/// [`clamp_into_at`]).
-fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: &[Pass]) {
+/// [`clamp_into_at`]). False, with nothing recorded, if a pass writes
+/// the allocation words and the allocation buffer could not be made
+/// ([`alloc_for_passes`]): the batch is dropped rather than written
+/// through the budget buffer.
+fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: &[Pass]) -> bool {
     crate::meshsteps::lap(crate::meshsteps::Step::F_A_PREP);
+    let Some(alloc) = alloc_for_passes(passes, alloc_gpu(), budget) else {
+        ALLOC_MISSING_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                "indirect: no allocation buffer for a batched mesh-records clamp; \
+                 the batch is dropped (said once; counted)"
+            );
+        });
+        return false;
+    };
     // Diagnostics: counted.
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
     // SAFETY: an open list; our root signature and pipeline; live source,
-    // count, scratch destination, and budget buffers. `src` and `count` stay
+    // count, scratch destination, budget and allocation buffers (the
+    // allocation address is the budget's only where no pass writes it,
+    // `alloc_for_passes`). `src` and `count` stay
     // in `COMMON` / `GENERIC_READ` via implicit buffer promotion, and the
     // scratch destination stays `COMMON`, as the host copies do.
     unsafe {
         let mut bound = false;
+        // The root views the pass before left set: a pass that reads and
+        // writes where it did sets only its constants again. Nothing
+        // between passes changes them (the dispatches are ours).
+        let mut views: Option<(u64, u64, u64, u64)> = None;
         for &(src_gpu, count_gpu, dst_gpu, constants, records, fold_gpu) in passes {
             if records == 0 {
                 continue;
             }
             if crate::meshsteps::active() {
-                crate::meshsteps::clamp_pass([budget, alloc_gpu().unwrap_or(budget), src_gpu, count_gpu, dst_gpu], &constants);
+                crate::meshsteps::clamp_pass([budget, alloc, src_gpu, count_gpu, dst_gpu], &constants);
             }
             if !bound {
                 l.SetComputeRootSignature(&c.root);
                 l.SetPipelineState(&c.pso);
                 l.SetComputeRootUnorderedAccessView(4, budget);
-                l.SetComputeRootUnorderedAccessView(5, alloc_gpu().unwrap_or(budget));
+                l.SetComputeRootUnorderedAccessView(5, alloc);
                 bound = true;
                 crate::meshsteps::lap(crate::meshsteps::Step::F_A_STATE);
             }
             l.SetComputeRoot32BitConstants(0, CONSTANTS as u32, constants.as_ptr().cast(), 0);
-            l.SetComputeRootShaderResourceView(1, src_gpu);
-            l.SetComputeRootShaderResourceView(2, count_gpu);
-            l.SetComputeRootUnorderedAccessView(3, dst_gpu);
-            l.SetComputeRootShaderResourceView(6, fold_gpu);
+            let was = views.replace((src_gpu, count_gpu, dst_gpu, fold_gpu));
+            if was.is_none_or(|(src, ..)| src != src_gpu) {
+                l.SetComputeRootShaderResourceView(1, src_gpu);
+            }
+            if was.is_none_or(|(_, count, ..)| count != count_gpu) {
+                l.SetComputeRootShaderResourceView(2, count_gpu);
+            }
+            if was.is_none_or(|(.., dst, _)| dst != dst_gpu) {
+                l.SetComputeRootUnorderedAccessView(3, dst_gpu);
+            }
+            if was.is_none_or(|(.., fold)| fold != fold_gpu) {
+                l.SetComputeRootShaderResourceView(6, fold_gpu);
+            }
             crate::meshsteps::lap(crate::meshsteps::Step::F_A_CONSTS);
             l.Dispatch(records.div_ceil(64), 1, 1);
             crate::meshsteps::lap(crate::meshsteps::Step::F_A_DISPATCH);
         }
     }
+    true
 }
 
 #[cfg(test)]
@@ -1315,6 +1463,80 @@ mod tests {
         assert_eq!(bounded("2dc364df5d3278b8"), None);
         assert_eq!(bounded("ff6fdf23ce0b9048"), Some(Bound::Screen));
         assert_eq!(bounded("0000000000000000"), Some(Bound::Unread));
+    }
+
+    /// A batched pass with no allocation buffer is dropped, never
+    /// written through the budget buffer; a plain pass, which writes
+    /// no allocation word, binds the budget as an untouched dummy.
+    #[test]
+    fn a_batched_clamp_without_the_alloc_buffer_is_dropped_not_aliased_to_the_budget() {
+        let pass = |how: u32, records: u32| {
+            let mut constants = [0u32; CONSTANTS];
+            constants[4] = how;
+            (0, 0, 0, constants, records, 0)
+        };
+        let (alloc, budget) = (0x1000u64, 0x2000u64);
+        // Batched, folded batched, and a batch start write `alloc`.
+        for how in [RECORDS | RECORDS_BATCHED, RECORDS | RECORDS_BATCHED | RECORDS_FOLDED, BATCH_START] {
+            assert!(pass_writes_alloc(&pass(how, 1).3), "{how:#x}");
+            assert_eq!(alloc_for_passes(&[pass(how, 1)], None, budget), None, "{how:#x}");
+            assert_eq!(alloc_for_passes(&[pass(how, 1)], Some(alloc), budget), Some(alloc), "{how:#x}");
+            // No records: nothing is dispatched, nothing writes.
+            assert_eq!(alloc_for_passes(&[pass(how, 0)], None, budget), Some(budget), "{how:#x}");
+        }
+        // Plain, in-parts, unbatched records and the check write none.
+        for how in [0, IN_PARTS, RECORDS, RECORDS | RECORDS_INDEXED] {
+            assert!(!pass_writes_alloc(&pass(how, 1).3), "{how:#x}");
+            assert_eq!(alloc_for_passes(&[pass(how, 1)], None, budget), Some(budget), "{how:#x}");
+        }
+        #[cfg(feature = "diagnostics")]
+        assert!(!pass_writes_alloc(&pass(CHECK, 1).3));
+        // One batched pass among plain ones drops the whole recording.
+        assert_eq!(alloc_for_passes(&[pass(0, 1), pass(RECORDS | RECORDS_BATCHED, 1)], None, budget), None);
+    }
+
+    /// Global folding groups a batch's interleaved records by their
+    /// buffers, keeping the batch's order in a group; a record with no
+    /// count buffer joins its source buffer's group; one that cannot be
+    /// clamped is in no group and breaks no group.
+    #[test]
+    fn fold_groups_globally_by_buffers() {
+        let (a, b, x, y) = (0x1000, 0x2000, 0x3000, 0x4000);
+        let keys = [
+            Some((a, Some(x))),
+            Some((b, Some(x))),
+            Some((a, Some(x))),
+            None,
+            Some((a, None)),
+            Some((b, Some(y))),
+            Some((a, Some(y))),
+            Some((b, None)),
+        ];
+        assert_eq!(fold_groups(&keys, true), vec![vec![0, 2, 4], vec![1, 7], vec![5], vec![6]]);
+        // No count first, then a count: one group, reading that count.
+        let keys = [Some((a, None)), Some((b, None)), Some((a, Some(x)))];
+        assert_eq!(fold_groups(&keys, true), vec![vec![0, 2], vec![1]]);
+        assert_eq!(fold_groups(&[], true), Vec::<Vec<usize>>::new());
+        assert_eq!(fold_groups(&[None, None], true), Vec::<Vec<usize>>::new());
+    }
+
+    /// Without global folding, only a consecutive run groups, as before:
+    /// another buffer, a second count buffer, or a record that cannot be
+    /// clamped ends the run, and the same buffers later start a new one.
+    #[test]
+    fn fold_groups_consecutive_runs_only() {
+        let (a, b, x, y) = (0x1000, 0x2000, 0x3000, 0x4000);
+        let keys = [
+            Some((a, Some(x))),
+            Some((a, None)),
+            Some((a, Some(y))),
+            Some((a, Some(y))),
+            None,
+            Some((a, Some(y))),
+            Some((b, None)),
+            Some((b, Some(x))),
+        ];
+        assert_eq!(fold_groups(&keys, false), vec![vec![0, 1], vec![2, 3], vec![5], vec![6, 7]]);
     }
 
     /// The clamp is compiled at run time, so check it here.

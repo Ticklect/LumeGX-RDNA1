@@ -365,7 +365,7 @@ thread_local! {
 /// `make`'s result and whether it was passed over: with `warming`, a
 /// graphics or mesh pipeline [`pipeline`] is asked for on this thread
 /// meanwhile is not created if its entry is on disk or queued for the
-/// writer ([`on_disk`]); `make` then sees the creation fail, and says
+/// writer ([`warm_probe`]); `make` then sees the creation fail, and says
 /// nothing of it ([`passed_over`]). For a pipeline made at the menu for
 /// its blob alone (`super::make`): at a start after the first, every one.
 pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, bool) {
@@ -382,13 +382,24 @@ pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
 
-/// Whether the entry named `name` is queued for the writer or on disk at
-/// its full header's length (a damaged one is found when it is read).
-fn on_disk(name: &str) -> bool {
-    if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
-        return true;
+/// Warm-only graphics lookup. A definite miss needs no second failed open; an I/O
+/// error or short entry still takes the ordinary read/check/repair path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WarmProbe { Present, Missing, Read }
+
+fn warm_probe(path: &Path) -> WarmProbe {
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_file() && m.len() > HEADER as u64 => WarmProbe::Present,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => WarmProbe::Missing,
+        _ => WarmProbe::Read,
     }
-    entries().is_some_and(|dir| std::fs::metadata(path_of(&dir, name)).is_ok_and(|m| m.len() > HEADER as u64))
+}
+
+fn warm_lookup(name: &str) -> WarmProbe {
+    if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
+        return WarmProbe::Present;
+    }
+    entries().map_or(WarmProbe::Missing, |dir| warm_probe(&path_of(&dir, name)))
 }
 
 /// What [`read`] found for a pipeline.
@@ -534,14 +545,25 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    if WARMING.get().0 && kind != "compute" && on_disk(name) {
-        WARMING.set((true, true));
-        PASSED_OVER.fetch_add(1, Relaxed);
-        return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
-    }
+    let lookup = if WARMING.get().0 && kind != "compute" {
+        match warm_lookup(name) {
+            WarmProbe::Present => {
+                WARMING.set((true, true));
+                PASSED_OVER.fetch_add(1, Relaxed);
+                return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
+            }
+            // Metadata already established there is nothing to open. Demand
+            // and compute never take this shortcut, and unclassifiable metadata
+            // still performs the full original lookup.
+            WarmProbe::Missing => Some(Found::Absent),
+            WarmProbe::Read => None,
+        }
+    } else {
+        None
+    };
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
-    let (found, replace) = match read(name) {
+    let (found, replace) = match lookup.unwrap_or_else(|| read(name)) {
         Found::Blob(blob) => {
             let created = Instant::now();
             let made = {
@@ -648,27 +670,37 @@ enum Job {
 
 /// Hands `blob` to the writer.
 fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
+    // All admitted jobs keep their existing write/retry opportunity. Only the
+    // latest in-memory candidate remains visible to readers until its own
+    // completion; jobs with identical names need not have identical bytes.
     QUEUED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(HashMap::new)
         .insert(name.to_owned(), blob.clone());
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
-    if !send(Job::Entry { name: name.to_owned(), blob, replace }) {
-        forget(name);
+    if let Err(Job::Entry { name, blob, .. }) = send(Job::Entry { name: name.to_owned(), blob, replace }) {
+        forget(&name, &blob);
     }
 }
 
-/// The entry named `name` is no longer in the queue.
-fn forget(name: &str) {
-    if let Some(queued) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+fn forget_current(queued: &mut HashMap<String, Arc<[u8]>>, name: &str, completed: &Arc<[u8]>) {
+    if queued.get(name).is_some_and(|current| Arc::ptr_eq(current, completed)) {
         queued.remove(name);
+    }
+}
+
+/// Completing an older write must not remove a newer repair for the same
+/// name. Readers can use the queued repair until its own job completes.
+fn forget(name: &str, completed: &Arc<[u8]>) {
+    if let Some(queued) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        forget_current(queued, name, completed);
     }
     COUNTS.queue.fetch_sub(1, Relaxed);
 }
 
-/// Sends `job` to the writer, started on first use; whether it went.
-fn send(job: Job) -> bool {
+/// Sends `job` to the writer, returning ownership if there is no receiver.
+fn send(job: Job) -> Result<(), Job> {
     static WRITER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
     let writer = WRITER.get_or_init(|| {
         let (sender, jobs) = channel::<Job>();
@@ -683,7 +715,7 @@ fn send(job: Job) -> bool {
                 match job {
                     Job::Entry { name, blob, replace } => {
                         write(&name, &blob, replace);
-                        forget(&name);
+                        forget(&name, &blob);
                     }
                     Job::Created => {
                         save_created();
@@ -700,9 +732,10 @@ fn send(job: Job) -> bool {
             }
         }
     });
-    writer
-        .as_ref()
-        .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
+    match writer {
+        Some(sender) => sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).map_err(|failed| failed.0),
+        None => Err(job),
+    }
 }
 
 /// Writes the entry named `name` (the writer's thread): to a temporary
@@ -758,7 +791,7 @@ pub(crate) fn save_soon() {
     }
     LAST.store(now, Relaxed);
     WRITTEN.store(written, Relaxed);
-    send(Job::Created);
+    let _ = send(Job::Created);
 }
 
 /// At the end (`end_title`): waits up to 2 s for the
@@ -826,6 +859,35 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completing_an_old_write_does_not_forget_its_queued_repair() {
+        let old: Arc<[u8]> = Arc::from([1u8]);
+        let repair: Arc<[u8]> = Arc::from([1u8]); // equal contents, different queued job
+        let mut queued = HashMap::from([("k".to_string(), repair.clone())]);
+        forget_current(&mut queued, "k", &old);
+        assert!(Arc::ptr_eq(&queued["k"], &repair));
+        forget_current(&mut queued, "k", &repair);
+        assert!(queued.is_empty());
+    }
+
+    #[test]
+    fn warm_probe_only_skips_whole_size_files_and_definite_misses() {
+        let dir = std::env::temp_dir().join(format!("larp-blob-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("blob");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(warm_probe(&path), WarmProbe::Missing);
+        assert_eq!(warm_probe(&dir), WarmProbe::Read);
+        for len in [0, HEADER, HEADER + 1] {
+            std::fs::write(&path, vec![0; len]).unwrap();
+            assert_eq!(warm_probe(&path), if len > HEADER { WarmProbe::Present } else { WarmProbe::Read });
+        }
+        // A full-sized but damaged file is only a warm-up hint: demand always
+        // goes through the original tag/length/hash/driver validation.
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn a_fault_in_a_guarded_call_is_an_error() {

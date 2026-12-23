@@ -7,7 +7,13 @@
 //! its reset and its close only writes its arguments down ([`Op`]), with what they point to that
 //! the caller may let go of at its return (`crate::argcopy::own_all`). At the close the
 //! stream goes to a pool of threads, which run the list's methods with those arguments in their
-//! order: the title's thread is free for its next list meanwhile.
+//! order: the title's thread is free for its next list meanwhile. A long list does not wait
+//! for its close: every [`chunk_calls`] calls the stream so far is sealed and handed over
+//! while the title goes on writing, so recording starts during the recording and a submission
+//! waits at most for the last chunk of a list, not the whole of it. The chunks of a list are
+//! recorded in their order, one at a time (a host list's state is the calls' order); the
+//! pool takes the longest waiting stream first, and a submission records the queued streams
+//! of its lists, longest first, before it sleeps on one being recorded.
 //!
 //! **What must be settled first.** Whatever looks at the list's host side sees it as the calls
 //! so far left it: a submission ([`settle_all`], which records a stream no thread has begun
@@ -31,36 +37,44 @@
 //! against: an object released, or a persistent table written, between a call and its list's
 //! submission.
 //!
-//! - `LARP_LIST_THIN=0|1|auto` (default `auto`): `auto` is on with [`AUTO_FROM`] processors or more,
-//!   since the recording needs processors the title's threads leave free.
-//! - `LARP_LIST_THIN_WORKERS`: the pool's threads (by default half the processors past eight,
-//!   one to eight).
-//! - `LARP_LIST_THIN_SHARE=0|1` (unset: on from 16 to 23 processors, [`shared_by_default`]): a list
+//! - `LARP_LIST_THIN=0|1|auto` (default `auto`): `auto` is on where the thread budget
+//!   (`larp_core::recording`) gives a pool, from 16 processors, since the recording needs
+//!   processors the title's threads leave free. On a small PC it stays off.
+//! - `LARP_LIST_THIN_WORKERS`: the pool's threads (unset, the budget's: half the processors
+//!   past eight, one to eight).
+//! - `LARP_LIST_THIN_CHUNK`: the calls a stream is sealed at during a recording (unset, 512;
+//!   `0`: only at the close, as before).
+//! - `LARP_LIST_THIN_SHARE=0|1` (unset: the budget's, on from 16 to 23 processors): a list
 //!   of few calls ([`SMALL`]), and any list closed while every thread of the pool has one, is
 //!   recorded by the thread that closed it, there and then ([`Room`]): the pool's threads are
 //!   kept for the long lists, and no list stands in a queue for a submission to find unrecorded.
-//! - `LARP_LIST_THIN_BOOST=0|1` (unset: as above): a pool thread runs above normal priority from when a
-//!   thread sleeps on the list it is recording to that list's end.
+//! - `LARP_LIST_THIN_BOOST=0|1` (unset: as above): a pool thread runs above normal priority
+//!   while it records, where [`share`] is on, and in any case from when a thread sleeps on
+//!   the list it is recording to that list's end.
 
 use std::cell::{Cell, UnsafeCell};
-use std::collections::VecDeque;
+use std::collections::{BinaryHeap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::object::This;
-
 mod ops;
 #[cfg(test)]
 mod fake;
 
 use ops::{Op, Ops};
 
-/// `auto` is on from this many processors. (On 12, six cores of two, the two threads it leaves
-/// for recording the lists were slower than the title's own recording: about 1 ms a frame.)
-const AUTO_FROM: usize = 16;
-
 fn processors() -> usize {
     crate::threadpol::usable_processors()
+}
+
+/// This PC's thread budget (`larp_core::recording`): the pool's size, and
+/// whether the lists are shared with the title's threads, where nothing
+/// names them. (On 12 processors the two threads a pool would leave for
+/// recording the lists were slower than the title's own recording: about
+/// 1 ms a frame, so the budget gives it none there.)
+fn budget() -> larp_core::recording::ThreadBudget {
+    larp_core::recording::thread_budget(processors())
 }
 
 /// Whether new title lists are made with the table that writes their calls down (the newer
@@ -77,7 +91,7 @@ fn asked() -> bool {
         match asked.trim() {
             "1" => true,
             "0" | "off" => false,
-            _ => processors() >= AUTO_FROM,
+            _ => budget().thin_workers > 0,
         }
     })
 }
@@ -105,23 +119,35 @@ fn workers_asked() -> usize {
     std::env::var("LARP_LIST_THIN_WORKERS")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or_else(|| processors().saturating_sub(8) / 2)
+        .unwrap_or_else(|| budget().thin_workers)
         .clamp(1, 8)
 }
 
-/// Whether a host of `processors` shares the lists between the pool and the title's threads
-/// ([`share`], [`boost`]) where nothing says: those with a pool of a few threads, on which every
-/// list handed over made frames uneven. From 24 the pool keeps up.
-fn shared_by_default(processors: usize) -> bool {
-    (AUTO_FROM..24).contains(&processors)
+/// The calls a stream is sealed at during a recording (`LARP_LIST_THIN_CHUNK`,
+/// unset 512, `0` only at the close): about a third of the long lists a
+/// submission used to sleep on whole, so the last chunk it can wait for is
+/// bounded by this and the earlier ones are recorded beside the writing.
+fn chunk_calls() -> usize {
+    static CHUNK: OnceLock<usize> = OnceLock::new();
+    *CHUNK.get_or_init(|| parse_chunk(std::env::var("LARP_LIST_THIN_CHUNK").ok().as_deref()))
 }
 
-/// A switch that is on or off as asked, else by [`shared_by_default`].
-fn asked_or_shared(value: Result<String, std::env::VarError>, processors: usize) -> bool {
+fn parse_chunk(value: Option<&str>) -> usize {
+    match value.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(0) => 0,
+        Some(n) => n.max(64),
+        None => 512,
+    }
+}
+
+/// A switch that is on or off as asked, else `by_default` (the budget's
+/// sharing: a pool of a few threads, on which every list handed over made
+/// frames uneven; from 24 processors the pool keeps up).
+fn asked_or_shared(value: Result<String, std::env::VarError>, by_default: bool) -> bool {
     match value.as_deref().map(str::trim) {
         Ok("1") => true,
         Ok("0" | "off") => false,
-        _ => shared_by_default(processors),
+        _ => by_default,
     }
 }
 
@@ -130,7 +156,7 @@ fn asked_or_shared(value: Result<String, std::env::VarError>, processors: usize)
 fn share() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = asked_or_shared(std::env::var("LARP_LIST_THIN_SHARE"), processors());
+        let on = asked_or_shared(std::env::var("LARP_LIST_THIN_SHARE"), budget().thin_share);
         if on {
             tracing::info!("command lists: a short one, or one closed while every thread that records them is busy, is recorded by its own thread (LARP_LIST_THIN_SHARE)");
         }
@@ -148,7 +174,7 @@ const SMALL: usize = 256;
 fn boost() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = asked_or_shared(std::env::var("LARP_LIST_THIN_BOOST"), processors());
+        let on = asked_or_shared(std::env::var("LARP_LIST_THIN_BOOST"), budget().thin_share);
         if on {
             tracing::info!("command lists: a thread recording one that another thread sleeps on runs above normal priority (LARP_LIST_THIN_BOOST)");
         }
@@ -175,6 +201,24 @@ impl Room {
     fn leave(&self) {
         self.0.fetch_sub(1, Release);
     }
+
+    /// Whether every one of `threads` has a job.
+    fn full(&self, threads: usize) -> bool {
+        self.0.load(Relaxed) >= threads
+    }
+}
+
+/// A recording's sealed chunks: every one of them, in order, for a settle
+/// to find; those not yet handed to the pool, because an earlier chunk of
+/// the list is still being recorded; and whether one is. Chunks of a list
+/// are recorded in order, one at a time: the thread that finishes one
+/// takes the next held one itself, so no pool thread ever waits on a
+/// chunk queued behind it.
+#[derive(Default)]
+struct Chain {
+    jobs: Vec<Arc<Job>>,
+    held: VecDeque<Arc<Job>>,
+    active: bool,
 }
 
 /// What a title list holds for this.
@@ -187,11 +231,17 @@ pub(crate) struct OnList {
     recording: AtomicBool,
     /// The recording's way, chosen at its reset: copies into pages ([`paged`]).
     paged: AtomicBool,
+    /// The list this is part of, as its reset named it (0: none yet): a
+    /// sealed chunk is handed over in its name.
+    list: AtomicUsize,
+    /// The calls a stream is sealed at in this recording ([`chunk_calls`],
+    /// chosen at its reset; 0: only at the close).
+    chunk: AtomicUsize,
     /// The calls written down since the reset, or since they were last recorded or sealed. The
     /// recording thread's alone: a list is recorded by one thread at a time.
     ops: UnsafeCell<Ops>,
-    /// The closed stream, until it is found recorded.
-    job: Mutex<Option<Arc<Job>>>,
+    /// The recording's sealed chunks, in their order ([`Chain`]).
+    chain: Mutex<Chain>,
     /// The last stream's vectors, emptied, for the next: a list's recordings are much of a size.
     kept: Mutex<Ops>,
     /// With [`paged`]: the pages the calls written down since the reset point into (the
@@ -243,7 +293,7 @@ impl OnList {
                 // (A bind takes a size stored in its frame or the one before: an older one,
                 // of a list whose calls ran at once, is no bind's.)
                 if address != 0 && stored + 1 >= frame {
-                    ops.push(Op::Sized { compute: k == 1, address, size });
+                    ops.push(Op::Sized { compute: k == 1, address, size, });
                 }
             }
         });
@@ -252,6 +302,25 @@ impl OnList {
     fn push(&self, op: Op) {
         self.side();
         self.ops().push(op);
+        // Not at the close: that stream is the close's to hand over whole.
+        if !matches!(op, Op::One { slot, .. } if usize::from(slot) == CLOSE) {
+            self.maybe_seal();
+        }
+    }
+
+    /// Seals the stream so far and hands it over, where it has reached
+    /// this recording's chunk size at a place a chunk may end
+    /// ([`sealable`]): recording it starts while the title writes on.
+    fn maybe_seal(&self) {
+        let chunk = self.chunk.load(Relaxed);
+        if chunk == 0 || !self.recording.load(Relaxed) {
+            return;
+        }
+        let ops = self.ops();
+        if ops.len() < chunk || !sealable(ops.ops.last()) {
+            return;
+        }
+        seal(self);
     }
 
     /// A call of the method at `slot` with `args`, which point into `blocks` (or the pages).
@@ -260,12 +329,13 @@ impl OnList {
         let ops = self.ops();
         ops.keep(blocks);
         ops.push_call(slot, args);
+        self.maybe_seal();
     }
 
     /// The view slots at `handles` (0: none) as they are now, for the next call.
     fn push_views(&self, handles: &[u64]) {
         self.side();
-        self.ops().push_views(handles.iter().filter(|&&h| h != 0).map(|&h| (h, crate::descriptor::view_now(h))));
+        self.ops().push_views(handles.iter().filter(|&&h| h != 0).map(|&h| (h, crate::descriptor::view_now(h))),);
     }
 
     fn paged(&self) -> bool {
@@ -305,9 +375,17 @@ const QUEUED: u8 = 0;
 const RUNNING: u8 = 1;
 const DONE: u8 = 2;
 
-/// A closed stream on its way into its host list.
+/// A sealed stream, or one chunk of it, on its way into its host list.
 struct Job {
     list: usize,
+    /// Its calls: the pool takes the longest waiting stream first, since a
+    /// submission sleeps on the longest list, not on the average one.
+    calls: usize,
+    /// Sealed in this order, the pool's tie-break among streams of a size.
+    seq: u64,
+    /// The recording's last chunk, whose recording settles the list: an
+    /// earlier chunk leaves it pending, as the title is still writing it.
+    last: bool,
     ops: UnsafeCell<Ops>,
     /// The pages its operations point into ([`paged`]), for as long as they exist.
     pages: UnsafeCell<crate::argpages::Pages>,
@@ -450,18 +528,18 @@ fn run(this: This, op: &Op, ops: &Ops) {
             let w = ops.clear_depth(at);
             // SAFETY: the method of that slot, with the arguments the title gave it.
             let method: ClearDepth = unsafe { std::mem::transmute(method(CLEAR_DEPTH)) };
-            method(this, w[0], w[1] as u32, f32::from_bits(w[2] as u32), w[3] as u32, w[4] as u32, w[5]);
+            method(this, w[0], w[1] as u32, f32::from_bits(w[2] as u32), w[3] as u32, w[4] as u32, w[5],);
         }
         Op::DepthBounds(min, max) => {
             // SAFETY: as above.
             let method: DepthBounds = unsafe { std::mem::transmute(method(DEPTH_BOUNDS)) };
             method(this, min, max);
         }
-        Op::Reset { allocator, pipeline } => crate::list::reset_written(this, allocator as This, pipeline as This),
+        Op::Reset { allocator, pipeline, } => crate::list::reset_written(this, allocator as This, pipeline as This),
         Op::Upload { at, size } => crate::list::upload_told(this, at, size),
         Op::Views { .. } => {}
         Op::Fill { table, layout } => crate::tablefill::note(table, layout),
-        Op::Sized { compute, address, size } => crate::rootsize::learned(compute, address, size),
+        Op::Sized { compute, address, size, } => crate::rootsize::learned(compute, address, size),
         _ => {
             if let Some((slot, a)) = ops.call_of(op) {
                 // SAFETY: the method of that slot, with the arguments the title gave it (those
@@ -494,8 +572,12 @@ fn run_all(this: This, ops: &Ops) {
 
 impl Job {
     fn new(list: usize, ops: Ops, trace: Option<Traced>) -> Job {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
         Job {
             list,
+            calls: ops.len(),
+            seq: SEQ.fetch_add(1, Relaxed),
+            last: true,
             ops: UnsafeCell::new(ops),
             pages: UnsafeCell::new(crate::argpages::Pages::default()),
             state: AtomicU8::new(QUEUED),
@@ -513,7 +595,7 @@ impl Job {
     }
 
     /// Records the stream, by the thread that took it from `QUEUED` (`by`: which, for the trace).
-    fn run(&self, by: u8) {
+    fn run(&self, by: u8) -> Option<Arc<Job>> {
         if let Some(t) = &self.trace {
             t.by.store(by, Relaxed);
             t.started.store(crate::timeline::now(), Relaxed);
@@ -523,14 +605,10 @@ impl Job {
         impl Drop for Tell<'_> {
             fn drop(&mut self) {
                 if let Some(t) = &self.0.trace {
-                    // (Before the list is let go: its next reset may come at once.)
-                    if self.0.list != 0 {
-                        t.host.store(crate::list::host_id_recorded(self.0.list as This), Relaxed);
-                    }
                     // (Before `DONE`: a thread that finds it done finds the time.)
                     t.finished.store(crate::timeline::now(), Relaxed);
                 }
-                if self.0.list != 0 {
+                if self.0.list != 0 && self.0.last {
                     on_of(self.0.list as This).pending.store(false, Release);
                 }
                 self.0.state.store(DONE, Release);
@@ -546,7 +624,9 @@ impl Job {
             crate::tablefill::forget_note();
         }
         let mut ops = std::mem::take(ops);
-        ops.clear();
+        // Room past a bound goes back: one huge list does not pin its
+        // vectors' capacity for every recording after it.
+        ops.clear_within(64 * 1024);
         // (Emptied after the operations that point into them.)
         // SAFETY: this thread took the job, as above.
         let mut pages = std::mem::take(unsafe { &mut *self.pages.get() });
@@ -557,16 +637,23 @@ impl Job {
             if !pages.is_bare() {
                 *on.kept_pages.lock().unwrap_or_else(|e| e.into_inner()) = pages;
             }
+            if let Some(t) = &self.trace {
+                t.host.store(crate::list::host_id_recorded(self.list as This), Relaxed);
+            }
         }
+        // Finish touching the list before publication. After DONE (or the
+        // final pending=false), the title may reset or destroy its list.
+        // The last chunk cannot have a successor in this recording.
+        if self.last { None } else { next_held(self) }
     }
 
     /// Returns once the stream is recorded: by this thread if none has begun it. `before_wait`
     /// runs once, if this thread is to sleep, before it takes the job's lock.
-    fn settle(&self, before_wait: &mut dyn FnMut()) -> Settled {
+    fn settle(self: &Arc<Self>, before_wait: &mut dyn FnMut()) -> Settled {
         if self.state.compare_exchange(QUEUED, RUNNING, AcqRel, Acquire).is_ok() {
             COUNTS[HELPED].fetch_add(1, Relaxed);
             let start = if self.trace.is_some() { crate::timeline::now() } else { 0 };
-            self.run(by_here());
+            run_claimed(self, by_here());
             let end = self.trace.as_ref().map_or(0, |t| t.finished.load(Relaxed));
             return Settled::Helped { start, end };
         }
@@ -590,7 +677,7 @@ impl Job {
         drop(done);
         COUNTS[WAITS].fetch_add(1, Relaxed);
         COUNTS[WAITED_US].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
-        crate::stutter::add(crate::stutter::Work::Lists, started.elapsed().as_micros() as u64);
+        crate::stutter::add(crate::stutter::Work::Lists, started.elapsed().as_micros() as u64,);
         let end = if self.trace.is_some() { crate::timeline::now() } else { 0 };
         Settled::Waited { start, end }
     }
@@ -601,50 +688,206 @@ impl Job {
     }
 }
 
+/// A job in the pool's queue, ordered longest first and, among streams of
+/// a size, in the order they were sealed.
+struct Queued(Arc<Job>);
+
+impl PartialEq for Queued {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+impl Eq for Queued {}
+impl PartialOrd for Queued {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Queued {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0
+            .calls
+            .cmp(&other.0.calls)
+            .then_with(|| other.0.seq.cmp(&self.0.seq))
+    }
+}
+
 struct Pool {
-    queue: Mutex<VecDeque<Arc<Job>>>,
+    queue: Mutex<BinaryHeap<Queued>>,
     told: Condvar,
 }
 
 impl Pool {
     fn push(&self, job: Arc<Job>) {
-        self.queue.lock().unwrap_or_else(|e| e.into_inner()).push_back(job);
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).push(Queued(job));
         self.told.notify_one();
+    }
+
+    fn pop(&self) -> Arc<Job> {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match queue.pop() {
+                Some(Queued(job)) => return job,
+                None => queue = self.told.wait(queue).unwrap_or_else(|e| e.into_inner()),
+            }
+        }
     }
 }
 
-/// The threads that record closed streams, started at the first one.
+thread_local! {
+    /// This pool thread's handle for a waiter to raise it by (0: not a pool
+    /// thread, or no boost).
+    static POOL_HANDLE: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Records `job`, which this thread has taken from `QUEUED`, and then the
+/// held chunks of its list in their order, each as it is reached: a list's
+/// chunks are recorded in order by whoever finishes the one before, so
+/// they never stand in the pool's queue behind other lists, and no thread
+/// waits on a chunk it could be recording.
+fn run_claimed(job: &Arc<Job>, by: u8) {
+    let mut job = job.clone();
+    loop {
+        job.runner.store(POOL_HANDLE.get(), Release);
+        let next = job.run(by);
+        job_row(&job);
+        let Some(next) = next else { return };
+        if next
+            .state
+            .compare_exchange(QUEUED, RUNNING, AcqRel, Acquire)
+            .is_err()
+        {
+            // A settle took it first, in order after this one: its thread
+            // carries the chain on.
+            return;
+        }
+        COUNTS[POOLED].fetch_add(1, Relaxed);
+        job = next;
+    }
+}
+
+/// The next held chunk of `job`'s list, where `job` was the one being
+/// recorded; `None`, and the list is no longer active, where there is
+/// none.
+fn next_held(job: &Job) -> Option<Arc<Job>> {
+    if job.list == 0 {
+        return None;
+    }
+    let on = on_of(job.list as This);
+    let mut chain = on.chain.lock().unwrap_or_else(|e| e.into_inner());
+    match chain.held.pop_front() {
+        Some(next) => Some(next),
+        None => {
+            chain.active = false;
+            None
+        }
+    }
+}
+
+/// Hands `job` to the pool, starting its threads where this is the first
+/// stream handed over: a recording whose lists are all recorded where
+/// they close starts no pool thread.
+fn enqueue(job: Arc<Job>) {
+    ROOM.add();
+    pool().push(job);
+}
+
+/// Puts `job` among its list's chunks; whether the recording had sealed
+/// one before it (it is a long list, already being recorded beside the
+/// writing).
+fn register(on: &OnList, job: &Arc<Job>) -> bool {
+    let mut chain = on.chain.lock().unwrap_or_else(|e| e.into_inner());
+    let streamed = !chain.jobs.is_empty();
+    chain.jobs.push(job.clone());
+    streamed
+}
+
+/// Hands a registered `job` over: to the pool where no chunk of its list
+/// is being recorded, else held for the thread recording that one to take
+/// next, in order.
+fn dispatch(on: &OnList, job: Arc<Job>) {
+    {
+        let mut chain = on.chain.lock().unwrap_or_else(|e| e.into_inner());
+        if chain.active {
+            chain.held.push_back(job);
+            return;
+        }
+        chain.active = true;
+    }
+    enqueue(job);
+}
+
+/// Whether a stream may end after `last`: not after a call's view slots,
+/// a table's fill or a root view's size, which the next call takes from
+/// the thread that records it. Those stay with the call they belong to,
+/// in the chunk after.
+fn sealable(last: Option<&Op>) -> bool {
+    !matches!(
+        last,
+        Some(Op::Views { .. } | Op::Fill { .. } | Op::Sized { .. })
+    )
+}
+
+/// Seals `on`'s stream so far and hands it over ([`OnList::maybe_seal`]):
+/// the recording thread goes on writing into vectors and pages of its own
+/// again, the last chunk's emptied ones where they have come back.
+fn seal(on: &OnList) {
+    let ops = std::mem::take(on.ops());
+    // SAFETY: the recording thread's own pages (`OnList::pages`).
+    let pages = std::mem::take(unsafe { &mut *on.pages.get() });
+    let calls = ops.len();
+    let mut job = Job::new(on.list.load(Relaxed), ops, trace_now()).with_pages(pages);
+    job.last = false;
+    let job = Arc::new(job);
+    COUNTS[CHUNKS].fetch_add(1, Relaxed);
+    COUNTS[CHUNK_OPS].fetch_add(calls as u64, Relaxed);
+    COUNTS[OPS].fetch_add(calls as u64, Relaxed);
+    register(on, &job);
+    dispatch(on, job);
+    let now = on.ops();
+    if !now.has_room() {
+        *now = std::mem::take(&mut *on.kept.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+    // SAFETY: as above.
+    let pages = unsafe { &mut *on.pages.get() };
+    if pages.is_bare() {
+        *pages = std::mem::take(&mut *on.kept_pages.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+    pages.reset();
+}
+
+/// The threads that record sealed streams, started at the first one
+/// handed over.
 fn pool() -> &'static Pool {
     static POOL: OnceLock<&'static Pool> = OnceLock::new();
     POOL.get_or_init(|| {
-        let pool: &'static Pool = Box::leak(Box::new(Pool { queue: Mutex::new(VecDeque::new()), told: Condvar::new() }));
+        let pool: &'static Pool = Box::leak(Box::new(Pool { queue: Mutex::new(BinaryHeap::new()), told: Condvar::new() }));
         tracing::info!(
             processors = processors(),
             workers = workers(),
-            "command lists: calls are written down and recorded on threads of the layer's (LARP_LIST_THIN)"
+            chunk_calls = chunk_calls(),
+            "command lists: calls are written down and recorded on threads of the layer's, longest first (LARP_LIST_THIN)"
         );
         for n in 0..workers() {
             let made = std::thread::Builder::new().name(format!("larp: records lists {n}")).spawn(move || {
                 let own = if boost() { crate::threadpol::own_handle() } else { 0 };
+                POOL_HANDLE.set(own);
                 loop {
-                    let job = {
-                        let mut queue = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
-                        loop {
-                            match queue.pop_front() {
-                                Some(job) => break job,
-                                None => queue = pool.told.wait(queue).unwrap_or_else(|e| e.into_inner()),
-                            }
-                        }
-                    };
+                    let job = pool.pop();
                     // (Not if a thread that needed it has begun it meanwhile.)
                     if job.state.compare_exchange(QUEUED, RUNNING, AcqRel, Acquire).is_ok() {
                         COUNTS[POOLED].fetch_add(1, Relaxed);
-                        job.runner.store(own, Release);
-                        job.run(BY_POOL);
-                        if job.raised.load(Relaxed) {
+                        // With sharing, the pool is kept for the long lists
+                        // a submission sleeps on: above normal for the
+                        // whole recording, not only once a waiter sleeps.
+                        let raised = boost() && share();
+                        if raised {
+                            crate::threadpol::raise(own, true);
+                        }
+                        run_claimed(&job, BY_POOL);
+                        if raised || job.raised.load(Relaxed) {
                             crate::threadpol::raise(own, false);
                         }
-                        job_row(&job);
                     }
                     ROOM.leave();
                 }
@@ -672,18 +915,20 @@ fn settle_with(this: This, on: &OnList, before_wait: &mut dyn FnMut()) -> (Optio
     if RECORDS.get() == this as usize {
         return (None, false);
     }
+    // The recording's chunks in their order: each is recorded here where
+    // none has begun it, and slept on where one has. `before_wait` runs
+    // at the first sleep only, not at every chunk's.
+    let jobs: Vec<Arc<Job>> = on.chain.lock().unwrap_or_else(|e| e.into_inner()).jobs.clone();
     let mut settled = None;
-    let job = on.job.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if let Some(job) = job {
-        let outcome = job.settle(before_wait);
-        if let Settled::Helped { .. } = outcome {
-            job_row(&job);
-        }
-        settled = Some(outcome);
-        let mut held = on.job.lock().unwrap_or_else(|e| e.into_inner());
-        if held.as_ref().is_some_and(|j| Arc::ptr_eq(j, &job)) {
-            *held = None;
-        }
+    let mut waited = false;
+    for job in &jobs {
+        let outcome = job.settle(&mut || {
+            if !waited {
+                waited = true;
+                before_wait();
+            }
+        });
+        settled = Some(merge_settled(settled, outcome));
     }
     let mut inline = false;
     // (Whatever became of the stream before: a recording under way has calls of its own.)
@@ -695,7 +940,7 @@ fn settle_with(this: This, on: &OnList, before_wait: &mut dyn FnMut()) -> (Optio
             COUNTS[INLINE].fetch_add(1, Relaxed);
             COUNTS[INLINE_OPS].fetch_add(ops.len() as u64, Relaxed);
             run_all(this, &ops);
-            ops.clear();
+            ops.clear_within(64 * 1024);
         }
         let now = on.ops();
         if now.is_empty() {
@@ -703,6 +948,28 @@ fn settle_with(this: This, on: &OnList, before_wait: &mut dyn FnMut()) -> (Optio
         }
     }
     (settled, inline)
+}
+
+/// Two chunks' settles as the list's: a sleep is what the list cost the
+/// settling thread, then work it did itself, then finding it done. The
+/// span is the first chunk's start to the last one's end.
+fn merge_settled(before: Option<Settled>, next: Settled) -> Settled {
+    match (before, next) {
+        (None, next) | (Some(Settled::Done), next) => next,
+        (Some(before), Settled::Done) => before,
+        (Some(Settled::Waited { start, .. }), Settled::Waited { end, .. }) => {
+            Settled::Waited { start, end }
+        }
+        (Some(Settled::Waited { start, end }), Settled::Helped { .. }) => {
+            Settled::Waited { start, end }
+        }
+        (Some(Settled::Helped { start, .. }), Settled::Waited { end, .. }) => {
+            Settled::Waited { start, end }
+        }
+        (Some(Settled::Helped { start, .. }), Settled::Helped { end, .. }) => {
+            Settled::Helped { start, end }
+        }
+    }
 }
 
 /// Before a submission of `lists`: each one's stream is recorded. `call`: the submission's
@@ -716,13 +983,30 @@ pub(crate) fn settle_all(lists: &[This], call: u64, entry: u64) {
     // [`Submission`]'s.)
     let started = std::time::Instant::now();
     settle_lists(lists, call, entry);
+    let done = std::time::Instant::now();
+    let settle_us = done.duration_since(started).as_micros() as u64;
+    // The settle is done: what follows until the first send is the
+    // serial remainder ([`sending`] counts it apart from the settle).
+    ENTERED.with(|entered| {
+        if let Some((at, settled)) = entered.get() {
+            if settled.is_none() {
+                entered.set(Some((at, Some(done))));
+            }
+        }
+    });
     COUNTS[SETTLES].fetch_add(1, Relaxed);
-    COUNTS[SETTLE_US].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+    COUNTS[SETTLE_US].fetch_add(settle_us, Relaxed);
+    COUNTS[SETTLE_MAX_US].fetch_max(settle_us, Relaxed);
+    larp_core::diag::add(larp_core::diag::C::ThinSettles, 1);
+    larp_core::diag::add(larp_core::diag::C::ThinSettleUs, settle_us);
+    larp_core::diag::max(larp_core::diag::C::ThinSettleMaxUs, settle_us);
 }
 
 thread_local! {
-    /// The entry of the title's submission this thread is in, until its first send.
-    static ENTERED: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+    /// The entry of the title's submission this thread is in and when
+    /// its settle finished, until its first send.
+    static ENTERED: Cell<Option<(std::time::Instant, Option<std::time::Instant>)>> =
+        const { Cell::new(None) };
 }
 
 /// A title submission, from its entry to its first send to a host queue ([`sending`]):
@@ -734,7 +1018,7 @@ pub(crate) struct Submission(bool);
 pub(crate) fn submission() -> Submission {
     let on = on();
     if on {
-        ENTERED.set(Some(std::time::Instant::now()));
+        ENTERED.set(Some((std::time::Instant::now(), None)));
     }
     Submission(on)
 }
@@ -751,13 +1035,31 @@ impl Drop for Submission {
 /// (A queue's held parts sent first on its behalf count as its first send: what it waited
 /// for went to the card.)
 pub(crate) fn sending() {
-    if let Some(entered) = ENTERED.take() {
+    if let Some((entered, settled)) = ENTERED.take() {
+        let now = std::time::Instant::now();
+        let whole = now.duration_since(entered).as_micros() as u64;
         COUNTS[SENT].fetch_add(1, Relaxed);
-        COUNTS[SENT_US].fetch_add(entered.elapsed().as_micros() as u64, Relaxed);
+        COUNTS[SENT_US].fetch_add(whole, Relaxed);
+        COUNTS[SENT_MAX_US].fetch_max(whole, Relaxed);
+        larp_core::diag::add(larp_core::diag::C::ThinFirstSends, 1);
+        larp_core::diag::add(larp_core::diag::C::ThinFirstSendUs, whole);
+        larp_core::diag::max(larp_core::diag::C::ThinFirstSendMaxUs, whole);
+        // The part after the settle: the queue's cut and detach, the
+        // sweep, the submission lock, planning, the asking, the
+        // steps and the sends ahead (`crate::critpath` splits it).
+        // A send with no settle before it (a held part sent on this
+        // submission's behalf) counts the whole span here.
+        let after = settled.map_or(whole, |at| now.duration_since(at).as_micros() as u64);
+        COUNTS[POST_SETTLE_US].fetch_add(after, Relaxed);
+        COUNTS[POST_SETTLE_MAX_US].fetch_max(after, Relaxed);
     }
 }
 
-/// [`settle_all`]'s work: each list is settled in order.
+/// [`settle_all`]'s work: each list is settled in order. Before the
+/// first of them, where helping is on, the queued streams of all of them
+/// are recorded here, longest first: the submitting thread would
+/// otherwise sleep on a list being recorded while the longest queued one
+/// still stood unbegun, and the frame is gated by that one.
 fn settle_lists(lists: &[This], call: u64, entry: u64) {
     if call != 0 {
         let rows = traced(lists, call, entry);
@@ -767,6 +1069,9 @@ fn settle_lists(lists: &[This], call: u64, entry: u64) {
         return;
     }
     let help = help_first();
+    if help {
+        help_queued(lists.iter().copied());
+    }
     for (i, &this) in lists.iter().enumerate() {
         if this.is_null() {
             continue;
@@ -782,45 +1087,56 @@ fn settle_lists(lists: &[This], call: u64, entry: u64) {
     }
 }
 
-/// Whether a submission's thread, before it sleeps on a list being recorded, records those of
-/// the lists after it that are still queued (`LARP_SETTLE_HELP`, on; `0` turns it off).
+/// Whether a submission's thread records its lists' queued streams
+/// itself, longest first, before it sleeps on one being recorded
+/// (`LARP_SETTLE_HELP`, on; `0` turns it off).
 fn help_first() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = crate::perf_flags::speed_on("LARP_SETTLE_HELP");
         if on {
-            tracing::info!("command lists: a submission records its queued lists before it waits (LARP_SETTLE_HELP)");
+            tracing::info!("command lists: a submission records its queued lists, longest first, before it waits (LARP_SETTLE_HELP)");
         }
         on
     })
 }
 
-/// Records, on this thread, the closed streams of `rest` that no thread has begun.
-fn help_queued(rest: impl Iterator<Item = This>) {
-    for this in rest {
-        if this.is_null() {
-            continue;
-        }
-        let on = on_of(this);
-        if !on.pending() {
-            continue;
-        }
-        let job = on.job.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Some(job) = job {
-            help(&job);
-        }
+/// The first chunk of `on`'s recording not yet recorded, where no thread
+/// has begun it: a later chunk is held behind it and is not helped out
+/// of order.
+fn first_queued(on: &OnList) -> Option<Arc<Job>> {
+    let chain = on.chain.lock().unwrap_or_else(|e| e.into_inner());
+    match chain.jobs.iter().find(|job| job.state_now() != DONE) {
+        Some(job) if job.state_now() == QUEUED => Some(job.clone()),
+        _ => None,
     }
 }
 
-/// Records `job` on this thread if no thread has begun it; whether it did.
-fn help(job: &Job) -> bool {
+/// Records, on this thread, the queued streams of `lists` that no thread
+/// has begun, longest first.
+fn help_queued(lists: impl Iterator<Item = This>) {
+    let mut jobs: Vec<Arc<Job>> = lists
+        .filter(|this| !this.is_null())
+        .filter_map(|this| {
+            let on = on_of(this);
+            on.pending().then(|| first_queued(on)).flatten()
+        })
+        .collect();
+    jobs.sort_by(|a, b| b.calls.cmp(&a.calls).then_with(|| a.seq.cmp(&b.seq)));
+    for job in &jobs {
+        help(job);
+    }
+}
+
+/// Records `job` on this thread if no thread has begun it, and the held
+/// chunks of its list after it; whether it did.
+fn help(job: &Arc<Job>) -> bool {
     if job.state.compare_exchange(QUEUED, RUNNING, AcqRel, Acquire).is_err() {
         return false;
     }
     COUNTS[HELPED].fetch_add(1, Relaxed);
     COUNTS[EARLY].fetch_add(1, Relaxed);
-    job.run(by_here());
-    job_row(job);
+    run_claimed(job, by_here());
     true
 }
 
@@ -889,7 +1205,13 @@ fn traced(lists: &[This], call: u64, entry: u64) -> Vec<crate::timeline::links::
         .map(|&this| {
             let on = on_of(this);
             let pending = on.pending();
-            let job = if pending { on.job.lock().unwrap_or_else(|e| e.into_inner()).clone() } else { None };
+            // The recording's last chunk stands for the list in its row;
+            // every chunk has a row of its own (`job_row`).
+            let job = if pending {
+                on.chain.lock().unwrap_or_else(|e| e.into_inner()).jobs.last().cloned()
+            } else {
+                None
+            };
             let mut seen = Seen { this, job, at: 0 };
             seen.at = at_of(seen.state_now(), on.recording.load(Relaxed), pending);
             seen
@@ -965,7 +1287,7 @@ fn collect(
 }
 
 /// The required lists after the one slept on, as they stand now (a sample).
-fn wait_sample(call: u64, index: usize, slept: &Seen, rest: &[Seen]) -> crate::timeline::links::Row {
+fn wait_sample(call: u64, index: usize, slept: &Seen, rest: &[Seen],) -> crate::timeline::links::Row {
     let (mut queued, mut running, mut done, mut first) = (0, 0, 0, 0);
     for s in rest {
         match s.state_now() {
@@ -1012,7 +1334,7 @@ struct Sum {
 }
 
 impl Sum {
-    fn add(&mut self, call: u64, s: &Seen, settled: Option<Settled>, inline_end: Option<u64>) -> crate::timeline::links::Row {
+    fn add(&mut self, call: u64, s: &Seen, settled: Option<Settled>, inline_end: Option<u64>,) -> crate::timeline::links::Row {
         match s.at {
             AT_QUEUED => self.queued += 1,
             AT_RUNNING => self.running += 1,
@@ -1079,7 +1401,7 @@ fn job_row(job: &Job) {
             list: t.host.load(Relaxed),
             host: t.number,
             queue: u32::from(t.by.load(Relaxed)),
-            data: [t.closed.load(Relaxed), t.started.load(Relaxed), t.finished.load(Relaxed), 0],
+            data: [t.closed.load(Relaxed), t.started.load(Relaxed), t.finished.load(Relaxed), 0,],
             ..Default::default()
         });
     }
@@ -1101,7 +1423,7 @@ fn trace_now() -> Option<Traced> {
 /// Any method without a floating-point argument: written down between a reset and a close
 /// written down, else run. The arguments past the method's own are whatever the registers and
 /// the caller's stack hold, and are passed on unread.
-extern "system" fn written<const SLOT: usize>(this: This, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> u64 {
+extern "system" fn written<const SLOT: usize>(this: This, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64,) -> u64 {
     let on = on_of(this);
     if !on.recording.load(Relaxed) {
         // SAFETY: the method of that slot; caller and callee agree on every argument it has.
@@ -1120,7 +1442,7 @@ extern "system" fn written<const SLOT: usize>(this: This, a: u64, b: u64, c: u64
     0
 }
 
-extern "system" fn written_clear_depth(this: This, handle: u64, flags: u32, depth: f32, stencil: u32, count: u32, rects: u64) {
+extern "system" fn written_clear_depth(this: This, handle: u64, flags: u32, depth: f32, stencil: u32, count: u32, rects: u64,) {
     let on = on_of(this);
     if !on.recording.load(Relaxed) {
         // SAFETY: the method of that slot.
@@ -1137,14 +1459,15 @@ extern "system" fn written_clear_depth(this: This, handle: u64, flags: u32, dept
     on.push_views(&[handle]);
     let ops = on.ops();
     ops.keep(blocks);
-    ops.push_clear_depth([handle, u64::from(flags), u64::from(depth.to_bits()), u64::from(stencil), u64::from(count), rects]);
+    ops.push_clear_depth([handle, u64::from(flags), u64::from(depth.to_bits()), u64::from(stencil), u64::from(count), rects,]);
+    on.maybe_seal();
 }
 
 const TARGETS: usize = 50;
 const CLEAR_TARGET: usize = 52;
 
 /// The targets' call `(count, handles, one range, depth)`: its view slots are kept with it.
-extern "system" fn written_targets(this: This, count: u64, handles: u64, one_range: u64, depth: u64, e: u64, f: u64, g: u64) -> u64 {
+extern "system" fn written_targets(this: This, count: u64, handles: u64, one_range: u64, depth: u64, e: u64, f: u64, g: u64,) -> u64 {
     let on = on_of(this);
     if on.recording.load(Relaxed) {
         let count = count as u32 as usize;
@@ -1168,7 +1491,7 @@ extern "system" fn written_targets(this: This, count: u64, handles: u64, one_ran
 }
 
 /// A target's clear `(handle, colour, count, rectangles)`, likewise.
-extern "system" fn written_clear_target(this: This, handle: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> u64 {
+extern "system" fn written_clear_target(this: This, handle: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64,) -> u64 {
     let on = on_of(this);
     if on.recording.load(Relaxed) {
         on.push_views(&[handle]);
@@ -1196,7 +1519,7 @@ extern "system" fn written_upload(this: This, size: u32, align: u32) -> *mut u8 
     }
     let at = crate::list::upload_handed(this, size, align);
     if !at.is_null() {
-        on.push(Op::Upload { at: at as u64, size: u64::from(size) });
+        on.push(Op::Upload { at: at as u64, size: u64::from(size), });
     }
     at
 }
@@ -1213,8 +1536,10 @@ extern "system" fn written_reset(this: This, allocator: This, pipeline: This, fl
     if on.pending() {
         settle(this, on);
     }
-    // The stream before is recorded: its job is no more this list's.
-    *on.job.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    // The stream before is recorded: its chunks are no more this list's.
+    *on.chain.lock().unwrap_or_else(|e| e.into_inner()) = Chain::default();
+    on.list.store(this as usize, Relaxed);
+    on.chunk.store(chunk_calls(), Relaxed);
     // The thread records lists, as one that runs a reset itself.
     larp_tracy::title_thread_name("title: records lists");
     crate::threadpol::tag(crate::threadpol::Role::Record);
@@ -1226,7 +1551,7 @@ extern "system" fn written_reset(this: This, allocator: This, pipeline: This, fl
     if !ops.has_room() {
         *ops = std::mem::take(&mut *on.kept.lock().unwrap_or_else(|e| e.into_inner()));
     }
-    ops.clear();
+    ops.clear_within(64 * 1024);
     // The recording before is settled: nothing points into its pages any more.
     // SAFETY: the recording thread's own pages (`OnList::pages`).
     let pages = unsafe { &mut *on.pages.get() };
@@ -1236,12 +1561,15 @@ extern "system" fn written_reset(this: This, allocator: This, pipeline: This, fl
     pages.reset();
     on.recording.store(true, Relaxed);
     on.pending.store(true, Release);
-    on.push(Op::Reset { allocator: allocator as u64, pipeline: pipeline as u64 });
+    on.push(Op::Reset { allocator: allocator as u64, pipeline: pipeline as u64, });
     0
 }
 
-/// A close: the stream goes to the pool, or with [`share`] and no thread of it free is
-/// recorded here.
+/// A close: the stream's last chunk goes to the pool, or with [`share`]
+/// and no thread of it free is recorded here. A list already being
+/// recorded in chunks ([`seal`]) is finished here where the pool is
+/// full, and otherwise its last chunk follows the earlier ones in order.
+/// The pool's threads are started only where a stream is handed over.
 extern "system" fn written_close(this: This) -> i32 {
     close(this, share())
 }
@@ -1253,7 +1581,7 @@ fn close(this: This, share: bool) -> i32 {
         let method: extern "system" fn(This) -> i32 = unsafe { std::mem::transmute(method(CLOSE)) };
         return method(this);
     }
-    on.push(Op::One { slot: CLOSE as u8, a: 0 });
+    on.push(Op::One { slot: CLOSE as u8, a: 0, });
     COUNTS[LISTS].fetch_add(1, Relaxed);
     let ops = std::mem::take(on.ops());
     // SAFETY: the recording thread's own pages (`OnList::pages`): they go with the stream.
@@ -1261,22 +1589,34 @@ fn close(this: This, share: bool) -> i32 {
     let calls = ops.len();
     COUNTS[OPS].fetch_add(calls as u64, Relaxed);
     let job = Arc::new(Job::new(this as usize, ops, trace_now()).with_pages(pages));
-    *on.job.lock().unwrap_or_else(|e| e.into_inner()) = Some(job.clone());
+    let streamed = register(on, &job);
     on.recording.store(false, Relaxed);
-    let pool = pool();
+    if streamed {
+        if share && ROOM.full(workers()) {
+            // Every pool thread has a list: the rest of this one is
+            // recorded here, in order, rather than standing behind them
+            // for a submission to sleep on.
+            COUNTS[SHARED].fetch_add(1, Relaxed);
+            COUNTS[SHARED_OPS].fetch_add(calls as u64, Relaxed);
+            settle_with(this, on, &mut || {});
+        } else {
+            dispatch(on, job);
+        }
+        return 0;
+    }
     if !share {
-        ROOM.add();
+        enqueue(job);
     } else if calls < SMALL || !ROOM.take(workers()) {
         // (Nobody else has it: a list is submitted after its close returns.)
         if job.state.compare_exchange(QUEUED, RUNNING, AcqRel, Acquire).is_ok() {
             COUNTS[SHARED].fetch_add(1, Relaxed);
             COUNTS[SHARED_OPS].fetch_add(calls as u64, Relaxed);
-            job.run(BY_SETTLE);
-            job_row(&job);
+            run_claimed(&job, BY_SETTLE);
         }
-        return 0;
+    } else {
+        // The place `take` counted is the pool's to let go of.
+        pool().push(job);
     }
-    pool.push(job);
     0
 }
 
@@ -1316,7 +1656,13 @@ const HELD: usize = 13;
 const SHARED: usize = 14;
 const SHARED_OPS: usize = 15;
 const RAISED: usize = 16;
-const COUNTED: usize = 17;
+const CHUNKS: usize = 17;
+const CHUNK_OPS: usize = 18;
+const SETTLE_MAX_US: usize = 19;
+const POST_SETTLE_US: usize = 20;
+const POST_SETTLE_MAX_US: usize = 21;
+const SENT_MAX_US: usize = 22;
+const COUNTED: usize = 23;
 /// Since the last report: lists closed with their calls written down and those calls; streams
 /// recorded by the pool and by a thread that needed one; waits for a stream being recorded and
 /// their microseconds; recordings under way recorded by their own thread for a call not
@@ -1324,7 +1670,10 @@ const COUNTED: usize = 17;
 /// ([`help_first`]); title submissions' settles and their microseconds from entry to return
 /// (the send not); submissions sent by their own thread and their microseconds from entry to
 /// the first send ([`Submission`]), and those held for a later one; streams recorded by the
-/// thread that closed them and their calls ([`share`]); pool threads raised ([`boost`]).
+/// thread that closed them and their calls ([`share`]); pool threads raised ([`boost`]);
+/// chunks sealed during a recording and their calls; the longest settle's microseconds
+/// (a maximum, not a sum); microseconds from settle return to first send and their
+/// longest; the longest entry-to-first-send microseconds (both maxima, not sums).
 static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
 
 /// The report's line, while this is on.
@@ -1333,13 +1682,19 @@ pub(crate) fn report(frames: f64) {
         return;
     }
     let c: [f64; COUNTED] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed) as f64 / frames.max(1.0));
+    // The longest single spans are not per frame: read them back out
+    // of the per-frame scaling above.
+    let settle_max_ms = c[SETTLE_MAX_US] * frames.max(1.0) / 1e3;
+    let post_settle_max = c[POST_SETTLE_MAX_US] * frames.max(1.0) / 1e3;
+    let sent_max = c[SENT_MAX_US] * frames.max(1.0) / 1e3;
     tracing::info!(
         "command lists written down (LARP_LIST_THIN), per frame: {:.1} lists of {:.0} calls; recorded by the pool {:.1}, by \
          a thread that needed one {:.1}; {:.1} waits for one being recorded, {:.2} ms; {:.1} recordings recorded by their \
          own thread for a call not written down ({:.0} calls); {:.1} recorded by a submission before it waited; {:.1} \
-         submissions' settles, {:.2} ms from entry to return; {:.1} sent, {:.2} ms from entry to their first send, {:.1} \
-         held for a later send; {:.1} recorded at their close ({:.0} calls); {:.1} pool threads raised; argument pages held at most {} KiB \
-         over all lists",
+         submissions' settles, {:.2} ms from entry to return and {:.2} ms at most; {:.1} sent, {:.2} ms from entry to their first send, {:.1} \
+         held for a later send ({:.2} ms of it after the settle, longest {:.2} ms; longest entry to first send {:.2} ms); \
+         {:.1} recorded at their close ({:.0} calls); {:.1} pool threads raised; {:.1} chunks sealed while \
+         writing ({:.0} calls); argument pages held at most {} KiB over all lists",
         c[LISTS],
         c[OPS],
         c[POOLED],
@@ -1351,12 +1706,18 @@ pub(crate) fn report(frames: f64) {
         c[EARLY],
         c[SETTLES],
         c[SETTLE_US] / 1e3,
+        settle_max_ms,
         c[SENT],
         c[SENT_US] / 1e3,
         c[HELD],
+        c[POST_SETTLE_US] / 1e3,
+        post_settle_max,
+        sent_max,
         c[SHARED],
         c[SHARED_OPS],
         c[RAISED],
+        c[CHUNKS],
+        c[CHUNK_OPS],
         crate::argpages::peak_taken() / 1024,
     );
 }
@@ -1367,10 +1728,10 @@ mod tests {
 
     #[test]
     fn a_submission_records_only_queued_jobs_before_it_waits() {
-        let queued = Job::new(0, Ops::default(), None);
-        let running = Job::new(0, Ops::default(), None);
+        let queued = Arc::new(Job::new(0, Ops::default(), None));
+        let running = Arc::new(Job::new(0, Ops::default(), None));
         running.state.store(RUNNING, Relaxed);
-        let done = Job::new(0, Ops::default(), None);
+        let done = Arc::new(Job::new(0, Ops::default(), None));
         done.state.store(DONE, Relaxed);
         assert!(help(&queued));
         assert_eq!(queued.state_now(), DONE);
@@ -1384,10 +1745,57 @@ mod tests {
     #[test]
     fn lists_are_shared_where_the_pool_is_small() {
         let unset = || Err(std::env::VarError::NotPresent);
-        let on: Vec<usize> = [8, 12, 15, 16, 20, 23, 24, 32].into_iter().filter(|&n| asked_or_shared(unset(), n)).collect();
+        let on: Vec<usize> = [8, 12, 15, 16, 20, 23, 24, 32]
+            .into_iter()
+            .filter(|&n| asked_or_shared(unset(), larp_core::recording::thread_budget(n).thin_share))
+            .collect();
         assert_eq!(on, [16, 20, 23]);
-        assert!(asked_or_shared(Ok("1".into()), 12));
-        assert!(!asked_or_shared(Ok("0".into()), 16));
+        assert!(asked_or_shared(Ok("1".into()), false));
+        assert!(!asked_or_shared(Ok("0".into()), true));
+    }
+
+    #[test]
+    fn the_pool_takes_the_longest_stream_first() {
+        let pool = Pool {
+            queue: Mutex::new(BinaryHeap::new()),
+            told: Condvar::new(),
+        };
+        let job = |calls: usize| {
+            let mut ops = Ops::default();
+            for _ in 0..calls {
+                ops.push(Op::DepthBounds(0.0, 1.0));
+            }
+            Arc::new(Job::new(0, ops, None))
+        };
+        // A long list closed just before a submission does not stand
+        // behind the short ones closed before it; streams of a size keep
+        // their order.
+        let (short, long, middle, long2) = (job(10), job(1260), job(256), job(1260));
+        for job in [&short, &long, &middle, &long2] {
+            pool.push(job.clone());
+        }
+        let taken: Vec<usize> = (0..4).map(|_| pool.pop().calls).collect();
+        assert_eq!(taken, [1260, 1260, 256, 10]);
+    }
+
+    #[test]
+    fn a_chunk_never_ends_before_the_call_its_side_state_belongs_to() {
+        assert!(sealable(Some(&Op::DepthBounds(0.0, 1.0))));
+        assert!(sealable(None));
+        assert!(!sealable(Some(&Op::Views { start: 0, len: 1 })));
+        assert!(!sealable(Some(&Op::Fill {
+            table: 1,
+            layout: 2
+        })));
+        assert!(!sealable(Some(&Op::Sized {
+            compute: false,
+            address: 1,
+            size: 2
+        })));
+        assert_eq!(parse_chunk(None), 512);
+        assert_eq!(parse_chunk(Some("0")), 0);
+        assert_eq!(parse_chunk(Some("8")), 64);
+        assert_eq!(parse_chunk(Some("1024")), 1024);
     }
 
     #[test]
@@ -1444,11 +1852,11 @@ mod tests {
 
     /// A job recorded by "the pool" now, as a worker's `run` would.
     fn finish(job: &Job) {
-        job.run(BY_POOL);
+        let _ = job.run(BY_POOL);
     }
 
     fn seen(job: &Arc<Job>) -> Seen {
-        Seen { this: std::ptr::null_mut(), job: Some(job.clone()), at: at_of(Some(job.state_now()), false, true) }
+        Seen { this: std::ptr::null_mut(), job: Some(job.clone()), at: at_of(Some(job.state_now()), false, true), }
     }
 
     /// The submission's settle as `traced` does it, with the jobs settled directly.
@@ -1611,7 +2019,7 @@ mod tests {
     fn an_untraced_job_and_no_job_are_counted_apart() {
         let untraced = Arc::new(Job::new(0, Ops::default(), None));
         untraced.state.store(DONE, Release);
-        let none = Seen { this: std::ptr::null_mut(), job: None, at: AT_NONE };
+        let none = Seen { this: std::ptr::null_mut(), job: None, at: AT_NONE, };
         let (_, out) = run(&[seen(&untraced), none]);
         let jobs = rows(&out, "settle_job");
         assert_eq!((jobs[0].list, jobs[0].card), (0, FOUND_DONE));

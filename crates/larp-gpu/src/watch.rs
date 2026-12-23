@@ -199,23 +199,178 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     // such range asked again at each of its 70 flushes (one run: 2,300
     // askings a frame with the switch on, as without it). They are asked
     // here, once; what is not write-watched stays with `writes`.
-    for &(start, end) in ranges {
-        if start >= end {
-            continue;
-        }
-        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if known_view(&guards(), first) {
-            crate::vmcalls::spared();
-            continue;
-        }
-        if !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) && ask_kernel(j, first, last) {
-            j.ahead.push((first, last));
+    if crate::perf_flags::opt_watch_ask_batch() {
+        ask_lone_batched(j, ranges);
+    } else {
+        for &(start, end) in ranges {
+            if start >= end {
+                continue;
+            }
+            let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+            if known_view(&guards(), first) {
+                crate::vmcalls::spared();
+                continue;
+            }
+            if !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) && ask_kernel(j, first, last) {
+                j.ahead.push((first, last));
+            }
         }
     }
     j.kept = !j.ahead.is_empty();
     KEPT.store(j.kept, Ordering::Release);
     #[cfg(feature = "diagnostics")]
     calls::covering(&j.ahead, ranges);
+}
+
+/// Page ranges grouped where they overlap or touch: each group's joined
+/// range and its distinct member ranges, in order. Empty ranges are
+/// dropped. Asking the kernel about a joined range asks about exactly
+/// the pages its members cover, no page between them included, because
+/// members that merely touch leave no page out.
+fn group_ranges(ranges: &[(usize, usize)]) -> Vec<((usize, usize), Vec<(usize, usize)>)> {
+    let mut sorted: Vec<(usize, usize)> = ranges.iter().copied().filter(|r| r.0 < r.1).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut groups: Vec<((usize, usize), Vec<(usize, usize)>)> = Vec::new();
+    for range in sorted {
+        match groups.last_mut() {
+            Some((joined, members)) if range.0 <= joined.1 => {
+                joined.1 = joined.1.max(range.1);
+                members.push(range);
+            }
+            _ => groups.push((range, vec![range])),
+        }
+    }
+    groups
+}
+
+/// Whether `[first, last)` lies inside one of `ahead`, by binary search:
+/// `ahead` sorted by start, with the furthest end of each prefix beside
+/// it, so a range is covered exactly when some range starting at or
+/// before it ends at or after it. (The journal's `ahead` itself is in
+/// asking order and its ranges may overlap, which a plain binary search
+/// over it would misread: a short range nested in a long one hides the
+/// long one's cover.)
+fn covered_by(index: &[(usize, usize)], first: usize, last: usize) -> bool {
+    let at = index.partition_point(|&(start, _)| start <= first);
+    at > 0 && index[at - 1].1 >= last
+}
+
+/// [`covered_by`]'s index over `ahead`.
+fn cover_index(ahead: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut index: Vec<(usize, usize)> = ahead.to_vec();
+    index.sort_unstable();
+    let mut furthest = 0;
+    for entry in &mut index {
+        furthest = furthest.max(entry.1);
+        entry.1 = furthest;
+    }
+    index
+}
+
+/// [`ask_once`]'s lone ranges, batched (`LARP_OPT_WATCH_ASK_BATCH`): the
+/// same askings and the same journal, with less work done under the
+/// journal's write lock, whose hold across the kernel askings is what
+/// the parallel refresh threads' `writes` queue behind. Known views are
+/// looked up under one taking of the guards' lock instead of one per
+/// range, overlapping ranges are asked about once over their joined
+/// range instead of once each, and whether a range was asked ahead is
+/// a binary search instead of a scan of every range asked ahead.
+///
+/// Two places keep the range-by-range behaviour exactly. A joined range
+/// the kernel refuses (it crosses a reservation its members do not) is
+/// asked member by member, as before. And a joined range only part of
+/// which was asked ahead is likewise asked member by member, skipping
+/// the members already covered: asking the joined range would ask the
+/// covered pages again and note writes the title made while the
+/// submission was being prepared, which the one asking stands to leave
+/// to the next submission.
+fn ask_lone_batched(j: &mut Journal, ranges: &[(usize, usize)]) {
+    let mut pages: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|r| r.0 < r.1)
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .collect();
+    // Known views, under one taking of the guards' lock. The snapshot
+    // can go stale while the askings run where the range-by-range loop
+    // saw each range's state at its turn; either way a range wrongly
+    // asked about is refused by the kernel and left to `writes`, and a
+    // range wrongly spared is asked by `writes` itself, so the journal's
+    // answers do not change.
+    {
+        let g = guards();
+        let before = pages.len();
+        pages.retain(|p| !known_view(&g, p.0));
+        for _ in pages.len()..before {
+            crate::vmcalls::spared();
+        }
+    }
+    let ahead = cover_index(&j.ahead);
+    for (joined, members) in group_ranges(&pages) {
+        if covered_by(&ahead, joined.0, joined.1) {
+            continue;
+        }
+        let part_covered = members.iter().any(|&(a, b)| covered_by(&ahead, a, b));
+        if !part_covered && ask_kernel(j, joined.0, joined.1) {
+            j.ahead.push(joined);
+            continue;
+        }
+        if members.len() == 1 && !part_covered {
+            // The joined range is the member, and the kernel refused it.
+            continue;
+        }
+        // Member by member, in order: a member an earlier member's
+        // asking already covered (members are in start order, so the
+        // furthest end asked so far decides) is not asked again.
+        let mut asked_to = 0;
+        for (first, last) in members {
+            if covered_by(&ahead, first, last) || last <= asked_to {
+                continue;
+            }
+            if ask_kernel(j, first, last) {
+                asked_to = asked_to.max(last);
+                j.ahead.push((first, last));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod ask_batch_tests {
+    use super::{cover_index, covered_by, group_ranges};
+
+    #[test]
+    fn groups_overlap_touch_and_duplicates() {
+        let groups = group_ranges(&[(10, 12), (0, 5), (5, 8), (3, 4), (0, 5), (20, 20), (30, 31)]);
+        assert_eq!(
+            groups,
+            vec![
+                ((0, 8), vec![(0, 5), (3, 4), (5, 8)]),
+                ((10, 12), vec![(10, 12)]),
+                ((30, 31), vec![(30, 31)]),
+            ]
+        );
+        assert!(group_ranges(&[]).is_empty());
+        assert!(group_ranges(&[(4, 4)]).is_empty());
+    }
+
+    #[test]
+    fn cover_sees_through_nested_ranges() {
+        // A short range nested in a long one must not hide the long
+        // one's cover, in either asking order.
+        for ahead in [&[(0, 100), (50, 60)][..], &[(50, 60), (0, 100)][..]] {
+            let index = cover_index(ahead);
+            assert!(covered_by(&index, 55, 70));
+            assert!(covered_by(&index, 0, 100));
+            assert!(!covered_by(&index, 55, 101));
+            assert!(!covered_by(&index, 100, 101));
+        }
+        let index = cover_index(&[(10, 20), (30, 40)]);
+        assert!(covered_by(&index, 10, 20));
+        assert!(!covered_by(&index, 15, 35), "spanning two ranges is not covered");
+        assert!(!covered_by(&index, 0, 10));
+        assert!(!covered_by(&cover_index(&[]), 0, 1));
+    }
 }
 
 /// The submission's one asking stands no longer: its refreshes are done,
@@ -1108,10 +1263,6 @@ pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> 
     crate::finals::written(at, len, true);
     // Buffer objects of `crate::bufobj`'s class there leave it.
     crate::bufobj::layer_writes(at, len);
-    // Textures of the title's events (`crate::texevents`) there: what the
-    // card wrote through a view of the memory is in title memory only now,
-    // so they are counted and uploaded again, as for [`writing`].
-    crate::texevents::ours(at, len);
     let end = at.saturating_add(len);
     let mut g = guards();
     open(&mut g, at, end);
@@ -1119,6 +1270,13 @@ pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> 
     unobserve(at, end);
     let r = write();
     drop(g);
+    // Textures of the title's events (`crate::texevents`) there: what the
+    // card wrote through a view of the memory is in title memory only
+    // now, so they are counted and uploaded again, as for [`writing`].
+    // Told only once the bytes are in ([`write_told`]): told before the
+    // write, a consumer acting meanwhile took them half written and
+    // nothing told it again.
+    crate::texevents::ours(at, len);
     // In the heap fed in the card's memory: the bytes go up to it too.
     crate::heapfeed::layer_wrote(at, len);
     r

@@ -54,7 +54,14 @@ pub(crate) const SCATTER_FALLBACKS: usize = 26;
 /// Whole submissions' buckets of waiting objects taken
 /// (`LARP_SUBMIT_BURY_INPLACE`).
 pub(crate) const BURY_BUCKETS: usize = 27;
-const COUNTS: usize = 28;
+/// At a present, waits a queue still stood at that were passed unmet
+/// (fence waits and memory-value waits), and submissions run forced
+/// behind them (`crate::queue`'s present drain). Expected 0 in a run
+/// whose queues keep up; a steady count is gated work landing as a
+/// burst right before the flip.
+pub(crate) const FORCED_WAITS: usize = 28;
+pub(crate) const FORCED_RUNS: usize = 29;
+const COUNTS: usize = 30;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -91,7 +98,8 @@ pub(crate) fn report(frames: f64) {
          signals {:.2}, waits {:.2}, lists sent ahead {:.2}; copies {:.1} in {:.2} runs, {:.1} KB; per frame: freed-slot \
          entries visited {:.0} stamped {:.0} pushed {:.0}, lingering slots visited {:.1} let go {:.1}, waiting objects \
          visited {:.0} dropped {:.0} buckets retired {:.1}, mip batches in a list of their own {:.2} in the sends ahead {:.2}, fed heap scatter per submission: \
-         sends {:.2} runs {:.1} {:.1} KB dispatches {:.2} fallbacks {:.2} \
+         sends {:.2} runs {:.1} {:.1} KB dispatches {:.2} fallbacks {:.2}; \
+         held at a present and forced per frame: waits {:.2} passed unmet (expected 0), submissions {:.2}; \
          (LARP_SUBMIT_SLOTFREE_CURSOR {}, LARP_SUBMIT_LINGER_ORDERED {}, LARP_SUBMIT_MIPS_AHEAD {}, LARP_SUBMIT_BURY_INPLACE {}, \
          LARP_FEED_SCATTER {})",
         frame(n),
@@ -122,6 +130,8 @@ pub(crate) fn report(frames: f64) {
         per(c[SCATTER_BYTES]) / 1e3,
         per(c[SCATTER_DISPATCHES]),
         per(c[SCATTER_FALLBACKS]),
+        frame(c[FORCED_WAITS]),
+        frame(c[FORCED_RUNS]),
         u8::from(slotfree_cursor()),
         u8::from(linger_ordered()),
         u8::from(mips_ahead()),
