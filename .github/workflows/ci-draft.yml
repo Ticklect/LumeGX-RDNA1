@@ -1,0 +1,106 @@
+# =============================================================================
+# DRAFT -- LOCAL REVIEW ONLY -- NOT ENABLED UPSTREAM
+# =============================================================================
+# This workflow was drafted locally for Leon's review. It is manual-only
+# (workflow_dispatch) on purpose: it does not run on push or pull_request,
+# it configures no secrets, publishes no release/artifact, and does not save a
+# dependency or build cache. A manual run still uses GitHub-hosted runners and
+# sends run metadata and logs to GitHub. Do not dispatch it for local-only work.
+#
+# Do not enable triggers, add secrets, or add publishing/artifact steps
+# without a separate explicit decision. This draft has not been dispatched.
+#
+# Known baseline caveats (from the integration REVIEW-PACK, base 639af72):
+#   * Windows is the authoritative gate: the code is D3D12/MSVC-oriented
+#     and Windows-target code was not fully type-checked on Linux.
+#   * The Linux leg may fail for platform reasons (e.g. missing d3d12.h /
+#     MSVC tooling) rather than code reasons. Treat its first runs as
+#     signal-gathering, not as a verdict, until a green baseline exists.
+#   * Clippy with -D warnings has no established green baseline yet.
+#   * CI has no RDNA1 GPU: it cannot verify performance or image quality.
+#     Hardware A/B on RDNA1 remains a separate, required gate.
+# =============================================================================
+
+name: CI (DRAFT - manual only)
+
+# Manual only. Intentionally no push / pull_request triggers in this draft.
+"on":
+  workflow_dispatch:
+
+# The workflow token has read-only repository contents permission.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-draft-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Disable incremental compilation on these ephemeral runners.
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  fmt:
+    name: fmt (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      # rust-toolchain.toml pins the channel (1.98.1), the
+      # x86_64-pc-windows-msvc target, and the rustfmt/clippy components.
+      # The rustup proxies on the runner honour that file, so no separate
+      # toolchain-install action (and no extra third-party action) is
+      # needed; the first cargo/rustfmt invocation installs what is pinned.
+      - name: Show toolchain
+        run: rustup show
+
+      - name: cargo fmt --check
+        run: cargo fmt --all -- --check
+
+  check-clippy-test:
+    name: check/clippy/test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      # Keep both legs running even if one fails: Linux-vs-Windows
+      # divergence is exactly the signal this draft exists to collect.
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Check out
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Show toolchain
+        run: rustup show
+
+      # Intentionally no actions/cache step: Cargo sources and local build
+      # output stay off the Actions cache service on manual runs.
+
+      # --locked everywhere: CI must build exactly what Cargo.lock says,
+      # never silently resolve newer dependencies.
+      # --all-targets: cover bins, tests, benches and examples, not just
+      # the library surface.
+      # Deliberately NOT --all-features in this draft: optional features
+      # (e.g. diagnostics/tracy) pull extra/native dependencies and have
+      # no CI baseline yet. Add a feature leg only after the default
+      # build is green.
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # Run check/test even if clippy fails, so one red step does not
+      # hide the rest of the signal on a first/baseline run.
+      - name: cargo check
+        if: ${{ !cancelled() }}
+        run: cargo check --workspace --all-targets --locked
+
+      - name: cargo test
+        if: ${{ !cancelled() }}
+        run: cargo test --workspace --locked

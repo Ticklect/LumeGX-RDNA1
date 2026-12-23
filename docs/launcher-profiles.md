@@ -9,6 +9,9 @@ The launcher's Quality settings are two separate choices. Neither changes the ot
 The code is `apps/larp-launcher/src/profiles.rs`. A profile is one row of `PROFILES`: a name, a tooltip and the
 launcher settings it sets. A new profile is one more row and its text keys.
 
+New here, or on an RX 5000 card? Read [First run: quality settings, explained](first-run-quality.md) first: what
+each setting costs the picture, and what frame rate to honestly expect.
+
 ## Console
 
 PS5 Pro is the graphics preset of that name in the game's own files, run as a Series X (`larp.exe run --console
@@ -26,6 +29,24 @@ The launcher records what it wrote in its own key `title_options`. Choosing anot
 others, back to `default`. An option changed in F10 since is the player's and is left alone.
 
 ## Profiles
+
+The names state the quality cost, because a name like the old **Optimized** read as a free
+speed-up: it is the profile with the deepest picture cuts. Display names only — profile ids,
+setting keys and stored values are unchanged, so an existing `launcher.ini` detects as the same
+profile as before.
+
+| Display name | Was | Quality cost vs the fullest settings |
+|---|---|---|
+| Fast · picture cuts | Optimized | Performance upscaler (sharpening masks, not restores), textures −1 (−2 under 7 GB), draw 60%, crowd/traffic 50%, simple lighting without ray tracing |
+| Balanced · smaller world | Balanced | Balanced upscaler (not native), draw 80%, crowd/traffic 65%; textures full only at 9 GB+, else −1/−2 |
+| High Quality · heaviest | High Quality | Native upscaler, draw 125% (150% exists), crowd/traffic 100%; textures full only at 9 GB+; the console chosen apart still sets the base look |
+
+The console names (Series S / Series X / PS5 Pro) are the title's own presets, kept as-is;
+**PS5 Pro** does not deliver all of that preset — lamp shadows always stay at Series X values,
+and on a card without ray queries the other ray-traced shadows do too (see Console above).
+The one-click **16 GB · 4 cores — lower picture** preset likewise cuts quality (Series S,
+Balanced upscaler, LOD 0.5, textures −1, 30 FPS, frame generation off) and additionally pins
+FSR 3.1, sets the DLSS network to Model E and turns async compute off; its confirmation says so.
 
 | Setting | Optimized | Balanced | High Quality |
 |---|---|---|---|

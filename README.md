@@ -25,14 +25,18 @@ developer or publisher.
 |---|---|
 | **[AMD Radeon RX 5000 (RDNA 1)](#amd-radeon-rx-5000-rdna-1)** | What this branch does on cards without mesh shaders, barycentrics or ray tracing; running on an RX 5700 XT; status and known issues |
 | **[CHANGELOG](CHANGELOG.md)** | Every change of this fork, with the runs that measured it |
+| **[Contributing](CONTRIBUTING.md)** | RDNA 1 constraints, the image-quality and measurement gates, licence/attribution rules, and the hardware test matrix |
 | **[Setup, Quick Start & Save Migration](docs/setup-and-quickstart.md)** | Required `Larp\` folder structure, `nv-profile`, VRAM presets (`series-s` vs `series-x`), laptop iGPU fix, save transfers, AmericasLauncher |
 | **[Troubleshooting, Exit Codes & Crash Offsets](docs/troubleshooting-and-crashes.md)** | Instant fixes for `-2005270523`, `-1073741819` (AMD), `-1073740791` (`WaterTarget`), `-2147483645` (`+0x3e42541`, `+0x247af2d`, etc.) |
+| **[Sending Logs That Can Actually Be Used](docs/log-submission.md)** | Zip before you relaunch (`Tools → Report a problem`), what the zip does and does not contain, privacy check, capturing crash/device-removed runs, same-route A/B tests, copy-paste report template |
+| **[Performance Guide: Reading FPS, Lows & VRAM](docs/performance-guide.md)** | Title vs generated FPS (never pooled), median/p95/p99 and 1%/0.1% lows, VRAM budget/paging/shared, draws, dropped indirect, pipeline queue, MVFG bunching; anonymised RX 5600 XT 6 GB / RX 5700 XT 8 GB ranges |
 | **[Controls, Mouse & Keyboard, DualSense & Mods](docs/controls-and-input.md)** | Raw Input mouse capture, default PC GTA keys, custom [`controls.example.ini`](docs/controls.example.ini), native DualSense USB/BT, `mods\` loader |
 | **[Community FAQ (Q&A)](docs/faq.md)** | Why RAM/FPS is better (UMA), Ray Tracing & resolution defaults, 5–10 min 8 GB crash fix, Profile Inspector `victory.exe` mistake, building from source |
 | **[CLI & Environment Variables Reference](docs/environment-variables.md)** | Every `larp.exe` command and `LARP_*` environment switch, the RDNA 1 ones included |
 | **[RX 5700 XT GPU hang log](docs/rx5700xt-records-hang.md)** | The 18 runs that found and fixed the `DXGI_ERROR_DEVICE_HUNG` in draws of mesh records |
 | **[Mesh records cost on the RX 5700 XT](docs/plano-2026-12-08-mesh-records.md)** (pt-BR) | Measured runs play23–play40: where the frame's time goes and what each change gave |
 | **[Old Wolf v0.3.3 review](docs/oldwolf-v0.3.3-review.md)** | What an RX 580 fork of VIctory fixed, and what of it applies here |
+| **[Release build: fat LTO, and PGO after it](docs/release-build.md)** | The release profile, what it deliberately leaves out (`target-cpu`, `panic = "abort"`, `strip`), the fast iteration override, and the PGO procedure |
 
 ---
 
@@ -189,7 +193,7 @@ Attach the generated `Larp\logs\larp-logs-*.zip` to your report, along with your
 - **Barycentrics** from a geometry stage of ours; **ray queries that miss**, empty structure walks, and an **ambient fill** that follows the mean light and colour of the surfaces in view.
 - **The RDNA 1 GPU hang fixed** (`LARP_PS_NONUNIFORM_FIRST_LANE`), with `CS_ProjDecalCut` left out where mesh programs run as records (it read unmapped memory).
 - **CPU time on a 4-core CPU:** table lists built from the best of a root slot's recent lists (`LARP_TABLE_SHELF`), descriptor stage tables swept outside the submit lock, DirectStorage archives read about 4x faster (a file handle per worker).
-- **Card memory:** the alias pool's heap let go after an F10 change that rebuilds the frame (some 620 MB were held; `LARP_POOL_LET_GO_STALE`).
+- **Card memory:** frame-rebuilding F10 changes can leave an earlier alias heap resident. This build does not force old shader-visible slots to null or lower the heap’s priority while GPU reads may still be pending.
 - **Black world on a Series S without DLSS or FSR** fixed: the title's FidelityFX pick is detoured to its own upscaler.
 - `play-rx5700xt.cmd`, `LARP_PIPELINE_HOLD=none|drawn`, and `larp translate` switches that translate as the runtime does on such a host (`LARP_HOST_AMD`, `LARP_HOST_VIEW_LIMITS`, `LARP_TRANSLATE_ONLY`).
 
@@ -199,6 +203,10 @@ Attach the generated `Larp\logs\larp-logs-*.zip` to your report, along with your
 - **Streaming pause loan** (`LARP_STREAM_LOAN`): no deadlock check while loading a save on an 8 GB card.
 - **Device-removed data on by itself** for one run after a GPU failure.
 - **`lod_scale` held** at what F10 asks (larpcity #1937).
+- **Heap bytes by place** (`LARP_HEAP_BYTES_PLACE`): a buffer view beginning 4, 8 or 12 bytes
+  into a 16-byte unit of the fed heap is named by its place instead of a view being made of it
+  at every bind (larpcity #6847, Sergey Aksenov and gamingwithhomie, via clancy-larp's
+  `CLANCY_HEAP_BYTES_PLACE`; the place-word encoding here is LumeGX's own, changed from theirs).
 
 ### Earlier larp-amd releases (RDNA 2 and 3)
 
@@ -237,8 +245,11 @@ Requirements: Windows 10/11 x64, Rust `1.98.1` (pinned by [`rust-toolchain.toml`
 cargo build --release -p larp
 ```
 
-The build writes `target\release\larp.exe` and compiles the replacement shaders into
-`target\shader-replace`. To run it from the repository on an RDNA 1 card, add the Agility SDK and
+The release profile uses fat LTO with one codegen unit, so a clean build takes a while;
+[docs/release-build.md](docs/release-build.md) says why, gives the thin-LTO override for
+quick iteration builds, and records the PGO procedure. The build writes
+`target\release\larp.exe` (ship `larp.pdb` beside it: `LARP_SAMPLE` and crash backtraces
+read it) and compiles the replacement shaders into `target\shader-replace`. To run it from the repository on an RDNA 1 card, add the Agility SDK and
 FSR DLLs as in [Running on an RX 5700 XT](#running-on-an-rx-5700-xt); otherwise copy `larp.exe`
 into your `Larp\bin\` folder.
 
@@ -248,7 +259,7 @@ into your `Larp\bin\` folder.
 
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors (`GPL-3.0-or-later`).
 - **[gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)**, **[larp-amd](https://github.com/iceboerg00/larp-amd)** and **[larpcity/larp](https://github.com/larpcity/larp)** and their contributors.
-- **[clancy-larp](https://github.com/ka1qux/clancy-larp)** by ka1qux and contributors, for the fed heap in card memory, the streaming pause loan and the automatic device-removed data.
+- **[clancy-larp](https://github.com/ka1qux/clancy-larp)** by ka1qux and contributors, for the fed heap in card memory, the streaming pause loan, the automatic device-removed data and heap bytes by place (larpcity #6847, Sergey Aksenov and gamingwithhomie).
 - **[Darner](https://github.com/tyr0nsur/Darner)** and contributors (`GPL-3.0-or-later`) for DualSense HID, button prompts, `nv-profile`, HDR10, exposure, AMD `amdxc64` fixes, mouse and keyboard, Z-ROX controller hold, and the layout of the F10 menu, which follows its F1 menu (the colours are our own).
 - **[Old Wolf](https://github.com/bymsec/victory-rx580)** (VIctory for the RX 580), reviewed for its fixes to cards without mesh shaders or ray tracing ([review](docs/oldwolf-v0.3.3-review.md)).
 - **[Larp-Navi](https://github.com/kazin1898/Larp-Navi)** by kazin1898 and contributors (`GPL-3.0-or-later`) for MVFG frame generation (added there by Yve), the XeSS upscaler, and the switches for vignette, film grain and lens flares (by DrinkYourKoolAid and gamingwithhomie).
