@@ -100,6 +100,11 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
             return;
         }
     }
+    // A fence that never gets there keeps the title here without a word: said after 10 s and at
+    // each doubling. The wait goes on as it is; without it the title would read what the card has
+    // not made yet.
+    let began = std::time::Instant::now();
+    let mut say = std::time::Duration::from_secs(10);
     loop {
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
         let woken = unsafe {
@@ -127,6 +132,16 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
         }
         if !woken {
             TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+            let waited = began.elapsed();
+            if waited >= say {
+                tracing::warn!(
+                    expected,
+                    observed,
+                    s = waited.as_secs(),
+                    "hook: a title fence has not been reached; its signal may stand behind another queue's wait"
+                );
+                say *= 2;
+            }
         }
     }
 }
