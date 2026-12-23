@@ -1823,7 +1823,7 @@ fn from_level(w: &mut [u32; 10], base: u32, held: u32, levels: u32) -> bool {
 /// The title slot at `handle`, noted by [`hold`] as showing the texture it
 /// judged, was not made of it (the host had no memory for it, or the view
 /// does not fit it): it reads null and shows no texture of the registry.
-pub(crate) fn unshown(handle: u64) {
+pub(crate) fn unshown(handle: u64, _refused: Option<std::sync::Weak<Hosted>>) {
     with_registry(|r| r.forget_slot(handle));
 }
 
