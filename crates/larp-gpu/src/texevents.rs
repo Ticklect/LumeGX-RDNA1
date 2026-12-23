@@ -3565,13 +3565,16 @@ fn feed_made(
             None => (0, vec![(0, layout.size)]),
         };
         let cached = with_objects(|o| {
-            o.fed.get(&key).and_then(|f| f.footprints.iter().find(|(at, _)| *at == first).map(|(_, f)| f.clone()))
+            o.fed
+                .get(&key)
+                .filter(|f| std::ptr::eq(f.host.as_ptr(), Arc::as_ptr(&host)))
+                .and_then(|f| f.footprints.iter().find(|(at, _)| *at == first).map(|(_, f)| f.clone()))
         });
         let footprints = cached.or_else(|| {
             // SAFETY: a live resource.
             let f = Arc::new(footprints(&unsafe { host.texture.GetDesc() }, first, 0)?);
             with_objects(|o| {
-                if let Some(fed) = o.fed.get_mut(&key) {
+                if let Some(fed) = o.fed.get_mut(&key).filter(|f| std::ptr::eq(f.host.as_ptr(), Arc::as_ptr(&host))) {
                     fed.footprints.push((first, f.clone()));
                 }
             });
