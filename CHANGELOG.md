@@ -184,6 +184,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **An upscaler counts as there only when its file is whole.** An empty, cut-off or 32-bit file, or FSR's loader without its upscaler, was offered in the list, and the game then ran without the choice; now it is named as missing before the start. (From Ticklect.)
 - **The game's async compute choice is kept** when the recording threads are changed: only opening the Advanced page with another number than 5 used to turn it off for good. (From Ticklect.)
 - **Ultra performance reaches the game when its settings file cannot be written**: the launcher now names the mode it starts the game with, and the layer takes it by name. (From Ticklect.)
+- - **A frame generation choice that cannot run as picked says what runs in its place** ("DLSS 3× (here: MVFG 3×)") in the launcher's list, in the log and in the F10 menu, with the reason there. It ran as something else without a word. The choice itself is kept, also XeSS or FSR past 2×, and counts again where it can run. (From Ticklect.)
 
 ### License
 

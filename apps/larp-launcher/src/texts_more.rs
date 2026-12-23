@@ -3,7 +3,7 @@
 //! key, as `texts.rs`'s own; the second (`_INLINE`) by the English of a text written in the code.
 //! Machine translated, not yet read by a native speaker. A text missing here shows in English.
 #![allow(clippy::all)]
-pub static FR: [(&str, &str); 345] = [
+pub static FR: [(&str, &str); 346] = [
     ("achievement_popup", "Notification en jeu"),
     ("achievement_popup_note", "Affiche une notification sonore par-dessus le jeu quand un succès se déverrouille. Ils sont conservés même si ceci est désactivé."),
     ("agility_missing", "manquant (requis)"),
@@ -332,6 +332,7 @@ pub static FR: [(&str, &str); 345] = [
     ("v_playstation", "PlayStation"),
     ("v_prompts_auto", "Automatique (selon l'entrée et la manette connectée)"),
     ("v_res_default", "Par défaut du jeu"),
+    ("v_runs_here_as", "{0} (ici : {1})"),
     ("v_sens_default", "par défaut"),
     ("v_series_s", "Xbox Series S"),
     ("v_series_x", "Xbox Series X"),
@@ -535,7 +536,7 @@ pub static FR_INLINE: [(&str, &str); 183] = [
     ("Your version is newer and will be kept.", "Votre version est plus récente et sera conservée."),
     ("missing", "manquant"),
 ];
-pub static PL: [(&str, &str); 345] = [
+pub static PL: [(&str, &str); 346] = [
     ("achievement_popup", "Powiadomienie w grze"),
     ("achievement_popup_note", "Pokazuje nad grą powiadomienie z dźwiękiem, gdy odblokujesz osiągnięcie. Są zapisywane także po wyłączeniu."),
     ("agility_missing", "brak (wymagane)"),
@@ -864,6 +865,7 @@ pub static PL: [(&str, &str); 345] = [
     ("v_playstation", "PlayStation"),
     ("v_prompts_auto", "Automatycznie (według wejścia i podłączonego pada)"),
     ("v_res_default", "Domyślna gry"),
+    ("v_runs_here_as", "{0} (tutaj: {1})"),
     ("v_sens_default", "domyślna"),
     ("v_series_s", "Xbox Series S"),
     ("v_series_x", "Xbox Series X"),
@@ -1067,7 +1069,7 @@ pub static PL_INLINE: [(&str, &str); 183] = [
     ("Your version is newer and will be kept.", "Zainstalowana wersja jest nowsza i zostanie zachowana."),
     ("missing", "brak"),
 ];
-pub static RU: [(&str, &str); 345] = [
+pub static RU: [(&str, &str); 346] = [
     ("achievement_popup", "Уведомление в игре"),
     ("achievement_popup_note", "Показывает поверх игры уведомление со звуком, когда открывается достижение. Они сохраняются и при выключенном уведомлении."),
     ("agility_missing", "нет (обязателен)"),
@@ -1396,6 +1398,7 @@ pub static RU: [(&str, &str); 345] = [
     ("v_playstation", "PlayStation"),
     ("v_prompts_auto", "Автоматически (по вводу и подключённому геймпаду)"),
     ("v_res_default", "Как в игре"),
+    ("v_runs_here_as", "{0} (здесь: {1})"),
     ("v_sens_default", "по умолчанию"),
     ("v_series_s", "Xbox Series S"),
     ("v_series_x", "Xbox Series X"),
@@ -1599,7 +1602,7 @@ pub static RU_INLINE: [(&str, &str); 183] = [
     ("Your version is newer and will be kept.", "Ваша версия новее и будет сохранена."),
     ("missing", "нет"),
 ];
-pub static DE: [(&str, &str); 345] = [
+pub static DE: [(&str, &str); 346] = [
     ("achievement_popup", "Hinweis im Spiel"),
     ("achievement_popup_note", "Zeigt über dem Spiel einen Hinweis mit Ton, wenn ein Erfolg freigeschaltet wird. Gespeichert werden sie auch, wenn dies aus ist."),
     ("agility_missing", "fehlt (erforderlich)"),
@@ -1928,6 +1931,7 @@ pub static DE: [(&str, &str); 345] = [
     ("v_playstation", "PlayStation"),
     ("v_prompts_auto", "Automatisch (nach Eingabe und angeschlossenem Controller)"),
     ("v_res_default", "Spielstandard"),
+    ("v_runs_here_as", "{0} (hier: {1})"),
     ("v_sens_default", "Standard"),
     ("v_series_s", "Xbox Series S"),
     ("v_series_x", "Xbox Series X"),
@@ -2131,7 +2135,7 @@ pub static DE_INLINE: [(&str, &str); 183] = [
     ("Your version is newer and will be kept.", "Die eigene Version ist neuer und bleibt erhalten."),
     ("missing", "fehlt"),
 ];
-pub static TR: [(&str, &str); 345] = [
+pub static TR: [(&str, &str); 346] = [
     ("achievement_popup", "Oyun içi bildirim"),
     ("achievement_popup_note", "Bir başarım açıldığında oyunun üzerinde sesli bir bildirim gösterir. Bu kapalıyken de kaydedilirler."),
     ("agility_missing", "eksik (gerekli)"),
@@ -2460,6 +2464,7 @@ pub static TR: [(&str, &str); 345] = [
     ("v_playstation", "PlayStation"),
     ("v_prompts_auto", "Otomatik (girişe ve bağlı kumandaya göre)"),
     ("v_res_default", "Oyun varsayılanı"),
+    ("v_runs_here_as", "{0} (burada: {1})"),
     ("v_sens_default", "varsayılan"),
     ("v_series_s", "Xbox Series S"),
     ("v_series_x", "Xbox Series X"),
@@ -2663,7 +2668,7 @@ pub static TR_INLINE: [(&str, &str); 183] = [
     ("Your version is newer and will be kept.", "Sürümünüz daha yeni ve korunacak."),
     ("missing", "eksik"),
 ];
-pub static ZH_CN: [(&str, &str); 345] = [
+pub static ZH_CN: [(&str, &str); 346] = [
     ("achievement_popup", "游戏内提示"),
     ("achievement_popup_note", "解锁成就时，在游戏画面上显示带音效的提示。关闭此项后成就仍会保存。"),
     ("agility_missing", "缺失（必需）"),
@@ -2992,6 +2997,7 @@ pub static ZH_CN: [(&str, &str); 345] = [
     ("v_playstation", "PlayStation"),
     ("v_prompts_auto", "自动（按输入方式和已连接的手柄）"),
     ("v_res_default", "游戏默认"),
+    ("v_runs_here_as", "{0}（此处：{1}）"),
     ("v_sens_default", "默认"),
     ("v_series_s", "Xbox Series S"),
     ("v_series_x", "Xbox Series X"),
@@ -3195,7 +3201,7 @@ pub static ZH_CN_INLINE: [(&str, &str); 183] = [
     ("Your version is newer and will be kept.", "你的版本更新，将予以保留。"),
     ("missing", "缺失"),
 ];
-pub static ZH_TW: [(&str, &str); 345] = [
+pub static ZH_TW: [(&str, &str); 346] = [
     ("achievement_popup", "遊戲內提示"),
     ("achievement_popup_note", "解鎖成就時，在遊戲畫面上顯示帶音效的提示。關閉此項後成就仍會保存。"),
     ("agility_missing", "缺少（必要）"),
@@ -3524,6 +3530,7 @@ pub static ZH_TW: [(&str, &str); 345] = [
     ("v_playstation", "PlayStation"),
     ("v_prompts_auto", "自動（依輸入方式與已連接的控制器）"),
     ("v_res_default", "遊戲預設"),
+    ("v_runs_here_as", "{0}（此處：{1}）"),
     ("v_sens_default", "預設"),
     ("v_series_s", "Xbox Series S"),
     ("v_series_x", "Xbox Series X"),

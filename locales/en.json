@@ -528,7 +528,7 @@
     "status.fg_dlss_active": "DLSS generates {0} to each frame ({1}x).",
     "status.fg_fsr_active": "FSR generates {0} to each frame ({1}x), by {2}.",
     "status.fg_mvfg_active": "MVFG generates {0} to each frame ({1}x).",
-    "status.fg_most": "Its most is {0}x.",
+    "status.fg_fallback": "Requested {0}; actual {1}. Reason: {2}.",
     "status.fg_no_memory": "Off: Windows is almost out of memory (RAM and page file). It comes back by itself.",
     "status.fg_needs_upscaler": "Needs the layer's upscaler (DLSS or FSR) on.",
     "status.fg_next_present": "{0}: taken at the title's next present.",

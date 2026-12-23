@@ -64,7 +64,7 @@ impl Lang {
     }
 }
 
-static ES: [(&str, &str); 322] = [
+static ES: [(&str, &str); 323] = [
     ("achievement_popup", "Aviso en el juego"),
     ("achievement_popup_note", "Muestra un aviso con sonido sobre el juego al desbloquear un logro. Se guardan igual con esto apagado."),
     ("agility_missing", "Falta este componente obligatorio"),
@@ -370,6 +370,7 @@ static ES: [(&str, &str); 322] = [
     ("v_playstation", "PlayStation"),
     ("v_prompts_auto", "Automático según dispositivo"),
     ("v_res_default", "Predeterminada del juego"),
+    ("v_runs_here_as", "{0} (aquí: {1})"),
     ("v_sens_default", "predeterminado"),
     ("v_series_s", "Xbox Series S"),
     ("v_series_x", "Xbox Series X"),
@@ -389,7 +390,7 @@ static ES: [(&str, &str); 322] = [
     ("xess_missing", "Sin instalar o incompleto. Descarga 73 MB para usar Intel XeSS (reescalado y generación de fotogramas)."),
 ];
 
-static EN: [(&str, &str); 322] = [
+static EN: [(&str, &str); 323] = [
     ("achievement_popup", "Popup in the game"),
     ("achievement_popup_note", "Shows a popup with a chime over the game when an achievement unlocks. They are kept all the same with this off."),
     ("agility_missing", "missing (required)"),
@@ -695,6 +696,7 @@ static EN: [(&str, &str); 322] = [
     ("v_playstation", "PlayStation"),
     ("v_prompts_auto", "Automatic (by the input and the pad connected)"),
     ("v_res_default", "Game default"),
+    ("v_runs_here_as", "{0} (here: {1})"),
     ("v_sens_default", "default"),
     ("v_series_s", "Xbox Series S"),
     ("v_series_x", "Xbox Series X"),
@@ -714,7 +716,7 @@ static EN: [(&str, &str); 322] = [
     ("xess_missing", "not there or incomplete: Get it (73 MB) for the Intel XeSS upscaler and frame generation choices"),
 ];
 
-static PT: [(&str, &str); 322] = [
+static PT: [(&str, &str); 323] = [
     ("achievement_popup", "Aviso no jogo"),
     ("achievement_popup_note", "Mostra um aviso com som sobre o jogo quando uma conquista desbloqueia. Elas são guardadas mesmo com isto desligado."),
     ("agility_missing", "faltando (obrigatório)"),
@@ -1020,6 +1022,7 @@ static PT: [(&str, &str); 322] = [
     ("v_playstation", "PlayStation"),
     ("v_prompts_auto", "Automático (pela entrada e o controle ligado)"),
     ("v_res_default", "Padrão do jogo"),
+    ("v_runs_here_as", "{0} (aqui: {1})"),
     ("v_sens_default", "padrão"),
     ("v_series_s", "Xbox Series S"),
     ("v_series_x", "Xbox Series X"),

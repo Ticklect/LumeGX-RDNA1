@@ -426,7 +426,7 @@
     "status.fg_dlss_active": "DLSS 正在为每帧生成 {0} 帧（{1}x）。",
     "status.fg_fsr_active": "FSR 正在为每帧生成 {0} 帧（{1}x），版本 {2}。",
     "status.fg_mvfg_active": "MVFG 每帧生成 {0} 帧（{1}x）。",
-    "status.fg_most": "最高支持 {0}x。",
+    "status.fg_fallback": "请求：{0}；实际：{1}。原因：{2}。",
     "status.fg_no_memory": "已关闭：Windows 内存（物理内存和页面文件）即将耗尽。恢复后会自动开启。",
     "status.fg_needs_upscaler": "需要开启兼容层超分（DLSS 或 FSR）。",
     "status.fg_next_present": "{0}：将在游戏下一帧生效。",

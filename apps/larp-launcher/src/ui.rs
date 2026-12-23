@@ -1186,10 +1186,13 @@ impl App {
     /// a page asks every frame, and making them probes the filesystem.
     fn choices(&self, key: &str) -> std::rc::Rc<(Vec<String>, Vec<String>)> {
         let intel = self.hw.as_ref().map(Hardware::is_intel);
+        // (This one's names say what the choice runs as beside the upscaler chosen.)
+        let named = (key == "frame_generation").then(|| format!("{key}/{}/{}", self.s.get(key), self.s.get("upscaler")));
+        let as_key = named.as_deref().unwrap_or(key);
         {
             let cache = self.choices_cache.borrow();
             if let Some((.., made, choices)) = cache.iter().find(|(k, lang, rtx, i, ..)| {
-                k == key && *lang == self.lang && *rtx == self.has_rtx && *i == intel
+                k == as_key && *lang == self.lang && *rtx == self.has_rtx && *i == intel
             }) && made.elapsed() < std::time::Duration::from_secs(5)
             {
                 return choices.clone();
@@ -1197,8 +1200,8 @@ impl App {
         }
         let made = std::rc::Rc::new(self.make_choices(key));
         let mut cache = self.choices_cache.borrow_mut();
-        cache.retain(|(k, lang, rtx, i, ..)| !(k == key && *lang == self.lang && *rtx == self.has_rtx && *i == intel));
-        cache.push((key.to_owned(), self.lang, self.has_rtx, intel, std::time::Instant::now(), made.clone()));
+        cache.retain(|(k, lang, rtx, i, ..)| !(k == as_key && *lang == self.lang && *rtx == self.has_rtx && *i == intel));
+        cache.push((as_key.to_owned(), self.lang, self.has_rtx, intel, std::time::Instant::now(), made.clone()));
         made
     }
 
@@ -1295,6 +1298,19 @@ impl App {
                     let most: &[&str] = if self.hw.as_ref().is_none_or(Hardware::is_intel) { &["2", "3", "4"] } else { &["2"] };
                     for n in most {
                         v.push((format!("xess {n}x"), format!("Intel XeSS {n}×")));
+                    }
+                }
+                // The choice kept is in the list also where it does not run as picked here, with
+                // what runs in its place; it stays until the player changes it.
+                let current = self.s.get("frame_generation").to_owned();
+                let upscaler = self.root.layer.as_ref().is_some_and(|layer| play::upscales(&self.s, layer));
+                let (actual, reason) = play::fg_actual(&current, self.has_rtx, self.hw.as_ref().map(Hardware::is_intel), play::has_xess(self.root.layer.as_ref()), upscaler);
+                if reason.is_some() {
+                    let runs = if actual == "off" { t("v_off_f") } else { play::fg_label(&actual) };
+                    let label = fmt(self.t("v_runs_here_as"), &[&play::fg_label(&current), &runs]);
+                    match v.iter_mut().find(|(value, _)| *value == current) {
+                        Some(entry) => entry.1 = label,
+                        None => v.push((current, label)),
                     }
                 }
                 v
@@ -1798,9 +1814,6 @@ impl App {
         if let Some(rx) = &self.hw_rx
             && let Ok(hw) = rx.try_recv()
         {
-            if !hw.is_intel() && matches!(self.s.get("frame_generation"), "xess 3x" | "xess 4x") {
-                self.s.set("frame_generation", "xess 2x");
-            }
             self.hw = Some(hw);
             self.hw_rx = None;
             // Chosen before the card was known, or on another card.
@@ -2189,7 +2202,7 @@ mod picker_texts {
         for lang in [Lang::Es, Lang::En, Lang::Pt, Lang::Fr, Lang::Pl, Lang::Ru, Lang::De, Lang::Tr, Lang::ZhCn, Lang::ZhTw] {
             app.lang = lang;
             for (key, _) in crate::settings::DEFAULTS {
-                for label in app.choices(key).1 {
+                for label in &app.choices(key).1 {
                     assert!(!label.starts_with("v_") && !label.starts_with("prof_"), "{lang:?} {key}: {label}");
                 }
             }

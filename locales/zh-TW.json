@@ -426,7 +426,7 @@
     "status.fg_dlss_active": "DLSS 正在為每幀生成 {0} 幀（{1}x）。",
     "status.fg_fsr_active": "FSR 正在為每幀生成 {0} 幀（{1}x），版本 {2}。",
     "status.fg_mvfg_active": "MVFG 每幀生成 {0} 幀（{1}x）。",
-    "status.fg_most": "最高支援 {0}x。",
+    "status.fg_fallback": "要求：{0}；實際：{1}。原因：{2}。",
     "status.fg_no_memory": "已關閉：Windows 記憶體（實體記憶體與分頁檔）即將耗盡。恢復後會自動開啟。",
     "status.fg_needs_upscaler": "需要開啟相容層超分（DLSS 或 FSR）。",
     "status.fg_next_present": "{0}：將在遊戲下一幀生效。",

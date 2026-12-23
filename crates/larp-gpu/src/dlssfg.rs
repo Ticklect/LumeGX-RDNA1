@@ -246,11 +246,237 @@ pub fn offered() -> Result<(Generator, u32), String> {
     })
 }
 
+/// The generator named by [`ask_generator`], if one was.
+fn requested_generator() -> Option<Generator> {
+    Generator::ALL
+        .into_iter()
+        .find(|g| g.index() as u32 + 1 == ASKED_GENERATOR.load(Relaxed))
+}
+
+/// `generator` at `count` generated to each of the title's, as a multiplier
+/// (`FSR 2x`); no generator or no count: `off`.
+fn fg_label(generator: Option<Generator>, count: u32) -> String {
+    match (generator, count) {
+        (Some(generator), 1..) => format!("{} {}x", generator.name(), count + 1),
+        _ => "off".to_owned(),
+    }
+}
+
+/// What was requested against what effectively runs, and why they differ:
+/// the disclosure the log and the settings menu share, so a
+/// fallback (DLSS absent, FSR's 2x ceiling, a generator given up, a
+/// launcher remap) is never silent. Disclosure only: nothing here changes
+/// which generator runs, its count, or its pacing.
+struct Disclosure {
+    requested: String,
+    effective: String,
+    reason: Option<String>,
+}
+
+impl Disclosure {
+    fn line(&self) -> String {
+        match &self.reason {
+            Some(reason) => format!(
+                "frame generation disclosure: requested {}; effective {}; reason: {reason}",
+                self.requested, self.effective
+            ),
+            None => format!(
+                "frame generation disclosure: requested {}; effective {}; no fallback",
+                self.requested, self.effective
+            ),
+        }
+    }
+}
+
+/// The launcher's original choice where it remapped it for this card,
+/// runtime or upscaler before launch (`LARP_FG_LAUNCHER_CHOICE`, set by
+/// the launcher only then: e.g. `dlss 2x` chosen on a card with no NVIDIA
+/// frame generation, written to the game as FSR 2x). Without it the game
+/// log could only ever see the remapped request.
+fn launcher_choice() -> Option<&'static str> {
+    if LAUNCHER_STALE.load(Relaxed) {
+        return None;
+    }
+    static CHOICE: OnceLock<Option<String>> = OnceLock::new();
+    CHOICE
+        .get_or_init(|| {
+            std::env::var("LARP_FG_LAUNCHER_CHOICE")
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        })
+        .as_deref()
+}
+
+/// Set when the asks change after startup: the launcher's original
+/// choice no longer describes what was asked for, so it stops being
+/// disclosed against the new ask.
+static LAUNCHER_STALE: AtomicBool = AtomicBool::new(false);
+
+/// A launcher choice (`dlss 2x`) as [`fg_label`] writes it (`DLSS 2x`).
+fn launcher_label(choice: &str) -> String {
+    let (generator, factor) = choice.split_once(' ').unwrap_or((choice, ""));
+    let name = match generator.to_ascii_lowercase().as_str() {
+        "dlss" => "DLSS",
+        "fsr" => "FSR",
+        "mvfg" => "MVFG",
+        "xess" => "XeSS",
+        _ => generator,
+    };
+    if factor.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{name} {factor}")
+    }
+}
+
+/// Requested against effective for one state of the asks and the offers
+/// (`offers` by generator index, [`offered_by`]'s answers; `chosen` is
+/// [`chosen`]'s pick, passed in so this stays a pure, tested function).
+fn disclosure_for(
+    requested: Option<Generator>,
+    asked: u32,
+    chosen: Generator,
+    offers: &[Result<u32, String>; 3],
+    launcher: Option<&str>,
+) -> Disclosure {
+    let (effective_generator, effective, most) = if asked == 0 {
+        (None, 0, None)
+    } else {
+        match &offers[chosen.index()] {
+            Ok(most) => (Some(chosen), asked.min(*most), Some(*most)),
+            Err(_) => (None, 0, None),
+        }
+    };
+    let requested_label = if asked == 0 {
+        "off".to_owned()
+    } else {
+        match requested {
+            Some(generator) => fg_label(Some(generator), asked),
+            None => format!("default (DLSS else FSR else MVFG) {}x", asked + 1),
+        }
+    };
+    let effective_label = fg_label(effective_generator, effective);
+    let mut reasons: Vec<String> = Vec::new();
+    if let Some(choice) = launcher
+        && launcher_label(choice) != effective_label
+    {
+        reasons.push(format!(
+            "launcher choice '{choice}' was remapped for this card/runtime/upscaler before launch"
+        ));
+    }
+    if asked > 0 {
+        match requested {
+            Some(generator) => {
+                if let Err(why) = &offers[generator.index()] {
+                    reasons.push(format!(
+                        "{} not available: {why}; a named generator has no substitute, so frame generation is off",
+                        generator.name()
+                    ));
+                }
+            }
+            None if effective == 0 => {
+                // The default found nothing: name all three answers,
+                // DLSS -> FSR -> MVFG, so the log shows why even the
+                // RDNA1 path could not generate.
+                let why = |g: Generator| {
+                    offers[g.index()]
+                        .as_ref()
+                        .err()
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                reasons.push(format!(
+                    "DLSS: {}; FSR: {}; MVFG: {}",
+                    why(Generator::Dlss),
+                    why(Generator::Fsr),
+                    why(Generator::Mvfg)
+                ));
+            }
+            None if chosen != Generator::Dlss => {
+                // Cite every generator the default passed over: FSR
+                // answering cites DLSS; MVFG answering (the RDNA1 case
+                // where neither vendor generator can work) cites both.
+                let absent: Vec<String> = Generator::ALL
+                    .into_iter()
+                    .take_while(|&g| g != chosen)
+                    .filter_map(|g| match &offers[g.index()] {
+                        Err(why) => Some(format!("{} not available: {why}", g.name())),
+                        Ok(_) => None,
+                    })
+                    .collect();
+                if !absent.is_empty() {
+                    reasons.push(format!(
+                        "{}; the default falls back to {}",
+                        absent.join("; "),
+                        chosen.name()
+                    ));
+                }
+            }
+            None => {}
+        }
+        if let Some(most) = most
+            && effective < asked
+        {
+            reasons.push(format!(
+                "{} offers at most {}x; requested {}x is clamped to {}x",
+                chosen.name(),
+                most + 1,
+                asked + 1,
+                effective + 1
+            ));
+        }
+    }
+    Disclosure {
+        requested: launcher.map(launcher_label).unwrap_or(requested_label),
+        effective: effective_label,
+        reason: (!reasons.is_empty()).then(|| reasons.join("; ")),
+    }
+}
+
+/// The disclosure for the asks and offers as they stand now.
+fn current_disclosure() -> Disclosure {
+    let offers = Generator::ALL.map(offered_by);
+    disclosure_for(
+        requested_generator(),
+        asked(),
+        chosen(),
+        &offers,
+        launcher_choice(),
+    )
+}
+
+/// The last disclosure line logged, so repeated settings applies and
+/// presents do not repeat it; a changed line is a changed answer.
+static LAST_DISCLOSED: Mutex<Option<String>> = Mutex::new(None);
+
+/// Logs the requested-vs-effective line when it has changed (`context`:
+/// startup, an asked-for change, a generator given up). Nothing is logged
+/// before [`prepare`] has probed the generators: the offers are not known
+/// yet, and the startup line in [`prepare`] covers the asks as they then
+/// stand.
+fn disclose_change(context: &str) {
+    // (Intel's swap chain says for itself what it generates.)
+    if crate::xefg::on() || OFFERED.iter().any(|offered| offered.get().is_none()) {
+        return;
+    }
+    let line = current_disclosure().line();
+    let mut last = held(&LAST_DISCLOSED);
+    if last.as_deref() != Some(line.as_str()) {
+        tracing::info!("{line} ({context})");
+        *last = Some(line);
+    }
+}
+
 /// Asks for `count` frames generated to each of the title's (0: off), from
 /// any thread at any time; taken at the title's next present. What will be
 /// generated: `count` within what [`offered`] says, 0 where it offers none.
 pub fn ask(count: u32) -> u32 {
-    ASKED.store(count.min(MOST_GENERATED), Relaxed);
+    let count = count.min(MOST_GENERATED);
+    if ASKED.swap(count, Relaxed) != count && held(&LAST_DISCLOSED).is_some() {
+        LAUNCHER_STALE.store(true, Relaxed);
+    }
+    disclose_change("asked for now; from the title's next present");
     wanted().1
 }
 
@@ -258,13 +484,14 @@ pub fn ask(count: u32) -> u32 {
 /// can generate, else FSR, else MVFG), from any thread at any time; taken at the
 /// title's next present.
 pub fn ask_generator(which: Option<u32>) {
-    ASKED_GENERATOR.store(
-        match which {
-            Some(n @ 1..=3) => n,
-            _ => 0,
-        },
-        Relaxed,
-    );
+    let which = match which {
+        Some(n @ 1..=3) => n,
+        _ => 0,
+    };
+    if ASKED_GENERATOR.swap(which, Relaxed) != which && held(&LAST_DISCLOSED).is_some() {
+        LAUNCHER_STALE.store(true, Relaxed);
+    }
+    disclose_change("asked for now; from the title's next present");
 }
 
 /// For the settings menu: how frame generation stands against what was
@@ -280,9 +507,15 @@ pub fn status() -> String {
             None => "Intel XeSS frame generation is on (chosen in the launcher), waiting for the upscaler's frames; these entries count in a run without it.".to_owned(),
         };
     }
+    // What was asked for against what generates, where they differ.
+    let differs = || {
+        let d = current_disclosure();
+        d.reason.map(|why| larp_core::i18n::format("status.fg_fallback", &[&d.requested, &d.effective, &why]))
+    };
     let asked = asked();
     if asked == 0 {
-        return String::new();
+        // (The launcher's choice may have been written as off.)
+        return launcher_choice().and_then(|_| differs()).unwrap_or_default();
     }
     let (generator, most) = match offered() {
         Ok(found) => found,
@@ -306,9 +539,9 @@ pub fn status() -> String {
             Generator::Mvfg => larp_core::i18n::format("status.fg_mvfg_active", &[&count, &(count + 1)]),
         }
     };
-    if asked > most {
+    if let Some(note) = differs() {
         said.push(' ');
-        said.push_str(&larp_core::i18n::format("status.fg_most", &[&(most + 1)]));
+        said.push_str(&note);
     }
     said
 }
@@ -484,6 +717,11 @@ pub fn prepare() -> Vec<String> {
             n => format!("by {name} at the start, {n} generated to each frame ({}x)", n + 1),
         },
     ));
+    if !crate::xefg::on() {
+        let line = current_disclosure().line();
+        *held(&LAST_DISCLOSED) = Some(line.clone());
+        lines.push(line);
+    }
     lines
 }
 
@@ -1755,6 +1993,7 @@ fn give_up(generator: Generator, why: std::fmt::Arguments) {
             "the title's frames are presented as they are"
         };
         tracing::error!("{} frame generation is off for the rest of the run: {why}; {after}", generator.name());
+        disclose_change("a generator was given up");
     }
 }
 
@@ -2599,5 +2838,175 @@ mod hold_tests {
         hold.store(HOLD_PRESENTS, Relaxed);
         assert_eq!((0..HOLD_PRESENTS + 5).filter(|_| holds(&hold)).count() as u32, HOLD_PRESENTS);
         assert!(!holds(&hold));
+    }
+}
+
+#[cfg(test)]
+mod disclosure_tests {
+    use super::*;
+
+    fn offers(
+        dlss: Result<u32, &str>,
+        fsr: Result<u32, &str>,
+        mvfg: Result<u32, &str>,
+    ) -> [Result<u32, String>; 3] {
+        [dlss, fsr, mvfg].map(|r| r.map_err(str::to_owned))
+    }
+
+    #[test]
+    fn fsr_4x_clamped_to_2x_is_disclosed_with_reason() {
+        // The log evidence: FSR asked for 4x silently ran 2x (FSR makes
+        // one generated frame to each of the title's).
+        let d: Disclosure = disclosure_for(
+            Some(Generator::Fsr),
+            3,
+            Generator::Fsr,
+            &offers(Err("not available"), Ok(1), Ok(3)),
+            None,
+        );
+        assert_eq!(d.requested, "FSR 4x");
+        assert_eq!(d.effective, "FSR 2x");
+        assert!(
+            d.reason
+                .as_deref()
+                .is_some_and(|r| r.contains("at most 2x") && r.contains("clamped to 2x")),
+            "{:?}",
+            d.reason
+        );
+    }
+
+    #[test]
+    fn default_dlss_absent_falls_back_to_fsr_with_reason() {
+        // DLSS frame generation absent (every RDNA1 log): the default
+        // runs FSR, and the line says why, not just that FSR runs.
+        let d = disclosure_for(
+            None,
+            1,
+            Generator::Fsr,
+            &offers(Err("FrameGeneration.Available None"), Ok(1), Ok(3)),
+            None,
+        );
+        assert_eq!(d.requested, "default (DLSS else FSR else MVFG) 2x");
+        assert_eq!(d.effective, "FSR 2x");
+        assert!(
+            d.reason.as_deref().is_some_and(
+                |r| r.contains("DLSS not available") && r.contains("falls back to FSR")
+            ),
+            "{:?}",
+            d.reason
+        );
+    }
+
+    #[test]
+    fn default_dlss_and_fsr_absent_falls_back_to_mvfg_citing_both() {
+        // Neither vendor generator can work (the RDNA1 case): the
+        // default ends at MVFG, and the reason cites DLSS and FSR.
+        let d = disclosure_for(
+            None,
+            2,
+            Generator::Mvfg,
+            &offers(Err("no NGX"), Err("no runtime"), Ok(3)),
+            None,
+        );
+        assert_eq!(d.requested, "default (DLSS else FSR else MVFG) 3x");
+        assert_eq!(d.effective, "MVFG 3x");
+        assert!(
+            d.reason.as_deref().is_some_and(|r| {
+                r.contains("DLSS not available")
+                    && r.contains("FSR not available")
+                    && r.contains("falls back to MVFG")
+            }),
+            "{:?}",
+            d.reason
+        );
+    }
+
+    #[test]
+    fn named_dlss_absent_is_off_with_no_substitute() {
+        let d = disclosure_for(
+            Some(Generator::Dlss),
+            1,
+            Generator::Dlss,
+            &offers(Err("no NGX"), Ok(1), Ok(3)),
+            None,
+        );
+        assert_eq!(d.requested, "DLSS 2x");
+        assert_eq!(d.effective, "off");
+        assert!(
+            d.reason
+                .as_deref()
+                .is_some_and(|r| r.contains("no substitute")),
+            "{:?}",
+            d.reason
+        );
+    }
+
+    #[test]
+    fn default_with_nothing_available_names_all_three() {
+        let d = disclosure_for(
+            None,
+            2,
+            Generator::Dlss,
+            &offers(Err("no NGX"), Err("no runtime"), Err("no upscaler")),
+            None,
+        );
+        assert_eq!(d.effective, "off");
+        assert!(
+            d.reason
+                .as_deref()
+                .is_some_and(|r| r.contains("DLSS: no NGX") && r.contains("FSR: no runtime") && r.contains("MVFG: no upscaler")),
+            "{:?}",
+            d.reason
+        );
+    }
+
+    #[test]
+    fn launcher_remap_is_disclosed_against_the_original_choice() {
+        // The launcher wrote FSR 2x for a DLSS 2x choice on a non-NVIDIA
+        // card; the game request alone would show no fallback.
+        let d = disclosure_for(
+            Some(Generator::Fsr),
+            1,
+            Generator::Fsr,
+            &offers(Err("not available"), Ok(1), Ok(3)),
+            Some("dlss 2x"),
+        );
+        assert_eq!(d.requested, "DLSS 2x");
+        assert_eq!(d.effective, "FSR 2x");
+        assert!(
+            d.reason
+                .as_deref()
+                .is_some_and(|r| r.contains("launcher choice 'dlss 2x' was remapped")),
+            "{:?}",
+            d.reason
+        );
+    }
+
+    #[test]
+    fn what_was_asked_for_running_is_no_fallback() {
+        let d = disclosure_for(
+            Some(Generator::Mvfg),
+            3,
+            Generator::Mvfg,
+            &offers(Err("not available"), Ok(1), Ok(3)),
+            None,
+        );
+        assert_eq!(
+            (
+                d.requested.as_str(),
+                d.effective.as_str(),
+                d.reason.as_deref()
+            ),
+            ("MVFG 4x", "MVFG 4x", None)
+        );
+        let off = disclosure_for(None, 0, Generator::Dlss, &offers(Ok(3), Ok(1), Ok(3)), None);
+        assert_eq!(
+            (
+                off.requested.as_str(),
+                off.effective.as_str(),
+                off.reason.as_deref()
+            ),
+            ("off", "off", None)
+        );
     }
 }

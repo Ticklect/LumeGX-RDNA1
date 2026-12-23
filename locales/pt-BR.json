@@ -528,7 +528,7 @@
     "status.fg_dlss_active": "DLSS gera {0} para cada quadro ({1}x).",
     "status.fg_fsr_active": "FSR gera {0} para cada quadro ({1}x), por {2}.",
     "status.fg_mvfg_active": "MVFG gera {0} por quadro ({1}x).",
-    "status.fg_most": "O máximo é {0}x.",
+    "status.fg_fallback": "Pedido: {0}; em uso: {1}. Motivo: {2}.",
     "status.fg_no_memory": "Desligado: o Windows está quase sem memória (RAM e arquivo de paginação). Volta sozinho.",
     "status.fg_needs_upscaler": "Precisa do upscaler da camada (DLSS ou FSR) ativado.",
     "status.fg_next_present": "{0}: será aplicado na próxima apresentação do jogo.",

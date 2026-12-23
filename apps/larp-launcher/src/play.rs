@@ -216,7 +216,7 @@ fn xess_factor(choice: &str) -> Option<&'static str> {
 
 /// Whether the layer's upscaler runs with these choices (one missing here runs as FSR,
 /// [`menu_choices`]): frame generation of any kind needs it.
-fn upscales(s: &Settings, layer: &Layer) -> bool {
+pub fn upscales(s: &Settings, layer: &Layer) -> bool {
     menu_choices(s, Some(layer)).0.iter().any(|(k, v)| *k == "upscaler" && v != "off")
 }
 
@@ -240,6 +240,47 @@ fn mode_of(upscaler: &str, prefix: &str) -> Option<&'static str> {
     ["native", "quality", "balanced", "performance"].into_iter().find(|m| *m == mode)
 }
 
+/// A frame-generation choice as the picker names it (`dlss 4x` is "DLSS 4\u{d7}").
+pub fn fg_label(choice: &str) -> String {
+    match choice.split_once(' ') {
+        Some(("dlss", n)) => format!("DLSS {}", n.replace('x', "\u{d7}")),
+        Some(("fsr", n)) => format!("FSR {}", n.replace('x', "\u{d7}")),
+        Some(("mvfg", n)) => format!("MVFG {}", n.replace('x', "\u{d7}")),
+        Some(("xess", n)) => format!("Intel XeSS {}", n.replace('x', "\u{d7}")),
+        _ if choice == "off" => "off".to_owned(),
+        _ => choice.to_owned(),
+    }
+}
+
+/// What a requested frame-generation `choice` actually runs as here, and why it
+/// differs (`None` where it runs as picked). Disclosure only: this names the
+/// substitutions/clamps the launcher and layer already make, it changes none
+/// of them, and the requested choice itself is never rewritten to the actual
+/// (so it survives a card/runtime change and is honoured again where it can
+/// run). `intel` is `None` where the card is not known yet: a XeSS 3x/4x ask
+/// is then left as requested.
+pub fn fg_actual(choice: &str, nvidia: bool, intel: Option<bool>, xess_runtime: bool, upscaler: bool) -> (String, Option<&'static str>) {
+    let known = matches!(choice, "off" | "fsr 2x" | "fsr 3x" | "fsr 4x" | "mvfg 2x" | "mvfg 3x" | "mvfg 4x" | "dlss 2x" | "dlss 3x" | "dlss 4x" | "xess 2x" | "xess 3x" | "xess 4x");
+    if !known {
+        return ("off".into(), Some("not a frame-generation choice this launcher knows"));
+    }
+    if choice == "off" {
+        return ("off".into(), None);
+    }
+    if !upscaler {
+        return ("off".into(), Some("frame generation needs the layer's upscaler, which is off"));
+    }
+    match choice {
+        "dlss 2x" if !nvidia => ("fsr 2x".into(), Some("DLSS frame generation needs an NVIDIA card")),
+        "dlss 3x" if !nvidia => ("mvfg 3x".into(), Some("DLSS frame generation needs an NVIDIA card")),
+        "dlss 4x" if !nvidia => ("mvfg 4x".into(), Some("DLSS frame generation needs an NVIDIA card")),
+        "fsr 3x" | "fsr 4x" => ("fsr 2x".into(), Some("FSR frame generation makes one generated picture per frame, 2x at most")),
+        "xess 2x" | "xess 3x" | "xess 4x" if !xess_runtime => ("off".into(), Some("the Intel XeSS frame-generation runtime is not installed")),
+        "xess 3x" | "xess 4x" if intel == Some(false) => ("xess 2x".into(), Some("XeSS frame generation past 2x is Intel cards only")),
+        _ => (choice.to_owned(), None),
+    }
+}
+
 fn frame_generation(file: &mut Values, choice: &str) {
     frame_generation_on(file, choice, crate::system::has_rtx());
 }
@@ -255,6 +296,9 @@ fn frame_generation_on(file: &mut Values, choice: &str, nvidia: bool) {
         "dlss 4x" if nvidia => ("dlss", "4x"),
         // Without an NVIDIA card: 2x on FSR, 3x and 4x on motion vectors (any card).
         "dlss 2x" | "fsr 2x" => ("fsr", "2x"),
+        // (The F10 menu offers FSR past 2x: written as asked, the layer makes 2x and says so.)
+        "fsr 3x" => ("fsr", "3x"),
+        "fsr 4x" => ("fsr", "4x"),
         "dlss 3x" => ("mvfg", "3x"),
         "dlss 4x" => ("mvfg", "4x"),
         "mvfg 2x" => ("mvfg", "2x"),
@@ -270,6 +314,23 @@ fn frame_generation_on(file: &mut Values, choice: &str, nvidia: bool) {
     };
     file.push(("frame_generator", generator.into()));
     file.push(("frame_generation", factor.into()));
+}
+
+/// Whether the launcher's frame generation `choice` will not run as
+/// picked, so the original choice is passed to the game for disclosure
+/// (`LARP_FG_LAUNCHER_CHOICE` in [`environment`]): a DLSS choice on a
+/// card with no NVIDIA frame generation (remapped by
+/// [`frame_generation_on`]), a XeSS choice whose runtime or upscaler
+/// inputs are not there, or any choice with no layer upscaler to give
+/// it inputs. Disclosure only; the remap itself is unchanged.
+fn fg_remapped(choice: &str, nvidia: bool, xess_runs: bool, upscales: bool) -> bool {
+    if choice == "off" {
+        return false;
+    }
+    if !upscales {
+        return true;
+    }
+    (choice.starts_with("dlss ") && !nvidia) || (xess_factor(choice).is_some() && !xess_runs)
 }
 
 /// The upscaler the choice asks for that is not here: the game runs without it, on another one
@@ -759,13 +820,10 @@ pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static s
     }
     match (get(&file, "frame_generation"), get(&file, "frame_generator")) {
         (Some("off"), _) if !s.get("frame_generation").starts_with("xess") => put(s, "frame_generation", "off".to_owned()),
-        (Some(n @ ("2x" | "3x" | "4x")), Some(g @ ("fsr" | "dlss" | "mvfg"))) if g != "fsr" || n == "2x" => {
+        // (FSR's 3x and 4x too, which it makes 2x of: the list then says so.)
+        (Some(n @ ("2x" | "3x" | "4x")), Some(g @ ("fsr" | "dlss" | "mvfg"))) => {
             put(s, "frame_generation", format!("{g} {n}"));
         }
-        // FSR makes one picture to each frame whatever the factor (the F10 row's own note), so
-        // the menu's FSR 3× or 4× is the launcher's FSR 2×. Left out, the launcher's older choice
-        // stayed and was written over the menu's at the next start.
-        (Some("3x" | "4x"), Some("fsr")) => put(s, "frame_generation", "fsr 2x".to_owned()),
         _ => {}
     }
     if let Some(v) = get(&file, "exposure") {
@@ -962,6 +1020,12 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         && upscales(s, layer)
     {
         set(&mut e, "LARP_XESS_FG", factor.into());
+    }
+    // A choice that will not run as picked: the game's log and menu then name it too.
+    let fg_choice = s.get("frame_generation");
+    let fg_upscales = upscales(s, layer);
+    if fg_remapped(fg_choice, crate::system::has_rtx(), has_xess(Some(layer)) && fg_upscales, fg_upscales) {
+        set(&mut e, "LARP_FG_LAUNCHER_CHOICE", fg_choice.into());
     }
     if has_xess(Some(layer)) || has_xess_sr(Some(layer)) {
         set(&mut e, "LARP_XESS_PATH", bin.join("xess").display().to_string());
@@ -1998,12 +2062,12 @@ mod tests {
         s.set("frame_generation", "xess 2x");
         sync_from_game(&mut s, Some(&layer));
         assert_eq!(s.get("frame_generation"), "xess 2x");
-        // FSR at 3× or 4× in the menu: FSR 2×, what it makes, not the launcher's older choice.
+        // FSR at 3× or 4× in the menu: as picked there, not the launcher's older choice.
         s.set("frame_generation", "mvfg 3x");
         set_ini_values(&data.join("settings.ini"), &vec![("frame_generator", "fsr".into()), ("frame_generation", "4x".into())])
             .unwrap();
         sync_from_game(&mut s, Some(&layer));
-        assert_eq!(s.get("frame_generation"), "fsr 2x");
+        assert_eq!(s.get("frame_generation"), "fsr 4x");
         // Every generator and multiplier of the menu's comes back as picked, and XeSS as the upscaler.
         for (generator, factor) in [("mvfg", "2x"), ("mvfg", "3x"), ("mvfg", "4x"), ("dlss", "2x"), ("dlss", "3x"), ("dlss", "4x")] {
             set_ini_values(&data.join("settings.ini"), &vec![("frame_generator", generator.into()), ("frame_generation", factor.into())])
@@ -2264,15 +2328,14 @@ mod tests {
 
 #[cfg(test)]
 mod frame_generation_tests {
-    use super::{Values, frame_generation_on};
+    use super::{Values, fg_actual, fg_label, fg_remapped, frame_generation_on};
 
     /// With an NVIDIA card every choice is written as picked (this PC's own card does not
     /// matter: `nvidia` is given).
     #[test]
     fn every_picker_choice_names_its_generator_and_factor() {
         for generator in ["dlss", "mvfg", "fsr"] {
-            let factors: &[&str] = if generator == "fsr" { &["2x"] } else { &["2x", "3x", "4x"] };
-            for factor in factors {
+            for factor in &["2x", "3x", "4x"] {
                 let mut file = Values::new();
                 frame_generation_on(&mut file, &format!("{generator} {factor}"), true);
                 assert_eq!(file, [("frame_generator", generator.to_owned()), ("frame_generation", (*factor).to_owned())]);
@@ -2294,6 +2357,47 @@ mod frame_generation_tests {
             frame_generation_on(&mut file, choice, false);
             assert_eq!(file, [("frame_generator", generator.to_owned()), ("frame_generation", factor.to_owned())], "{choice}");
         }
+    }
+
+    #[test]
+    fn requested_is_never_rewritten_to_actual() {
+        // DLSS on a card without it, FSR/XeSS past what they make, XeSS with
+        // no runtime, any FG with no layer upscaler: actual + reason named.
+        let cases = [
+            ("dlss 2x", false, Some(false), true, true, "fsr 2x"),
+            ("dlss 4x", false, Some(false), true, true, "mvfg 4x"),
+            ("dlss 4x", true, Some(false), true, true, "dlss 4x"),
+            ("fsr 4x", false, Some(false), true, true, "fsr 2x"),
+            ("xess 4x", false, Some(false), true, true, "xess 2x"),
+            ("xess 4x", false, Some(true), true, true, "xess 4x"),
+            ("xess 4x", false, None, true, true, "xess 4x"),
+            ("xess 2x", false, Some(false), false, true, "off"),
+            ("mvfg 3x", false, Some(false), true, false, "off"),
+            ("mvfg 3x", false, Some(false), true, true, "mvfg 3x"),
+            ("off", false, Some(false), false, false, "off"),
+        ];
+        for (choice, nvidia, intel, runtime, upscaler, actual) in cases {
+            let (got, reason) = fg_actual(choice, nvidia, intel, runtime, upscaler);
+            assert_eq!(got, actual, "{choice}");
+            assert_eq!(reason.is_some(), got != choice, "{choice}: {reason:?}");
+        }
+        assert_eq!(fg_label("dlss 4x"), "DLSS 4\u{d7}");
+    }
+
+    /// A choice that will not run as picked is the one passed to the
+    /// game for disclosure; a choice that runs as picked is not.
+    #[test]
+    fn remapped_choices_are_the_ones_disclosed() {
+        assert!(fg_remapped("dlss 2x", false, false, true));
+        assert!(fg_remapped("dlss 4x", false, false, true));
+        assert!(!fg_remapped("dlss 2x", true, false, true));
+        assert!(fg_remapped("xess 3x", false, false, true));
+        assert!(!fg_remapped("xess 3x", false, true, true));
+        assert!(fg_remapped("fsr 2x", false, false, false));
+        assert!(fg_remapped("mvfg 3x", false, false, false));
+        assert!(!fg_remapped("fsr 2x", false, false, true));
+        assert!(!fg_remapped("mvfg 4x", false, false, true));
+        assert!(!fg_remapped("off", false, false, false));
     }
 }
 
