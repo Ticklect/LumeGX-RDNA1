@@ -1705,7 +1705,7 @@ mod host {
 
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
+        GetAsyncKeyState, GetKeyboardLayout, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
         XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
@@ -1950,13 +1950,38 @@ mod host {
                 [b'A', b'B', b'Z']
             );
             assert!(keys.iter().all(|key| key.code_point == 0 && !key.dead_key));
+            // The codes kept are the ones Windows gives for each key.
+            for key in key_states(0x08..=0xFE).iter().chain(&keys) {
+                // SAFETY: plain query.
+                let asked = unsafe { MapVirtualKeyW(u32::from(key.virtual_key), MAPVK_VK_TO_VSC_EX) };
+                assert_eq!(key.scan_code, asked);
+            }
         }
     }
 
+    /// The scan code of each virtual key on the calling thread's keyboard layout, asked of Windows
+    /// once and again when the layout is another.
+    fn scan_codes() -> [u32; 256] {
+        thread_local! {
+            static KEPT: std::cell::Cell<Option<(usize, [u32; 256])>> = const { std::cell::Cell::new(None) };
+        }
+        // SAFETY: plain query of the calling thread's layout.
+        let layout = unsafe { GetKeyboardLayout(0) } as usize;
+        KEPT.with(|kept| match kept.get() {
+            Some((of, codes)) if of == layout => codes,
+            _ => {
+                // SAFETY: plain query.
+                let codes = std::array::from_fn(|vk| unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC_EX) });
+                kept.set(Some((layout, codes)));
+                codes
+            }
+        })
+    }
+
     fn key_states(held: impl Iterator<Item = u8>) -> Vec<KeyState> {
+        let codes = scan_codes();
         held.map(|vk| KeyState {
-            // SAFETY: plain query.
-            scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
+            scan_code: codes[usize::from(vk)],
             virtual_key: vk,
             // shortcut: no characters (code point 0);
             // the title reads scan codes and virtual keys only.
