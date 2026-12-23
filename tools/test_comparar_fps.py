@@ -31,7 +31,8 @@ class TestCompararFps(unittest.TestCase):
         lines = []
         for second in (0, 5, 20):
             stamp = f"2026-12-13T12:00:{second:02d}Z "
-            lines.append(stamp + "times between presents over 95 frames: 95th percentile 60, 99th 70,\n")
+            lines.append(stamp + "times between title presents over 95 intervals (nearest-rank percentiles, this window only; "
+                "lows need a pooled capture): shortest 40.0 ms, median 50.0, 95th percentile 60, 99th 70, longest 80.0;\n")
             lines.append(stamp + "17 fps, 58.8 ms/frame test, 4300 draws/frame\n")
         with tempfile.TemporaryDirectory() as folder:
             log = Path(folder) / "play.log"
@@ -488,6 +489,99 @@ class TestCompararFps(unittest.TestCase):
         self.assertTrue(b["incomplete"])
         self.assertEqual(c["resolution"], ("1120x624", "1920x1080"))
         self.assertEqual(list(sustained([a, b, c], 1500, True)), [])
+
+
+class TestDiagCsv(unittest.TestCase):
+    def test_percentis_e_lows_definicoes(self):
+        from comparar_fps import summarise_intervals
+        # 990 quadros de 10 ms, 9 de 50 ms, 1 de 200 ms (como o teste Rust).
+        s = summarise_intervals([10.0] * 990 + [50.0] * 9 + [200.0])
+        self.assertEqual((s["n"], s["p50"], s["p95"], s["p99"]), (1000, 10.0, 10.0, 10.0))
+        self.assertEqual(s["p999"], 50.0)
+        self.assertEqual(s["low1_k"], 10)
+        self.assertAlmostEqual(s["low1_fps"], 1000 / 65)
+        self.assertEqual((s["low01_k"], s["low01_fps"]), (1, 5.0))
+        self.assertEqual(s["over50"], 1)
+
+    def test_csv_e_diag5s_preenchem_frames(self):
+        from comparar_fps import read_frame_csv
+        with tempfile.TemporaryDirectory() as folder:
+            csv_path = Path(folder) / "frames.csv"
+            csv_path.write_text(
+                "# flight trigger_frame=9 dumps=1\n"
+                "frame,t_us,interval_us,draws,dropped_no_host,dropped_indirect,gen_shown,queue_waiting,making_now\n"
+                "1,0,0,5,0,0,0,0,0\n2,16700,16700,5,0,0,0,0,0\n", encoding="utf-8")
+            self.assertEqual(read_frame_csv(csv_path), [16.7])
+            log = Path(folder) / "play.log"
+            log.write_text(
+                "2026-12-13T12:00:05Z 16.0 fps, 62.5 ms/frame test, 6400 draws/frame; "
+                "dropped per frame: 5 without a host pipeline (0 being made), 620 indirect executions\n"
+                "2026-12-13T12:00:05Z diag5s frames=80 title_ms n=79 p50=60.0 p95=100.0 p99=117.0 "
+                "p99.9=156.0 max=200.0 over50=59 low1_fps=8.6(k=1) low0.1_fps=6.4(k=1) pct_low1_fps=8.5\n",
+                encoding="utf-8")
+            rows = list(read_log(log))
+        self.assertEqual(rows[0]["frames"], 80)
+        self.assertEqual((rows[0]["p95"], rows[0]["p99"], rows[0]["low1_k"]), (100.0, 117.0, 1))
+
+
+class TestCsvVectors(unittest.TestCase):
+    """csv helper section 9 vectors T2-T8, T10, T11 (integer ranks)."""
+
+    def s(self, xs):
+        from comparar_fps import summarise_intervals
+        return summarise_intervals(xs)
+
+    def test_t2_single(self):
+        r = self.s([20.0])
+        self.assertEqual((r["n"], r["mean_fps"], r["p999"], r["low1_k"]), (1, 50.0, 20.0, 1))
+        self.assertIsNone(r["judder_median_ms"])
+        self.assertEqual(r["low1_status"], "anecdote")
+
+    def test_t3_constant(self):
+        r = self.s([20.0] * 10)
+        self.assertEqual((r["p50"], r["low1_fps"], r["n_judder"], r["judder_p95_ms"]),
+                         (20.0, 50.0, 9, 0.0))
+
+    def test_t4_hitch(self):
+        r = self.s([10.0] * 99 + [1000.0])
+        self.assertAlmostEqual(r["mean_fps"], 50.251256, places=6)
+        self.assertEqual((r["p99"], r["p999"], r["low1_fps"], r["pct_low1_fps"]),
+                         (10.0, 1000.0, 1.0, 100.0))
+
+    def test_t5_even_median(self):
+        r = self.s([10.0, 20.0, 30.0, 40.0])
+        self.assertEqual((r["p50"], r["over25"], r["low1_fps"]), (20.0, 2, 25.0))
+
+    def test_t6_ties(self):
+        r = self.s([5.0] * 50 + [15.0] * 50)
+        self.assertEqual((r["p50"], r["under8"]), (5.0, 50))
+        self.assertAlmostEqual(r["low1_fps"], 66.666667, places=6)
+
+    def test_t7_shown_bunching_separate(self):
+        title = self.s([60.0] * 100)
+        shown = self.s([2.0, 2.0, 56.0] * 100)
+        self.assertAlmostEqual(title["low1_fps"], 16.666667, places=6)
+        self.assertEqual((shown["n"], shown["p50"], shown["under8"], shown["over25"]),
+                         (300, 2.0, 200, 100))
+        self.assertEqual((shown["low1_k"], shown["judder_median_ms"]), (3, 54.0))
+
+    def test_t8_rank_exactness(self):
+        r = self.s([10.0] * 990 + [20.0] * 9 + [100.0])
+        self.assertEqual((r["p99"], r["p999"], r["max_ms"]), (10.0, 20.0, 100.0))
+        self.assertAlmostEqual(r["low1_fps"], 35.714286, places=6)
+        self.assertEqual((r["low1_k"], r["low1_status"], r["low01_status"]),
+                         (10, "screening", "anecdote"))
+
+    def test_t10_one_to_hundred(self):
+        r = self.s([float(i) for i in range(1, 101)])
+        self.assertEqual((r["p50"], r["p99"], r["over50"], r["under8"], r["over25"]),
+                         (50.0, 99.0, 50, 7, 75))
+
+    def test_t11_k_governs_status(self):
+        for n, k1, k01 in [(2999, 30, 3), (3000, 30, 3), (30000, 300, 30), (1001, 11, 2)]:
+            r = self.s([20.0] * n)
+            self.assertEqual((r["low1_k"], r["low01_k"]), (k1, k01), n)
+        self.assertEqual(self.s([20.0] * 2999)["low1_status"], "claim")
 
 
 if __name__ == "__main__":

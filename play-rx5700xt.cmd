@@ -39,9 +39,9 @@ rem   LARP_PIPELINE_HOLD  drawn (default here: the menu waits for the pipelines 
 rem                       none (no wait at the menu; a slow loading screen, see above), all (the
 rem                       menu waits for every pipeline: over 20 minutes on a first start with a
 rem                       4-core CPU)
-rem   LARP_PIPELINE_BACKGROUND_THREADS  workers that make the rest beside the game (default 2:
-rem                       the queue runs all session, and more workers take the 4 cores the
-rem                       game itself needs)
+rem   LARP_PIPELINE_BACKGROUND_THREADS  workers that make the rest beside the game (unset: the
+rem                       governor chooses: on 4 cores one at a time in play, budgeted to
+rem                       about half a processor, more at the menu; set a number to fix it)
 rem   LARP_DSTORAGE_WORKERS  storage workers that read and inflate (default here 4, the layer's
 rem                       is one per logical processor: run ds1 of 2026-12-11 served the same MB
 rem                       with 4 in half the workers' time, shorter waits and fewer slow frames)
@@ -68,7 +68,6 @@ if not exist "%EXE%" (
 
 if not defined LARP_STREAM_BUDGET set "LARP_STREAM_BUDGET=auto"
 if not defined LARP_PIPELINE_HOLD set "LARP_PIPELINE_HOLD=drawn"
-if not defined LARP_PIPELINE_BACKGROUND_THREADS set "LARP_PIPELINE_BACKGROUND_THREADS=2"
 if not defined LARP_DSTORAGE_WORKERS set "LARP_DSTORAGE_WORKERS=4"
 rem Records drawn plain whose pixel program reads barycentrics take the corner weights from the
 rem vertex shader, with no geometry stage (about 0.7 ms less mesh drawing). 0 turns it off.

@@ -1,5 +1,6 @@
 //! Native tests of the actual HLE audio module, including its XMA decoder.
-//! Only export registration, HRESULT constants, and the diagnostic sleep are
+//! Only export registration, HRESULT constants, the diagnostic sleep, the
+//! DSP/Opus count sources behind `health()`, and thread-policy tagging are
 //! stand-ins. Audio scheduling, context memory, locks and codecs are unchanged.
 #![allow(dead_code)]
 
@@ -64,6 +65,37 @@ pub mod Win32 {
             }
         }
     }
+}
+
+// `audio::health()` drains the DSP and Opus counters; here they are zero.
+// (Without these stand-ins the harness did not compile at all once
+// `health()` and thread-policy tagging landed in the audio module.)
+pub mod dsp {
+    pub fn take_counts() -> (u64, f64, f64, u64) {
+        (0, 0.0, 0.0, 0)
+    }
+}
+
+pub mod apu {
+    pub fn take_counts() -> (u64, f64, f64, u64) {
+        (0, 0.0, 0.0, 0)
+    }
+
+    pub fn take_thread_counts() -> Vec<(u64, f64)> {
+        Vec::new()
+    }
+}
+
+// Thread-policy tagging is a Windows scheduling call in the real build.
+extern crate self as larp_gpu;
+pub mod threadpol {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Role {
+        Xma,
+        Opus,
+    }
+
+    pub fn tag(_role: Role) {}
 }
 
 #[path = "../../../crates/larp-hle/src/modules/audio.rs"]

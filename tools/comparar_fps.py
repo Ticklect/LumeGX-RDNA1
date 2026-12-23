@@ -1,5 +1,14 @@
-"""Lê logs locais do Larp e compara janelas de FPS base. Requer Python 3.9+."""
+"""Lê logs locais do Larp e compara janelas de FPS base; com um CSV de quadros
+(LARP_DIAG_CSV / LARP_FLIGHT) resume percentis e lows. Requer Python 3.9+.
+
+Definições (as mesmas de larp_core::diag): percentil nearest-rank
+(rank = ceil(p/100 * n)); low de 1% / 0,1% = inverso da média dos
+ceil(n*0,01) / ceil(n*0,001) quadros mais lentos. 1000/p99 é outro
+número (percentile low) e nunca é misturado com o worst-k. Quadros do
+título, imagens geradas e flips são relógios distintos, nunca somados.
+"""
 import argparse
+import csv
 import math
 import os
 import re
@@ -10,7 +19,9 @@ from statistics import median
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 FRAME = re.compile(r"([\d.]+) fps, ([\d.]+) ms/frame .*?, (\d+) draws/frame")
 DROPS = re.compile(r"dropped per frame: (\d+) without a host pipeline \(\d+ being made\), (\d+) indirect executions")
-INTERVALS = re.compile(r"times between presents over (\d+) frames: .*?95th percentile ([\d.]+), 99th ([\d.]+),")
+# The count is intervals between title presents (frames - 1), nearest-rank
+# percentiles of that window only; older logs said "presents over N frames".
+INTERVALS = re.compile(r"times between (?:title )?presents over (\d+) (?:intervals|frames).*?95th percentile ([\d.]+), 99th ([\d.]+),")
 FPS_WINDOW = re.compile(r"fps window (\d+) frames in (\d+\.\d+) ms")
 CPU_WINDOW = re.compile(r"thread cpu window: frames=(\d+) ms/frame (\S+)")
 CPU_LABELS = (("process", "Processo"), ("update", "Atualização"), ("render", "Render"),
@@ -54,6 +65,12 @@ DRAW_SAMPLE = re.compile(r"mesh draw grouping sample: ([\d.]+) calls/frame, ([\d
                          r"scan ([\d.]+) ms/frame, ExecuteIndirect ([\d.]+) ms/frame")
 STAMP = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?)Z")
 BANDS = [(1500, 3500), (3500, 5500), (5500, 7000), (7000, math.inf)]
+# Linha de diagnósticos de 5 s (PR-1). Logs atuais não emitem mais
+# "fps window ...": sem esta linha, `frames` nunca era preenchido (D1-25).
+DIAG5S = re.compile(
+    r"diag5s frames=(\d+) title_ms n=(\d+) p50=([\d.]+) p95=([\d.]+) p99=([\d.]+) "
+    r"p99\.9=([\d.]+) max=([\d.]+) over50=(\d+) low1_fps=([\d.]+)\(k=(\d+)\) "
+    r"low0\.1_fps=([\d.]+)\(k=(\d+)\)")
 
 
 def _read_windows(path):
@@ -101,6 +118,8 @@ def _read_windows(path):
                     # Historical FPS lines were one-second samples. Only estimate elapsed
                     # time between adjacent reports, before filtering. Draws cannot be recovered.
                     if previous and not full and intervals[4] and 4.9 <= seconds - previous["s"] <= 7:
+                        # The intervals counted end at this report's present and begin
+                        # at the last report's, so intervals / elapsed is the rate.
                         current["estimated_fps"] = intervals[4] / (seconds - previous["s"])
                     current.update(p95=intervals[1], p99=intervals[2])
                     if tail := intervals[3]:
@@ -192,6 +211,13 @@ def _read_windows(path):
                 if all(passes):
                     current["mesh_steps"] = tuple(float(v[1]) for v in passes)
                     current["mesh"] = sum(current["mesh_steps"])
+            elif current is not None and (m := DIAG5S.search(line)):
+                current.update(
+                    frames=int(m[1]), title_n=int(m[2]), title_p50=float(m[3]),
+                    p95=float(m[4]), p99=float(m[5]), title_p999=float(m[6]),
+                    longest=float(m[7]), over50=int(m[8]),
+                    low1=float(m[9]), low1_k=int(m[10]),
+                    low01=float(m[11]), low01_k=int(m[12]))
             elif current is not None and "frame timeline (" in line:
                 if v := re.search(r"recording phase ([\d.]+)/", line):
                     current["record"] = float(v[1])
@@ -675,6 +701,119 @@ def describe_groups(rows):
             print(f"{variant} menos Base, mediana de {count}, {median(diff):+.2f} {unit}.")
 
 
+def _ceil_div(a, b):
+    return (a + b - 1) // b
+
+
+def percentile_nearest_rank(sorted_ms, num, den=None):
+    """Nearest-rank percentile, integer rank = ceil(num/den * n).
+
+    Legacy callers pass p as a percentage (99, 99.9); new code passes
+    (num, den) = (99, 100), (999, 1000) so rank/k arithmetic is exact
+    integer (csv helper section 7.2; float ceil is forbidden there).
+    """
+    if not sorted_ms:
+        return 0.0
+    if den is None:
+        num, den = (999, 1000) if num == 99.9 else (int(num), 100)
+    rank = min(max(_ceil_div(num * len(sorted_ms), den), 1), len(sorted_ms))
+    return sorted_ms[rank - 1]
+
+
+def worst_low(sorted_ms, den):
+    """(fps, k, mean_ms): inverted mean of the slowest ceil(n/den).
+
+    den=100 is the 1% low, den=1000 the 0.1% low. k always reported:
+    a low resting on k<30 frames is screening, k<10 anecdote.
+    """
+    if not sorted_ms:
+        return 0.0, 0, 0.0
+    if den < 1:  # legacy fraction form
+        den = round(1 / den)
+    k = min(max(_ceil_div(len(sorted_ms), den), 1), len(sorted_ms))
+    mean = sum(sorted_ms[-k:]) / k
+    return (1000 / mean if mean > 0 else 0.0), k, mean
+
+
+def _tail_status(k):
+    return "claim" if k >= 30 else "screening" if k >= 10 else "anecdote"
+
+
+def summarise_intervals(intervals_ms):
+    """Pooled summary of one interval clock. Never pool clocks here:
+    title frames, shown pictures and presents are separate streams."""
+    xs = sorted(intervals_ms)
+    n = len(xs)
+    low1, k1, low1_mean = worst_low(xs, 100)
+    low01, k01, low01_mean = worst_low(xs, 1000)
+    p99 = percentile_nearest_rank(xs, 99, 100)
+    p999 = percentile_nearest_rank(xs, 999, 1000)
+    p50 = percentile_nearest_rank(xs, 1, 2)
+    deltas = sorted(abs(b - a) for a, b in zip(intervals_ms, intervals_ms[1:]))
+    total = sum(xs)
+    return dict(
+        n=n, mean_ms=total / n if n else 0.0,
+        mean_fps=1000 * n / total if total > 0 else 0.0,
+        p50=p50, p90=percentile_nearest_rank(xs, 9, 10),
+        p95=percentile_nearest_rank(xs, 19, 20),
+        p99=p99, p999=p999,
+        max_ms=xs[-1] if xs else 0.0,
+        over50=sum(x > 50 for x in xs),
+        under8=sum(x < 8 for x in xs), over25=sum(x > 25 for x in xs),
+        over2x_median=sum(x > 2 * p50 for x in xs) if n else 0,
+        judder_median_ms=percentile_nearest_rank(deltas, 1, 2) if deltas else None,
+        judder_p95_ms=percentile_nearest_rank(deltas, 19, 20) if deltas else None,
+        n_judder=len(deltas),
+        low1_fps=low1, low1_k=k1, low1_mean_ms=low1_mean,
+        low1_status=_tail_status(k1),
+        low01_fps=low01, low01_k=k01, low01_mean_ms=low01_mean,
+        low01_status=_tail_status(k01),
+        pct_low1_fps=1000 / p99 if p99 > 0 else 0.0,
+        pct_low01_fps=1000 / p999 if p999 > 0 else 0.0)
+
+
+def read_frame_csv(path):
+    """Intervals (ms) from a LARP_DIAG_CSV / flight-recorder file.
+
+    Comment lines (flight trigger headers) and repeated headers are
+    skipped; zero intervals (first frame) are dropped.
+    """
+    intervals = []
+    with path.open(newline="", encoding="utf-8", errors="replace") as stream:
+        for row in csv.DictReader((l for l in stream if not l.startswith("#"))):
+            try:
+                us = float(row["interval_us"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if us > 0:
+                intervals.append(us / 1000)
+    return intervals
+
+
+def describe_frame_csv(path):
+    """Print the pooled lows summary for one frame CSV; False if empty."""
+    summary = summarise_intervals(read_frame_csv(path))
+    if not summary["n"]:
+        print("Nenhum quadro no CSV.")
+        return False
+    print("SCREENING — legacy v0 CSV: segment/FG/manifest unknown, not claim-grade.")
+    print("Quadros do título (intervalos entre presents; imagens geradas não entram).")
+    print("Percentis nearest-rank; low = inverso da média dos k quadros mais lentos.")
+    print(f"n={summary['n']} média {summary['mean_ms']:.2f} ms "
+          f"({1000 / summary['mean_ms']:.1f} fps) p50 {summary['p50']:.1f} "
+          f"p95 {summary['p95']:.1f} p99 {summary['p99']:.1f} "
+          f"p99.9 {summary['p999']:.1f} máx {summary['max_ms']:.1f} "
+          f"acima de 50 ms: {summary['over50']}")
+    print(f"1% low {summary['low1_fps']:.1f} fps (k={summary['low1_k']}, {summary['low1_status']}); "
+          f"0,1% low {summary['low01_fps']:.1f} fps (k={summary['low01_k']}, {summary['low01_status']}); "
+          f"1000/p99 {summary['pct_low1_fps']:.1f} fps (outra definição)")
+    if summary["n"] < 3000:
+        print("Amostra pequena: p99/1% low pede n>=3000; 0,1% pede n>=30000.")
+    elif summary["n"] < 30000:
+        print("0,1% low ainda é triagem: pede n>=30000 para afirmação.")
+    return True
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("logs", type=Path, nargs="*", help="Pastas das rodadas ou arquivos de log.")
@@ -700,6 +839,14 @@ def main():
         if path.is_dir():
             path = path / "play.log"
         print(f"\n{path}")
+        if path.suffix.lower() == ".csv":
+            try:
+                if not describe_frame_csv(path):
+                    failed = True
+            except OSError as err:
+                print(err)
+                failed = True
+            continue
         try:
             rows = select_windows(read_log(path), args.min_desenhos, args.marcas_completas,
                                   args.de, args.ate)
