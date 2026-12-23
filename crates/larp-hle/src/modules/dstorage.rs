@@ -1408,12 +1408,19 @@ fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRES
 /// `tables`, else zlib. Returns the bytes it produced.
 fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     match tables {
-        Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
+        // (In pieces, the processor offered to others between them: a large texture is tens of
+        // milliseconds, and its records would be twice its size.)
+        Some(tables) => stats::timed(Phase::Unpack, || {
+            bcpack::decode_chunked(bc, source, out, tables, UNPACK_BLOCKS, &mut std::thread::yield_now)
+        })
             .map(|()| out.len())
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
         None => inflate_again(request, source, out),
     }
 }
+
+/// Blocks unpacked in one go ([`unpack`]): 64 KiB of BC7, a few milliseconds.
+const UNPACK_BLOCKS: usize = 4096;
 
 /// [`inflate`] of a request's source. Where a file's bytes do not inflate they
 /// are read once more, from the drive itself: Windows may hold them wrong in
