@@ -312,7 +312,7 @@ pub type Values = Vec<(&'static str, String)>;
 
 fn mode_of(upscaler: &str, prefix: &str) -> Option<&'static str> {
     let mode = upscaler.strip_prefix(prefix)?;
-    ["native", "quality", "balanced", "performance"].into_iter().find(|m| *m == mode)
+    crate::profiles::MODES.into_iter().find(|m| *m == mode)
 }
 
 /// A frame-generation choice as the picker names it (`dlss 4x` is "DLSS 4\u{d7}").
@@ -969,7 +969,7 @@ fn setting_defaults(layer: &Layer) -> String {
 /// What the game's own files hold of the launcher's choices ([`menu_choices`] in reverse): a
 /// change made in the F10 menu, which writes them while the game runs, is taken into `s`, so
 /// that the launcher shows it and PLAY does not write it back over. A value the launcher has no
-/// choice for (a sharpening of 0.3, an upscaler mode of ultra performance) leaves the launcher's
+/// choice for (a sharpening of 0.3, a resolution it does not list) leaves the launcher's
 /// own, and PLAY leaves it in the file ([`to_write`]). `default` in the world's load is `keep`, so
 /// that a profile's value does not come back; in the options PS5 Pro holds it is no choice of the
 /// player's, and they stay held. Intel XeSS frame generation, which the game's files do not hold,
@@ -1308,7 +1308,7 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
             if *k == "upscaler_mode" {
                 // The mode's own name: the layer takes it exactly
                 // (quality is 2/3, not 0.667), ultra performance too.
-                if !matches!(v.as_str(), "native" | "quality" | "balanced" | "performance" | "ultra performance") {
+                if !crate::profiles::MODES.contains(&v.as_str()) {
                     continue;
                 }
                 set(&mut e, "LARP_UPSCALER_SCALE", v.clone());
@@ -1853,7 +1853,7 @@ mod tests {
         }
         let mut choices: Vec<(&str, String)> = crate::system::RES_SIZES.iter().map(|v| ("resolution", (*v).to_owned())).collect();
         for up in ["fsr", "dlss", "xess"] {
-            choices.extend(["native", "quality", "balanced", "performance"].map(|m| ("upscaler", format!("{up} {m}"))));
+            choices.extend(crate::profiles::MODES.map(|m| ("upscaler", format!("{up} {m}"))));
         }
         for (key, values) in [
             ("resolution", &["default"][..]),
@@ -2380,21 +2380,19 @@ mod tests {
     fn f10s_values_with_no_choice_here_stay_until_one_is_made() {
         let (d, layer, mut s) = played("beyond", true, &[("upscaler", "fsr quality"), ("sharpening", "0.2")]);
         let data = layer.home.join("data").join("7952987A");
-        set_ini_values(&data.join("settings.ini"), &vec![("upscaler_sharpening", "0.3".into()), ("upscaler_mode", "ultra performance".into())]).unwrap();
+        set_ini_values(&data.join("settings.ini"), &vec![("upscaler_sharpening", "0.3".into())]).unwrap();
         set_ini_values(&data.join("menu_style.ini"), &vec![("perf_overlay", "mini".into())]).unwrap();
         let value = |file: &str, k: &str| ini_values(&data.join(file)).get(k).cloned().unwrap_or_default();
         for _ in 0..2 {
             s = reopened(&s, &layer);
             write_as_play(&mut s, &layer);
             assert_eq!(value("settings.ini", "upscaler_sharpening"), "0.3");
-            assert_eq!(value("settings.ini", "upscaler_mode"), "ultra performance");
             assert_eq!(value("menu_style.ini", "perf_overlay"), "mini");
         }
         s.set("sharpening", "0.6");
         s = reopened(&s, &layer);
         write_as_play(&mut s, &layer);
         assert_eq!(value("settings.ini", "upscaler_sharpening"), "0.6");
-        assert_eq!(value("settings.ini", "upscaler_mode"), "ultra performance", "another choice, not touched");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -2547,6 +2545,18 @@ mod tests {
         set_ini_values(&ini, &vec![("frame_rate", "60".into())]).unwrap();
         s = reopened(&s, &layer);
         assert_eq!((s.get("upscaler"), s.get("frame_rate")), ("fsr performance", "60"));
+        // The lightest mode is a choice here as well, and goes to the game as it is named there.
+        set_ini_values(&ini, &vec![("upscaler_mode", "ultra performance".into())]).unwrap();
+        s = reopened(&s, &layer);
+        assert_eq!(s.get("upscaler"), "fsr ultra performance");
+        s.set("upscaler", "fsr quality");
+        write_as_play(&mut s, &layer);
+        s.set("upscaler", "fsr ultra performance");
+        write_as_play(&mut s, &layer);
+        assert_eq!(ini_values(&ini).get("upscaler_mode").map(String::as_str), Some("ultra performance"));
+        assert!(environment(&s, &layer, false, "").contains(&("LARP_UPSCALER_SCALE".into(), "ultra performance".into())));
+        s.set("upscaler", "fsr performance");
+        write_as_play(&mut s, &layer);
         // The same option changed in both: the game's, the later one.
         set_ini_values(&ini, &vec![("upscaler_mode", "balanced".into())]).unwrap();
         s = reopened(&s, &layer);
@@ -2631,8 +2641,12 @@ mod tests {
             };
             let new_layer = layer_with(&new);
             let mut first = load_settings(&new.join("launcher.ini"), Some(&new_layer));
-            let small = gb > 0.0 && gb < 7.0;
-            let upscaler = format!("{} {}", if dlss { "dlss" } else { "fsr" }, if small { "performance" } else { "balanced" });
+            let mode = match gb {
+                4.0 => "ultra performance",
+                6.0 => "performance",
+                _ => "balanced",
+            };
+            let upscaler = format!("{} {mode}", if dlss { "dlss" } else { "fsr" });
             assert_eq!(first.get("upscaler"), upscaler, "{gb} GB");
             first.set("game_dir", new.join("game").display().to_string());
             sync_from_game(&mut first, Some(&new_layer));
@@ -2762,10 +2776,15 @@ mod tests {
             assert_eq!(on(gb), reference, "{gb} GB");
         }
         let all = [
-            ("upscaler", "fsr performance"), ("sharpening", "0.4"), ("texture_detail", "2 levels down"), ("world_lod", "default"), ("simple_light", "on"),
+            ("sharpening", "0.4"), ("texture_detail", "2 levels down"), ("world_lod", "default"), ("simple_light", "on"),
         ];
-        for (gb, world) in [(6.0, ["60%", "50%", "50%"]), (5.0, ["60%", "50%", "50%"]), (4.0, ["40%", "25%", "25%"])] {
+        for (gb, mode, world) in [
+            (6.0, "fsr performance", ["60%", "50%", "50%"]),
+            (5.0, "fsr performance", ["60%", "50%", "50%"]),
+            (4.0, "fsr ultra performance", ["40%", "25%", "25%"]),
+        ] {
             let mut want = reference.clone();
+            want.set("upscaler", mode);
             for (k, v) in all.into_iter().chain(["draw_scale", "crowd_density", "traffic_density"].into_iter().zip(world)) {
                 want.set(k, v);
             }

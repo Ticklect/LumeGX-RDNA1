@@ -3,7 +3,7 @@
 //! key, as `texts.rs`'s own; the second (`_INLINE`) by the English of a text written in the code.
 //! Machine translated, not yet read by a native speaker. A text missing here shows in English.
 #![allow(clippy::all)]
-pub static FR: [(&str, &str); 353] = [
+pub static FR: [(&str, &str); 355] = [
     ("achievement_popup", "Notification en jeu"),
     ("achievement_popup_note", "Affiche une notification sonore par-dessus le jeu quand un succès se déverrouille. Ils sont conservés même si ceci est désactivé."),
     ("agility_missing", "manquant (requis)"),
@@ -314,10 +314,12 @@ pub static FR: [(&str, &str); 353] = [
     ("v_dlss_native", "DLSS natif (DLAA)"),
     ("v_dlss_performance", "DLSS Performance (50%)"),
     ("v_dlss_quality", "DLSS Qualité (67%)"),
+    ("v_dlss_ultra_performance", "DLSS Ultra performance (33%)"),
     ("v_fsr_balanced", "FSR Équilibré (58%)"),
     ("v_fsr_native", "FSR natif (anticrénelage seul)"),
     ("v_fsr_performance", "FSR Performance (50%)"),
     ("v_fsr_quality", "FSR Qualité (67%)"),
+    ("v_fsr_ultra_performance", "FSR Ultra performance (33%)"),
     ("v_full", "Complet"),
     ("v_fullscreen", "Plein écran"),
     ("v_game_taa", "Désactivé (le TAA du jeu)"),
@@ -543,7 +545,7 @@ pub static FR_INLINE: [(&str, &str); 183] = [
     ("Your version is newer and will be kept.", "Votre version est plus récente et sera conservée."),
     ("missing", "manquant"),
 ];
-pub static PL: [(&str, &str); 353] = [
+pub static PL: [(&str, &str); 355] = [
     ("achievement_popup", "Powiadomienie w grze"),
     ("achievement_popup_note", "Pokazuje nad grą powiadomienie z dźwiękiem, gdy odblokujesz osiągnięcie. Są zapisywane także po wyłączeniu."),
     ("agility_missing", "brak (wymagane)"),
@@ -854,10 +856,12 @@ pub static PL: [(&str, &str); 353] = [
     ("v_dlss_native", "DLSS natywny (DLAA)"),
     ("v_dlss_performance", "DLSS Wydajność (50%)"),
     ("v_dlss_quality", "DLSS Jakość (67%)"),
+    ("v_dlss_ultra_performance", "DLSS Ultra wydajność (33%)"),
     ("v_fsr_balanced", "FSR Zrównoważony (58%)"),
     ("v_fsr_native", "FSR natywny (tylko wygładzanie)"),
     ("v_fsr_performance", "FSR Wydajność (50%)"),
     ("v_fsr_quality", "FSR Jakość (67%)"),
+    ("v_fsr_ultra_performance", "FSR Ultra wydajność (33%)"),
     ("v_full", "Pełne"),
     ("v_fullscreen", "Pełny ekran"),
     ("v_game_taa", "Wył. (własne TAA gry)"),
@@ -1083,7 +1087,7 @@ pub static PL_INLINE: [(&str, &str); 183] = [
     ("Your version is newer and will be kept.", "Zainstalowana wersja jest nowsza i zostanie zachowana."),
     ("missing", "brak"),
 ];
-pub static RU: [(&str, &str); 353] = [
+pub static RU: [(&str, &str); 355] = [
     ("achievement_popup", "Уведомление в игре"),
     ("achievement_popup_note", "Показывает поверх игры уведомление со звуком, когда открывается достижение. Они сохраняются и при выключенном уведомлении."),
     ("agility_missing", "нет (обязателен)"),
@@ -1394,10 +1398,12 @@ pub static RU: [(&str, &str); 353] = [
     ("v_dlss_native", "DLSS нативное (DLAA)"),
     ("v_dlss_performance", "DLSS Производительность (50%)"),
     ("v_dlss_quality", "DLSS Качество (67%)"),
+    ("v_dlss_ultra_performance", "DLSS Ультрапроизводительность (33%)"),
     ("v_fsr_balanced", "FSR Баланс (58%)"),
     ("v_fsr_native", "FSR нативное (только сглаживание)"),
     ("v_fsr_performance", "FSR Производительность (50%)"),
     ("v_fsr_quality", "FSR Качество (67%)"),
+    ("v_fsr_ultra_performance", "FSR Ультрапроизводительность (33%)"),
     ("v_full", "Полная"),
     ("v_fullscreen", "Полный экран"),
     ("v_game_taa", "Выкл. (собственное TAA игры)"),
@@ -1623,7 +1629,7 @@ pub static RU_INLINE: [(&str, &str); 183] = [
     ("Your version is newer and will be kept.", "Ваша версия новее и будет сохранена."),
     ("missing", "нет"),
 ];
-pub static DE: [(&str, &str); 353] = [
+pub static DE: [(&str, &str); 355] = [
     ("achievement_popup", "Hinweis im Spiel"),
     ("achievement_popup_note", "Zeigt über dem Spiel einen Hinweis mit Ton, wenn ein Erfolg freigeschaltet wird. Gespeichert werden sie auch, wenn dies aus ist."),
     ("agility_missing", "fehlt (erforderlich)"),
@@ -1934,10 +1940,12 @@ pub static DE: [(&str, &str); 353] = [
     ("v_dlss_native", "DLSS nativ (DLAA)"),
     ("v_dlss_performance", "DLSS Leistung (50%)"),
     ("v_dlss_quality", "DLSS Qualität (67%)"),
+    ("v_dlss_ultra_performance", "DLSS Ultra-Leistung (33%)"),
     ("v_fsr_balanced", "FSR Ausgewogen (58%)"),
     ("v_fsr_native", "FSR nativ (nur Kantenglättung)"),
     ("v_fsr_performance", "FSR Leistung (50%)"),
     ("v_fsr_quality", "FSR Qualität (67%)"),
+    ("v_fsr_ultra_performance", "FSR Ultra-Leistung (33%)"),
     ("v_full", "Voll"),
     ("v_fullscreen", "Vollbild"),
     ("v_game_taa", "Aus (das spieleigene TAA)"),
@@ -2163,7 +2171,7 @@ pub static DE_INLINE: [(&str, &str); 183] = [
     ("Your version is newer and will be kept.", "Die eigene Version ist neuer und bleibt erhalten."),
     ("missing", "fehlt"),
 ];
-pub static TR: [(&str, &str); 353] = [
+pub static TR: [(&str, &str); 355] = [
     ("achievement_popup", "Oyun içi bildirim"),
     ("achievement_popup_note", "Bir başarım açıldığında oyunun üzerinde sesli bir bildirim gösterir. Bu kapalıyken de kaydedilirler."),
     ("agility_missing", "eksik (gerekli)"),
@@ -2474,10 +2482,12 @@ pub static TR: [(&str, &str); 353] = [
     ("v_dlss_native", "DLSS yerel (DLAA)"),
     ("v_dlss_performance", "DLSS Performans (%50)"),
     ("v_dlss_quality", "DLSS Kalite (%67)"),
+    ("v_dlss_ultra_performance", "DLSS Ultra Performans (%33)"),
     ("v_fsr_balanced", "FSR Dengeli (%58)"),
     ("v_fsr_native", "FSR yerel (yalnızca kenar yumuşatma)"),
     ("v_fsr_performance", "FSR Performans (%50)"),
     ("v_fsr_quality", "FSR Kalite (%67)"),
+    ("v_fsr_ultra_performance", "FSR Ultra Performans (%33)"),
     ("v_full", "Tam"),
     ("v_fullscreen", "Tam ekran"),
     ("v_game_taa", "Kapalı (oyunun kendi TAA'sı)"),
@@ -2703,7 +2713,7 @@ pub static TR_INLINE: [(&str, &str); 183] = [
     ("Your version is newer and will be kept.", "Sürümünüz daha yeni ve korunacak."),
     ("missing", "eksik"),
 ];
-pub static ZH_CN: [(&str, &str); 353] = [
+pub static ZH_CN: [(&str, &str); 355] = [
     ("achievement_popup", "游戏内提示"),
     ("achievement_popup_note", "解锁成就时，在游戏画面上显示带音效的提示。关闭此项后成就仍会保存。"),
     ("agility_missing", "缺失（必需）"),
@@ -3014,10 +3024,12 @@ pub static ZH_CN: [(&str, &str); 353] = [
     ("v_dlss_native", "DLSS 原生 (DLAA)"),
     ("v_dlss_performance", "DLSS 性能 (50%)"),
     ("v_dlss_quality", "DLSS 质量 (67%)"),
+    ("v_dlss_ultra_performance", "DLSS 超级性能 (33%)"),
     ("v_fsr_balanced", "FSR 平衡 (58%)"),
     ("v_fsr_native", "FSR 原生（仅抗锯齿）"),
     ("v_fsr_performance", "FSR 性能 (50%)"),
     ("v_fsr_quality", "FSR 质量 (67%)"),
+    ("v_fsr_ultra_performance", "FSR 超级性能 (33%)"),
     ("v_full", "完整"),
     ("v_fullscreen", "全屏"),
     ("v_game_taa", "关（游戏自带的 TAA）"),
@@ -3243,7 +3255,7 @@ pub static ZH_CN_INLINE: [(&str, &str); 183] = [
     ("Your version is newer and will be kept.", "你的版本更新，将予以保留。"),
     ("missing", "缺失"),
 ];
-pub static ZH_TW: [(&str, &str); 353] = [
+pub static ZH_TW: [(&str, &str); 355] = [
     ("achievement_popup", "遊戲內提示"),
     ("achievement_popup_note", "解鎖成就時，在遊戲畫面上顯示帶音效的提示。關閉此項後成就仍會保存。"),
     ("agility_missing", "缺少（必要）"),
@@ -3554,10 +3566,12 @@ pub static ZH_TW: [(&str, &str); 353] = [
     ("v_dlss_native", "DLSS 原生 (DLAA)"),
     ("v_dlss_performance", "DLSS 效能 (50%)"),
     ("v_dlss_quality", "DLSS 品質 (67%)"),
+    ("v_dlss_ultra_performance", "DLSS 超級效能 (33%)"),
     ("v_fsr_balanced", "FSR 平衡 (58%)"),
     ("v_fsr_native", "FSR 原生（僅反鋸齒）"),
     ("v_fsr_performance", "FSR 效能 (50%)"),
     ("v_fsr_quality", "FSR 品質 (67%)"),
+    ("v_fsr_ultra_performance", "FSR 超級效能 (33%)"),
     ("v_full", "完整"),
     ("v_fullscreen", "全螢幕"),
     ("v_game_taa", "關（遊戲內建的 TAA）"),

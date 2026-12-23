@@ -1246,19 +1246,19 @@ impl App {
                 // HelixSR's DLSS on cards without NVIDIA's: the same modes, marked as its.
                 let helixsr = !self.has_rtx && play::helixsr_dll(self.root.layer.as_ref()).is_some();
                 if self.has_rtx || helixsr {
-                    for m in ["native", "quality", "balanced", "performance"] {
-                        let key = format!("v_dlss_{m}");
+                    for m in profiles::MODES {
+                        let key = format!("v_dlss_{}", m.replace(' ', "_"));
                         let text = self.t(&key).to_owned();
                         v.push((format!("dlss {m}"), if helixsr { format!("{text} (HelixSR)") } else { text }));
                     }
                 }
-                for m in ["native", "quality", "balanced", "performance"] {
-                    let key = format!("v_fsr_{m}");
+                for m in profiles::MODES {
+                    let key = format!("v_fsr_{}", m.replace(' ', "_"));
                     v.push((format!("fsr {m}"), self.t(&key).to_owned()));
                 }
                 if play::has_xess_sr(self.root.layer.as_ref()) {
-                    for m in ["native", "quality", "balanced", "performance"] {
-                        let key = format!("v_fsr_{m}");
+                    for m in profiles::MODES {
+                        let key = format!("v_fsr_{}", m.replace(' ', "_"));
                         v.push((format!("xess {m}"), self.t(&key).replace("FSR", "XeSS")));
                     }
                 }

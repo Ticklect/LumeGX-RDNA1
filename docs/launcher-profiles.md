@@ -64,7 +64,7 @@ card, but always at 30 FPS and with FSR 3.1:
 
 | Setting | 7 GB or more, or not known | 5 to under 7 GB | under 5 GB |
 |---|---|---|---|
-| Upscaler mode | Balanced | Performance | Performance |
+| Upscaler mode | Balanced | Performance | Ultra Performance |
 | Sharpening | 0.2 | 0.4 | 0.4 |
 | Textures | 1 level down | 2 levels down | 2 levels down |
 | World detail (LOD) | 0.5 | default | default |
@@ -94,11 +94,11 @@ The first row that fits gives the profile (`advise`):
 Then:
 
 - A card under 5 GB has less memory than the game needs. Over Optimized it gets a draw distance of 40%, pedestrians and
-  traffic at 25%, a frame-rate cap of 30 and no frame generation. The upscaler stays at Performance, the lightest mode
-  the launcher has.
+  traffic at 25%, a frame-rate cap of 30, no frame generation and the upscaler's Ultra Performance mode, a third of each
+  side of the picture.
 - Under 16 GB of RAM, the profile is one step lighter.
 - A card without mesh shaders (RX 5000 and older, GTX) gets a frame-rate cap of 30 and never High Quality.
-- On a screen of 2160 lines or more, the upscaler is one mode lighter.
+- On a screen of 2160 lines or more, the upscaler is one mode lighter, but not below Performance.
 - The console is Series X with High Quality, else Series S. PS5 Pro is a matter of taste and never suggested; where it is
   already chosen it stays on a card of 15 GB or more.
 
@@ -112,6 +112,7 @@ once. `larp.exe` has no such floor: `--stream-budget` and `LARP_STREAM_BUDGET` t
 
 ## Credits
 
+- Darner (GPL-3.0): Ultra Performance for cards under 5 GB, after its players' reports.
 - AURIX RX (GPL-3.0): the card memory limits for textures, the RAM limits, the world of cards under 5 GB, the
   60/50/50 and 80/65/65 steps of draw distance, pedestrians and traffic, and Performance with 0.4 sharpening.
 - PengVIn (GPL-3.0), after Hufflez's Linux build: where the game chooses the PS5 Pro preset, and the console values
