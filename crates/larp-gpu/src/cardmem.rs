@@ -526,10 +526,48 @@ pub(crate) fn room() -> (u64, Option<u64>) {
     read_room(&ROOM_LOOK)
 }
 
+/// [`ROOM_LOOK`] for what goes into the streamed textures' heaps ([`texture_room_of`]): of the
+/// same count, written before it.
+static TEXTURE_ROOM_LOOK: AtomicU64 = AtomicU64::new(NO_FIGURES as u64);
+
+/// [`room`] for a load of textures alone, with the free space of their heaps
+/// ([`texture_room_of`]); its count is another where a look came in between.
+pub(crate) fn texture_room() -> (u64, Option<u64>) {
+    read_room(&TEXTURE_ROOM_LOOK)
+}
+
+/// The most of the free space of the streamed textures' heaps that is counted as room.
+const HEAP_SPACE_MOST: u64 = 512 << 20;
+
+/// What textures may take with the card's use at or under the target, `free` being free in their
+/// heaps: that space is in the use already, and a texture placed there adds nothing to it. At most
+/// [`HEAP_SPACE_MOST`] of it, as not every texture fits a hole; and past the target only what is
+/// left of that once it has made up for the excess. (That a card at its target has this room is
+/// from larp, e7b350ea8.)
+fn texture_room_of(f: Figures, free: u64) -> u64 {
+    f.target().saturating_add(free.min(HEAP_SPACE_MOST)).saturating_sub(f.used)
+}
+
+/// Publishes a look's `room` and, for textures, `textures`: that one first, so that who has read
+/// the look's room finds the other of it or of a later look.
+fn publish_rooms(room: Option<u64>, textures: Option<u64>) {
+    publish_room(&TEXTURE_ROOM_LOOK, textures);
+    publish_room(&ROOM_LOOK, room);
+}
+
 /// A look at the card that gave `room` (`None`: no figures), for tests.
 #[cfg(test)]
 pub(crate) fn set_room(room: Option<u64>) {
-    publish_room(&ROOM_LOOK, room);
+    publish_rooms(room, room);
+}
+
+/// A look at a card with `used` in use, its target at `target`, and `free` in the textures' heaps.
+#[cfg(test)]
+pub(crate) fn set_card(used: u64, target: u64, free: u64) {
+    let budget = target / 15 * 16;
+    let f = Figures { budget, system: budget, used };
+    assert_eq!(f.target(), target, "a budget the target is a sixteenth under");
+    publish_rooms(Some(target.saturating_sub(used)), Some(texture_room_of(f, free)));
 }
 
 
@@ -548,8 +586,12 @@ fn lock_look() -> std::sync::MutexGuard<'static, Look> {
         system,
         used,
     });
-    l.sample(figures, crate::texheap::bytes().map_or(0, |[heaps, _]| heaps));
-    publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
+    let [heaps, taken] = crate::texheap::bytes().unwrap_or_default();
+    l.sample(figures, heaps);
+    publish_rooms(
+        l.figures.map(|f| f.target().saturating_sub(f.used)),
+        l.figures.map(|f| texture_room_of(f, heaps.saturating_sub(taken))),
+    );
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
@@ -1075,6 +1117,26 @@ mod tests {
         word.store((0xFFFF_FFFF << 32) | u64::from(NO_FIGURES), Relaxed);
         publish_room(&word, Some(ROOM_UNIT));
         assert_eq!(read_room(&word), (0, Some(ROOM_UNIT)));
+    }
+
+    /// Free space of the textures' heaps is room for textures: once past the excess of a card over
+    /// its target, and no more of it than its bound.
+    #[test]
+    fn the_free_space_of_the_textures_heaps_is_room_for_textures() {
+        const MB: u64 = 1 << 20;
+        let f = |used| Figures { budget: 6400 * MB, system: 6400 * MB, used };
+        let target = f(0).target();
+        for (used, free, room) in [
+            (target - 300 * MB, 0, 300 * MB),
+            (target - 300 * MB, 200 * MB, 500 * MB),
+            (target, 400 * MB, 400 * MB),
+            (target, 900 * MB, HEAP_SPACE_MOST),
+            (target + 150 * MB, 400 * MB, 250 * MB),
+            (target + 400 * MB, 400 * MB, 0),
+            (target + 1100 * MB, 900 * MB, 0),
+        ] {
+            assert_eq!(texture_room_of(f(used), free), room, "{} {}", used / MB, free / MB);
+        }
     }
 
     /// The room of the look with `count`, for the race test: a function of

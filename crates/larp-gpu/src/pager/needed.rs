@@ -24,7 +24,9 @@
 //! - for any other refused for [`LATE`], the same less [`KEPT`], which stays for the movies
 //!   and scripts: clothes, models and the base of textures come late, not after half a minute.
 //!   The title is told of a full pool with such a loan, as if the load were still refused;
-//! - for all others what the card has free under its target, less [`RESERVE`];
+//! - for all others what the card has free under its target, less [`RESERVE`]; for texture
+//!   dictionaries ([`TEXTURES`]) also what is free in the streamed textures' heaps, which are
+//!   on the card already (`cardmem::texture_room`). Geometry does not go there;
 //! - with no room on the card at most [`GIVE_WAY`] past the lowered budget, and
 //!   only while the textures hold more than half their share ([`Bound`]).
 //!
@@ -56,6 +58,8 @@ use std::time::{Duration, Instant};
 const SCRIPTS: std::ops::RangeInclusive<u16> = 40..=43;
 /// The store of the interface's movies, by the title's name for it.
 const SCREENS: &str = "ScaleformStore";
+/// The store of texture dictionaries.
+const TEXTURES: &str = "TxdStore";
 /// The sources the title knows, and one more for any other.
 const SOURCES: usize = 48;
 /// How many loads' numbers are remembered as needed: the loader makes further
@@ -106,6 +110,8 @@ pub(super) enum Who {
 thread_local! {
     /// The load this thread is getting memory for, where it may be lent for.
     pub(super) static LOADING: std::cell::Cell<Option<Who>> = const { std::cell::Cell::new(None) };
+    /// Whether that load is one the free space of the textures' heaps is room for ([`in_heaps`]).
+    pub(super) static IN_HEAPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether the pool's budget refused a hand-out of the load this thread is at.
     static REFUSED_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// This pass of the loader: loads that were tried, and loads left out.
@@ -133,9 +139,10 @@ pub fn install(stores: Stores) {
 
 /// The sum of the lowered category budgets: the texture detail's share of the pool.
 pub(super) static SHARE: AtomicU64 = AtomicU64::new(0);
-/// What the card has room for ([`by_room`]) and the look it is from. Written under the title's
-/// lock.
+/// What the card has room for ([`by_room`]), for textures too, and the look it is from. Written
+/// under the title's lock.
 static BY_ROOM: AtomicU64 = AtomicU64::new(0);
+static BY_HEAPS: AtomicU64 = AtomicU64::new(0);
 static BY_ROOM_LOOK: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// The texture detail in the pool, in bytes; 0 where it is not known.
@@ -174,16 +181,35 @@ impl Bound {
 
 /// [`Bound::by_room`] at the card's last look, and that look: only a new look moves it, as what
 /// the pool takes meanwhile comes off the room once it is on the card. (Down as fast as up.)
-fn by_room(used: u64) -> (u64, u64) {
+/// The second is with the free space of the textures' heaps. A texture that finds no hole there
+/// leaves that sum where it is, as any load does: all of them together pass the card's target by
+/// at most what is counted of that space less [`RESERVE`], 256 MB.
+fn by_room(used: u64) -> ([u64; 2], u64) {
     let (look, room) = crate::cardmem::room();
     if BY_ROOM_LOOK.load(Relaxed) == look {
-        return (BY_ROOM.load(Relaxed), look);
+        return ([BY_ROOM.load(Relaxed), BY_HEAPS.load(Relaxed)], look);
     }
-    (room.map_or(0, |r| used.saturating_add(r).saturating_sub(RESERVE)), look)
+    let to = |room: Option<u64>| room.map_or(0, |r| used.saturating_add(r).saturating_sub(RESERVE));
+    let (of, textures) = crate::cardmem::texture_room();
+    ([to(room), to(if of == look { textures } else { room })], look)
 }
 
+/// By the card's own room alone.
 fn bound(used: u64) -> Bound {
-    Bound::of(by_room(used).0, detail(), SHARE.load(Relaxed), LOWERED.load(Relaxed), OWN.load(Relaxed))
+    Bound::of(by_room(used).0[0], detail(), SHARE.load(Relaxed), LOWERED.load(Relaxed), OWN.load(Relaxed))
+}
+
+/// The most the pool may hold for the load this thread is at, where it is no script's or movie's
+/// and did not wait long.
+fn ceiling(used: u64) -> u64 {
+    let own = bound(used).ceiling;
+    if IN_HEAPS.get() { own.max(by_room(used).0[1].min(OWN.load(Relaxed)) & !0xFFFF) } else { own }
+}
+
+/// Whether a load of the store `store` goes into the free space of the textures' heaps, and there
+/// is some to count.
+fn in_heaps(store: u8) -> bool {
+    crate::cardmem::texture_room().1 > crate::cardmem::room().1 && is_textures(store)
 }
 
 /// Tries refused, by source, since they were last said ([`refused_by_source`]).
@@ -307,10 +333,13 @@ fn needed(k: &mut Known, id: u32, source: u16) -> Option<u16> {
 }
 
 /// All a refusal for the pool's budget goes by, now: with none of it changed the same load is
-/// refused again. (That a load has become [`Who::Late`] is a change.)
-fn stamp(who: Option<Who>) -> [u64; 4] {
+/// refused again. (That a load has become [`Who::Late`] is a change, and that its store is known.)
+fn stamp(who: Option<Who>, heaps: bool) -> [u64; 4] {
     let t = title();
-    let how = u64::from(t.streaming_pause()) | u64::from(in_menu()) << 1 | who.map_or(0, |w| w as u64 + 1) << 2;
+    let how = u64::from(t.streaming_pause())
+        | u64::from(in_menu()) << 1
+        | u64::from(heaps) << 2
+        | who.map_or(0, |w| w as u64 + 1) << 3;
     [t.used(), t.budget(), crate::cardmem::room().0, how]
 }
 
@@ -331,7 +360,7 @@ pub unsafe fn load(id: u32, source: u16, map: *mut u8, run: impl FnOnce() -> u8)
         return run();
     }
     let mode = mode();
-    let (script, who, was) = {
+    let (script, who, was, heaps) = {
         let mut k = known();
         let asks = mode != Lent::Nobody && (source == 0 || SCRIPTS.contains(&source));
         let script = if asks { needed(&mut k, id, source) } else { None };
@@ -343,9 +372,11 @@ pub unsafe fn load(id: u32, source: u16, map: *mut u8, run: impl FnOnce() -> u8)
             (Lent::All, None) if k.waits.get(&id).is_some_and(|w| w.late(Instant::now())) => Some(Who::Late),
             (Lent::All, None) => Some(Who::Other),
         };
-        (script, who, k.waits.get(&id).and_then(|w| w.stamp))
+        let w = k.waits.get(&id);
+        let heaps = matches!(who, Some(Who::Other | Who::Late)) && w.is_some_and(|w| in_heaps(w.store));
+        (script, who, w.and_then(|w| w.stamp), heaps)
     };
-    let same = mode != Lent::Nobody && was.is_some_and(|was| was == stamp(who));
+    let same = mode != Lent::Nobody && was.is_some_and(|was| was == stamp(who, heaps));
     let (ran, left_out) = PASS.get();
     let done = if same {
         PASS.set((ran, left_out + 1));
@@ -356,15 +387,17 @@ pub unsafe fn load(id: u32, source: u16, map: *mut u8, run: impl FnOnce() -> u8)
         PASS.set((ran + 1, left_out));
         REFUSED_HERE.set(false);
         LOADING.set(who);
+        IN_HEAPS.set(heaps);
         let done = run();
         LOADING.set(None);
+        IN_HEAPS.set(false);
         done
     };
     if done == 0 {
         TRIES.fetch_add(1, Relaxed);
         REFUSED[usize::from(source).min(SOURCES - 1)].fetch_add(1, Relaxed);
     }
-    let by = if same { was } else { (done == 0 && REFUSED_HERE.get()).then(|| stamp(who)) };
+    let by = if same { was } else { (done == 0 && REFUSED_HERE.get()).then(|| stamp(who, heaps)) };
     // SAFETY: by the contract.
     waited(id, script, done != 0, by, Instant::now(), || unsafe { estimate(map) });
     done
@@ -465,12 +498,23 @@ fn store_of(id: u32) -> u8 {
 /// Whether the store of index `store` is [`SCREENS`].
 fn is_screen(store: u8) -> bool {
     static INDEX: OnceLock<u8> = OnceLock::new();
+    is_store(store, SCREENS, &INDEX)
+}
+
+/// Whether the store of index `store` is [`TEXTURES`].
+fn is_textures(store: u8) -> bool {
+    static INDEX: OnceLock<u8> = OnceLock::new();
+    is_store(store, TEXTURES, &INDEX)
+}
+
+/// Whether the store of index `store` is the one named `name`, whose index is kept in `known`.
+fn is_store(store: u8, name: &str, known: &OnceLock<u8>) -> bool {
     if store == NO_STORE {
         return false;
     }
-    let index = INDEX.get().copied().or_else(|| {
-        let at = ranges().into_iter().find(|r| name_at(r.0).as_deref() == Some(SCREENS))?;
-        Some(*INDEX.get_or_init(|| at.2))
+    let index = known.get().copied().or_else(|| {
+        let at = ranges().into_iter().find(|r| name_at(r.0).as_deref() == Some(name))?;
+        Some(*known.get_or_init(|| at.2))
     });
     index == Some(store)
 }
@@ -567,7 +611,8 @@ pub(super) fn wake() {
 /// Takes what the card has room for at its last look, the pool's use `used`. Under the title's lock.
 pub(super) fn hold_look(used: u64) {
     let (room, look) = by_room(used);
-    BY_ROOM.store(room, Relaxed);
+    BY_ROOM.store(room[0], Relaxed);
+    BY_HEAPS.store(room[1], Relaxed);
     BY_ROOM_LOOK.store(look, Relaxed);
 }
 
@@ -577,8 +622,8 @@ pub(super) fn cap(used: u64) -> Option<u64> {
     Some(match LOADING.get()? {
         Who::Script => OWN.load(Relaxed),
         Who::Screen => bound(used).ceiling.max(menu_ceiling(LOWERED.load(Relaxed))),
-        Who::Other => bound(used).ceiling,
-        Who::Late => bound(used).ceiling.max(late_ceiling(LOWERED.load(Relaxed))),
+        Who::Other => ceiling(used),
+        Who::Late => ceiling(used).max(late_ceiling(LOWERED.load(Relaxed))),
     })
 }
 
@@ -590,7 +635,7 @@ fn late_ceiling(lowered: u64) -> u64 {
 /// Whether a loan that fills the pool to `to` is made only as its load waited for so long: the
 /// title is to give memory back for it, as for a load that is refused.
 pub(super) fn only_late(used: u64, to: u64) -> bool {
-    LOADING.get() == Some(Who::Late) && to > bound(used).ceiling
+    LOADING.get() == Some(Who::Late) && to > ceiling(used)
 }
 
 /// Whether a hand-out of `asked` bytes on this thread is for a load that may be
@@ -635,6 +680,7 @@ impl Locked {
                 let_past = LET_PAST.swap(0, Relaxed),
                 detail_mb = detail() >> 20,
                 share_mb = SHARE.load(Relaxed) >> 20,
+                textures_to_mb = by_room(used).0[1].min(OWN.load(Relaxed)) >> 20,
                 "streamed memory: the pool is full at its {} MB and the game's loads need more: lent for them and not for \
                  texture detail, at most {:.1} MB so far, now up to {} MB by the card's room, for scripts and cutscenes to \
                  the game's own {} MB, for what waited {} s to {} MB (LARP_STREAM_LOAN_NEEDED; said at most once a minute)",
@@ -806,7 +852,7 @@ pub(super) mod tests {
         let table = T_TABLE.get_or_init(|| {
             let mut e = Vec::new();
             for (name, first, index) in [
-                ("TxdStore", 0u32, 3u32),
+                (TEXTURES, 0u32, 3u32),
                 ("ExternalAllocationsStore", 100, 1),
                 ("ClipStore", 1000, 7),
                 (SCREENS, 5000, 9),
@@ -849,6 +895,7 @@ pub(super) mod tests {
         }
         WHOSE.set(Lent::All);
         LOADING.set(None);
+        IN_HEAPS.set(false);
         serial
     }
 
@@ -1067,6 +1114,65 @@ pub(super) mod tests {
         age(1007, LATE);
         told();
         assert!(try_load(1007, 6, 50 * MIB) && !told());
+    }
+
+    /// What is free in the textures' heaps lets in texture dictionaries and nothing else, less the
+    /// reserve; geometry, scripts' bounds and the thinning go by the card's own room as before.
+    #[test]
+    fn free_space_of_the_textures_heaps_is_lent_to_texture_dictionaries_alone() {
+        let _serial = full();
+        let target = 6000 * MIB;
+        crate::cardmem::set_card(target, target, 400 * MIB);
+        // The first try finds the store, as for a movie.
+        assert!(!try_load(1, 6, 100 * MIB) && try_load(1, 6, 100 * MIB));
+        assert_eq!((title().budget(), title().used()), (LOWER + 100 * MIB, LOWER + 100 * MIB), "nothing for detail");
+        for id in [101, 1001, 5001] {
+            assert!(!try_load(id, 6, 45 * MIB), "{id}");
+        }
+        assert!(!try_load(1001, 6, MIB) && !try_load(1001, 6, MIB), "no geometry");
+        assert!(!try_load(2, 6, 45 * MIB) && !try_load(2, 6, 45 * MIB), "400 less the reserve");
+        assert!(!try_load(3, 6, 44 * MIB) && try_load(3, 6, 44 * MIB));
+        // In the holes: the card's use is the same, the space is less, and so there is no more.
+        crate::cardmem::set_card(target, target, 256 * MIB);
+        assert!(!try_load(4, 6, PAGE as u64) && !try_load(4, 6, PAGE as u64));
+        // As new heaps, as no hole fitted: no more either.
+        crate::cardmem::set_card(target + 144 * MIB, target, 400 * MIB);
+        assert!(!try_load(4, 6, PAGE as u64) && !try_load(4, 6, PAGE as u64));
+        // Past the target by more than that space there is none.
+        crate::cardmem::set_card(target + 400 * MIB, target, 400 * MIB);
+        assert!(!try_load(4, 6, PAGE as u64) && !try_load(4, 6, PAGE as u64));
+        // However much is free, the target is passed by no more than this.
+        give_back(144 * MIB);
+        crate::cardmem::set_card(target, target, 2000 * MIB);
+        assert!(!try_load(5, 6, 257 * MIB) && !try_load(5, 6, 257 * MIB));
+        assert!(!try_load(6, 6, 256 * MIB) && try_load(6, 6, 256 * MIB));
+    }
+
+    /// The textures are thinned for a dictionary let into their heaps' space as on a card without
+    /// room, and a late one within that space tells the title of nothing more.
+    #[test]
+    fn a_dictionary_in_the_heaps_space_does_not_spare_the_detail() {
+        let _serial = full();
+        let told = || {
+            let t = Locked::take();
+            let told = t.starved();
+            t.unstarve();
+            told
+        };
+        crate::cardmem::set_card(6000 * MIB, 6000 * MIB, 500 * MIB);
+        for (id, detail, late, tells) in [(1, 500, false, true), (2, 300, false, false), (3, 300, true, false)] {
+            set_detail(detail * MIB);
+            // Past what any load may take, so that the first try is refused.
+            assert!(!try_load(id, 6, 140 * MIB));
+            if late {
+                age(id, LATE);
+            }
+            told();
+            assert!(try_load(id, 6, 140 * MIB));
+            assert_eq!(told(), tells, "{id}");
+            give_back(140 * MIB);
+            crate::cardmem::set_card(6000 * MIB, 6000 * MIB, 500 * MIB);
+        }
     }
 
     /// The pass goes on past an old load that does not fit: those behind it are tried.

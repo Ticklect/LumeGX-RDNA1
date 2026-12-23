@@ -2504,7 +2504,12 @@ mod tests {
             T_MENU.store(next(2) == 0, Relaxed);
             PAUSE_SAID.store([0, 0, SAID_MENU, SAID_PAUSE, SAID_BLIND, SAID_PAUSE | SAID_MENU, next(32) as u8][next(7) as usize], Relaxed);
             CEILING.store([0, 0, 2100 * MIB, 2300 * MIB + 1][next(4) as usize], Relaxed);
-            crate::cardmem::set_room([None, Some(0), Some(150 * MIB)][next(3) as usize]);
+            match next(4) {
+                0 => crate::cardmem::set_room(None),
+                1 => crate::cardmem::set_room(Some(0)),
+                2 => crate::cardmem::set_room(Some(150 * MIB)),
+                _ => crate::cardmem::set_card(6000 * MIB, 6000 * MIB, 400 * MIB),
+            }
             CEILING_LOOK.store(crate::cardmem::room().0 - next(2), Relaxed);
             PAST_ROOM.set(next(3) == 0);
             needed::LOADING.set(
@@ -2517,6 +2522,7 @@ mod tests {
                     Some(needed::Who::Late),
                 ][next(6) as usize],
             );
+            needed::IN_HEAPS.set(next(2) == 0);
             needed::tests::set_detail(next(4) * 200 * MIB);
             needed::SHARE.store(738 * MIB, Relaxed);
             let asked = (1 + next(6)) * [1, 100][next(2) as usize] * PAGE as u64;
@@ -2544,6 +2550,7 @@ mod tests {
         }
         PAST_ROOM.set(false);
         needed::LOADING.set(None);
+        needed::IN_HEAPS.set(false);
         needed::tests::set_detail(0);
         assert!(without > 10_000 && under > without, "{without} {under}");
     }
