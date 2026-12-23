@@ -1394,10 +1394,6 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
             set(&mut e, "LARP_ASYNC_COMPUTE", "1".into());
         }
     }
-    // The intro movie plays unless asked; the extra variables have the last word.
-    if s.on("skip_intro") {
-        set(&mut e, "LARP_SKIP_INTRO", "1".into());
-    }
     for (name, value) in extra_variables(s.get("extra")) {
         set(&mut e, &name, value.to_owned());
     }
@@ -1481,8 +1477,17 @@ pub fn arguments(s: &Settings) -> Vec<String> {
         a.push("--stream-budget".to_owned());
         a.push(s.get("stream_budget").to_owned());
     }
+    // The title's own argument for a start without its intro movie. It looks at its first
+    // argument alone. `LARP_SKIP_INTRO=0` among the extra variables has the last word.
+    let kept = extra_variables(s.get("extra")).filter(|(n, _)| n == "LARP_SKIP_INTRO").last().is_some_and(|(_, v)| v == "0");
+    if s.on("skip_intro") && !kept {
+        a.extend(["--".to_owned(), SKIP_INTRO.to_owned()]);
+    }
     a
 }
+
+/// What the title starts straight at its first interactive screen with.
+const SKIP_INTRO: &str = "-skipToIIS";
 
 /// `larp.exe`'s command line for the F10 menu's export (`export`, into `file`) or import (of
 /// `file`) of the settings at `settings_ini`, its notes in `lang`.
@@ -2129,10 +2134,11 @@ mod tests {
         assert!(!env.iter().any(|(k, _)| k == "LARP_SUBRENDER_WORKERS"));
         assert!(!env.iter().any(|(k, _)| k == "LARP_ASYNC_COMPUTE"));
         // A new profile asks for the budget by the card's memory; a saved one keeps its number.
-        assert!(arguments(&reference).ends_with(&["--stream-budget".into(), "auto".into()]));
+        let budget = |s: &Settings| arguments(s).windows(2).find(|a| a[0] == "--stream-budget").map(|a| a[1].clone());
+        assert_eq!(budget(&reference).as_deref(), Some("auto"));
         assert_eq!(fresh.get("stream_budget"), "auto");
-        assert!(arguments(&fresh).ends_with(&["--stream-budget".into(), "auto".into()]));
-        assert!(arguments(&Settings::parse("stream_budget = 2500\n")).ends_with(&["--stream-budget".into(), "2500".into()]));
+        assert_eq!(budget(&fresh).as_deref(), Some("auto"));
+        assert_eq!(budget(&Settings::parse("stream_budget = 2500\n")).as_deref(), Some("2500"));
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -2250,23 +2256,20 @@ mod tests {
     }
 
     #[test]
-    fn the_intro_movie_is_skipped_only_when_asked_and_extra_has_the_last_word() {
-        let dir = scratch("intro");
-        let layer = layer_in(&dir, false, false);
-        for (ini, sent) in [
-            ("", None),
-            ("skip_intro = off\r\n", None),
-            ("skip_intro = on\r\n", Some("1")),
-            ("skip_intro = on\r\nextra = LARP_SKIP_INTRO=0\r\n", Some("0")),
-            ("extra = LARP_SKIP_INTRO=1\r\n", Some("1")),
+    fn the_intro_movie_is_skipped_unless_turned_off_and_extra_has_the_last_word() {
+        for (ini, skipped) in [
+            ("", true),
+            ("skip_intro = on\r\n", true),
+            ("skip_intro = off\r\n", false),
+            ("extra = LARP_SKIP_INTRO=0\r\n", false),
+            ("extra = LARP_SKIP_INTRO=1\r\n", true),
+            ("extra = LARP_SKIP_INTRO=0;LARP_SKIP_INTRO=1\r\n", true),
         ] {
-            for files_written in [false, true] {
-                let env = environment(&Settings::parse(ini), &layer, files_written, "");
-                let values: Vec<_> = env.iter().filter(|(k, _)| k == "LARP_SKIP_INTRO").map(|(_, v)| v.as_str()).collect();
-                assert_eq!(values, Vec::from_iter(sent), "{ini}");
-            }
+            let a = arguments(&Settings::parse(ini));
+            // Last, behind the `--` that `larp.exe` hands the rest to the title from.
+            assert_eq!(a.ends_with(&["--".into(), "-skipToIIS".into()]), skipped, "{ini}");
+            assert_eq!(a.iter().any(|a| a == "--" || a == "-skipToIIS"), skipped, "{ini}");
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2650,7 +2653,7 @@ mod tests {
         ("cpu_reuse", "off"), ("mesh_defer", "off"), ("simple_light", "on"), ("recording_threads", "5"), ("async_compute", "on"),
         ("world_lod", "keep"), ("draw_scale", "60%"), ("crowd_density", "50%"), ("traffic_density", "25%"),
         ("title_options", "rt_local_shadows=low;local_shadow_quality=high"), ("check_seen", "x"), ("mfg_seen", "on"), ("files_seen", "x"),
-        ("extra", "LARP_X=1"), ("hide_on_play", "off"), ("skip_intro", "on"), ("achievement_popup", "off"), ("achievement_place", "top"), ("achievement_size", "large"),
+        ("extra", "LARP_X=1"), ("hide_on_play", "off"), ("skip_intro", "off"), ("achievement_popup", "off"), ("achievement_place", "top"), ("achievement_size", "large"),
     ];
 
     /// The game's files as F10 leaves them with nothing at its default: every option of the
@@ -2752,7 +2755,9 @@ mod tests {
                 for key in put_back().filter(|k| !by_f10 || F10_HAS.contains(k) || *k == "keyboard") {
                     assert_eq!(s.get(key), first.get(key), "{key}, {gb} GB, fsr {fsr}, dlss {dlss}, F10 {by_f10}");
                 }
-                assert_eq!(arguments(&s)[2..], arguments(&first)[2..]);
+                // (F10 has no switch for the intro movie: there the launcher's stands.)
+                let line = |s: &Settings| arguments(s).into_iter().skip(2).take_while(|a| !by_f10 || a != "--").collect::<Vec<_>>();
+                assert_eq!(line(&s), line(&first));
                 let (now, want) = (data(&layer, "settings.ini"), data(&new_layer, "settings.ini"));
                 for o in larp_game::settings::SETTINGS {
                     let of = |m: &std::collections::HashMap<String, String>| m.get(o.key).cloned().unwrap_or_else(|| "default".into());
@@ -2886,7 +2891,7 @@ mod tests {
             let menu = layer.home.join("data").join("7952987A").join("menu_style.ini");
             let game = d.join("game").display().to_string();
             let saved = |mb: &str| std::fs::write(&ini, format!("game_dir = {game}\nstream_budget = {mb}\n")).unwrap();
-            let sent = |s: &Settings| arguments(s).last().unwrap().clone();
+            let sent = |s: &Settings| arguments(s).windows(2).find(|a| a[0] == "--stream-budget").unwrap()[1].clone();
 
             saved("2000");
             let mut s = load_settings(&ini, Some(&layer));

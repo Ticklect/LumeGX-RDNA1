@@ -89,8 +89,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     // installed by itself a second time (the player may have gone back from it).
     ("update_skip", ""),
     ("update_done", ""),
-    // The game's intro movie left out (`LARP_SKIP_INTRO`).
-    ("skip_intro", "off"),
+    // The game's intro movie left out (`-skipToIIS`, `play::arguments`).
+    ("skip_intro", "on"),
     // LumeGX and the game on the player's Discord profile, with nothing to set up, as on a console.
     ("discord", "on"),
     ("saves_import", "ask"),

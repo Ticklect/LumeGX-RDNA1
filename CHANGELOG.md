@@ -17,6 +17,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Launcher and `F10` menu
 
 #### Changed
+- **The startup video is skipped by default.** The **Skip startup video** switch under PLAY is on, and starts the game with its own argument for it (`-skipToIIS`). Turn it off to see the video.
 - **Automated logs are kept 7 days, not 90.** The project's intake deletes them sooner now, and the note at the switch on the Tools page says so in every language.
 
 #### Fixed
