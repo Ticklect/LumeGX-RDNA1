@@ -3,11 +3,16 @@
 Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [1.0.13] - 2026-12-23
+
+Three fixes on top of 1.0.12, for faults from players' logs that do not happen on our PCs: "not seen in its own case yet" says that nobody has met the fault with the fix to confirm that it is gone. Shaders are not made again for this version.
+
+### Stability
 
 #### Fixed
+- **The game no longer closes at the start or in play with frame generation on some PCs (error 0x887A002B).** Since 1.0.12 LumeGX showed the pictures of frame generation through a queue of the graphics card of their own. In players' logs the graphics card was lost with it, on some PCs at every start. Frame generation now presents through the game's own queue again, as in 1.0.11. A likely cause, not a proven one, is another program that draws into the picture, such as a mod menu or an overlay: it does so on the game's queue, which may not write the picture while another queue shows it. Those are covered by this too. The steadier pacing at 60 Hz that 1.0.12 brought is still there with `LARP_FG_PRESENT_QUEUE=1`, for PCs where it ran well. Not seen in its own case yet.
+- **The game no longer closes at its first pictures with OptiScaler's `dxgi.dll` in `bin` and frame generation on.** This is the same error, there at every start. With such a file beside LumeGX the pictures go through the game's own queue even with `LARP_FG_PRESENT_QUEUE=1`. Not seen in its own case yet.
 - **The phone, menus and other screens no longer wait behind the world on cards with less memory.** With the memory for streamed data full, the files of a screen stood in line with houses and people: up to 15 seconds in a player's log on a 6 GB card. Only the pause menus, the shops and the map were let past. The files of every screen may now take up to 384 MB more (`LARP_STREAM_LOAN_NEEDED`). Clothes in a wardrobe are not covered by this. Not seen in its own case yet.
-- **The game no longer closes at the start or in play with frame generation on some PCs (error 0x887A002B).** Since 1.0.12 LumeGX showed the pictures of frame generation through a queue of the graphics card of their own. In players' logs the graphics card was lost with it, on some PCs at every start, and always with OptiScaler's `dxgi.dll` in `bin`. Frame generation now presents through the game's own queue again, as in 1.0.11. The steadier pacing at 60 Hz that 1.0.12 brought is still there with `LARP_FG_PRESENT_QUEUE=1`, for PCs where it ran well; with OptiScaler it stays off. Not seen in its own case yet.
 
 ## [1.0.12] - 2026-12-23
 
