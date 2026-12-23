@@ -419,6 +419,12 @@ impl Convolver {
         })
     }
 
+    /// Whether no partition of the response sounds: the reverb is then +0.0 whatever goes in. For
+    /// the stream's start; the audible path does not ask.
+    pub(super) fn silent(&self) -> bool {
+        self.response.0.iter().all(Option::is_none)
+    }
+
     /// Partitions of the response.
     pub(super) fn partitions(&self) -> usize {
         self.response.0.len()

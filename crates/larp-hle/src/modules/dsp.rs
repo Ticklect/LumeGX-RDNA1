@@ -210,7 +210,9 @@ pub extern "system" fn XDspActivate(
             reserved: 0,
             result: S_OK,
         }),
-        convolution: convolver_of(desc),
+        // A silent response gives +0.0 for ever: such a stream takes the way of one without a
+        // convolution, which fills with zeros, and keeps no history and transforms nothing.
+        convolution: convolver_of(desc).filter(|c| !c.silent()),
     });
     // SAFETY: checked non-null.
     unsafe {
@@ -442,8 +444,23 @@ mod tests {
         assert_eq!(hr, S_OK);
         assert!(!dsp.is_null());
 
-        for (kind, channels) in [(CONVOLUTION, 2), (2, 1)] {
-            let desc = make_desc(kind, BLOCK as u32, channels, &[]);
+        // A supported stream with a silent response is answered the same way. Negative zero, values
+        // too small to hear, ones that are no number and a marker partition with bytes after it
+        // are silence.
+        let mut silent = vec![0.0; 4 * PARTITION];
+        silent[1] = -0.0;
+        silent[3] = 1e-30;
+        silent[7] = f32::NAN;
+        silent[19] = f32::INFINITY;
+        silent[3 * PARTITION] = f32::from_bits(MARKER);
+        silent[3 * PARTITION + 11] = 1.0;
+        let mut late = silent.clone();
+        late[2 * PARTITION + 4] = 1.0;
+        assert!(!convolver_of(&make_desc(CONVOLUTION, BLOCK as u32, 1, &late)).unwrap().silent());
+        for (kind, channels, response) in
+            [(CONVOLUTION, 2, &[][..]), (2, 1, &[][..]), (CONVOLUTION, 1, silent.as_slice())]
+        {
+            let desc = make_desc(kind, BLOCK as u32, channels, response);
             let mut status_ptr = std::ptr::null();
             let mut stream = std::ptr::null_mut();
             assert_eq!(
@@ -465,7 +482,9 @@ mod tests {
             let mut ticket = 0u32;
             assert_eq!(XDspSubmitCommand(stream, &cmd, &mut ticket), S_OK);
             assert_eq!(ticket, 1);
-            assert!(output.iter().all(|&s| s == 0.0));
+            assert!(output.iter().all(|s| s.to_bits() == 0));
+            // SAFETY: the stream is live until its deactivation below.
+            assert!(unsafe { &*stream }.convolution.is_none());
 
             // SAFETY: `status_ptr` points to the stream's live status block until deactivation.
             let status = unsafe { &*status_ptr };
