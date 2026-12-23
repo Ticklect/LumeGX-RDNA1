@@ -153,7 +153,7 @@ pub(super) fn trace_bits(device: &ID3D12Device, eye: bool) -> u32 {
 /// through the grid's open cells. Each place is found once in the text (the test says so), else the text is left as
 /// it is; the lines are joined as the text's are.
 pub(super) fn trace_part(text: &str) -> String {
-    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let (mut out, nl) = super::splice_input(text);
     let lines = |l: &[&str]| l.join(nl);
     let places: [(String, String); 7] = [
         (
@@ -198,7 +198,6 @@ pub(super) fn trace_part(text: &str) -> String {
             "    if (inside && (wc_store_bits & WC_READ) == 0 && occ_open(o, n, d, true)) {".to_owned(),
         ),
     ];
-    let mut out = text.to_owned();
     for (from, to) in &places {
         if out.matches(from.as_str()).count() != 1 {
             tracing::error!(place = %from.lines().next().unwrap_or_default(), "screen probes: the light store's place in the trace is not found once; the trace does not read the store");
