@@ -52,8 +52,9 @@ static ALLOCATOR: AtomicUsize = AtomicUsize::new(0);
 /// zeros until [`reserved`].
 static RANGE: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static PROTECT: AtomicUsize = AtomicUsize::new(0);
-/// Live allocations by address: their lengths.
-static LIVE: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+/// Live allocations by address: their lengths, and the bytes counted
+/// committed at the hand-out (0: refused, [`freeing`] takes back no more).
+static LIVE: Mutex<BTreeMap<usize, (usize, u64)>> = Mutex::new(BTreeMap::new());
 /// What is committed at once of an allocation left uncommitted.
 const BLOCK: usize = 256 << 10;
 /// The least such an allocation is.
@@ -198,7 +199,7 @@ fn in_range(at: usize) -> bool {
     base != 0 && base <= at && at < RANGE[1].load(Relaxed)
 }
 
-fn live() -> std::sync::MutexGuard<'static, BTreeMap<usize, usize>> {
+fn live() -> std::sync::MutexGuard<'static, BTreeMap<usize, (usize, u64)>> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -211,7 +212,10 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
     let len = len.max(1);
     let (from, to) = (at & !(PAGE - 1), (at + len).next_multiple_of(PAGE));
     let mut live = live();
-    live.insert(at, len);
+    if let Some((_, counted)) = live.insert(at, (len, 0)) {
+        // (Handed out twice: the first one's count goes.)
+        COUNTS[0].fetch_sub(counted, Relaxed);
+    }
     let started = std::time::Instant::now();
     let base = RANGE[0].load(Relaxed);
     let blocks = if FIRST_TOUCH.load(Relaxed) { left_blocks(from - base, to - base) } else { 0..0 };
@@ -236,7 +240,9 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
         tracing::error!(at = format_args!("{at:#x}"), len, %error, "write-combined heap: an allocation's pages could not be committed");
         return;
     }
-    let now = COUNTS[0].fetch_add((to - from - left) as u64, Relaxed) + (to - from - left) as u64;
+    let counted = (to - from - left) as u64;
+    live.insert(at, (len, counted));
+    let now = COUNTS[0].fetch_add(counted, Relaxed) + counted;
     COUNTS[1].fetch_max(now, Relaxed);
 }
 
@@ -247,10 +253,10 @@ pub fn freeing(allocator: usize, at: usize) {
         return;
     }
     let mut live = live();
-    let Some(len) = live.remove(&at) else {
+    let Some((len, counted)) = live.remove(&at) else {
         return;
     };
-    let below = live.range(..at).next_back().map_or(0, |(&a, &n)| a + n);
+    let below = live.range(..at).next_back().map_or(0, |(&a, &(n, _))| a + n);
     let above = live.range(at..).next().map_or(usize::MAX, |(&a, _)| a);
     let from = (at & !(PAGE - 1)).max(below.next_multiple_of(PAGE));
     let to = (at + len).next_multiple_of(PAGE).min(above & !(PAGE - 1));
@@ -259,17 +265,17 @@ pub fn freeing(allocator: usize, at: usize) {
     // asked for, and a page two allocations share was counted by each.
     let (first, last) = (at & !(PAGE - 1), (at + len).next_multiple_of(PAGE));
     let base = RANGE[0].load(Relaxed);
-    let mut untouched = 0;
+    let (mut untouched, mut touched) = (0, 0);
     if FIRST_TOUCH.load(Relaxed) {
         for block in left_blocks(first - base, last - base) {
             // (A fault that comes now is one outside a live allocation.)
-            if clear(&LEFT, block) && !clear(&TOUCHED, block) {
-                untouched += BLOCK;
+            if clear(&LEFT, block) {
+                *if clear(&TOUCHED, block) { &mut touched } else { &mut untouched } += BLOCK;
             }
         }
         UNTOUCHED.fetch_sub(untouched as u64, Relaxed);
     }
-    COUNTS[0].fetch_sub((last - first - untouched) as u64, Relaxed);
+    COUNTS[0].fetch_sub(counted + touched as u64, Relaxed);
     if from < to {
         let started = std::time::Instant::now();
         // SAFETY: whole pages of the heap's reservation that no live
@@ -427,6 +433,12 @@ mod tests {
         assert_eq!(committed(at, at + len), 0);
         assert_eq!(untouched(), 0);
         freeing(ALLOCATOR, small);
+        assert_eq!(COUNTS[0].load(Relaxed), 0);
+        // One whose commit is refused (it reaches past the reservation) is
+        // counted neither at the hand-out nor at its free.
+        allocated(ALLOCATOR, base + 64 * MB - PAGE, 2 * PAGE);
+        assert_eq!(COUNTS[0].load(Relaxed), 0);
+        freeing(ALLOCATOR, base + 64 * MB - PAGE);
         assert_eq!(COUNTS[0].load(Relaxed), 0);
         RANGE[0].store(0, Relaxed);
         FIRST_TOUCH.store(false, Relaxed);
