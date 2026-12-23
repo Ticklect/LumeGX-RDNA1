@@ -110,6 +110,48 @@ pub fn ask(budget: Option<u64>) {
 /// and a 10 GB card, whose budget is about 9 GiB; not 12 GB and larger.
 pub(crate) const SMALL_CARD: u64 = 10 << 30;
 
+/// The size of card the layer's own stores are cut to, for the ones smaller than an 8 GB card
+/// needs ([`card_size`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum CardSize {
+    /// Under 5 GiB: the 4 GB cards.
+    Gb4,
+    /// Under 7 GiB: the 6 GB cards.
+    Gb6,
+    /// Under [`SMALL_CARD`]: the 8 GB cards.
+    Gb8,
+    /// The rest, a card whose memory is the PC's, and one not known.
+    Larger,
+}
+
+/// [`CardSize`] of this host's card, told once. By the card's own memory, not the system's budget
+/// at the start: other programs lower that, and a 6 GB card starts within a few hundred MB of the
+/// next size down.
+pub(crate) fn card_size() -> CardSize {
+    static SIZE: std::sync::OnceLock<CardSize> = std::sync::OnceLock::new();
+    if let Some(&size) = SIZE.get() {
+        return size;
+    }
+    let Some(host) = crate::host::host() else { return CardSize::Larger };
+    *SIZE.get_or_init(|| {
+        size_of(host.caps.dedicated_memory, HELD_BYTES.load(Relaxed), ASKED.load(Relaxed), host.caps.uma)
+    })
+}
+
+/// [`card_size`] of a card of `dedicated` bytes (0: not known), less what a test holds of it
+/// (`held`), or of the launch's budget `asked` (0: none) where that is lower.
+fn size_of(dedicated: u64, held: u64, asked: u64, uma: bool) -> CardSize {
+    let own = if dedicated == 0 { 0 } else { dedicated.saturating_sub(held).max(1) };
+    match budget_of(own, asked) {
+        _ if uma => CardSize::Larger,
+        0 => CardSize::Larger,
+        b if b < 5 << 30 => CardSize::Gb4,
+        b if b < 7 << 30 => CardSize::Gb6,
+        b if b < SMALL_CARD => CardSize::Gb8,
+        _ => CardSize::Larger,
+    }
+}
+
 /// The layer's budget of the card's memory from the system's `system` (0:
 /// not known): the launch's (`--card-budget`, [`ask`]) where it is lower or
 /// the system's is not known.
@@ -1345,6 +1387,29 @@ mod placement_budget_tests {
             assert!(!compact_for(On, true, gb << 30));
         }
         assert!(!compact_for(Auto, false, 0));
+    }
+
+    #[test]
+    fn cards_are_told_by_the_size_they_are_sold_as() {
+        const MIB: u64 = 1 << 20;
+        // What the cards report: an RX 5500 XT of 4 GB, an RX 5600 XT, an RX 5700 XT, a 10 GB card, a 12 GB one.
+        for (mb, size) in [
+            (4_064, CardSize::Gb4),
+            (6_128, CardSize::Gb6),
+            (8_150, CardSize::Gb8),
+            (10_053, CardSize::Gb8),
+            (12_272, CardSize::Larger),
+            (0, CardSize::Larger),
+        ] {
+            assert_eq!(size_of(mb * MIB, 0, 0, false), size, "{mb} MB");
+            assert_eq!(size_of(mb * MIB, 0, 0, true), CardSize::Larger);
+        }
+        // A test's holding, and a launch's budget, make a larger card a smaller one.
+        assert_eq!(size_of(8_150 * MIB, 2_048 * MIB, 0, false), CardSize::Gb6);
+        assert_eq!(size_of(8_150 * MIB, 4_096 * MIB, 0, false), CardSize::Gb4);
+        assert_eq!(size_of(8_150 * MIB, 0, 6_000 * MIB, false), CardSize::Gb6);
+        assert_eq!(size_of(6_128 * MIB, 0, 8_000 * MIB, false), CardSize::Gb6);
+        assert_eq!(size_of(0, 0, 4_000 * MIB, false), CardSize::Gb4);
     }
 
     #[test]

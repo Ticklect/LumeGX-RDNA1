@@ -74,17 +74,36 @@ pub(crate) fn halves_on() -> bool {
     *ON.get_or_init(|| !std::env::var("LARP_MESH_HALVES").is_ok_and(|v| v.trim() == "0"))
 }
 
-/// Bytes of one half (or the whole buffer): `LARP_MESH_RECORDS_MB` (16 to 1024), else 128 MiB (64 before:
+/// Bytes of one half (or the whole buffer) without `LARP_MESH_RECORDS_MB`: 128 MiB (64 before:
 /// on an RX 5700 XT a quarter of the street's parts were records' extra parts, run whether their
 /// groups were there or not, which 128 MiB left out, play32: its compute passes 11.5 to 5.2 ms a
 /// frame, the whole card's 70 to 59). A part of a dispatch
 /// takes as many groups as fit.
+const HALF: u64 = 128 << 20;
+/// The same on a 4 GB card, which is a third over its budget with the full size. The extra parts
+/// above do not come back with it: a dispatch in parts has both halves ([`Records::bytes`]), as
+/// much as the 128 MiB that left them out. What is left is a barrier more often, as the batches
+/// are smaller ([`batch_for`]). Not on a 6 GB card: whether that costs time was not separated from
+/// the drift of the runs that had it.
+const HALF_4GB: u64 = 64 << 20;
+
+/// Bytes of one half (or the whole buffer): `LARP_MESH_RECORDS_MB` (16 to 1024), else by the
+/// card's size ([`half_for`]).
 fn half_bytes() -> u64 {
-    let mb = std::env::var("LARP_MESH_RECORDS_MB")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map_or(128, |mb| mb.clamp(16, 1024));
-    mb << 20
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let set = std::env::var("LARP_MESH_RECORDS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        half_for(set, crate::cardmem::card_size())
+    })
+}
+
+/// [`half_bytes`] for `set` MB asked for and the card's `size`.
+fn half_for(set: Option<u64>, size: crate::cardmem::CardSize) -> u64 {
+    match set {
+        Some(mb) => mb.clamp(16, 1024) << 20,
+        None if size == crate::cardmem::CardSize::Gb4 => HALF_4GB,
+        None => HALF,
+    }
 }
 
 /// The records' buffer, made on first use; none if the host gives no memory for it (said once).
@@ -384,16 +403,52 @@ pub(crate) fn after_compute(list: &crate::host::HostList, r: &Records, other: Op
 ///
 /// 128 by default: with 32, two thirds of the batches in the city ended only because they were
 /// full. At 128 the largest batch took about 62 MB of a 128 MB half; 256 overflowed now and then.
+/// In a smaller half fewer ([`batch_for`]).
 pub(crate) fn batch_size() -> usize {
     static SIZE: OnceLock<usize> = OnceLock::new();
     *SIZE.get_or_init(|| {
         let n = std::env::var("LARP_MESH_RECORDS_BATCH")
             .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .map_or(128, |n| n.min(1024));
+            .and_then(|v| v.trim().parse::<usize>().ok());
+        let n = batch_for(n, half_bytes());
         tracing::info!(n, "mesh records: indirect executions gathered into batches of at most this many (LARP_MESH_RECORDS_BATCH)");
         n
     })
+}
+
+/// [`batch_size`] for `set` asked for and halves of `half` bytes: 128, and in halves smaller than
+/// [`HALF`] half of what their size would give, so that each record has twice the room it has in a
+/// full half. The batches would shrink by themselves ([`Sizer`]), but only after one has asked for too
+/// much, and what does not fit until then is not drawn.
+fn batch_for(set: Option<usize>, half: u64) -> usize {
+    match set {
+        Some(n) => n.min(1024),
+        None if half >= HALF => 128,
+        None => ((half >> 21) as usize).clamp(BATCH_LEAST, 128),
+    }
+}
+
+/// The largest group count a record of the run asked for, as the card reported it.
+static LARGEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// A list's last run had a record that asked for `groups` groups, the most of its records.
+pub(crate) fn groups_asked(groups: u32) {
+    LARGEST.fetch_max(groups, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether an indirect record with groups of `record_bytes` may go into a batch: its groups past
+/// what a batch's room holds are not drawn. Alone, a record has the whole buffer, in parts.
+pub(crate) fn batch_holds(records: &Records, record_bytes: u32) -> bool {
+    let largest = LARGEST.load(std::sync::atomic::Ordering::Relaxed);
+    holds(batch_room(records), record_bytes, largest)
+}
+
+/// [`batch_holds`] for `room` bytes, the largest record so far having asked for `largest` groups:
+/// always in a full half; in a smaller one where a quarter more groups than that fit, and at least
+/// 2,560 (the largest records players' cards met had 1,500 to 2,900).
+fn holds(room: u64, record_bytes: u32, largest: u32) -> bool {
+    let groups = (u64::from(largest) * 5 / 4).clamp(2_560, 4_096);
+    room >= HALF || groups * u64::from(record_bytes) <= room
 }
 
 /// The bytes of the records' buffer one batch has: a half with [`halves_on`].
@@ -609,6 +664,34 @@ mod tests {
     use super::*;
 
     const ROOM: u64 = 128 << 20;
+
+    #[test]
+    fn only_a_4_gb_card_gets_smaller_halves_and_fewer_records_a_batch() {
+        use crate::cardmem::CardSize::{Gb4, Gb6, Gb8, Larger};
+        for size in [Gb6, Gb8, Larger] {
+            assert_eq!(half_for(None, size), 128 << 20);
+        }
+        assert_eq!(half_for(None, Gb4), 64 << 20);
+        // Asked for: on any card.
+        assert_eq!(half_for(Some(128), Gb4), 128 << 20);
+        assert_eq!(half_for(Some(64), Larger), 64 << 20);
+        assert_eq!(half_for(Some(1), Gb4), 16 << 20);
+        assert_eq!([128 << 20, 64 << 20, 32 << 20, 16 << 20].map(|h| batch_for(None, h)), [128, 32, 16, 8]);
+        assert_eq!(batch_for(None, 1 << 30), 128);
+        assert_eq!(batch_for(Some(128), 64 << 20), 128);
+        assert_eq!(batch_for(Some(0), 64 << 20), 0);
+    }
+
+    #[test]
+    fn a_record_too_large_for_a_small_half_runs_alone() {
+        // A full half takes every record, as before.
+        assert!(holds(128 << 20, 64 << 10, 4_096));
+        // In 64 MB: records of 16 KB a group up to 4,096 groups, of 24 KB while none was large.
+        assert!(holds(64 << 20, 16 << 10, 4_562));
+        assert!(holds(64 << 20, 24 << 10, 1_500));
+        assert!(!holds(64 << 20, 24 << 10, 2_900));
+        assert!(!holds(64 << 20, 32 << 10, 0));
+    }
 
     /// What a batch of `n` records asks for where a full one of 128 asks for `full`.
     fn run(sizer: &mut Sizer, frames: std::ops::Range<u64>, full: u64) -> usize {

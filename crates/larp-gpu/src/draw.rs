@@ -7324,7 +7324,7 @@ impl State {
         let (Some(table), Some(buffer)) = (crate::meshrecords::direct_args(), crate::meshrecords::records()) else {
             return false;
         };
-        let per_part = (buffer.bytes / u64::from(r.record_bytes.max(1))).min(65_535) as u32;
+        let per_part = (crate::meshrecords::batch_room(buffer) / u64::from(r.record_bytes.max(1))).min(65_535) as u32;
         if x > per_part.min(crate::indirect::most_record_groups()) {
             return false;
         }
@@ -7960,7 +7960,11 @@ impl State {
         let Some(buffer) = crate::meshrecords::records() else {
             return false;
         };
-        if max == 1 && !r.indexed && crate::meshrecords::batch_size() > 0 {
+        if max == 1
+            && !r.indexed
+            && crate::meshrecords::batch_size() > 0
+            && crate::meshrecords::batch_holds(buffer, r.record_bytes)
+        {
             return self.defer_mesh(list, p, r, src, count, stride);
         }
         crate::meshsteps::reason(crate::meshsteps::Ctr::R_NONBATCH);

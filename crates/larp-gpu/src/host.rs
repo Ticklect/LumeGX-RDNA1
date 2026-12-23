@@ -14215,6 +14215,7 @@ impl HostList {
                 let asked = u64::from(words.add(11).read_volatile()) << 8;
                 MESH_GROUPS[3].fetch_max(asked, Ordering::Relaxed);
                 crate::meshrecords::asked(asked);
+                crate::meshrecords::groups_asked(largest);
                 for k in 0..12 {
                     words.add(k).write_volatile(0);
                 }
