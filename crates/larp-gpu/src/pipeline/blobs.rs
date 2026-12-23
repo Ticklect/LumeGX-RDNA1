@@ -40,7 +40,7 @@
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -545,7 +545,38 @@ fn on_disk(name: &str) -> bool {
     if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
         return true;
     }
-    entries().is_some_and(|dir| std::fs::metadata(path_of(&dir, name)).is_ok_and(|m| m.len() > HEADER as u64))
+    static LISTED: [OnceLock<HashSet<u128>>; 256] = [const { OnceLock::new() }; 256];
+    entries().is_some_and(|dir| {
+        listed_in(&LISTED, &dir, name)
+            || std::fs::metadata(path_of(&dir, name)).is_ok_and(|m| m.len() > HEADER as u64)
+    })
+}
+
+/// Whether the entry named `name` was in its folder when that was first asked about, which is
+/// listed then, once: a start after the first asks for every listed pipeline the title has not
+/// drawn (54,000 of 88,500), and a file opened for each was 40% of the pipeline threads' time.
+/// Entries are never taken away during a run, only replaced; one written since is not in the
+/// list, and `false` here says nothing of it.
+fn listed_in(folders: &[OnceLock<HashSet<u128>>; 256], dir: &Path, name: &str) -> bool {
+    let (Some(Ok(folder)), Ok(entry)) = (name.get(..2).map(|f| usize::from_str_radix(f, 16)), u128::from_str_radix(name, 16))
+    else {
+        return false;
+    };
+    name.len() == 32
+        && folders[folder]
+            .get_or_init(|| {
+                let Ok(files) = std::fs::read_dir(dir.join(&name[..2])) else { return HashSet::new() };
+                files
+                    .map_while(Result::ok)
+                    // (the size comes with the listing on Windows)
+                    .filter(|f| f.metadata().is_ok_and(|m| m.is_file() && m.len() > HEADER as u64))
+                    .filter_map(|f| {
+                        let rest = f.file_name().into_string().ok().filter(|rest| rest.len() == 30)?;
+                        u128::from_str_radix(&format!("{}{rest}", &name[..2]), 16).ok()
+                    })
+                    .collect()
+            })
+            .contains(&entry)
 }
 
 /// What [`read`] found for a pipeline.
@@ -1079,6 +1110,64 @@ mod tests {
         assert!(Arc::ptr_eq(&queued["k"], &repair));
         forget_current(&mut queued, "k", &repair);
         assert!(queued.is_empty());
+    }
+
+    #[test]
+    fn a_folder_listed_once_has_its_whole_entries_and_no_other() {
+        let dir = std::env::temp_dir().join(format!("larp-blobs-listed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let name = |n: u32| format!("ab{n:030x}");
+        let put = |name: &str, len: usize| {
+            let path = path_of(&dir, name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, vec![0u8; len]).unwrap();
+        };
+        put(&name(1), HEADER + 1);
+        put(&name(2), HEADER); // no blob after its header
+        std::fs::write(path_of(&dir, &name(3)).with_extension("tmp"), vec![0u8; HEADER + 1]).unwrap();
+        let folders = [const { OnceLock::new() }; 256];
+        assert!(listed_in(&folders, &dir, &name(1)));
+        assert!(!listed_in(&folders, &dir, &name(2)));
+        assert!(!listed_in(&folders, &dir, &name(3)));
+        // Another folder's, one there is no folder of, and names that are none.
+        assert!(!listed_in(&folders, &dir, &format!("ac{:030x}", 1)));
+        assert!(!listed_in(&folders, &dir, "ab"));
+        assert!(!listed_in(&folders, &dir, ""));
+        // Written after the listing: left to the look at the file itself.
+        put(&name(4), HEADER + 1);
+        assert!(!listed_in(&folders, &dir, &name(4)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Times both looks at a real folder of entries: `LARP_TEST_BLOBS=<folder>`.
+    #[test]
+    #[ignore = "needs a folder of entries"]
+    fn listing_agrees_with_a_look_at_each_file() {
+        let dir = PathBuf::from(std::env::var("LARP_TEST_BLOBS").expect("LARP_TEST_BLOBS"));
+        let mut names: Vec<String> = Vec::new();
+        for folder in std::fs::read_dir(&dir).unwrap().flatten().filter(|f| f.path().is_dir()) {
+            let first = folder.file_name().into_string().unwrap();
+            names.extend(std::fs::read_dir(folder.path()).unwrap().flatten().map(|f| format!("{first}{}", f.file_name().to_str().unwrap())));
+        }
+        names.sort_by_key(|n| n.get(2..).map(str::to_owned)); // (across the folders, as they are asked for)
+        let threads = 15;
+        let time = |look: &(dyn Fn(&str) -> bool + Sync)| {
+            let began = Instant::now();
+            let found: usize = std::thread::scope(|s| {
+                let parts: Vec<_> = (0..threads)
+                    .map(|t| s.spawn({ let names = &names; move || names.iter().skip(t).step_by(threads).filter(|n| look(n)).count() }))
+                    .collect();
+                parts.into_iter().map(|p| p.join().unwrap()).sum()
+            });
+            (found, began.elapsed())
+        };
+        let each = |n: &str| n.len() == 32 && std::fs::metadata(path_of(&dir, n)).is_ok_and(|m| m.len() > HEADER as u64);
+        for _ in 0..3 {
+            let folders = [const { OnceLock::new() }; 256];
+            let (listed, each) = (time(&|n| listed_in(&folders, &dir, n)), time(&each));
+            println!("{} files: listed {listed:?}, each opened {each:?}", names.len());
+            assert_eq!(listed.0, each.0);
+        }
     }
 
     #[test]
