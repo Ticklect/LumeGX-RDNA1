@@ -541,10 +541,8 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
     OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
 }
 
-/// What waits for the submission about to start, in order.
-pub(crate) fn take() -> Vec<Op> {
-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
-}
+mod held;
+pub(crate) use held::take;
 
 /// The record of `handle`, or the premise its use breaks: not of a
 /// handle's shape or never handed out ([`UNKNOWN`]), released ([`STALE`]).
@@ -989,7 +987,8 @@ fn make_here(hosted: &Hosted, uploaded: bool) {
         !off
     });
     if on && uploaded {
-        // (None: the host had no memory for it. The drain finds the same.)
+        // (None: the host had no memory for it. The drains hold its copies
+        // until it is made, `held`.)
         let _ = hosted.texture(crate::texevents::Maker::Thread);
     }
 }

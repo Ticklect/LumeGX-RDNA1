@@ -184,15 +184,15 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
 
 /// A host texture of `desc` (the host's layout) in `state`, placed in a
 /// piece of a heap of the allocator's (module comment: whether one may be
-/// made for it), and the bytes it takes there. `None`, said once, if the
-/// allocator or the host refuses it.
+/// made for it), and the bytes it takes there. The host's error, said once,
+/// if it refuses it; no error: there is no allocator.
 #[track_caller]
 pub(crate) fn texture(
     host: &crate::host::Host,
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
-) -> Option<(ID3D12Resource, u64)> {
-    let allocator = allocator(host)?;
+) -> Result<(ID3D12Resource, u64), Option<windows::core::Error>> {
+    let allocator = allocator(host).ok_or(None)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
     // (Held as growing until this returns: the heap is in the allocator's count by then.)
@@ -221,8 +221,11 @@ pub(crate) fn texture(
                 "placed textures: a host texture could not be placed in a heap: none is made (said once)"
             );
         });
-        return None;
+        let error = windows::core::Error::from(made);
+        crate::shortmem::refused(crate::shortmem::Of::Card, block(), &error);
+        return Err(Some(error));
     }
+    crate::shortmem::granted(crate::shortmem::Of::Card, bytes);
     match how & 3 {
         1 => crate::cardmem::add(crate::cardmem::PAST_TARGET, 1),
         2 => crate::cardmem::add(crate::cardmem::OWN_HEAP, 1),
@@ -235,7 +238,13 @@ pub(crate) fn texture(
     }
     crate::made::at("texture placed in a heap", bytes);
     // SAFETY: a reference the call gave us.
-    Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
+    Ok((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
+}
+
+/// Whether a texture the host refused may be asked for again now: it may
+/// take a new heap.
+pub(crate) fn may_ask() -> bool {
+    crate::shortmem::may_ask(crate::shortmem::Of::Card, block())
 }
 
 /// The bytes of the heaps on the card and, of them, those in pieces taken

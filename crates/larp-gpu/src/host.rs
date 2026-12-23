@@ -8736,13 +8736,17 @@ impl Host {
             let mut seen = std::collections::BTreeSet::new();
             // (Each with its texture, made here if neither the texture
             // thread nor a slot needed it yet; one the host had no memory
-            // for has no copy and no state.)
+            // for has no copy and no state, and is not made here: a retry
+            // makes it with its bytes.)
             let textures: Vec<(&crate::texevents::Hosted, &ID3D12Resource)> = drained
                 .uploads
                 .iter()
                 .map(|u| &*u.hosted)
                 .filter(|h| seen.insert(std::ptr::from_ref(*h) as usize))
-                .filter_map(|h| Some((h, h.texture(crate::texevents::Maker::Drain)?)))
+                .filter_map(|h| {
+                    let texture = if h.refused() { h.made() } else { h.texture(crate::texevents::Maker::Drain) };
+                    Some((h, texture?))
+                })
                 .collect();
             let to_copy: Vec<D3D12_RESOURCE_BARRIER> = textures
                 .iter()
@@ -8982,6 +8986,7 @@ impl Host {
             {
                 crate::stutter::add(crate::stutter::Work::Behind, us);
             }
+            crate::texevents::handle_filled(*handle, hosted);
             // A loaded handle's upload is on the queue ahead of anything
             // sent from here on (`crate::mips::level_image`): in the sends
             // ahead, once those are on the queue ([`Host::ahead_send`]);
