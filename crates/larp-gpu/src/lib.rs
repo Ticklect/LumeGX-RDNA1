@@ -119,6 +119,7 @@ mod copystat;
 #[cfg(feature = "diagnostics")]
 pub use copystat::Counting;
 mod insist;
+mod madeonce;
 mod aheadlist;
 mod lostlist;
 pub use insist::Insisting;

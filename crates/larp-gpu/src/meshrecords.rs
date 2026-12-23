@@ -13,6 +13,9 @@
 
 use std::sync::OnceLock;
 
+use crate::madeonce::{MadeOnce, Not};
+use crate::shortmem::Of;
+
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
@@ -39,22 +42,24 @@ unsafe impl Sync for DirectArgs {}
 
 /// The [`DirectArgs`] table. `LARP_MESH_DIRECT_BATCH=0` turns direct dispatch batching off.
 pub(crate) fn direct_args() -> Option<&'static DirectArgs> {
-    static MADE: OnceLock<Option<DirectArgs>> = OnceLock::new();
-    MADE.get_or_init(|| {
+    static MADE: MadeOnce<DirectArgs> = MadeOnce::new();
+    let size = u64::from(DIRECT_ROWS) * 12;
+    MADE.get_or_try("mesh records' direct dispatch arguments", Of::Pc, size, || {
         if std::env::var("LARP_MESH_DIRECT_BATCH").is_ok_and(|v| v.trim() == "0") {
-            return None;
+            return Err(Not::Off);
         }
-        let host = crate::host::host()?;
-        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, u64::from(DIRECT_ROWS) * 12)?;
+        let host = crate::host::host().ok_or(Not::Off)?;
+        let (buffer, data) = host
+            .upload_buffer(crate::hostmem::Pool::Upload, size)
+            .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY))?;
         crate::host::name(&buffer, || "mesh records: direct dispatch arguments".to_owned());
         // SAFETY: `data` maps the whole new buffer, DIRECT_ROWS rows of three u32.
         let rows = unsafe { std::slice::from_raw_parts_mut(data.cast::<u32>(), DIRECT_ROWS as usize * 3) };
         for (k, row) in rows.chunks_exact_mut(3).enumerate() {
             row.copy_from_slice(&[k as u32, 1, 1]);
         }
-        Some(DirectArgs(buffer))
+        Ok(DirectArgs(buffer))
     })
-    .as_ref()
 }
 
 /// Bytes of the whole buffer (both halves with [`halves_on`]).
@@ -84,10 +89,10 @@ fn half_bytes() -> u64 {
 
 /// The records' buffer, made on first use; none if the host gives no memory for it (said once).
 pub(crate) fn records() -> Option<&'static Records> {
-    static MADE: OnceLock<Option<Records>> = OnceLock::new();
-    MADE.get_or_init(|| {
-        let host = crate::host::host()?;
-        let size = bytes();
+    static MADE: MadeOnce<Records> = MadeOnce::new();
+    let size = bytes();
+    MADE.get_or_try("mesh records' buffer", Of::Card, size, || {
+        let host = crate::host::host().ok_or(Not::Off)?;
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -113,22 +118,16 @@ pub(crate) fn records() -> Option<&'static Records> {
                 &mut made,
             )
         };
-        let buffer = match (r, made) {
-            (Ok(()), Some(b)) => b,
-            (r, _) => {
-                tracing::warn!(error = ?r.err(), size, "mesh records: no buffer, mesh dispatches are dropped");
-                return None;
-            }
-        };
+        r?;
+        let buffer = made.ok_or(Not::Off)?;
         crate::hostmem::committed(crate::hostmem::Pool::Bind, &heap, &buffer);
         crate::host::note_buffer("mesh records", &buffer, size);
         crate::host::name(&buffer, || "mesh records".to_owned());
         // SAFETY: a plain query of a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         tracing::info!(mib = size >> 20, "mesh records: buffer made");
-        Some(Records { buffer, gpu, bytes: size })
+        Ok(Records { buffer, gpu, bytes: size })
     })
-    .as_ref()
 }
 
 /// Whether parts of mesh dispatches take places of their own in the records' buffer
@@ -199,10 +198,10 @@ fn index_bytes() -> u64 {
 /// compute pass writes it as an unordered access view, its draw reads it as the index buffer,
 /// and the dispatch leaves it common again ([`transition`]).
 pub(crate) fn indices() -> Option<&'static Records> {
-    static MADE: OnceLock<Option<Records>> = OnceLock::new();
-    MADE.get_or_init(|| {
-        let host = crate::host::host()?;
-        let size = index_bytes();
+    static MADE: MadeOnce<Records> = MadeOnce::new();
+    let size = index_bytes();
+    MADE.get_or_try("mesh records' index list buffer", Of::Card, size, || {
+        let host = crate::host::host().ok_or(Not::Off)?;
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -227,22 +226,16 @@ pub(crate) fn indices() -> Option<&'static Records> {
                 &mut made,
             )
         };
-        let buffer = match (r, made) {
-            (Ok(()), Some(b)) => b,
-            (r, _) => {
-                tracing::warn!(error = ?r.err(), size, "mesh records: no index list buffer, mesh dispatches that write one are dropped");
-                return None;
-            }
-        };
+        r?;
+        let buffer = made.ok_or(Not::Off)?;
         crate::hostmem::committed(crate::hostmem::Pool::Bind, &heap, &buffer);
         crate::host::note_buffer("mesh record indices", &buffer, size);
         crate::host::name(&buffer, || "mesh record indices".to_owned());
         // SAFETY: a plain query of a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         tracing::info!(mib = size >> 20, "mesh records: index list buffer made");
-        Some(Records { buffer, gpu, bytes: size })
+        Ok(Records { buffer, gpu, bytes: size })
     })
-    .as_ref()
 }
 
 /// A transition of `r`'s buffer, whole, from `before` to `after` (`None` if they are the same).

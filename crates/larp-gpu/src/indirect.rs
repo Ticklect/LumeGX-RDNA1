@@ -528,16 +528,8 @@ unsafe impl Send for Clamp {}
 unsafe impl Sync for Clamp {}
 
 fn clamp() -> Option<&'static Clamp> {
-    static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
-    CLAMP
-        .get_or_init(|| match make() {
-            Ok(c) => Some(c),
-            Err(e) => {
-                tracing::warn!(error = %e, "no argument clamp: indirect execution dropped");
-                None
-            }
-        })
-        .as_ref()
+    static CLAMP: crate::madeonce::MadeOnce<Clamp> = crate::madeonce::MadeOnce::new();
+    CLAMP.get_or_try("the argument clamp of indirect execution", crate::shortmem::Of::Pc, 1 << 16, || Ok(make()?))
 }
 
 /// The clamp's pipeline: one of our own that any run can make, for what
@@ -768,9 +760,9 @@ pub(crate) fn mesh_place(k: Option<usize>) -> Option<u64> {
 /// The batched records' allocation words (words 0 and 1: what of the ring a
 /// batch has taken and asked for, in 256 bytes), made on first use: 64 KiB, zeroed by D3D12.
 fn alloc_gpu() -> Option<u64> {
-    static MADE: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
-    MADE.get_or_init(|| {
-        let host = host()?;
+    static MADE: crate::madeonce::MadeOnce<(ID3D12Resource, u64)> = crate::madeonce::MadeOnce::new();
+    MADE.get_or_try("mesh records' batch allocation", crate::shortmem::Of::Card, 1 << 16, || {
+        let host = host().ok_or(crate::madeonce::Not::Off)?;
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -788,13 +780,13 @@ fn alloc_gpu() -> Option<u64> {
         let r = unsafe {
             host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
         };
-        let buffer = r.ok().and(made)?;
+        r?;
+        let buffer = made.ok_or(crate::madeonce::Not::Off)?;
         crate::host::name(&buffer, || "mesh records' batch allocation".to_owned());
         // SAFETY: a plain query of a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        Some((buffer, gpu))
+        Ok((buffer, gpu))
     })
-    .as_ref()
     .map(|(_, gpu)| *gpu)
 }
 
