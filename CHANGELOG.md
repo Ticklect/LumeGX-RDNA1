@@ -27,6 +27,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Threads no longer wait for one another's copies when the game updates its buffers**: each copies its own bytes to the card's side at the same time as the others, and a submission waits for the copies it takes alone. The gain in the game is not measured yet.
 - **A full pool of streamed data holds up the other threads less.** The game asks again and again for what does not fit, up to 36 million times a minute in our tests; those retries no longer take the lock that giving memory back needs too. The gain in the game is not measured yet.
 - **A full graphics card gets back memory that lay unused between textures** (`LARP_TEXHEAP_COMPACT`, `0` turns it off). On cards with less than 10 GB, LumeGX takes memory for the game's textures in blocks of 32 MB, and a block with one small texture left in it could not be given back: some 450 MB on a full 8 GB card. Now the textures left behind are moved together, a few each frame, and the empty blocks go back. A full card means stutter and blurry textures. Tested on the card without the game; the gain in play is not measured yet. (The approach is from larp's MrHumanRebel branch and from vodka.)
+- **Videos play with less strain on processors whose cores are all alike**, such as a six-core i5-10600K: the video player's threads all ran on one processor thread there, as the game asks it of the console. They now share the processor. (By Ticklect.) Not tried in the game yet.
+- **Less memory and less waiting while textures are read from the drive**: a packed texture is unpacked a piece at a time, where each worker took up to 32 MB for a large one, and a read wakes one worker, not all of them. (By Ticklect.) The gain in the game is not measured yet.
+- **LumeGX's lighting without ray tracing reads less for the same picture**: its light for rooms, its sky and its short histories skip what would change nothing. (By Ticklect.) The gain in the game is not measured yet.
+- **On a full graphics card, memory for uploads is no longer given up and taken again with every burst.** (By Ticklect.)
 
 ### Game
 
@@ -139,6 +143,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Mouse movement made during a hitch** of up to a quarter of a second is no longer lost.
 - **Frame generation turns itself off while Windows is almost out of memory** (less than 1 GB of RAM and page file together left), and comes back by itself when there is room again (`LARP_FG_LEAST_COMMIT`). AMD's library does not check whether it got the memory it asks for, and closed the game when it had not. The F10 menu and the log say when it is off for this.
 - **Fewer crashes when the PC runs out of memory**: LumeGX's own threads now take the memory for their stack as they start. Before, Windows could refuse it in the middle of play, which ended the game with a stack overflow.
+- **Textures no longer stay missing after a moment short of memory.** A texture Windows or the card had no memory for stayed black, blurred or invisible until the game loaded it anew. LumeGX now asks for it again, at once and then every few seconds, and shows it as soon as it is there. (After Ticklect.) Not tried in the game yet.
+- **Models and all other work the card decides on itself no longer stay missing for the whole session** when the memory for it was refused once, on cards without mesh shaders most of all. (By Ticklect.)
+- **A piece of a model that cannot be read no longer shows as spikes across the picture**: it is empty until it can be. (By Ticklect.)
+- **A read error no longer empties LumeGX's cache of unpacked textures.** (By Ticklect.)
+- **On cards that share memory between render targets, less of it stays taken after a change of settings.** A picture made just as the game set its targets up anew kept the old memory. (By Ticklect.)
+- **When Windows refuses memory, LumeGX also gives back what a load left in the lists for the card**, and the game's own small allocations are asked of Windows a second way before they fail. (After Ticklect.)
 
 ### Logs and reports
 
@@ -154,6 +164,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Each entry in `crashes.log` says which build wrote it**: LumeGX's version and commit, the run and its log, the card and its driver.
 - **The report of a lost graphics card tells more about a texture that was already given back**: where the game last showed it, which of its command lists used it last, and when it was let go. Only while the detailed graphics diagnostics are on, as they are by themselves after such a crash.
 - **Every wait of a second or more for a shader is named in the log**, however many came before it, and one that is still going on is named after 10 seconds.
+- **The log names the size and the memory left when the game asks for memory and gets none**, which often ends in a crash at a small fixed address. (By Ticklect.)
 
 ### Launcher
 
