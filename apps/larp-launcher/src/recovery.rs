@@ -79,9 +79,120 @@ pub fn hold(dir: &Path, wait: Duration) -> Result<Option<fs::File>> {
 }
 
 /// Whether the release's own files are not all there (an antivirus took some): the same version
-/// can be put there again.
+/// can be put there again. So it can where `larp.exe` is another release's.
 pub fn damaged(root: &Root) -> bool {
-    root.packaged && validate(&root.dir, &root.version).is_err()
+    root.packaged && (validate(&root.dir, &root.version).is_err() || foreign_larp(root).is_some())
+}
+
+/// The version and commit an executable of ours names in it (`LUMEGX_BUILD`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Build {
+    version: String,
+    commit: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Found {
+    Of(Build),
+    /// It names none: up to 1.0.11 `larp.exe` did not.
+    Unnamed,
+    /// No file, no executable, or not readable: nothing can be said.
+    Unread,
+}
+
+/// This launcher's own, as [`find_build`] finds it in the file.
+const OURS: &str = env!("LUMEGX_BUILD");
+/// The last release whose `larp.exe` names no build.
+const LAST_UNNAMED: (u32, u32, u32) = (1, 0, 11);
+
+/// `LumeGX <version> (commit <commit>)` in a program's bytes.
+fn find_build(bytes: &[u8]) -> Option<Build> {
+    const NAME: &[u8] = b"LumeGX ";
+    const COMMIT: &[u8] = b" (commit ";
+    let word = |b: &[u8]| {
+        let plain = !b.is_empty() && b.iter().all(|c| c.is_ascii_alphanumeric() || b".-+".contains(c));
+        plain.then(|| String::from_utf8_lossy(b).into_owned())
+    };
+    let mut from = 0;
+    while let Some(at) = bytes[from..].windows(COMMIT.len()).position(|w| w == COMMIT).map(|i| from + i) {
+        from = at + COMMIT.len();
+        let before = &bytes[at.saturating_sub(48)..at];
+        let after = &bytes[from..bytes.len().min(from + 48)];
+        if let Some(name) = before.windows(NAME.len()).rposition(|w| w == NAME)
+            && let Some(version) = word(&before[name + NAME.len()..])
+            && let Some(commit) = after.iter().position(|&c| c == b')').and_then(|end| word(&after[..end]))
+        {
+            return Some(Build { version, commit });
+        }
+    }
+    None
+}
+
+/// Read from the file (some 20 MB): nothing is started for it.
+fn build_of(exe: &Path) -> Found {
+    match fs::read(exe) {
+        Ok(bytes) if bytes.starts_with(b"MZ") => find_build(&bytes).map_or(Found::Unnamed, Found::Of),
+        _ => Found::Unread,
+    }
+}
+
+/// The version of the folder's `larp.exe` where it is not the one `VERSION` names.
+fn foreign_larp(root: &Root) -> Option<String> {
+    // (No VERSION: `validate`'s to find.)
+    let named = update::from_tag(&root.version).filter(|_| root.version != "0.0.0")?.version;
+    match build_of(&root.layer.as_ref()?.exe) {
+        Found::Of(b) => (b.version != root.version).then_some(b.version),
+        Found::Unnamed => (named > LAST_UNNAMED).then(unnamed),
+        Found::Unread => None,
+    }
+}
+
+/// How a version that is not named is shown, in every language.
+fn unnamed() -> String {
+    let (a, b, c) = LAST_UNNAMED;
+    format!("\u{2264} {a}.{b}.{c}")
+}
+
+/// A release folder that holds files of two releases (one unpacked in part, say): its files with
+/// the release each is of, a line each. `launcher` is this program's file. Not said of a build
+/// tree, nor of two builds of one version: [`build_note`] is for those.
+pub fn two_releases(root: &Root, launcher: &Path) -> Option<String> {
+    let layer = root.layer.as_ref().filter(|_| root.packaged)?;
+    let larp = match build_of(&layer.exe) {
+        Found::Of(b) => b.version,
+        Found::Unnamed => unnamed(),
+        Found::Unread => return None,
+    };
+    // The file, not this process: an update may have replaced it since. (A launcher with releases
+    // of its own has no version to compare.)
+    let ours = match build_of(launcher) {
+        Found::Of(b) if update::PUBLISHER.is_none() => Some(b.version),
+        _ => None,
+    };
+    if foreign_larp(root).is_none() && ours.as_ref().is_none_or(|v| *v == larp) {
+        return None;
+    }
+    let mut list = vec![format!("bin\\larp.exe: {larp}")];
+    if let Some(v) = ours {
+        list.insert(0, format!("{}: {v}", launcher.file_name().unwrap_or_default().to_string_lossy()));
+    }
+    if root.version != "0.0.0" {
+        list.push(format!("VERSION: {}", root.version));
+    }
+    Some(list.join("\n"))
+}
+
+/// The line for `play.log` where `larp.exe` is not of this launcher's build, of whatever folder:
+/// also two builds of one version, as while working on LumeGX.
+pub fn build_note(larp: &Path) -> Option<String> {
+    let ours = find_build(OURS.as_bytes())?;
+    let theirs = match build_of(larp) {
+        Found::Of(b) if b.version == ours.version && (b.commit == ours.commit || b.commit == "unknown" || ours.commit == "unknown") => return None,
+        Found::Of(b) => format!("is LumeGX {} (commit {})", b.version, b.commit),
+        Found::Unnamed => "names no build (1.0.11 or older)".to_owned(),
+        Found::Unread => "could not be read for its build".to_owned(),
+    };
+    Some(format!("launcher       warning: larp.exe {theirs}, the launcher is {OURS}"))
 }
 
 /// The player's own files and folders, beside the release's: an update never brings them.
@@ -759,6 +870,91 @@ mod recovery_tests {
         }
         assert_eq!(read("bin/mine.dll").as_deref(), Some("local"));
         validate(&dir, "1.0.7")
+    }
+
+    /// A program that names its build; none for one that names nothing.
+    fn program(build: Option<&str>) -> Vec<u8> {
+        let mut b = b"MZ\0 (commit of nothing) LumeGX (commit x) ".to_vec();
+        b.extend(build.unwrap_or("of old").bytes());
+        b.extend(b"\x18build          unknown (");
+        b
+    }
+
+    #[test]
+    fn a_folder_with_files_of_two_releases_is_told() -> Result<()> {
+        let t = Sandbox::new()?;
+        let of = |v: &str| Some(format!("LumeGX {v} (commit 0123456789ab)"));
+        let told = |larp: &str, version: &str| Some(format!("Launcher.exe: 1.0.13\nbin\\larp.exe: {larp}\nVERSION: {version}"));
+        let old = "\u{2264} 1.0.11";
+        // VERSION, larp.exe, launcher; what is said of them, and whether a repair is offered.
+        for (n, (version, larp, launcher, said, repair)) in [
+            ("1.0.13", of("1.0.13"), of("1.0.13"), None, false),
+            // Another commit of the same version: a build of ours, not another release.
+            ("1.0.13", Some("LumeGX 1.0.13 (commit unknown)".into()), of("1.0.13"), None, false),
+            ("1.0.13", of("1.0.12"), of("1.0.13"), told("1.0.12", "1.0.13"), true),
+            ("1.0.13", None, of("1.0.13"), told(old, "1.0.13"), true),
+            // Only the launcher is new.
+            ("1.0.9", None, of("1.0.13"), told(old, "1.0.9"), false),
+            ("1.0.13-beta.1", of("1.0.13-beta.1"), of("1.0.13-beta.1"), None, false),
+            ("1.0.13", of("1.0.13-beta.1"), of("1.0.13"), told("1.0.13-beta.1", "1.0.13"), true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = t.package(&format!("mix-{n}"), version)?;
+            fs::write(dir.join("bin/larp.exe"), program(larp.as_deref()))?;
+            let exe = dir.join("Launcher.exe");
+            fs::write(&exe, program(launcher.as_deref()))?;
+            let root = Root::at(&dir);
+            if update::PUBLISHER.is_none() {
+                assert_eq!(two_releases(&root, &exe), said, "{n}");
+            }
+            assert_eq!(damaged(&root), repair, "{n}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_program_that_cannot_be_read_and_a_build_tree_do_not_stop_play() -> Result<()> {
+        let t = Sandbox::new()?;
+        let ours = find_build(OURS.as_bytes()).context("the launcher's own build")?;
+        let dir = t.package("unread", "1.0.13")?;
+        let exe = dir.join("Launcher.exe");
+        fs::write(&exe, program(Some("LumeGX 1.0.13 (commit 0123456789ab)")))?;
+        // No executable, and one another program holds.
+        assert_eq!(two_releases(&Root::at(&dir), &exe), None);
+        assert!(build_note(&dir.join("bin/larp.exe")).is_some_and(|n| n.contains("could not be read")));
+        fs::write(dir.join("bin/larp.exe"), program(None))?;
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _held = fs::OpenOptions::new().read(true).share_mode(0).open(dir.join("bin/larp.exe"))?;
+            assert_eq!(two_releases(&Root::at(&dir), &exe), None);
+            assert!(!damaged(&Root::at(&dir)));
+        }
+        // A build tree: the log's line only, for another commit too.
+        let dev = t.0.join("target").join("release");
+        fs::create_dir_all(&dev)?;
+        let larp = dev.join("larp.exe");
+        let named = |version: &str, commit: &str| program(Some(&format!("LumeGX {version} (commit {commit})")));
+        for (bytes, said) in [
+            (named(&ours.version, &ours.commit), None),
+            (named(&ours.version, "unknown"), None),
+            (named("1.0.1", &ours.commit), Some("is LumeGX 1.0.1 (commit ")),
+            (program(None), Some("1.0.11 or older")),
+        ] {
+            fs::write(&larp, bytes)?;
+            let root = Root::at(&dev);
+            assert!(!root.packaged && root.layer.is_some());
+            assert_eq!(two_releases(&root, &exe), None);
+            let note = build_note(&larp);
+            assert_eq!(note.is_some(), said.is_some(), "{note:?}");
+            assert!(said.is_none_or(|s| note.as_ref().is_some_and(|n| n.contains(s) && n.contains(OURS))), "{note:?}");
+        }
+        if ours.commit != "unknown" {
+            fs::write(&larp, named(&ours.version, "0123456789ab"))?;
+            assert!(build_note(&larp).is_some_and(|n| n.contains("(commit 0123456789ab)")));
+        }
+        Ok(())
     }
 
     #[test]

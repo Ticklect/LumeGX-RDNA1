@@ -1509,6 +1509,9 @@ pub fn start(s: &mut Settings, layer: &Layer) -> anyhow::Result<std::process::Ch
     let mut err = std::fs::File::create(logs.join("play.log"))?;
     // What was chosen, at the head of the log; the game writes on behind it.
     let _ = std::io::Write::write_fmt(&mut err, format_args!("{}\n", disclosure(s, layer)));
+    if let Some(note) = crate::recovery::build_note(&layer.exe) {
+        let _ = std::io::Write::write_fmt(&mut err, format_args!("{note}\n"));
+    }
     if let Some(note) = budget_note(s) {
         let _ = std::io::Write::write_fmt(&mut err, format_args!("{note}\n"));
     }

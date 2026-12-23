@@ -3,6 +3,9 @@
 //! SDK's `rc.exe` and linked into the executable. Without `rc.exe` the launcher is built with
 //! neither (a warning says so).
 
+#[path = "../larp/build_id.rs"]
+mod build_id;
+
 use std::path::{Path, PathBuf};
 
 fn main() {
@@ -10,6 +13,7 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/vista.ico");
     println!("cargo:rerun-if-changed=../../VERSION");
     println!("cargo:rerun-if-env-changed=RC_EXE");
+    build_id::set();
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }

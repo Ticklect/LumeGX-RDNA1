@@ -230,6 +230,8 @@ enum Then {
     Reco(Vec<(&'static str, String)>),
     /// PLAY again from its check number `n` (see [`App::play`]).
     Play(u8),
+    /// The start with files of two releases in the folder all the same.
+    MixedAnyway,
     /// This folder's game left running (`pids`), ended; then PLAY goes on.
     EndGame(Vec<u32>),
     /// NVIDIA's shader heap: set (true) or declined; then PLAY goes on.
@@ -338,6 +340,8 @@ pub struct App {
     swaps: Vec<(deps::Set, deps::Swap)>,
     swaps_rx: Option<Receiver<Vec<(deps::Set, deps::Swap)>>>,
     reco_pending_first: bool,
+    /// PLAY goes on though the folder holds files of two releases: the player said so.
+    mixed_ok: bool,
     /// The questions and notes waiting, the first one shown.
     dialogs: VecDeque<Dialog>,
     /// The folder picker's answer, while it is open (on a thread of its own).
@@ -462,6 +466,7 @@ impl App {
             swaps: Vec::new(),
             swaps_rx: Self::check_swaps(&root),
             reco_pending_first: first_open,
+            mixed_ok: false,
             dialogs: VecDeque::new(),
             folder_rx: None,
             share_rx: None,
@@ -705,6 +710,10 @@ impl App {
             Then::Update(rel) => self.begin_update(rel, false),
             Then::ClearCache => self.start_task(Work::ClearCache),
             Then::Profile16 => self.s.apply_16gb(play::dlss_runs(self.root.layer.as_ref())),
+            Then::MixedAnyway => {
+                self.mixed_ok = true;
+                self.play(ctx, 0);
+            }
             Then::FilesAnyway(mark) => {
                 self.s.set("files_seen", mark);
                 self.play(ctx, 1);
@@ -1390,6 +1399,21 @@ impl App {
             return;
         }
         let Some(layer) = self.root.layer.clone() else { return };
+        if from == 0
+            && !self.mixed_ok
+            && let Some(files) = std::env::current_exe().ok().and_then(|me| crate::recovery::two_releases(&self.root, &me))
+        {
+            let ask = fmt(
+                self.tr(
+                    "En esta carpeta hay archivos de dos versiones de LumeGX:\n\n{0}\n\nAsí el juego puede no iniciarse o fallar después. Descomprime de nuevo la versión completa sobre esta carpeta y deja que reemplace todos los archivos. Tus partidas y ajustes se quedan.\n\n¿Iniciar igualmente?",
+                    "Esta pasta tem arquivos de duas versões do LumeGX:\n\n{0}\n\nAssim o jogo pode não abrir ou falhar depois. Descompacte de novo a versão completa sobre esta pasta e deixe substituir todos os arquivos. Seus saves e ajustes ficam.\n\nAbrir mesmo assim?",
+                    "This folder holds files of two LumeGX releases:\n\n{0}\n\nThe game may not start like this, or may fail later. Unpack the whole release again over this folder and let it replace every file. Your saves and settings stay.\n\nStart anyway?",
+                ),
+                &[&files],
+            );
+            self.ask(ask, Kind::Warning, Then::MixedAnyway);
+            return;
+        }
         if from == 0 {
             match self.game_state() {
                 GameExe::Ok => {}

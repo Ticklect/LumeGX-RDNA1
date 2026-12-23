@@ -360,7 +360,7 @@ pub static FR: [(&str, &str); 355] = [
     ("world_traffic_note", "Règle la densité des véhicules en circulation et garés. Garder F10 laisse le choix fait en jeu."),
     ("xess_missing", "absent ou incomplet : Obtenir (73 Mo) pour les choix d'upscaler et de génération d'images Intel XeSS"),
 ];
-pub static FR_INLINE: [(&str, &str); 183] = [
+pub static FR_INLINE: [(&str, &str); 186] = [
     ("\n\nSome official data differs at the same or a higher revision. Only confirm if you prefer the SonicRaT progress.", "\n\nCertaines données officielles diffèrent à révision égale ou supérieure. Ne confirmez que si vous préférez la progression SonicRaT."),
     ("\n\nVista will back up the official saves in Vista-Lab\\Backups first. SonicRaT stays unchanged.", "\n\nVista copiera d'abord les sauvegardes officielles dans Vista-Lab\\Backups. SonicRaT reste inchangé."),
     ("  ·  What's new", "  ·  Nouveautés"),
@@ -511,6 +511,9 @@ pub static FR_INLINE: [(&str, &str); 183] = [
     ("They unlock by themselves. Load your save once and the ones it has appear.", "Ils se déverrouillent tout seuls. Chargez votre sauvegarde une fois et ceux qu'elle contient apparaissent."),
     ("This beta reuses memory, skips redundant Direct3D 12 calls and brightens interiors. The team measured 17.73 median FPS on an RX 5700 XT without frame generation. A matched comparison with 1.0.7 is still pending.", "Cette bêta réutilise la mémoire, évite les appels Direct3D 12 redondants et éclaircit les intérieurs. L'équipe a mesuré 17,73 FPS médians sur une RX 5700 XT sans génération d'images. Une comparaison équivalente avec la 1.0.7 reste à faire."),
     ("This branch contains changes beyond the original project. Check the diff and test results before assessing performance.", "Cette branche contient des changements au-delà du projet d'origine. Consultez le diff et les résultats de test avant de juger les performances."),
+    ("This folder holds files of two LumeGX releases:\n\n{0}\n\nDownload version {1} again and put all of its files in place? Your saves and settings stay.", "Ce dossier contient des fichiers de deux versions de LumeGX :\n\n{0}\n\nTélécharger à nouveau la version {1} et mettre tous ses fichiers en place ? Vos sauvegardes et réglages restent."),
+    ("This folder holds files of two LumeGX releases:\n\n{0}\n\nThe game may not start like this, or may fail later. Unpack the whole release again over this folder and let it replace every file. Your saves and settings stay.\n\nStart anyway?", "Ce dossier contient des fichiers de deux versions de LumeGX :\n\n{0}\n\nLe jeu risque de ne pas démarrer ainsi, ou de planter plus tard. Décompressez à nouveau la version complète par-dessus ce dossier et laissez-la remplacer tous les fichiers. Vos sauvegardes et réglages restent.\n\nDémarrer quand même ?"),
+    ("This installation has files of two releases", "Cette installation contient des fichiers de deux versions"),
     ("Thread", "Fil"),
     ("Thread about", "Fil sur"),
     ("Three RX 5700 presets. FPS values are configured caps. The launcher changes do not include benchmarks.", "Trois préréglages RX 5700. Les valeurs de FPS sont des limites configurées. Les changements du lanceur n'incluent pas de benchmarks."),
@@ -902,7 +905,7 @@ pub static PL: [(&str, &str); 355] = [
     ("world_traffic_note", "Skaluje gęstość pojazdów na drogach i zaparkowanych. Zachowaj F10 nie zmienia wyboru z gry."),
     ("xess_missing", "brak lub niekompletne: Pobierz (73 MB), aby mieć opcje skalowania i generowania klatek Intel XeSS"),
 ];
-pub static PL_INLINE: [(&str, &str); 183] = [
+pub static PL_INLINE: [(&str, &str); 186] = [
     ("\n\nSome official data differs at the same or a higher revision. Only confirm if you prefer the SonicRaT progress.", "\n\nCzęść oficjalnych danych różni się przy tej samej lub wyższej rewizji. Potwierdź tylko w przypadku preferowania postępu z SonicRaT."),
     ("\n\nVista will back up the official saves in Vista-Lab\\Backups first. SonicRaT stays unchanged.", "\n\nVista najpierw utworzy kopię oficjalnych zapisów w Vista-Lab\\Backups. SonicRaT pozostanie bez zmian."),
     ("  ·  What's new", "  ·  Co nowego"),
@@ -1053,6 +1056,9 @@ pub static PL_INLINE: [(&str, &str); 183] = [
     ("They unlock by themselves. Load your save once and the ones it has appear.", "Odblokowują się same. Wczytaj raz swój zapis, a pojawią się te, które już masz."),
     ("This beta reuses memory, skips redundant Direct3D 12 calls and brightens interiors. The team measured 17.73 median FPS on an RX 5700 XT without frame generation. A matched comparison with 1.0.7 is still pending.", "Ta beta ponownie używa pamięci, pomija zbędne wywołania Direct3D 12 i rozjaśnia wnętrza. Zespół zmierzył medianę 17,73 FPS na RX 5700 XT bez generowania klatek. Na dopasowane porównanie z 1.0.7 trzeba jeszcze poczekać."),
     ("This branch contains changes beyond the original project. Check the diff and test results before assessing performance.", "Ta gałąź zawiera zmiany wykraczające poza oryginalny projekt. Przed oceną wydajności sprawdź różnice i wyniki testów."),
+    ("This folder holds files of two LumeGX releases:\n\n{0}\n\nDownload version {1} again and put all of its files in place? Your saves and settings stay.", "W tym folderze są pliki z dwóch wydań LumeGX:\n\n{0}\n\nPobrać ponownie wersję {1} i wgrać wszystkie jej pliki? Zapisy i ustawienia zostają."),
+    ("This folder holds files of two LumeGX releases:\n\n{0}\n\nThe game may not start like this, or may fail later. Unpack the whole release again over this folder and let it replace every file. Your saves and settings stay.\n\nStart anyway?", "W tym folderze są pliki z dwóch wydań LumeGX:\n\n{0}\n\nGra może się tak nie uruchomić albo zawieść później. Rozpakuj ponownie całe wydanie do tego folderu i pozwól zastąpić wszystkie pliki. Zapisy i ustawienia zostają.\n\nUruchomić mimo to?"),
+    ("This installation has files of two releases", "W tej instalacji są pliki z dwóch wydań"),
     ("Thread", "Wątek"),
     ("Thread about", "Wątek o"),
     ("Three RX 5700 presets. FPS values are configured caps. The launcher changes do not include benchmarks.", "Trzy presety dla RX 5700. Wartości FPS to ustawione limity. Zmiany w launcherze nie obejmują testów wydajności."),
@@ -1444,7 +1450,7 @@ pub static RU: [(&str, &str); 355] = [
     ("world_traffic_note", "Масштабирует плотность движущихся и припаркованных машин. «Оставить F10» не трогает выбор из игры."),
     ("xess_missing", "нет или неполный: «Скачать» (73 МБ) для апскейлера и генерации кадров Intel XeSS"),
 ];
-pub static RU_INLINE: [(&str, &str); 183] = [
+pub static RU_INLINE: [(&str, &str); 186] = [
     ("\n\nSome official data differs at the same or a higher revision. Only confirm if you prefer the SonicRaT progress.", "\n\nЧасть официальных данных отличается при той же или более высокой ревизии. Подтверждайте, только если предпочитаете прогресс SonicRaT."),
     ("\n\nVista will back up the official saves in Vista-Lab\\Backups first. SonicRaT stays unchanged.", "\n\nСначала Vista сохранит резервную копию официальных сохранений в Vista-Lab\\Backups. SonicRaT не изменится."),
     ("  ·  What's new", "  ·  Что нового"),
@@ -1595,6 +1601,9 @@ pub static RU_INLINE: [(&str, &str); 183] = [
     ("They unlock by themselves. Load your save once and the ones it has appear.", "Они открываются сами. Загрузите своё сохранение один раз, и уже полученные появятся."),
     ("This beta reuses memory, skips redundant Direct3D 12 calls and brightens interiors. The team measured 17.73 median FPS on an RX 5700 XT without frame generation. A matched comparison with 1.0.7 is still pending.", "Эта бета переиспользует память, пропускает лишние вызовы Direct3D 12 и осветляет интерьеры. Команда измерила медиану 17,73 FPS на RX 5700 XT без генерации кадров. Равное сравнение с 1.0.7 ещё не проведено."),
     ("This branch contains changes beyond the original project. Check the diff and test results before assessing performance.", "Эта ветка содержит изменения сверх исходного проекта. Изучите diff и результаты тестов, прежде чем оценивать производительность."),
+    ("This folder holds files of two LumeGX releases:\n\n{0}\n\nDownload version {1} again and put all of its files in place? Your saves and settings stay.", "В этой папке файлы двух версий LumeGX:\n\n{0}\n\nСкачать версию {1} снова и поставить все её файлы? Сохранения и настройки останутся."),
+    ("This folder holds files of two LumeGX releases:\n\n{0}\n\nThe game may not start like this, or may fail later. Unpack the whole release again over this folder and let it replace every file. Your saves and settings stay.\n\nStart anyway?", "В этой папке файлы двух версий LumeGX:\n\n{0}\n\nТак игра может не запуститься или дать сбой позже. Распакуйте всю версию ещё раз поверх этой папки с заменой всех файлов. Сохранения и настройки останутся.\n\nВсё равно запустить?"),
+    ("This installation has files of two releases", "В этой установке файлы двух версий"),
     ("Thread", "Тема"),
     ("Thread about", "Тема о"),
     ("Three RX 5700 presets. FPS values are configured caps. The launcher changes do not include benchmarks.", "Три пресета для RX 5700. Значения FPS — заданные лимиты. Изменения лаунчера не включают тестов производительности."),
@@ -1986,7 +1995,7 @@ pub static DE: [(&str, &str); 355] = [
     ("world_traffic_note", "Skaliert die Dichte fahrender und parkender Fahrzeuge. F10 beibehalten lässt die Wahl im Spiel unberührt."),
     ("xess_missing", "fehlt oder unvollständig: Holen (73 MB) für Intel-XeSS-Upscaler und Frame-Generierung"),
 ];
-pub static DE_INLINE: [(&str, &str); 183] = [
+pub static DE_INLINE: [(&str, &str); 186] = [
     ("\n\nSome official data differs at the same or a higher revision. Only confirm if you prefer the SonicRaT progress.", "\n\nEinige offizielle Daten weichen bei gleicher oder höherer Revision ab. Nur bestätigen, wenn der SonicRaT-Fortschritt bevorzugt wird."),
     ("\n\nVista will back up the official saves in Vista-Lab\\Backups first. SonicRaT stays unchanged.", "\n\nVista sichert zuerst die offiziellen Spielstände in Vista-Lab\\Backups. SonicRaT bleibt unverändert."),
     ("  ·  What's new", "  ·  Neuigkeiten"),
@@ -2137,6 +2146,9 @@ pub static DE_INLINE: [(&str, &str); 183] = [
     ("They unlock by themselves. Load your save once and the ones it has appear.", "Sie werden von selbst freigeschaltet. Lade deinen Spielstand einmal, dann erscheinen die bereits erreichten."),
     ("This beta reuses memory, skips redundant Direct3D 12 calls and brightens interiors. The team measured 17.73 median FPS on an RX 5700 XT without frame generation. A matched comparison with 1.0.7 is still pending.", "Diese Beta verwendet Speicher wieder, überspringt redundante Direct3D 12-Aufrufe und hellt Innenräume auf. Das Team maß im Median 17,73 FPS auf einer RX 5700 XT ohne Frame-Generierung. Ein direkter Vergleich mit 1.0.7 steht noch aus."),
     ("This branch contains changes beyond the original project. Check the diff and test results before assessing performance.", "Dieser Branch enthält Änderungen über das Originalprojekt hinaus. Vor einer Leistungsbewertung Diff und Testergebnisse prüfen."),
+    ("This folder holds files of two LumeGX releases:\n\n{0}\n\nDownload version {1} again and put all of its files in place? Your saves and settings stay.", "In diesem Ordner liegen Dateien aus zwei LumeGX-Versionen:\n\n{0}\n\nVersion {1} erneut herunterladen und alle ihre Dateien einsetzen? Spielstände und Einstellungen bleiben."),
+    ("This folder holds files of two LumeGX releases:\n\n{0}\n\nThe game may not start like this, or may fail later. Unpack the whole release again over this folder and let it replace every file. Your saves and settings stay.\n\nStart anyway?", "In diesem Ordner liegen Dateien aus zwei LumeGX-Versionen:\n\n{0}\n\nSo startet das Spiel vielleicht nicht oder hat später Fehler. Entpacke die ganze Version noch einmal über diesen Ordner und lass alle Dateien ersetzen. Spielstände und Einstellungen bleiben.\n\nTrotzdem starten?"),
+    ("This installation has files of two releases", "Diese Installation hat Dateien aus zwei Versionen"),
     ("Thread", "Thread"),
     ("Thread about", "Thread über"),
     ("Three RX 5700 presets. FPS values are configured caps. The launcher changes do not include benchmarks.", "Drei RX-5700-Voreinstellungen. FPS-Werte sind eingestellte Limits. Die Launcher-Änderungen enthalten keine Benchmarks."),
@@ -2528,7 +2540,7 @@ pub static TR: [(&str, &str); 355] = [
     ("world_traffic_note", "Yoldaki ve park halindeki araç yoğunluğunu ölçekler. F10'u koru, oyundaki seçime dokunmaz."),
     ("xess_missing", "yok veya eksik: Intel XeSS ölçekleyici ve kare üretimi seçenekleri için İndir (73 MB)"),
 ];
-pub static TR_INLINE: [(&str, &str); 183] = [
+pub static TR_INLINE: [(&str, &str); 186] = [
     ("\n\nSome official data differs at the same or a higher revision. Only confirm if you prefer the SonicRaT progress.", "\n\nBazı resmî veriler aynı veya daha yüksek bir revizyonda farklı. Yalnızca SonicRaT ilerlemesini tercih ediyorsanız onaylayın."),
     ("\n\nVista will back up the official saves in Vista-Lab\\Backups first. SonicRaT stays unchanged.", "\n\nVista önce resmî kayıtları Vista-Lab\\Backups içine yedekler. SonicRaT değişmeden kalır."),
     ("  ·  What's new", "  ·  Yenilikler"),
@@ -2679,6 +2691,9 @@ pub static TR_INLINE: [(&str, &str); 183] = [
     ("They unlock by themselves. Load your save once and the ones it has appear.", "Kendiliğinden açılırlar. Kaydını bir kez yükle, sahip oldukların görünür."),
     ("This beta reuses memory, skips redundant Direct3D 12 calls and brightens interiors. The team measured 17.73 median FPS on an RX 5700 XT without frame generation. A matched comparison with 1.0.7 is still pending.", "Bu beta belleği yeniden kullanır, gereksiz Direct3D 12 çağrılarını atlar ve iç mekânları aydınlatır. Ekip, RX 5700 XT'de kare üretimi olmadan 17,73 medyan FPS ölçtü. 1.0.7 ile eşleştirilmiş karşılaştırma henüz yapılmadı."),
     ("This branch contains changes beyond the original project. Check the diff and test results before assessing performance.", "Bu dal, özgün projenin ötesinde değişiklikler içerir. Performansı değerlendirmeden önce farkları ve test sonuçlarını inceleyin."),
+    ("This folder holds files of two LumeGX releases:\n\n{0}\n\nDownload version {1} again and put all of its files in place? Your saves and settings stay.", "Bu klasörde iki LumeGX sürümünün dosyaları var:\n\n{0}\n\n{1} sürümü yeniden indirilip bütün dosyaları yerine konsun mu? Kayıtlarınız ve ayarlarınız kalır."),
+    ("This folder holds files of two LumeGX releases:\n\n{0}\n\nThe game may not start like this, or may fail later. Unpack the whole release again over this folder and let it replace every file. Your saves and settings stay.\n\nStart anyway?", "Bu klasörde iki LumeGX sürümünün dosyaları var:\n\n{0}\n\nOyun bu şekilde başlamayabilir ya da sonra hata verebilir. Sürümün tamamını bu klasörün üzerine yeniden çıkarın ve bütün dosyaların değiştirilmesine izin verin. Kayıtlarınız ve ayarlarınız kalır.\n\nYine de başlatılsın mı?"),
+    ("This installation has files of two releases", "Bu kurulumda iki sürümün dosyaları var"),
     ("Thread", "Konu"),
     ("Thread about", "Konu:"),
     ("Three RX 5700 presets. FPS values are configured caps. The launcher changes do not include benchmarks.", "Üç RX 5700 ön ayarı. FPS değerleri yapılandırılmış sınırlardır. Başlatıcı değişiklikleri kıyaslama içermez."),
@@ -3070,7 +3085,7 @@ pub static ZH_CN: [(&str, &str); 355] = [
     ("world_traffic_note", "缩放道路上行驶和停放车辆的密度。保留 F10 不改动游戏内的选择。"),
     ("xess_missing", "缺失或不完整：获取（73 MB）以使用 Intel XeSS 超分与帧生成选项"),
 ];
-pub static ZH_CN_INLINE: [(&str, &str); 183] = [
+pub static ZH_CN_INLINE: [(&str, &str); 186] = [
     ("\n\nSome official data differs at the same or a higher revision. Only confirm if you prefer the SonicRaT progress.", "\n\n部分官方数据的修订版本相同或更高。仅当你更想保留 SonicRaT 的进度时才确认。"),
     ("\n\nVista will back up the official saves in Vista-Lab\\Backups first. SonicRaT stays unchanged.", "\n\nVista 会先将官方存档备份到 Vista-Lab\\Backups。SonicRaT 保持不变。"),
     ("  ·  What's new", "  ·  更新内容"),
@@ -3221,6 +3236,9 @@ pub static ZH_CN_INLINE: [(&str, &str); 183] = [
     ("They unlock by themselves. Load your save once and the ones it has appear.", "成就会自动解锁。载入一次你的存档，已获得的成就就会显示。"),
     ("This beta reuses memory, skips redundant Direct3D 12 calls and brightens interiors. The team measured 17.73 median FPS on an RX 5700 XT without frame generation. A matched comparison with 1.0.7 is still pending.", "此测试版复用内存、跳过多余的 Direct3D 12 调用并提亮室内。团队在 RX 5700 XT 上不开帧生成测得中位数 17.73 FPS。与 1.0.7 的对等比较仍待进行。"),
     ("This branch contains changes beyond the original project. Check the diff and test results before assessing performance.", "此分支包含原项目之外的更改。评估性能前请查看差异和测试结果。"),
+    ("This folder holds files of two LumeGX releases:\n\n{0}\n\nDownload version {1} again and put all of its files in place? Your saves and settings stay.", "此文件夹中有两个 LumeGX 版本的文件：\n\n{0}\n\n要重新下载版本 {1} 并放入其全部文件吗？存档和设置会保留。"),
+    ("This folder holds files of two LumeGX releases:\n\n{0}\n\nThe game may not start like this, or may fail later. Unpack the whole release again over this folder and let it replace every file. Your saves and settings stay.\n\nStart anyway?", "此文件夹中有两个 LumeGX 版本的文件：\n\n{0}\n\n这样游戏可能无法启动，或之后出错。请将完整的版本重新解压到此文件夹，并替换所有文件。存档和设置会保留。\n\n仍要启动吗？"),
+    ("This installation has files of two releases", "此安装包含两个版本的文件"),
     ("Thread", "讨论串"),
     ("Thread about", "讨论主题"),
     ("Three RX 5700 presets. FPS values are configured caps. The launcher changes do not include benchmarks.", "三个 RX 5700 预设。FPS 数值为设定的上限。启动器的更改不包含基准测试。"),
@@ -3612,7 +3630,7 @@ pub static ZH_TW: [(&str, &str); 355] = [
     ("world_traffic_note", "縮放道路上行駛和停放車輛的密度。保留 F10 不更動遊戲內的選擇。"),
     ("xess_missing", "缺少或不完整：取得（73 MB）以使用 Intel XeSS 超解析度與影格生成選項"),
 ];
-pub static ZH_TW_INLINE: [(&str, &str); 183] = [
+pub static ZH_TW_INLINE: [(&str, &str); 186] = [
     ("\n\nSome official data differs at the same or a higher revision. Only confirm if you prefer the SonicRaT progress.", "\n\n部分官方資料的修訂版本相同或更高。僅在你較想保留 SonicRaT 的進度時才確認。"),
     ("\n\nVista will back up the official saves in Vista-Lab\\Backups first. SonicRaT stays unchanged.", "\n\nVista 會先將官方存檔備份到 Vista-Lab\\Backups。SonicRaT 維持不變。"),
     ("  ·  What's new", "  ·  更新內容"),
@@ -3763,6 +3781,9 @@ pub static ZH_TW_INLINE: [(&str, &str); 183] = [
     ("They unlock by themselves. Load your save once and the ones it has appear.", "成就會自動解鎖。載入一次你的存檔，已獲得的成就就會顯示。"),
     ("This beta reuses memory, skips redundant Direct3D 12 calls and brightens interiors. The team measured 17.73 median FPS on an RX 5700 XT without frame generation. A matched comparison with 1.0.7 is still pending.", "此測試版重複使用記憶體、略過多餘的 Direct3D 12 呼叫並提亮室內。團隊在 RX 5700 XT 上不開影格生成測得中位數 17.73 FPS。與 1.0.7 的對等比較仍待進行。"),
     ("This branch contains changes beyond the original project. Check the diff and test results before assessing performance.", "此分支包含原專案以外的變更。評估效能前請查看差異與測試結果。"),
+    ("This folder holds files of two LumeGX releases:\n\n{0}\n\nDownload version {1} again and put all of its files in place? Your saves and settings stay.", "此資料夾中有兩個 LumeGX 版本的檔案：\n\n{0}\n\n要重新下載版本 {1} 並放入其全部檔案嗎？存檔與設定會保留。"),
+    ("This folder holds files of two LumeGX releases:\n\n{0}\n\nThe game may not start like this, or may fail later. Unpack the whole release again over this folder and let it replace every file. Your saves and settings stay.\n\nStart anyway?", "此資料夾中有兩個 LumeGX 版本的檔案：\n\n{0}\n\n這樣遊戲可能無法啟動，或之後出錯。請將完整的版本重新解壓縮到此資料夾，並取代所有檔案。存檔與設定會保留。\n\n仍要啟動嗎？"),
+    ("This installation has files of two releases", "此安裝包含兩個版本的檔案"),
     ("Thread", "討論串"),
     ("Thread about", "討論主題"),
     ("Three RX 5700 presets. FPS values are configured caps. The launcher changes do not include benchmarks.", "三個 RX 5700 預設組合。FPS 數值為設定的上限。啟動器的變更不包含效能測試。"),
