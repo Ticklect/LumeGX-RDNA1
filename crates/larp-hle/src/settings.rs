@@ -784,11 +784,14 @@ pub fn import_from(settings: PathBuf, file: &Path) -> Result<String, String> {
     })
 }
 
-/// The layer's own window's messages for the built-in mouse and keyboard
-/// (`gameinput::mouse`), as the title's window gives them (`lifecycle`):
-/// none while Darner's mouse and keyboard is on.
+/// The layer's own window's messages, as the title's window gives them (`lifecycle`): its close
+/// ends the title; the others are for the built-in mouse and keyboard (`gameinput::mouse`), none
+/// while Darner's mouse and keyboard is on.
 fn presenter_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
     use crate::modules::gameinput::{mnk, mouse};
+    if crate::modules::lifecycle::own_window_closed(message, wparam) {
+        return true;
+    }
     if is_open() {
         // As `lifecycle` does for the title's window: the mouse let go first, then the menu's.
         if !mnk::enabled() {
@@ -1200,6 +1203,63 @@ unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
     }
 }
 
+/// The title's settings that change its light, its shadows or what our own lighting reads of them, in the order the log
+/// gives them (those players change most come first).
+const LIGHT_SETTINGS: [&str; 26] = [
+    "global_illumination_quality",
+    "lighting_quality",
+    "directional_shadow_quality",
+    "local_shadow_quality",
+    "shadow_soft_shadows",
+    "reflection_quality",
+    "volumetrics_quality",
+    "volumetrics_lighting_quality",
+    "rt_local_shadows",
+    "rt_directional_shadows",
+    "rt_lod_light_shadows",
+    "rt_dynamic_shadows",
+    "shadow_particle_shadows",
+    "directional_screen_space_shadow_quality",
+    "world_height_shadow_quality",
+    "alpha_transmission",
+    "ssro_sample_count",
+    "bvh_quality",
+    "mirror_quality",
+    "timecycle_quality",
+    "vrs_enabled",
+    "gamma",
+    "exposure",
+    "resolution",
+    "upscaler",
+    "upscaler_mode",
+];
+
+/// The light settings a block holds, those of ours (the upscaler) as this run has them; `*` behind a value the player or
+/// a variable set.
+///
+/// # Safety
+/// `block` must be a settings block of [`BLOCK_SIZE`] bytes.
+unsafe fn light_line(block: *const u8, opts: &[Opt]) -> String {
+    let one = |key: &&str| {
+        let o = opts.iter().find(|o| o.def.key == *key)?;
+        // SAFETY: the caller's block.
+        let v = unsafe { get(block, o.def.target) }.or_else(|| o.written());
+        let own = if o.written().is_some() { "*" } else { "" };
+        Some(format!("{key} {}{own}", v.map_or("default".to_owned(), |v| o.number(v))))
+    };
+    LIGHT_SETTINGS.iter().filter_map(one).collect::<Vec<_>>().join(", ")
+}
+
+/// Whether `line` is another than the last given (which it then becomes).
+fn light_changed(last: &Mutex<String>, line: &str) -> bool {
+    let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+    if *last == line {
+        return false;
+    }
+    line.clone_into(&mut last);
+    true
+}
+
 /// At the entry of `frame_settings_mgr_apply(manager, block, flag)`: our
 /// values into `block`, which the title is about to make current; the
 /// title's own values read from it first where ours are not in it.
@@ -1262,6 +1322,13 @@ pub unsafe fn applying(block: *mut u8) {
             ours.push(format!("draw_scale {}%", (scale * 100.0).round() as u32));
         }
     }
+    // The cap the title is about to run with, ours or its own: the frame clock keeps it.
+    if let Some(o) = s.opts.iter().find(|o| o.def.key == "frame_rate") {
+        // SAFETY: the caller's block.
+        if let Some(rate) = unsafe { get(block, o.def.target) } {
+            larp_gpu::frame::set_rate(rate as u32);
+        }
+    }
     if first {
         println!(
             "settings       the title's first settings apply: {}",
@@ -1278,6 +1345,12 @@ pub unsafe fn applying(block: *mut u8) {
             .filter_map(|o| Some(format!("{} {}", o.def.key, o.number(o.title?))))
             .collect();
         println!("settings       the graphics preset the title loaded: {}", own.join(", "));
+    }
+    static LIGHT: Mutex<String> = Mutex::new(String::new());
+    // SAFETY: the caller's block.
+    let light = unsafe { light_line(block, &s.opts) };
+    if light_changed(&LIGHT, &light) {
+        println!("settings       the light settings in force (* set by the player): {light}");
     }
 }
 
@@ -1332,6 +1405,11 @@ pub unsafe fn asking(manager: usize) {
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
     let Some(m) = s.manager else { return };
+    // A change that needs a frame reset, and maybe more to come: all of them
+    // with the one reset.
+    if larp_gpu::dlss::reset_waits() && s.opts.iter().any(|o| o.queued.is_some() && o.def.when == When::Reset) {
+        return;
+    }
     // SAFETY: the manager's flag bytes (the caller; offsets of the table).
     let busy = unsafe {
         ((manager + m.pending_flag_at) as *const u8).read() != 0
@@ -1429,8 +1507,95 @@ fn thread() -> String {
 }
 
 #[cfg(test)]
+mod close_tests {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SC_CLOSE, WM_CLOSE, WM_SYSCOMMAND};
+
+    use crate::modules::lifecycle::RegisterAppStateChangeNotification;
+
+    const CHILD: &str = "LARP_TEST_CLOSE_CHILD";
+
+    extern "system" fn suspend(_: u8, _: *mut std::ffi::c_void) {
+        println!("suspend routine");
+        // Closed once more while the title is ending.
+        assert!(larp_gpu::dispatch_presenter_message(std::ptr::null_mut(), WM_CLOSE, 0, 0));
+    }
+
+    /// In a process of its own, which the close ends.
+    #[test]
+    fn closing_the_layers_own_window_suspends_the_title_once_and_ends_it() {
+        if let Ok(how) = std::env::var(CHILD) {
+            let mut id = 0usize;
+            assert_eq!(RegisterAppStateChangeNotification(Some(suspend), std::ptr::null_mut(), &mut id), 0);
+            larp_gpu::on_presenter_message(Some(super::presenter_message));
+            // The low four bits are the system's own.
+            let (message, wparam) = if how == "button" { (WM_SYSCOMMAND, SC_CLOSE as usize | 2) } else { (WM_CLOSE, 0) };
+            for _ in 0..2 {
+                assert!(larp_gpu::dispatch_presenter_message(std::ptr::null_mut(), message, wparam, 0));
+            }
+            std::thread::sleep(std::time::Duration::from_secs(20));
+            panic!("the title was not ended");
+        }
+        for how in ["button", "message"] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "settings::close_tests::closing_the_layers_own_window_suspends_the_title_once_and_ends_it", "--nocapture"])
+                .env(CHILD, how)
+                .env("LARP_CACHE_DIR", std::env::temp_dir().join(format!("larp-close-test-{}", std::process::id())))
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{how}: {text}");
+            assert_eq!(text.matches("suspend routine").count(), 1, "{how}: {text}");
+            // Ended by the close, not by the test's end.
+            assert!(!text.contains("test result"), "{how}: {text}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The log names every light setting of the table, marks the player's own, and says a set of values once.
+    #[test]
+    fn the_light_settings_are_said_once_a_change() {
+        let mut s = test_state();
+        let at = |key: &str| SETTINGS.iter().position(|d| d.key == key).unwrap();
+        for key in LIGHT_SETTINGS {
+            at(key);
+        }
+        let mut block = vec![0u8; BLOCK_SIZE];
+        let gi = at("global_illumination_quality");
+        let low = parse(&SETTINGS[gi], "low").unwrap();
+        // SAFETY: a block of ours, of the size asked.
+        let line = |b: &[u8], s: &State| unsafe { light_line(b.as_ptr(), &s.opts) };
+        let before = line(&block, &s);
+        assert_eq!(before.split(", ").count(), LIGHT_SETTINGS.len(), "{before}");
+        assert!(!before.contains('*'), "{before}");
+        s.opts[gi].running = low;
+        // SAFETY: as above.
+        unsafe { put(block.as_mut_ptr(), SETTINGS[gi].target, SETTINGS[gi].choices[low.unwrap()].value) };
+        let after = line(&block, &s);
+        assert!(after.starts_with("global_illumination_quality low*, "), "{after}");
+        let last = Mutex::new(String::new());
+        assert_eq!([&before, &before, &after, &after, &before].map(|l| light_changed(&last, l)), [true, false, true, false, true]);
+    }
+
+    /// A change of an option that waits for the next start is kept for it alone: the title's
+    /// settings go on with the value it started with, at every apply.
+    #[test]
+    fn a_change_for_the_next_start_leaves_the_running_value() {
+        let mut s = test_state();
+        s.live = true;
+        s.path = std::env::temp_dir().join(format!("lumegx-next-start-{}.ini", std::process::id()));
+        let at = |key: &str| SETTINGS.iter().position(|d| d.key == key).unwrap();
+        let shadows = at("rt_local_shadows");
+        let high = parse(&SETTINGS[shadows], "high").unwrap();
+        menu::change(&mut s, shadows, high);
+        let _ = std::fs::remove_file(&s.path);
+        let o = &s.opts[shadows];
+        assert_eq!((o.wanted, o.running), (high, None));
+        assert!(o.queued.is_none() && o.written().is_none());
+    }
 
     #[test]
     fn taa_bypass_follows_external_upscaler_and_explicit_overrides() {

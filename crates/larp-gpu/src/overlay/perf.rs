@@ -19,7 +19,7 @@
 //! settings menu, in the middle, shows beside it.
 //!
 //! F9 is a ladder ([`next`]): one press brings up the compact meter (the
-//! rate, the frame time, a short graph of the last frames' times and the
+//! rate, the frame time, the rate with frame generation's pictures while it runs, a short graph of the last frames' times and the
 //! processor's and the card's use, in the top left corner, [`sampler::compact`]); a second press within five
 //! seconds of the first brings up the full panel above; any press after
 //! that, or later than five seconds after the compact meter came up, hides
@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
     Off,
-    /// The rate, the frame time, a short graph, the processor's use and the card's.
+    /// The rate, the frame time, the rate with generated pictures, a short graph, the processor's use and the card's.
     Compact,
     /// The whole panel.
     Full,
@@ -325,7 +325,7 @@ mod sampler {
         }
         reader::latest(&mut s.used);
         if s.view == View::Compact {
-            super::super::show_meter(compact(&s.times, s.used.cpu.clone(), card_busy(s.used.card)));
+            super::super::show_meter(compact(&s.times, rate_shown(&s.presents), s.used.cpu.clone(), card_busy(s.used.card)));
         } else {
             let panel = s.panel(now);
             super::super::show_in_corner(panel);
@@ -634,11 +634,34 @@ mod sampler {
         }
     }
 
-    /// The compact meter: the last second's rate and frame time, and the
+    /// The pictures a second the screen is given while frame generation runs, the generated ones
+    /// with the title's, from the presents' counts of the last second; `None` while none runs.
+    fn rate_shown(presents: &VecDeque<(Instant, u64)>) -> Option<f64> {
+        let each = crate::dlssfg::generated_each();
+        // Intel's swap chain (`crate::xefg`) shows this many pictures for each the layer presents.
+        let xess = crate::xefg::status().map(|(_, shown_each)| shown_each);
+        if each == 0 && xess.is_none() {
+            return None;
+        }
+        // Under AMD's swap chain only the title's own pictures are presented by the layer; the swap
+        // chain shows the generated ones besides (`crate::fsrfg::proxy`).
+        let amd = crate::fsrfg::proxy() && crate::dlssfg::running() == Some(crate::dlssfg::Generator::Fsr);
+        let for_each = xess.map_or(if amd { f64::from(each + 1) } else { 1.0 }, f64::from);
+        presents_a_second(presents).map(|rate| rate * for_each)
+    }
+
+    /// The rate of the presents counted in `presents`, oldest first.
+    fn presents_a_second(presents: &VecDeque<(Instant, u64)>) -> Option<f64> {
+        let (&(t0, c0), &(t1, c1)) = (presents.front()?, presents.back()?);
+        (t1 > t0).then(|| (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
+    }
+
+    /// The compact meter: the last second's rate and frame time, under them the
+    /// rate with the generated pictures (`with_generated`, while frame generation runs), and the
     /// last [`COMPACT_GRAPH`] frames' times as bars (one more than half again
     /// the median is a hitch, as in the full panel), the processor's
     /// row and the card's use.
-    pub(in crate::overlay) fn compact(times: &VecDeque<f32>, cpu: Option<Row>, card: Option<u8>) -> Panel {
+    pub(in crate::overlay) fn compact(times: &VecDeque<f32>, with_generated: Option<f64>, cpu: Option<Row>, card: Option<u8>) -> Panel {
         let (mut n, mut sum) = (0u32, 0.0f32);
         for &ms in times.iter().rev() {
             if sum >= RATE_OVER_MS {
@@ -671,7 +694,14 @@ mod sampler {
                 ((ms / top * 255.0).clamp(0.0, 255.0) as u8, tone)
             })
             .collect();
-        let mut rows = vec![Row { band: Band::Head, spans: head }, Row { band: Band::Bars(bars), spans: Vec::new() }];
+        let mut rows = vec![Row { band: Band::Head, spans: head }];
+        // A row of its own: beside the title's rate there is no room for both of three digits.
+        if let Some(rate) = with_generated {
+            let text = format!("{rate:.0} fps");
+            let at = COMPACT_COLUMNS.saturating_sub(text.len() as u16);
+            rows.push(Row { band: Band::Plain, spans: vec![span(0, "With FG", Tone::Dim), span(at, text, Tone::Rgb(GENERATED))] });
+        }
+        rows.push(Row { band: Band::Bars(bars), spans: Vec::new() });
         // (Apart from the graph, whose bars stand right above.)
         rows.push(Row { band: Band::Space, spans: Vec::new() });
         rows.extend(cpu);
@@ -701,23 +731,7 @@ mod sampler {
             // frame time; after the rate, in brackets, what the swap chain
             // was given while frame generation runs.
             let each = crate::dlssfg::generated_each();
-            // Intel's swap chain (`crate::xefg`) shows this many pictures for each the layer presents.
-            let xess = crate::xefg::status().map(|(_, shown_each)| shown_each);
-            let shown = match (self.presents.front(), self.presents.back()) {
-                (Some(&(t0, c0)), Some(&(t1, c1))) if (each > 0 || xess.is_some()) && t1 > t0 => {
-                    let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
-                    // Under AMD's swap chain only the title's own pictures
-                    // are presented by the layer; the swap chain shows the
-                    // generated ones besides (`crate::fsrfg::proxy`).
-                    let amd = crate::fsrfg::proxy() && crate::dlssfg::running() == Some(crate::dlssfg::Generator::Fsr);
-                    Some(match xess {
-                        Some(shown_each) => rate * f64::from(shown_each),
-                        None if amd => rate * f64::from(each + 1),
-                        None => rate,
-                    })
-                }
-                _ => None,
-            };
+            let shown = rate_shown(&self.presents);
             let (mut n, mut sum) = (0u32, 0.0f32);
             for &ms in self.times.iter().rev() {
                 if sum >= RATE_OVER_MS {
@@ -940,16 +954,17 @@ mod sampler {
     #[cfg(test)]
     mod tests {
         use super::super::super::{cpu, gpu};
-        use super::{COMPACT_COLUMNS, COMPACT_GRAPH, Card, bare, card_busy, compact, fit, fsr, mode_key};
+        use super::{COMPACT_COLUMNS, COMPACT_GRAPH, Card, bare, card_busy, compact, fit, fsr, mode_key, presents_a_second};
         use super::super::super::{Band, Tone};
         use std::collections::VecDeque;
+        use std::time::{Duration, Instant};
 
         #[test]
         fn the_compact_meter_is_the_rate_a_short_graph_the_processor_and_the_card() {
             let times: VecDeque<f32> = (0..300).map(|i| if i % 50 == 0 { 40.0 } else { 16.7 }).collect();
             // Without the processor's figures its row is left out.
-            assert_eq!(compact(&times, None, Some(50)).rows.len(), 4);
-            let panel = compact(&times, Some(cpu::row(Some(40), &[40; 6], 6)), Some(99));
+            assert_eq!(compact(&times, None, None, Some(50)).rows.len(), 4);
+            let panel = compact(&times, None, Some(cpu::row(Some(40), &[40; 6], 6)), Some(99));
             assert_eq!(panel.columns, COMPACT_COLUMNS);
             assert_eq!(panel.rows.len(), 5);
             assert_eq!(panel.rows[4], gpu::row(Some(99)));
@@ -964,9 +979,35 @@ mod sampler {
             assert!(bars.iter().any(|b| b.1 == Tone::Fixed), "a hitch is marked");
         }
 
+        /// With frame generation the rate the screen gets has a row under the title's own, and
+        /// nothing else moves; the two texts of the row do not touch at four digits.
+        #[test]
+        fn the_compact_meter_shows_the_rate_with_generated_pictures() {
+            let times: VecDeque<f32> = (0..300).map(|_| 16.7).collect();
+            let (off, on) = (compact(&times, None, None, Some(50)), compact(&times, Some(119.6), None, Some(50)));
+            assert_eq!(on.rows.len(), off.rows.len() + 1);
+            assert_eq!(on.rows[0], off.rows[0], "the title's own rate stays");
+            assert_eq!(on.rows[1].spans[1].text, "120 fps");
+            assert_eq!(on.rows[2..], off.rows[1..]);
+            let wide = compact(&times, Some(1000.0), None, Some(50));
+            let [name, rate] = &wide.rows[1].spans[..] else { panic!("two texts") };
+            assert!(rate.column as usize > name.text.len(), "{rate:?}");
+            assert_eq!(rate.column as usize + rate.text.len(), COMPACT_COLUMNS as usize);
+        }
+
+        /// The presents of the last second, whatever share of it the samples cover.
+        #[test]
+        fn the_presents_rate_is_over_the_time_between_the_samples() {
+            let t = Instant::now();
+            let at = |ms: u64, n: u64| (t + Duration::from_millis(ms), n);
+            assert_eq!(presents_a_second(&VecDeque::from([at(0, 100), at(250, 130), at(1000, 220)])), Some(120.0));
+            assert_eq!(presents_a_second(&VecDeque::from([at(0, 100)])), None);
+            assert_eq!(presents_a_second(&VecDeque::new()), None);
+        }
+
         #[test]
         fn the_compact_meter_before_a_frame_has_dashes() {
-            let panel = compact(&VecDeque::new(), None, None);
+            let panel = compact(&VecDeque::new(), None, None, None);
             assert_eq!(panel.rows[0].spans[0].text, "-");
             assert_eq!(panel.rows.last().unwrap().spans[1].text, "-");
         }

@@ -160,6 +160,7 @@ pub(super) fn show() -> bool {
     let change = LINK.set(true);
     let thread = THREAD.get_or_init(|| {
         let work = || {
+            larp_core::stack::commit();
             // SAFETY: the calling thread's own handle.
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
             let mut held = Held::default();

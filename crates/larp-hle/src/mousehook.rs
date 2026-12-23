@@ -69,8 +69,10 @@ const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
 
 /// Radians per mouse count at `sensitivity = 1.0` (Darner's default).
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
-/// The camera counts as live while the title asked for it this recently.
-const LIVE_US: u64 = 100_000;
+/// The camera counts as live while the title asked for it this recently. Longer
+/// than a hitch: motion of the mouse during one belongs to the look after it
+/// (with 100 ms, a frame longer than that lost it).
+const LIVE_US: u64 = 250_000;
 /// A second look camera that asks within this time gets the same motion.
 const BLEND_US: u64 = 1_500;
 /// Maximum age of the cached radial-wheel hint before falling back to a live HUD check.
@@ -416,6 +418,12 @@ pub fn is_menu_or_paused() -> bool {
     menu_or_paused_cause().is_some()
 }
 
+/// Whether the title is on a pause menu, the map or a front-end screen with
+/// the world loaded (`larp_gpu::pager` lends streamed memory there).
+fn in_menu() -> bool {
+    menu_or_paused_cause().is_some_and(|cause| cause != "no_local_player")
+}
+
 /// The first check that makes [`is_menu_or_paused`] true, or `None`.
 pub fn menu_or_paused_cause() -> Option<&'static str> {
     let base = READ_BASE.load(Ordering::Acquire);
@@ -694,6 +702,7 @@ pub unsafe fn install(base: usize) {
         return;
     }
     READ_BASE.store(base, Ordering::Release);
+    larp_gpu::pager::set_menu_probe(in_menu);
     if !mnk::native_mouse_allowed() {
         tracing::info!("mouse and keyboard: native mouse camera off (LARP_NATIVE_MOUSE=0)");
         return;

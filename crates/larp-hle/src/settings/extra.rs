@@ -257,6 +257,8 @@ pub(super) fn restart() -> bool {
     }
     match cmd.spawn() {
         Ok(_) => {
+            // At once: the new run marks its start in the same log.
+            larp_core::runlog::ended();
             println!("settings       menu: restarting");
             crate::modules::gameinput::shutdown();
             std::process::exit(0);
