@@ -64,7 +64,7 @@ impl Lang {
     }
 }
 
-static ES: [(&str, &str); 312] = [
+static ES: [(&str, &str); 323] = [
     ("achievement_popup", "Aviso en el juego"),
     ("achievement_popup_note", "Muestra un aviso con sonido sobre el juego al desbloquear un logro. Se guardan igual con esto apagado."),
     ("agility_missing", "Falta este componente obligatorio"),
@@ -240,21 +240,23 @@ static ES: [(&str, &str); 312] = [
     ("presetk_hint", "Red de DLSS (Model E o Preset K): obtén el Preset K en Juego, Estado"),
     ("presetk_missing", "No está: Obtener (10 a 30 minutos) para una red DLSS más nítida"),
     ("presetk_tip", "Prepara el Preset K de HelixSR (la red DLSS 4 de NVIDIA) en este PC, junto a la red que ya tienes"),
-    ("prof_balanced", "Equilibrado"),
-    ("prof_balanced_tip", "Un punto medio. Reescalado Equilibrado, texturas completas, distancia de dibujo 80%, peatones y tráfico 65%, la iluminación habitual, límite de 40 FPS."),
+    ("prof_balanced", "Equilibrado · mundo reducido"),
+    ("prof_balanced_tip", "Un punto medio, con recortes: reescalado Equilibrado (no nativo), distancia de dibujo 80%, peatones y tráfico 65%, la iluminación habitual, límite de 40 FPS. Texturas completas solo con 9 GB o más; por debajo bajan (ver la nota)."),
     ("prof_custom", "Personalizado"),
-    ("prof_high", "Alta calidad"),
-    ("prof_high_tip", "La imagen más nítida y el mundo más lejano. Reescalado a tamaño nativo, texturas completas, distancia de dibujo 125%, peatones y tráfico 100%, límite de 60 FPS. Para un PC potente."),
+    ("prof_high", "Alta calidad · el más pesado"),
+    ("prof_high_tip", "El más nítido de los tres perfiles, no el máximo posible: reescalado a tamaño nativo, distancia de dibujo 125% (hay 150%), peatones y tráfico 100%, límite de 60 FPS. Texturas completas solo con 9 GB o más. La consola elegida aparte sigue fijando el aspecto base. Para un PC potente."),
     ("prof_no_rt", "Esta tarjeta no tiene trazado de rayos: esas sombras quedan como en Series X."),
     ("prof_note", "Cada perfil también baja las texturas un nivel en tarjetas de menos de 9 GB (dos por debajo de 7 GB). La generación de fotogramas, el idioma, las carpetas y las teclas no se tocan. La consola se elige aparte."),
-    ("prof_optimized", "Optimizado"),
-    ("prof_optimized_tip", "Imagen a cambio de velocidad. Reescalado en Rendimiento con algo más de nitidez, texturas un nivel abajo, distancia de dibujo 60%, peatones y tráfico 50%, iluminación más simple en tarjetas sin trazado de rayos, límite de 60 FPS."),
+    ("prof_optimized", "Rápido · recorta la imagen"),
+    ("prof_optimized_tip", "Antes «Optimizado»: no es gratis, cambia imagen por velocidad. Reescalado en Rendimiento (la nitidez extra lo disimula, no lo recupera), texturas un nivel abajo (dos bajo 7 GB), distancia de dibujo 60%, peatones y tráfico 50%, iluminación más simple en tarjetas sin trazado de rayos, límite de 60 FPS."),
     ("prof_ps5pro", "PS5 Pro"),
-    ("prof_ps5pro_tip", "Los gráficos de PS5 Pro del propio juego, que vienen en sus archivos: una Series X con sombras del sol por trazado de rayos y mejor iluminación global. Para una tarjeta con trazado de rayos y 16 GB o más. El reescalado, los FPS y la densidad del mundo los pone el perfil."),
+    ("prof_ps5pro_tip", "Los gráficos de PS5 Pro del propio juego: una Series X con mejor iluminación global. No todo llega: las sombras de las lámparas quedan siempre como en Series X, y sin trazado de rayos también las demás sombras trazadas. Recomendado con trazado de rayos y 16 GB o más. El reescalado, los FPS y la densidad del mundo los pone el perfil."),
     ("prof_reco_note", "Por especificaciones"),
     ("profiles", "Perfiles"),
     ("prompts", "Iconos de botones"),
     ("prompts_note", "El juego elige los iconos al iniciar."),
+    ("quality_intro", "¿Primera vez? La consola es cómo se ve el juego; el perfil, lo rápido que va. Empieza con los ajustes recomendados, juega unos minutos y cambia una cosa cada vez. El límite de FPS es un techo, no una promesa: en tarjetas RX 5000 (RDNA1) incluso el perfil ligero puede quedarse en 20-30 FPS, y eso es la tarjeta, no un ajuste mal puesto."),
+    ("quality_no_rt", "Esta tarjeta no tiene trazado de rayos ni mesh shaders (RX 5000 y anteriores): las sombras por trazado de rayos quedan apagadas, Series S es la consola segura y PS5 Pro no es para esta tarjeta. Nada aquí puede activar eso."),
     ("rate", "Límite de fotogramas"),
     ("rate_note", "Usa los límites disponibles en consola."),
     ("ready", "Listo para jugar"),
@@ -272,6 +274,7 @@ static ES: [(&str, &str); 312] = [
     ("rec_unknown", "No se pudo leer la tarjeta o su memoria, así que el perfil intermedio."),
     ("reco", "Ajustes recomendados"),
     ("reco_detected", "Leído de este PC: {0}, {1} GB de memoria de vídeo, procesador de {2} núcleos / {3} hilos, {4} GB de RAM, pantalla de {5} x {6}. Es una estimación por las especificaciones, no una prueba de rendimiento."),
+    ("reco_expect", "Qué esperar: un punto de partida según tus especificaciones, no un resultado medido, y el límite de FPS es un techo. ¿Sigue lento? Baja primero el reescalado un modo (imagen más suave), luego la distancia de dibujo (el detalle aparece más cerca); las texturas sobre todo ahorran memoria. Reinicia el juego tras cambiar el modo de reescalado."),
     ("reco_helixsr", "DLSS mediante HelixSR ofrece una imagen más limpia con un rendimiento similar a FSR equilibrado. Instálalo desde Juego."),
     ("reco_note", "{0} · {1} GB de VRAM · {2} × {3} a {4} Hz · {5} GB de RAM"),
     ("reco_profile", "Perfil: {0}"),
@@ -340,6 +343,14 @@ static ES: [(&str, &str); 312] = [
     ("v_borderless", "Sin bordes"),
     ("v_compact", "Compacto"),
     ("v_default", "Predeterminado"),
+    ("v_dlss_balanced", "DLSS Equilibrado (58%)"),
+    ("v_dlss_native", "DLSS Nativo (100%)"),
+    ("v_dlss_performance", "DLSS Rendimiento (50%)"),
+    ("v_dlss_quality", "DLSS Calidad (67%)"),
+    ("v_fsr_balanced", "FSR Equilibrado (58%)"),
+    ("v_fsr_native", "FSR Nativo (100%)"),
+    ("v_fsr_performance", "FSR Rendimiento (50%)"),
+    ("v_fsr_quality", "FSR Calidad (67%)"),
     ("v_full", "Completo"),
     ("v_fullscreen", "Pantalla completa"),
     ("v_game_taa", "Desactivado (TAA del juego)"),
@@ -379,15 +390,15 @@ static ES: [(&str, &str); 312] = [
     ("xess_missing", "Sin instalar o incompleto. Descarga 73 MB para usar Intel XeSS (reescalado y generación de fotogramas)."),
 ];
 
-static EN: [(&str, &str); 312] = [
+static EN: [(&str, &str); 323] = [
     ("achievement_popup", "Popup in the game"),
     ("achievement_popup_note", "Shows a popup with a chime over the game when an achievement unlocks. They are kept all the same with this off."),
     ("agility_missing", "missing (required)"),
     ("all_pipes", "Make every pipeline at the menu"),
     ("all_pipes_note", "On: every pipeline is made at the menu before play; a longer first start, nothing left to make while you play. Off: only those earlier runs drew; the rest are made during play"),
     ("async_compute", "Game's async compute"),
-    ("async_compute_five", "Works only with 5 recording threads. With more it stays off"),
-    ("async_compute_note", "Off by default: the game then sends that work through the normal graphics queue. Turn it on only to compare"),
+    ("async_compute_five", "Works only with 5 recording threads, or automatic on a 4-core PC. With more it stays off"),
+    ("async_compute_note", "On by itself on a 4-core PC with automatic recording threads, where the overlap is worth more than a sixth thread. Turn it off only to compare"),
     ("audio_lock", "Keep the game's audio in memory"),
     ("audio_lock_note", "For sound that crackles or stutters in long sessions; keeps up to 1 GB of RAM for it. Automatic: off"),
     ("auto_check", "Check for updates at startup and hourly"),
@@ -415,8 +426,8 @@ static EN: [(&str, &str); 312] = [
     ("beta_keep", "Keep F10"),
     ("beta_lod", "World detail (LOD)"),
     ("beta_lod_note", "0.5 reduces distant detail. Keep F10 preserves your choice."),
-    ("beta_profile", "16 GB profile · 4 cores"),
-    ("beta_profile_note", "Borderless Series S, Balanced DLSS if available or Balanced FSR, 0.2 sharpening, 0.5 LOD, textures −1, automatic streaming budget and recording threads, and 30 FPS without frame generation. Keeps your resolution."),
+    ("beta_profile", "16 GB · 4 cores — lower picture"),
+    ("beta_profile_note", "A quality-cutting preset, not a free optimisation: borderless Series S, Balanced DLSS if available or Balanced FSR, 0.2 sharpening, 0.5 LOD, textures −1, 30 FPS, frame generation off. It also pins FSR 3.1 (not newest), sets the DLSS network to Model E, turns async compute off, and sets streaming budget, recording threads, mesh deferral, CPU reuse and pipeline wait to automatic/on. Keeps your resolution."),
     ("beta_reuse", "Reuse mesh state"),
     ("beta_reuse_note", "Skips draw settings a mesh batch repeats from the item before. Off: every item sets all of its own"),
     ("beta_workers", "Recording threads"),
@@ -424,7 +435,7 @@ static EN: [(&str, &str); 312] = [
     ("browse", "Browse..."),
     ("browse_desc", "The folder with game_scarlett_master.exe (your own copy of the game)"),
     ("budget", "Streaming budget"),
-    ("budget_note", "Default: sized to your card. Lower values can make loading never end"),
+    ("budget_note", "Automatic: sized to your card and console. Default: the console budget, not sized down for a smaller card. Lower values can make loading never end"),
     ("cache_empty", "empty (the first start compiles)"),
     ("cache_ready", "later starts are quick"),
     ("chk_again", "{0}, line {1}: {2} is set again further down; only the last counts"),
@@ -443,7 +454,7 @@ static EN: [(&str, &str); 312] = [
     ("chk_vars", "The unknown variables are also taken out of the launcher's own list."),
     ("close_on_play", "Close this window when the game starts"),
     ("console", "Console"),
-    ("console_note", "Series S: less memory, lower settings"),
+    ("console_note", "Series S: less memory, lower settings. Series X: the full settings. PS5 Pro: Series X with the game's PS5 Pro graphics (ray-traced sun shadows, better global illumination); lamp shadows stay at Series X quality"),
     ("dev_mode", "Your Windows version needs Developer Mode on for faster memory access (Resizable BAR cards)."),
     ("discord", "Show GTA VI on my Discord"),
     ("discord_here", "In the launcher"),
@@ -462,10 +473,10 @@ static EN: [(&str, &str); 312] = [
     ("first_person_note", "F7 switches while playing"),
     ("found", "found"),
     ("framegen", "Frame generation"),
-    ("framegen_note", "Smoother, a little more latency. MVFG: the layer's own, any card. Intel XeSS: any card, once got (Game, status)"),
+    ("framegen_note", "Generated frames between real ones: smoother motion, a little more latency, no quicker controls. Needs a DLSS, FSR or XeSS upscaler (not the game's own TAA). MVFG: the layer's own, any card. Intel XeSS: any card at 2x, more on Intel cards, once got (Game, status)"),
     ("fsr_missing", "not there: the game's own AA"),
     ("fsr_version", "FSR version"),
-    ("fsr_version_note", "Newest: FSR 4 where the card has it"),
+    ("fsr_version_note", "Newest: FSR 4 only where the card has it (not RX 5000/RDNA1: there it is FSR 3.1). FSR 4 (HelixSR), where got, is the separate choice"),
     ("game_cloud", "game_scarlett_master.exe is in the cloud, not on this PC"),
     ("game_empty", "game_scarlett_master.exe is {0}: an incomplete copy of the game"),
     ("game_folder", "Game folder"),
@@ -555,21 +566,23 @@ static EN: [(&str, &str); 312] = [
     ("presetk_hint", "DLSS network choice (Model E or Preset K): get Preset K in Game, Status"),
     ("presetk_missing", "not there: Get it (10 to 30 minutes) for a sharper DLSS network"),
     ("presetk_tip", "Builds HelixSR's Preset K (NVIDIA's DLSS 4 network) on this PC, beside the network already there"),
-    ("prof_balanced", "Balanced"),
-    ("prof_balanced_tip", "A middle road. Upscaler on Balanced, full textures, draw distance 80%, pedestrians and traffic 65%, the usual lighting, 40 FPS cap."),
+    ("prof_balanced", "Balanced · smaller world"),
+    ("prof_balanced_tip", "A middle road, with cuts: upscaler on Balanced (not native), draw distance 80%, pedestrians and traffic 65%, the usual lighting, 40 FPS cap. Full textures only on cards of 9 GB or more; below that they drop (see the note)."),
     ("prof_custom", "Custom"),
-    ("prof_high", "High Quality"),
-    ("prof_high_tip", "The sharpest picture and the farthest world. Upscaler at native size, full textures, draw distance 125%, pedestrians and traffic 100%, 60 FPS cap. For a strong PC."),
+    ("prof_high", "High Quality · heaviest"),
+    ("prof_high_tip", "The sharpest of the three profiles, not the most the game can do: upscaler at native size, draw distance 125% (150% exists), pedestrians and traffic 100%, 60 FPS cap. Full textures only on cards of 9 GB or more. The console chosen apart still sets the base look. For a strong PC."),
     ("prof_no_rt", "This card has no ray tracing: those shadows stay as on a Series X."),
     ("prof_note", "Each profile also takes textures a level down on cards under 9 GB (two under 7 GB). Frame generation, language, folders and keys are never changed. The console is chosen apart."),
-    ("prof_optimized", "Optimized"),
-    ("prof_optimized_tip", "Picture traded for speed. Upscaler on Performance with a little more sharpening, textures one level down, draw distance 60%, pedestrians and traffic 50%, simpler lighting on cards without ray tracing, 60 FPS cap."),
+    ("prof_optimized", "Fast · picture cuts"),
+    ("prof_optimized_tip", "Was \u{201c}Optimized\u{201d}: not free — picture traded for speed. Upscaler on Performance (extra sharpening masks it, it does not restore it), textures one level down (two under 7 GB), draw distance 60%, pedestrians and traffic 50%, simpler lighting on cards without ray tracing, 60 FPS cap."),
     ("prof_ps5pro", "PS5 Pro"),
-    ("prof_ps5pro_tip", "The game's own PS5 Pro graphics, which ship in its files: a Series X with ray-traced sun shadows and better global illumination. For a card with ray tracing and 16 GB or more. The upscaler, the frame rate and the world's density are the profile's."),
+    ("prof_ps5pro_tip", "The game's own PS5 Pro graphics: a Series X with better global illumination. Not all of it arrives: lamp shadows always stay as on Series X, and without ray tracing the other ray-traced shadows do too. Recommended with ray tracing and 16 GB or more. The upscaler, the frame rate and the world's density are the profile's."),
     ("prof_reco_note", "By specs"),
     ("profiles", "Profiles"),
     ("prompts", "Button icons"),
     ("prompts_note", "The buttons the game shows, chosen once at the start"),
+    ("quality_intro", "First time here? Console is how the game looks; a profile is how fast it runs. Start with Recommended settings, play a few minutes, then change one thing at a time. A frame-rate cap is a ceiling, not a promise: on RX 5000 (RDNA1) cards even the light profile can sit near 20-30 FPS, and that is the card, not a wrong setting."),
+    ("quality_no_rt", "This card has no ray tracing or mesh shaders (RX 5000 and older): ray-traced shadows stay off, Series S is the safer console, and PS5 Pro is not for this card. Nothing here can switch those on."),
     ("rate", "Frame rate cap"),
     ("rate_note", "The console's own steps"),
     ("ready", "Ready to play"),
@@ -577,9 +590,9 @@ static EN: [(&str, &str); 312] = [
     ("rec_4k", "A screen of 2160 lines or more: the upscaler one mode lighter."),
     ("rec_8gb", "An 8 GB card: the middle profile, textures a level down."),
     ("rec_8gb_weak_cpu", "An 8 GB card and a processor of 6 cores or fewer: the processor limits the game first, so the light profile."),
-    ("rec_big", "A card of 16 GB or more, 8 cores or more and 24 GB of RAM or more: High Quality."),
+    ("rec_big", "A card of 15 GB or more, 8 cores or more and 24 GB of RAM or more: High Quality, the heaviest profile."),
     ("rec_big_limited", "A big card, but under 8 cores or under 24 GB of RAM: the middle profile."),
-    ("rec_mid", "A card of 9 to 15 GB: the middle profile (Series X needs 16 GB)."),
+    ("rec_mid", "A card of 9 to under 15 GB: the middle profile, with its smaller world (Series X comes only with the heaviest profile)."),
     ("rec_mid_weak_cpu", "A processor of 6 cores or fewer: the light profile."),
     ("rec_no_mesh", "The card draws mesh programs as compute (RX 5000 and older, GTX): an even 30 FPS cap."),
     ("rec_ram", "Little RAM (under 16 GB, or under 24 GB for High Quality): one step lighter."),
@@ -587,19 +600,20 @@ static EN: [(&str, &str); 312] = [
     ("rec_unknown", "The card or its memory could not be read, so the middle profile."),
     ("reco", "Recommended settings"),
     ("reco_detected", "Read from this PC: {0}, {1} GB of video memory, processor {2} cores / {3} threads, {4} GB of RAM, screen {5} x {6}. This is a guess from the specs, not a benchmark."),
+    ("reco_expect", "What to expect: a starting point from your specs, not a measured result, and the FPS cap is a ceiling. Still slow? Lower the upscaler one mode first (softer picture), then draw distance (detail appears closer); textures mainly save memory. Restart the game after changing the upscaler mode."),
     ("reco_helixsr", "DLSS by HelixSR (Game page, Status: Get it) gives a cleaner picture at the frame rate of FSR balanced."),
     ("reco_note", "For {0} ({1} GB), a {2}x{3} screen at {4} Hz and {5} GB of RAM"),
     ("reco_profile", "Profile: {0}"),
     ("reco_ram", "Under 16 GB of RAM: close other programs while playing."),
     ("reco_strip", "Suggested settings for this PC ({0})"),
     ("reco_wait", "Reading this PC..."),
-    ("resolution", "Render resolution"),
-    ("resolution_note", "Default: the game's own"),
+    ("resolution", "Output resolution"),
+    ("resolution_note", "The finished picture's size; Default is the game's own. Upscaler modes below Native render smaller than this and scale up to it"),
     ("sens", "Mouse sensitivity"),
     ("share_logs", "Support us with automated logs"),
     ("share_logs_note", "After each session, the same zip as \"Report a problem\" goes to the LumeGX team: logs, settings and crash notes, with your Windows user and computer names taken out. It helps us spot patterns across cards and settings. Never while you play. Kept 90 days."),
     ("sharpening", "Sharpening"),
-    ("sharpening_note", "FSR's own"),
+    ("sharpening_note", "FSR's own; NIS under DLSS/XeSS"),
     ("simple_light", "Simple lighting"),
     ("simple_light_note", "A softer, simpler light instead of ours, for cards running without ray tracing; ignored where ray tracing is used"),
     ("st_agility", "Direct3D 12 Agility SDK"),
@@ -638,16 +652,16 @@ static EN: [(&str, &str); 312] = [
     ("tab_quality", "Quality"),
     ("tab_tools", "Tools"),
     ("texture", "Texture detail"),
-    ("texture_note", "Lower: one level down on cards of 8 GB or less. On a card that stays full the game takes a level off by itself"),
+    ("texture_note", "Each level down is coarser streamed textures at every distance (about three quarters less memory for the nearest ones). Recommended a level down under 9 GB. On a card that stays full the game takes a level off by itself for that run"),
     ("triggers", "DualSense adaptive triggers"),
     ("triggers_note", "Only with a DualSense (PlayStation 5) pad"),
     ("upd_banner", "v{0} is out: Tools > Updates"),
     ("upd_checking", "Looking for a newer version..."),
     ("upd_dev", "Updates install into a release folder (from the zip); this one runs from a source tree."),
     ("upscaler", "Anti-aliasing / upscaler"),
-    ("upscaler_note", "Native: anti-aliasing only. %: the render size per side"),
-    ("upscaler_note_hx", "Native: anti-aliasing only. %: the render size per side. DLSS on this card: Game tab, DLSS by HelixSR, Get it"),
-    ("upscaling_note", "Upscaling renders below the output size: faster, a little softer."),
+    ("upscaler_note", "Native: 100% render size, anti-aliasing only. Quality 67%, Balanced 58%, Performance 50% per side, scaled up to the output resolution: faster, softer. The game's own TAA renders at about 67%"),
+    ("upscaler_note_hx", "Native: 100% render size, anti-aliasing only. Quality 67%, Balanced 58%, Performance 50% per side, scaled up to the output resolution: faster, softer. The game's own TAA renders at about 67%. DLSS on this card: Game tab, DLSS by HelixSR, Get it"),
+    ("upscaling_note", "Upscaling renders below the output size (Quality 67%, Balanced 58%, Performance 50% per side): faster, a little softer. Native renders at 100%."),
     ("v_1down", "1 level lower"),
     ("v_2down", "2 levels lower"),
     ("v_auto", "Automatic"),
@@ -655,6 +669,14 @@ static EN: [(&str, &str); 312] = [
     ("v_borderless", "Borderless"),
     ("v_compact", "Compact"),
     ("v_default", "Default"),
+    ("v_dlss_balanced", "DLSS Balanced (58%)"),
+    ("v_dlss_native", "DLSS Native (100%)"),
+    ("v_dlss_performance", "DLSS Performance (50%)"),
+    ("v_dlss_quality", "DLSS Quality (67%)"),
+    ("v_fsr_balanced", "FSR Balanced (58%)"),
+    ("v_fsr_native", "FSR Native (100%)"),
+    ("v_fsr_performance", "FSR Performance (50%)"),
+    ("v_fsr_quality", "FSR Quality (67%)"),
     ("v_full", "Full"),
     ("v_fullscreen", "Fullscreen"),
     ("v_game_taa", "Off (the game's own TAA)"),
@@ -678,7 +700,7 @@ static EN: [(&str, &str); 312] = [
     ("v_sens_default", "default"),
     ("v_series_s", "Xbox Series S"),
     ("v_series_x", "Xbox Series X"),
-    ("v_sharp_default", "FSR default"),
+    ("v_sharp_default", "Default (off)"),
     ("v_windowed", "Windowed"),
     ("v_xbox", "Xbox (the game's own)"),
     ("wait", "Pipeline wait per frame"),
@@ -686,15 +708,15 @@ static EN: [(&str, &str); 312] = [
     ("window", "Window mode"),
     ("window_note", "Alt+Enter switches while playing"),
     ("world_crowd", "Pedestrians"),
-    ("world_crowd_note", "Scales ambient pedestrian density: fewer to simulate and draw in busy areas. Keep F10 leaves the in-game choice alone."),
+    ("world_crowd_note", "Scales ambient pedestrian density. 100% is the game's own density; below it is a cut (fewer to simulate and draw in busy areas). Keep F10 leaves the in-game choice alone."),
     ("world_draw", "Draw distance"),
     ("world_draw_note", "Scales the distance of object and grass detail; below 100% fewer draws a frame. Keep F10 leaves the in-game choice alone. With this, leave World detail (LOD) on Default."),
     ("world_traffic", "Traffic"),
-    ("world_traffic_note", "Scales road and parked vehicle density. Keep F10 leaves the in-game choice alone."),
+    ("world_traffic_note", "Scales road and parked vehicle density. 100% is the game's own density; below it is a cut. Keep F10 leaves the in-game choice alone."),
     ("xess_missing", "not there or incomplete: Get it (73 MB) for the Intel XeSS upscaler and frame generation choices"),
 ];
 
-static PT: [(&str, &str); 312] = [
+static PT: [(&str, &str); 323] = [
     ("achievement_popup", "Aviso no jogo"),
     ("achievement_popup_note", "Mostra um aviso com som sobre o jogo quando uma conquista desbloqueia. Elas são guardadas mesmo com isto desligado."),
     ("agility_missing", "faltando (obrigatório)"),
@@ -870,21 +892,23 @@ static PT: [(&str, &str); 312] = [
     ("presetk_hint", "Escolha da rede do DLSS (Model E ou Preset K): baixe o Preset K em Jogo, Status"),
     ("presetk_missing", "ausente: Baixar (10 a 30 minutos) para ter uma rede de DLSS mais nítida"),
     ("presetk_tip", "Monta o Preset K do HelixSR (a rede do DLSS 4 da NVIDIA) neste PC, ao lado da rede que já existe"),
-    ("prof_balanced", "Equilibrado"),
-    ("prof_balanced_tip", "Um meio-termo. Upscaler Equilibrado, texturas completas, distância de desenho 80%, pedestres e trânsito 65%, a iluminação de sempre, limite de 40 FPS."),
+    ("prof_balanced", "Equilibrado · mundo menor"),
+    ("prof_balanced_tip", "Um meio-termo, com cortes: upscaler Equilibrado (não nativo), distância de desenho 80%, pedestres e trânsito 65%, a iluminação de sempre, limite de 40 FPS. Texturas completas só com 9 GB ou mais; abaixo disso caem (ver a nota)."),
     ("prof_custom", "Personalizado"),
-    ("prof_high", "Alta qualidade"),
-    ("prof_high_tip", "A imagem mais nítida e o mundo mais distante. Upscaler em tamanho nativo, texturas completas, distância de desenho 125%, pedestres e trânsito em 100%, limite de 60 FPS. Para um PC forte."),
+    ("prof_high", "Alta qualidade · o mais pesado"),
+    ("prof_high_tip", "O mais nítido dos três perfis, não o máximo possível: upscaler em tamanho nativo, distância de desenho 125% (há 150%), pedestres e trânsito em 100%, limite de 60 FPS. Texturas completas só com 9 GB ou mais. O console escolhido à parte continua definindo o visual base. Para um PC forte."),
     ("prof_no_rt", "Esta placa não tem ray tracing: essas sombras ficam como no Series X."),
     ("prof_note", "Cada perfil também baixa as texturas um nível em placas com menos de 9 GB (dois abaixo de 7 GB). Geração de quadros, idioma, pastas e teclas nunca são alterados. O console é escolhido à parte."),
-    ("prof_optimized", "Otimizado"),
-    ("prof_optimized_tip", "Imagem em troca de velocidade. Upscaler em Desempenho com um pouco mais de nitidez, texturas um nível abaixo, distância de desenho 60%, pedestres e trânsito 50%, iluminação mais simples em placas sem ray tracing, limite de 60 FPS."),
+    ("prof_optimized", "Rápido · corta a imagem"),
+    ("prof_optimized_tip", "Antes «Otimizado»: não é grátis, troca imagem por velocidade. Upscaler em Desempenho (a nitidez extra disfarça, não recupera), texturas um nível abaixo (dois abaixo de 7 GB), distância de desenho 60%, pedestres e trânsito 50%, iluminação mais simples em placas sem ray tracing, limite de 60 FPS."),
     ("prof_ps5pro", "PS5 Pro"),
-    ("prof_ps5pro_tip", "Os gráficos de PS5 Pro do próprio jogo, que vêm nos arquivos dele: um Series X com sombras do sol por ray tracing e iluminação global melhor. Para uma placa com ray tracing e 16 GB ou mais. O upscaler, os FPS e a densidade do mundo são do perfil."),
+    ("prof_ps5pro_tip", "Os gráficos de PS5 Pro do próprio jogo: um Series X com iluminação global melhor. Nem tudo chega: as sombras das lâmpadas ficam sempre como no Series X, e sem ray tracing as outras sombras traçadas também. Recomendado com ray tracing e 16 GB ou mais. O upscaler, os FPS e a densidade do mundo são do perfil."),
     ("prof_reco_note", "Por especificações"),
     ("profiles", "Perfis"),
     ("prompts", "Ícones dos botões"),
     ("prompts_note", "Os botões que o jogo mostra, escolhidos uma vez ao abrir"),
+    ("quality_intro", "Primeira vez? O console é como o jogo se parece; o perfil, a velocidade dele. Comece pelas configurações recomendadas, jogue alguns minutos e mude uma coisa de cada vez. O limite de FPS é um teto, não uma promessa: em placas RX 5000 (RDNA1) até o perfil leve pode ficar em 20-30 FPS, e isso é a placa, não um ajuste errado."),
+    ("quality_no_rt", "Esta placa não tem ray tracing nem mesh shaders (RX 5000 e anteriores): as sombras por ray tracing ficam desligadas, o Series S é o console seguro e o PS5 Pro não é para esta placa. Nada aqui pode ligar isso."),
     ("rate", "Limite de FPS"),
     ("rate_note", "Os passos do próprio console"),
     ("ready", "Pronto para jogar"),
@@ -902,6 +926,7 @@ static PT: [(&str, &str); 312] = [
     ("rec_unknown", "Não deu para ler a placa ou a memória dela, então o perfil intermediário."),
     ("reco", "Configurações recomendadas"),
     ("reco_detected", "Lido deste PC: {0}, {1} GB de memória de vídeo, processador de {2} núcleos / {3} threads, {4} GB de RAM, tela de {5} x {6}. É uma estimativa pelas especificações, não um benchmark."),
+    ("reco_expect", "O que esperar: um ponto de partida pelas suas especificações, não um resultado medido, e o limite de FPS é um teto. Ainda lento? Baixe primeiro o upscaler um modo (imagem mais suave), depois a distância de desenho (o detalhe aparece mais perto); texturas principalmente economizam memória. Reinicie o jogo após mudar o modo do upscaler."),
     ("reco_helixsr", "O DLSS pelo HelixSR (página Jogo, Status: Baixar) dá uma imagem mais limpa no frame rate do FSR Equilibrado."),
     ("reco_note", "Para {0} ({1} GB), tela de {2}x{3} a {4} Hz e {5} GB de RAM"),
     ("reco_profile", "Perfil: {0}"),
@@ -970,6 +995,14 @@ static PT: [(&str, &str); 312] = [
     ("v_borderless", "Sem bordas"),
     ("v_compact", "Compacto"),
     ("v_default", "Padrão"),
+    ("v_dlss_balanced", "DLSS Balanceado (58%)"),
+    ("v_dlss_native", "DLSS Nativo (100%)"),
+    ("v_dlss_performance", "DLSS Desempenho (50%)"),
+    ("v_dlss_quality", "DLSS Qualidade (67%)"),
+    ("v_fsr_balanced", "FSR Balanceado (58%)"),
+    ("v_fsr_native", "FSR Nativo (100%)"),
+    ("v_fsr_performance", "FSR Desempenho (50%)"),
+    ("v_fsr_quality", "FSR Qualidade (67%)"),
     ("v_full", "Completo"),
     ("v_fullscreen", "Tela cheia"),
     ("v_game_taa", "Desligado (TAA do próprio jogo)"),
@@ -1009,6 +1042,22 @@ static PT: [(&str, &str); 312] = [
     ("xess_missing", "ausente ou incompleto: Baixar (73 MB) para o upscaler e a geração de quadros Intel XeSS"),
 ];
 
+/// A missing key, shown as itself so the gap is visible, interned once:
+/// lookups repeat per frame, so leaking a fresh copy each time would grow
+/// without bound. One leaked allocation per distinct missing key, ever.
+fn intern_missing(key: &str) -> &'static str {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static INTERNED: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let mut set = INTERNED.get_or_init(|| Mutex::new(HashSet::new())).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&known) = set.get(key) {
+        return known;
+    }
+    let leaked: &'static str = Box::leak(key.to_owned().into_boxed_str());
+    set.insert(leaked);
+    leaked
+}
+
 /// The text of `key` in `lang` (the key itself where it has none, so that a missing one shows).
 pub fn text(lang: Lang, key: &str) -> &'static str {
     let table: &[(&str, &str)] = match lang {
@@ -1025,7 +1074,7 @@ pub fn text(lang: Lang, key: &str) -> &'static str {
     };
     let find = |table: &[(&str, &'static str)]| table.binary_search_by(|e| e.0.cmp(key)).ok().map(|i| table[i].1);
     // A text a later language does not have yet shows in English.
-    find(table).or_else(|| find(&EN)).unwrap_or_else(|| Box::leak(key.to_owned().into_boxed_str()))
+    find(table).or_else(|| find(&EN)).unwrap_or_else(|| intern_missing(key))
 }
 
 /// A text written in the code in Spanish, Portuguese and English, in one of the later
@@ -1081,6 +1130,7 @@ mod tests {
 
     #[test]
     fn both_tables_have_every_key_in_order() {
+        assert_eq!(EN.len(), ES.len());
         assert_eq!(EN.len(), PT.len());
         for (en, es) in EN.iter().zip(ES.iter()) {assert_eq!(en.0,es.0);}
         for (e, p) in EN.iter().zip(PT.iter()) {
@@ -1106,6 +1156,74 @@ mod tests {
         for table in [&more::FR[..], &more::FR_INLINE, &more::PL, &more::PL_INLINE, &more::RU, &more::RU_INLINE, &more::DE, &more::DE_INLINE, &more::TR, &more::TR_INLINE, &more::ZH_CN, &more::ZH_CN_INLINE, &more::ZH_TW, &more::ZH_TW_INLINE] {
             assert!(table.windows(2).all(|w| w[0].0 < w[1].0));
         }
+    }
+
+    /// The upscaler picker's labels are built as `v_dlss_{mode}` /
+    /// `v_fsr_{mode}` (`ui::choices`): every one must resolve to a real
+    /// label, with its render scale, in every language -- never the raw key.
+    #[test]
+    fn the_upscaler_picker_labels_exist() {
+        for lang in Lang::ALL {
+            for brand in ["dlss", "fsr"] {
+                for (mode, scale) in [("native", "100%"), ("quality", "67%"), ("balanced", "58%"), ("performance", "50%")] {
+                    let key = format!("v_{brand}_{mode}");
+                    let label = text(lang, &key);
+                    assert_ne!(label, key, "{lang:?} {key}");
+                    assert!(label.contains(scale), "{lang:?} {key}: {label}");
+                }
+            }
+        }
+    }
+
+    /// Every table directly: `text()` falls back to English, so resolving
+    /// is not the same as being translated. The picker keys are built
+    /// dynamically (`v_{brand}_{mode}`, XeSS derived from FSR), so a table
+    /// missing them would silently show English.
+    #[test]
+    fn every_picker_key_is_in_every_table() {
+        let tables: [(Lang, &[(&str, &str)]); 10] = [
+            (Lang::En, &EN), (Lang::Es, &ES), (Lang::Pt, &PT),
+            (Lang::Fr, &more::FR), (Lang::Pl, &more::PL), (Lang::Ru, &more::RU),
+            (Lang::De, &more::DE), (Lang::Tr, &more::TR),
+            (Lang::ZhCn, &more::ZH_CN), (Lang::ZhTw, &more::ZH_TW),
+        ];
+        for (lang, table) in tables {
+            assert!(table.windows(2).all(|w| w[0].0 < w[1].0), "{lang:?} sorted for binary search");
+            for brand in ["dlss", "fsr"] {
+                for (mode, scale) in [("native", "100%"), ("quality", "67%"), ("balanced", "58%"), ("performance", "50%")] {
+                    let key = format!("v_{brand}_{mode}");
+                    let i = table.binary_search_by(|e| e.0.cmp(&key))
+                        .unwrap_or_else(|_| panic!("{lang:?} table has no {key} (English fallback would hide it)"));
+                    assert!(table[i].1.contains(scale), "{lang:?} {key}: {}", table[i].1);
+                    if lang != Lang::En {
+                        assert_ne!(table[i].1, text(Lang::En, &key), "{lang:?} {key} untranslated");
+                    }
+                }
+            }
+            // The other dynamically-built keys: interior's `{key}_note`
+            // tools rows and the profile name/tip keys looked up by value.
+            for key in ["t_saves_note", "t_logs_note", "t_zip_note", "t_cache_note",
+                        "t_export_note", "t_import_note", "t_chk_note", "t_page_note",
+                        "t_reset_note", "prof_optimized", "prof_optimized_tip",
+                        "prof_balanced", "prof_balanced_tip", "prof_high", "prof_high_tip"] {
+                assert!(table.binary_search_by(|e| e.0.cmp(key)).is_ok(),
+                        "{lang:?} table has no {key} (English fallback would hide it)");
+                assert_ne!(text(lang, key), key, "{lang:?} {key}");
+            }
+            // XeSS labels derive from the FSR ones (ui::choices).
+            for (mode, scale) in [("native", "100%"), ("quality", "67%"), ("balanced", "58%"), ("performance", "50%")] {
+                let label = text(lang, &format!("v_fsr_{mode}")).replace("FSR", "XeSS");
+                assert!(label.contains("XeSS") && label.contains(scale) && !label.contains("FSR"), "{lang:?} {mode}: {label}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_key_is_interned_once() {
+        let a = text(Lang::En, "no_such_key_pr11");
+        let b = text(Lang::En, "no_such_key_pr11");
+        assert_eq!(a, "no_such_key_pr11");
+        assert!(std::ptr::eq(a, b), "repeated missing lookups must not leak afresh");
     }
 
     #[test]

@@ -16,6 +16,7 @@ mod community;
 mod lab;
 mod notes;
 mod deps;
+mod effective;
 mod paths;
 mod play;
 mod profiles;

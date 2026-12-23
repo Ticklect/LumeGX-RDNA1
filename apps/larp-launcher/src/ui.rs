@@ -297,6 +297,13 @@ pub struct App {
     reco_offer: Option<(String, String, Vec<(&'static str, String)>)>,
     root: Root,
     lang: Lang,
+    /// Picker choices by key, made once per language/host state instead of
+    /// every frame (they probe the filesystem for which upscalers are
+    /// there): key, language, RTX, Intel-or-not once known, when made
+    /// (refreshed after a few seconds so a runtime installed while the
+    /// launcher is open appears), and the choices. Interior mutability:
+    /// labels are read while drawing (`&self`).
+    choices_cache: std::cell::RefCell<Vec<(String, Lang, bool, Option<bool>, std::time::Instant, std::rc::Rc<(Vec<String>, Vec<String>)>)>>,
     s: Settings,
     saved: Settings,
     /// `launcher.ini` as this window last read or wrote it: what differs there now is another
@@ -433,6 +440,7 @@ impl App {
             discord: Default::default(),
             s,
             lang,
+            choices_cache: std::cell::RefCell::new(Vec::new()),
             has_nvidia: system::has_nvidia(),
             has_rtx: system::has_rtx(),
             hw: None,
@@ -1089,6 +1097,7 @@ impl App {
         if hw.ram_gb > 0.0 && hw.ram_gb < 15.5 {
             lines.push(self.t("reco_ram").to_owned());
         }
+        lines.push(self.t("reco_expect").to_owned());
         // No DLSS on this PC yet: where the cleaner picture is got.
         if !self.has_rtx && !helixsr {
             lines.push(self.t("reco_helixsr").to_owned());
@@ -1110,12 +1119,33 @@ impl App {
 
     /// The label a picker shows for `value` of `key`.
     fn label_of(&self, key: &str, value: &str) -> String {
-        let (values, labels) = self.choices(key);
+        let choices = self.choices(key);
+        let (values, labels) = &*choices;
         values.iter().position(|v| v == value).map_or_else(|| value.to_owned(), |i| labels[i].clone())
     }
 
-    /// A picker's values and labels.
-    fn choices(&self, key: &str) -> (Vec<String>, Vec<String>) {
+    /// A picker's values and labels, cached (see `choices_cache`): drawing
+    /// a page asks every frame, and making them probes the filesystem.
+    fn choices(&self, key: &str) -> std::rc::Rc<(Vec<String>, Vec<String>)> {
+        let intel = self.hw.as_ref().map(Hardware::is_intel);
+        {
+            let cache = self.choices_cache.borrow();
+            if let Some((.., made, choices)) = cache.iter().find(|(k, lang, rtx, i, ..)| {
+                k == key && *lang == self.lang && *rtx == self.has_rtx && *i == intel
+            }) && made.elapsed() < std::time::Duration::from_secs(5)
+            {
+                return choices.clone();
+            }
+        }
+        let made = std::rc::Rc::new(self.make_choices(key));
+        let mut cache = self.choices_cache.borrow_mut();
+        cache.retain(|(k, lang, rtx, i, ..)| !(k == key && *lang == self.lang && *rtx == self.has_rtx && *i == intel));
+        cache.push((key.to_owned(), self.lang, self.has_rtx, intel, std::time::Instant::now(), made.clone()));
+        made
+    }
+
+    /// A picker's values and labels, made fresh (filesystem probes and all).
+    fn make_choices(&self, key: &str) -> (Vec<String>, Vec<String>) {
         let t = |k| self.t(k).to_owned();
         let pairs: Vec<(String, String)> = match key {
             "console" => vec![("series-s".into(), t("v_series_s")), ("series-x".into(), t("v_series_x")), (profiles::PS5_PRO.into(), t("prof_ps5pro"))],
@@ -1209,6 +1239,21 @@ impl App {
                         v.push((format!("xess {n}x"), format!("Intel XeSS {n}×")));
                     }
                 }
+                // The saved request is always shown, even where this card/
+                // runtime cannot run it as picked (DLSS without NVIDIA, FSR
+                // or XeSS past what they make, XeSS with no runtime, FG with
+                // no layer upscaler): labelled with what actually runs here,
+                // and kept in the settings until the player changes it.
+                let current = self.s.get("frame_generation").to_owned();
+                let upscaler = self.root.layer.as_ref().is_some_and(|layer| play::upscales(&self.s, layer));
+                let (actual, reason) = play::fg_actual(&current, self.has_rtx, self.hw.as_ref().map(Hardware::is_intel), play::has_xess(self.root.layer.as_ref()), upscaler);
+                if reason.is_some() {
+                    let label = format!("{} \u{2192} {} here", play::fg_label(&current), play::fg_label(&actual));
+                    match v.iter_mut().find(|(value, _)| *value == current) {
+                        Some(entry) => entry.1 = label,
+                        None => v.push((current, label)),
+                    }
+                }
                 v
             }
             "texture_detail" => vec![("full".into(), t("v_full")), ("1 level down".into(), t("v_1down")), ("2 levels down".into(), t("v_2down"))],
@@ -1237,8 +1282,8 @@ impl App {
                     .chain(["5", "6", "7", "8"].map(|n| (n.to_owned(), n.to_owned())))
                     .collect()
             }
-            // (Automatic is the layer's own choice, for now to wait for every pipeline)
-            "pipeline_wait" => vec![("auto".into(), format!("{} ({})", t("v_auto"), t("v_off_f"))), ("never".into(), t("v_off_f")), ("4".into(), "4 ms".into()), ("8".into(), "8 ms".into()), ("16".into(), "16 ms".into())],
+            // (Automatic: a redrawn scene draw is left out for a frame where compiles are slow)
+            "pipeline_wait" => vec![("auto".into(), t("v_auto")), ("never".into(), t("v_off_f")), ("4".into(), "4 ms".into()), ("8".into(), "8 ms".into()), ("16".into(), "16 ms".into())],
             _ => Vec::new(),
         };
         pairs.into_iter().unzip()
@@ -1646,9 +1691,9 @@ impl App {
         if let Some(rx) = &self.hw_rx
             && let Ok(hw) = rx.try_recv()
         {
-            if !hw.is_intel() && matches!(self.s.get("frame_generation"), "xess 3x" | "xess 4x") {
-                self.s.set("frame_generation", "xess 2x");
-            }
+            // A XeSS 3x/4x request on a card that is not Intel's is kept as
+            // requested (it runs 2x, and the picker labels it so): never
+            // silently rewritten in the settings.
             self.hw = Some(hw);
             self.hw_rx = None;
             // Chosen before the card was known, or on another card.

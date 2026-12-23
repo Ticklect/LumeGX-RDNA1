@@ -165,7 +165,7 @@ pub fn family(s: &Settings, host: &Host) -> Option<&'static str> {
     ["fsr", "dlss", "xess"].into_iter().find(|f| runs(host, f))
 }
 
-fn texture_rank(v: &str) -> u8 {
+pub(crate) fn texture_rank(v: &str) -> u8 {
     match v {
         "1 level down" => 1,
         "2 levels down" => 2,
@@ -176,8 +176,10 @@ fn texture_rank(v: &str) -> u8 {
 /// The least a card of `vram_gb` should take off the textures (AURIX's memory tiers: under 9 GB
 /// a level, under 7 GB two; unknown is taken as 8 GB, since smaller textures are safe on a
 /// bigger card and full ones are not on a smaller).
-fn texture_floor(vram_gb: f64) -> u8 {
-    if vram_gb > 0.0 && vram_gb < 7.0 {
+pub(crate) fn texture_floor(vram_gb: f64) -> u8 {
+    if !vram_gb.is_finite() || vram_gb <= 0.0 {
+        1 // Unknown: same conservative tier as an 8 GB card.
+    } else if vram_gb < 7.0 {
         2
     } else if vram_gb < 9.0 {
         1
@@ -332,6 +334,32 @@ fn cores(pc: &Pc) -> u32 {
     if pc.cores > 0 { pc.cores } else { pc.threads / 2 }
 }
 
+/// CPU headroom for the title's own crowd/traffic density: eight physical
+/// cores and sixteen threads or more, with the RAM the far world is kept
+/// in. Density is simulation and draw load, so the processor (not the card)
+/// is the axis; unknown counts (0) are not headroom. This only ever feeds
+/// an opt-in offer below: nothing is raised by itself.
+pub fn cpu_headroom(pc: &Pc) -> bool {
+    cores(pc) >= 8 && pc.threads >= 16 && pc.ram_gb >= 16.0
+}
+
+/// The opt-in restoration the recommendation offers on a PC with CPU
+/// headroom: crowd and traffic back at 100%, the title's own density,
+/// instead of the Balanced profile's 65% cut. Empty where there is no
+/// headroom, or where the advised profile is Optimized (a deliberate light
+/// profile for a small card or weak PC is not overridden; the pickers still
+/// offer 100% by hand). The recommendation dialog/strip shows the change
+/// (e.g. Pedestrians: 65% -> 100%) and applies nothing until accepted.
+pub fn density_restoration(pc: &Pc, advised: Id) -> Vec<(&'static str, String)> {
+    if advised == Id::Optimized || !cpu_headroom(pc) {
+        return Vec::new();
+    }
+    vec![
+        ("crowd_density", "100%".to_owned()),
+        ("traffic_density", "100%".to_owned()),
+    ]
+}
+
 fn lighter(p: Id) -> Id {
     match p {
         Id::High => Id::Balanced,
@@ -345,7 +373,7 @@ fn lighter(p: Id) -> Id {
 pub fn advise(pc: &Pc) -> Advice {
     let g = pc.gpu.to_ascii_uppercase();
     let v = pc.vram_gb;
-    let (mut id, mut why) = if v <= 0.0 || g.trim() == "?" || g.trim().is_empty() {
+    let (mut id, mut why) = if !v.is_finite() || v <= 0.0 || g.trim() == "?" || g.trim().is_empty() {
         (Id::Balanced, vec!["rec_unknown"])
     } else if v < 7.0 {
         (Id::Optimized, vec!["rec_small_card"])
@@ -403,6 +431,16 @@ pub fn advised_values(pc: &Pc, s: &Settings, host: &Host) -> (Advice, Vec<(&'sta
         match values.iter_mut().find(|(key, _)| key == k) {
             Some(slot) => slot.1 = v.clone(),
             None => values.push((k, v.clone())),
+        }
+    }
+    // Quality restoration, opt-in: with CPU headroom the recommendation
+    // offers the title's own crowd/traffic (100%) over the profile's cut.
+    // Shown as a change in the dialog/strip; never applied silently here
+    // beyond what accepting the recommendation already means.
+    for (k, v) in density_restoration(pc, advice.profile) {
+        match values.iter_mut().find(|(key, _)| *key == k) {
+            Some(slot) => slot.1 = v,
+            None => values.push((k, v)),
         }
     }
     if s.get("console") != PS5_PRO || pc.vram_gb < 15.0 {
@@ -633,6 +671,38 @@ mod tests {
         assert_eq!(settle(&mut s, &rt), None);
     }
 
+    /// The names and tooltips must carry the quality cost, and keep carrying it if a row's
+    /// values change: a profile that cuts must say so where it is picked, not only in docs.
+    /// Display text only — ids, keys and stored values are unchanged, so existing
+    /// `launcher.ini` files detect exactly as before.
+    #[test]
+    fn profile_names_and_tips_state_the_quality_cost() {
+        use crate::texts::{Lang, text};
+        let en = |k: &str| text(Lang::En, k);
+        assert!(en("prof_optimized").contains("picture cuts"), "{}", en("prof_optimized"));
+        assert!(en("prof_balanced").contains("smaller world"), "{}", en("prof_balanced"));
+        assert!(en("prof_high").contains("heaviest"), "{}", en("prof_high"));
+        for (tip, needles) in [
+            ("prof_optimized_tip", &["Performance", "60%", "50%", "one level down"][..]),
+            ("prof_balanced_tip", &["80%", "65%", "9 GB"][..]),
+            ("prof_high_tip", &["125%", "100%", "9 GB", "console"][..]),
+            ("prof_ps5pro_tip", &["lamp shadows always", "without ray tracing"][..]),
+            ("beta_profile_note", &["quality-cutting", "FSR 3.1", "Model E", "async compute off"][..]),
+        ] {
+            for needle in needles {
+                assert!(en(tip).contains(needle), "{tip} must disclose {needle:?}: {}", en(tip));
+            }
+        }
+        // Every number a tooltip claims is the row's own value, so the two cannot drift apart.
+        for p in PROFILES {
+            for &(key, value) in p.values {
+                if key.ends_with("_scale") || key.ends_with("_density") {
+                    assert!(en(p.tip).contains(value), "{}: {key} = {value} not in its tooltip", p.name);
+                }
+            }
+        }
+    }
+
     fn values(pc: &Pc, h: &Host) -> Vec<(&'static str, String)> {
         advised_values(pc, &Settings::default(), h).1
     }
@@ -721,6 +791,214 @@ mod tests {
             ("AMD Radeon AI PRO R9700", true), ("Intel(R) Arc(TM) B580 Graphics", true), ("Intel(R) Arc(TM) A770", false), ("?", false),
         ] {
             assert_eq!(crate::system::ray_queries(name), rt, "{name}");
+        }
+    }
+    #[test]
+    fn density_restoration_needs_cpu_headroom_and_is_opt_in_shaped() {
+        // 8 GB card, strong CPU: Balanced advised, density restored to title.
+        let strong = pc("RX 5700 XT", 8.0, 32.0, 8, 1080);
+        assert!(cpu_headroom(&strong));
+        let (advice, values) = advised_values(&strong, &Settings::default(), &host(8.0));
+        assert_eq!(advice.profile, Id::Balanced);
+        for k in ["crowd_density", "traffic_density"] {
+            assert_eq!(values.iter().find(|(key, _)| *key == k).map(|(_, v)| v.as_str()), Some("100%"), "{k}");
+        }
+        // No CPU headroom leaves the *selected* row alone: six cores select
+        // Optimized (50%); seven select Balanced (65%) but do not qualify for restoration.
+        for (cores, expected_profile, density) in [(6, Id::Optimized, "50%"), (7, Id::Balanced, "65%")] {
+            let weak = pc("RX 5700 XT", 8.0, 32.0, cores, 1080);
+            assert!(!cpu_headroom(&weak));
+            let (advice, values) = advised_values(&weak, &Settings::default(), &host(8.0));
+            assert_eq!(advice.profile, expected_profile);
+            for k in ["crowd_density", "traffic_density"] {
+                assert_eq!(values.iter().find(|(key, _)| *key == k).map(|(_, v)| v.as_str()), Some(density), "{cores} cores: {k}");
+            }
+        }
+        // Optimized (small card) is never overridden, however strong the CPU.
+        assert!(density_restoration(&strong, Id::Optimized).is_empty());
+        let small = pc("RX 5600 XT", 6.0, 32.0, 8, 1080);
+        let (advice, values) = advised_values(&small, &Settings::default(), &host(6.0));
+        assert_eq!(advice.profile, Id::Optimized);
+        assert_eq!(
+            values.iter().find(|(k, _)| *k == "crowd_density").map(|(_, v)| v.as_str()),
+            Some("50%")
+        );
+        // Unknown CPU/RAM is not headroom.
+        assert!(!cpu_headroom(&pc("?", 8.0, 0.0, 0, 1080)));
+        assert!(!cpu_headroom(&pc("RX 5700 XT", 8.0, 8.0, 8, 1080)));
+    }
+
+    #[test]
+    fn the_texture_floor_at_its_tier_edges() {
+        for unknown in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(texture_floor(unknown), 1);
+        }
+        // Under 7 GB two levels down, under 9 one, 9 and over full; unknown (0, or a nonsense
+        // negative) is taken as a small card, never as a big one.
+        for (vram, floor) in [(6.0, 2), (6.99, 2), (7.0, 1), (8.0, 1), (8.99, 1), (9.0, 0), (12.0, 0), (16.0, 0), (0.0, 1), (-1.0, 1)] {
+            assert_eq!(texture_floor(vram), floor, "{vram} GB");
+        }
+        assert_eq!((texture_rank("full"), texture_rank("1 level down"), texture_rank("2 levels down"), texture_rank("banana")), (0, 1, 2, 0));
+        assert_eq!((texture_text(0), texture_text(1), texture_text(2), texture_text(9)), ("full", "1 level down", "2 levels down", "2 levels down"));
+        // A profile's textures are lowered to the card's floor, never raised past the row:
+        // Optimized on a big card keeps its level down, Balanced on a 6 GB card takes two.
+        let detail = |id: Id, vram: f64| {
+            resolve(profile(id), &Settings::default(), &host(vram)).into_iter().find(|(k, _)| *k == "texture_detail").map(|(_, v)| v).unwrap()
+        };
+        assert_eq!(detail(Id::Optimized, 16.0), "1 level down");
+        assert_eq!(detail(Id::Balanced, 6.0), "2 levels down");
+        assert_eq!(detail(Id::High, 8.0), "1 level down");
+        assert_eq!(detail(Id::Balanced, 9.0), "full");
+        assert_eq!(detail(Id::High, 0.0), "1 level down");
+    }
+
+    #[test]
+    fn the_upscaler_family_is_resolved_in_order() {
+        let chosen = |upscaler: &str| {
+            let mut s = Settings::default();
+            s.set("upscaler", upscaler);
+            s
+        };
+        // DLSS on an NVIDIA card that has it, whatever was chosen before.
+        assert_eq!(family(&chosen("fsr quality"), &Host { nvidia: true, dlss: true, ..host(8.0) }), Some("dlss"));
+        // An NVIDIA card without DLSS here falls through to what runs.
+        assert_eq!(family(&chosen("dlss quality"), &Host { nvidia: true, ..host(8.0) }), Some("fsr"));
+        // Else the family already chosen, where it still runs: a HelixSR DLSS on a Radeon, an
+        // XeSS beside FSR, FSR beside DLSS — none is switched for another that also runs.
+        assert_eq!(family(&chosen("dlss quality"), &Host { dlss: true, ..host(8.0) }), Some("dlss"));
+        assert_eq!(family(&chosen("xess quality"), &Host { xess: true, ..host(8.0) }), Some("xess"));
+        assert_eq!(family(&chosen("fsr quality"), &Host { dlss: true, xess: true, ..host(8.0) }), Some("fsr"));
+        // A choice that cannot run here (or the title's own) takes what is left, FSR first.
+        assert_eq!(family(&chosen("dlss quality"), &host(8.0)), Some("fsr"));
+        assert_eq!(family(&chosen("game taa"), &Host { fsr: false, dlss: true, xess: true, ..host(8.0) }), Some("dlss"));
+        assert_eq!(family(&chosen("game taa"), &Host { fsr: false, xess: true, ..host(8.0) }), Some("xess"));
+        assert_eq!(family(&chosen("game taa"), &Host { fsr: false, ..host(8.0) }), None);
+        // A malformed choice names no family: no mode, a longer word, capitals.
+        for bad in ["fsr", "fsrx balanced", "FSR balanced", "dlss", ""] {
+            assert_eq!(family_of(bad), None, "{bad}");
+            assert_eq!(family(&chosen(bad), &host(8.0)), Some("fsr"), "{bad}");
+        }
+        assert_eq!(family_of("xess quality"), Some("xess"));
+    }
+
+    #[test]
+    fn resolving_without_an_upscaler_leaves_its_lines_out() {
+        let none = Host { fsr: false, ..host(8.0) };
+        let keys: Vec<&str> = resolve(profile(Id::Optimized), &Settings::default(), &none).iter().map(|(k, _)| *k).collect();
+        for key in ["upscaler", "fsr_version", "sharpening"] {
+            assert!(!keys.contains(&key), "{key} has nothing to set it on");
+        }
+        for key in ["texture_detail", "draw_scale", "frame_rate"] {
+            assert!(keys.contains(&key), "{key} is still the profile's");
+        }
+        // FSR's version is FSR's alone: DLSS and XeSS resolutions carry no such line, and a
+        // chosen HelixSR FSR 4 is not put back to the row's version.
+        for h in [Host { nvidia: true, dlss: true, ..host(8.0) }, Host { fsr: false, xess: true, ..host(8.0) }] {
+            let keys: Vec<&str> = resolve(profile(Id::Balanced), &Settings::default(), &h).iter().map(|(k, _)| *k).collect();
+            assert!(!keys.contains(&"fsr_version"), "{h:?}");
+            assert!(keys.contains(&"sharpening"), "{h:?}");
+        }
+        let mut s = Settings::default();
+        s.set("fsr_version", "helix");
+        assert!(!resolve(profile(Id::Balanced), &s, &host(8.0)).iter().any(|(k, _)| *k == "fsr_version"));
+        apply(&mut s, Id::Balanced, &host(8.0));
+        assert_eq!(s.get("fsr_version"), "helix");
+    }
+
+    #[test]
+    fn title_options_encode_and_decode_whole() {
+        assert_eq!(encode(&[]), "");
+        assert_eq!(decode(""), Vec::<(String, String)>::new());
+        assert_eq!(
+            decode("a=1;;b = 2 ; stray ;c=x=y"),
+            [("a", "1"), ("b", "2"), ("c", "x=y")].map(|(k, v)| (k.to_owned(), v.to_owned()))
+        );
+        for pairs in [PS5_PRO_HELD, PS5_PRO_NO_RT] {
+            let back: Vec<(String, String)> = pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+            assert_eq!(decode(&encode(pairs)), back);
+        }
+        // Leaving PS5 Pro for a console nobody named still takes back what it set.
+        let mut s = Settings::default();
+        set_console(&mut s, PS5_PRO, &host(16.0));
+        let gone = set_console(&mut s, "series-z", &host(16.0));
+        assert_eq!(gone.len(), title_keys().len());
+        assert_eq!((s.get("console"), s.get("title_options")), ("series-z", ""));
+        // Settling a console already right for the card changes nothing, either way round.
+        let mut s = Settings::default();
+        set_console(&mut s, PS5_PRO, &host(16.0));
+        assert_eq!(settle(&mut s, &host(16.0)), None);
+    }
+
+    #[test]
+    fn the_recommendation_at_its_tier_edges() {
+        let gpu = "AMD Radeon RX 6700 XT";
+        // Card memory is the main axis, at 7, 9 and 15 GB; the processor breaks the middle.
+        for (vram, cores, want, why) in [
+            (6.99, 8, Id::Optimized, "rec_small_card"),
+            (7.0, 6, Id::Optimized, "rec_8gb_weak_cpu"),
+            (7.0, 8, Id::Balanced, "rec_8gb"),
+            (8.99, 8, Id::Balanced, "rec_8gb"),
+            (9.0, 6, Id::Optimized, "rec_mid_weak_cpu"),
+            (9.0, 8, Id::Balanced, "rec_mid"),
+            (14.99, 8, Id::Balanced, "rec_mid"),
+            (15.0, 8, Id::High, "rec_big"),
+            (15.0, 7, Id::Balanced, "rec_big_limited"),
+        ] {
+            let a = advise(&pc(gpu, vram, 32.0, cores, 1080));
+            assert_eq!((a.profile, a.why[0]), (want, why), "{vram} GB, {cores} cores");
+        }
+        // Unknown is Balanced with the one reason, however big the rest claims to be.
+        for p in [pc(gpu, 0.0, 64.0, 16, 1080), pc("?", 16.0, 64.0, 16, 1080), pc(" ? ", 16.0, 64.0, 16, 1080), pc("", 16.0, 64.0, 16, 1080)] {
+            let a = advise(&p);
+            assert_eq!((a.profile, a.why.as_slice()), (Id::Balanced, ["rec_unknown"].as_slice()), "{p:?}");
+        }
+        // RAM caps the rest: under 16 GB a step lighter, under 24 no High, unknown no cap.
+        let a = advise(&pc(gpu, 12.0, 15.99, 8, 1080));
+        assert_eq!((a.profile, a.why.contains(&"rec_ram")), (Id::Optimized, true));
+        let a = advise(&pc(gpu, 16.0, 23.99, 8, 1080));
+        assert_eq!(a.profile, Id::Balanced);
+        let a = advise(&pc(gpu, 12.0, 0.0, 8, 1080));
+        assert_eq!((a.profile, a.why.contains(&"rec_ram")), (Id::Balanced, false));
+        // Only logical processors known: half of them are the cores the rule reads.
+        let threads_only = |threads: u32| Pc { gpu: gpu.into(), vram_gb: 8.0, ram_gb: 32.0, cores: 0, threads, screen_h: 1080 };
+        assert_eq!(advise(&threads_only(12)).profile, Id::Optimized, "six cores' worth");
+        assert_eq!(advise(&threads_only(16)).profile, Id::Balanced, "eight cores' worth");
+        // A card without mesh shaders is never High, and its frame rate is the even 30.
+        let a = advise(&pc("AMD Radeon RX 5700 XT", 16.0, 32.0, 8, 1080));
+        assert_eq!(a.profile, Id::Balanced);
+        assert!(a.why.contains(&"rec_no_mesh") && a.tweaks.contains(&("frame_rate", "30".to_owned())));
+    }
+
+    #[test]
+    fn the_recommended_values_at_2160_lines() {
+        // One mode lighter at 2160 lines, and no lighter than performance.
+        let p = pc("AMD Radeon RX 6700 XT", 12.0, 32.0, 8, 2160);
+        assert_eq!(value(&values(&p, &host(12.0)), "upscaler"), "fsr performance", "Balanced one lighter");
+        let p = pc("AMD Radeon RX 6700 XT", 12.0, 32.0, 8, 2159);
+        assert_eq!(value(&values(&p, &host(12.0)), "upscaler"), "fsr balanced");
+        assert!(!advise(&p).why.contains(&"rec_4k"));
+        let p = pc("NVIDIA GeForce RTX 2060", 6.0, 32.0, 8, 2160);
+        assert_eq!(value(&values(&p, &host(6.0)), "upscaler"), "fsr performance", "already the lightest");
+        assert!(advise(&p).why.contains(&"rec_4k"));
+        // The tweak wins over the profile's own frame rate (Balanced's 40, here).
+        let p = pc("AMD Radeon RX 5700 XT", 8.0, 32.0, 8, 1080);
+        let v = values(&p, &host(8.0));
+        assert_eq!((value(&v, "upscaler"), value(&v, "frame_rate")), ("fsr balanced", "30"));
+    }
+
+    #[test]
+    fn the_launcher_steps_are_the_titles_choices() {
+        use larp_game::settings::SETTINGS;
+        let texts = |key: &str| {
+            SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("{key}")).choices.iter().map(|c| c.text).collect::<Vec<_>>()
+        };
+        assert_eq!(texts("draw_scale"), crate::settings::DRAW_STEPS);
+        assert_eq!(texts("crowd_density"), crate::settings::DENSITY_STEPS);
+        assert_eq!(texts("traffic_density"), crate::settings::DENSITY_STEPS);
+        assert_eq!(texts("texture_detail"), ["full", "1 level down", "2 levels down"]);
+        // Every mode a profile can name is a mode the title's option takes.
+        for mode in MODES {
+            assert!(texts("upscaler_mode").contains(&mode), "{mode}");
         }
     }
 }

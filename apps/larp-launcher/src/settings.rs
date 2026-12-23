@@ -40,6 +40,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("simple_light", "off"),
     // `auto`: the layer goes by the PC's processors; or 5 to 8. (Was `cpu_workers`: see `old_threads`.)
     ("recording_threads", "auto"),
+    // Preserve the v1.0.11 launcher default. Only explicit auto delegates to the thread budget.
     ("async_compute", "off"),
     ("world_lod", "keep"),
     ("draw_scale", "keep"),
@@ -76,6 +77,11 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     // Hidden: what the game's own files held of these choices when they were last written or read
     // here (`play::sync_from_game`), so that only what F10 changed since is taken from them.
     ("game_seen", ""),
+    // Hidden: the last PLAY's frame-generation requested-vs-actual where they
+    // differed (`play::fg_disclosure`), beside the request in
+    // `frame_generation`, which is never rewritten to the actual. Disclosure
+    // only: nothing reads this back to choose. Empty where it ran as picked.
+    ("frame_generation_actual", ""),
     ("crash_seen", "0"),
     // Off until the player says yes (see `support::may_send`).
     ("share_logs", "off"),
@@ -114,14 +120,30 @@ fn old_threads(value: &str, async_compute: bool) -> &'static str {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq)]
 pub struct Settings {
     values: Vec<(&'static str, String)>,
+    /// Parallel to `values`: the key was present in the file parsed, or has
+    /// been set since. Provenance for the effective-settings table: a value
+    /// nobody stored is a default inherited, not a choice made. Not part of
+    /// equality (a save writes every key, so a re-read file stores them all).
+    stored: Vec<bool>,
+    fresh_start: bool,
+}
+
+impl PartialEq for Settings {
+    fn eq(&self, other: &Self) -> bool {
+        self.values == other.values
+    }
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { values: DEFAULTS.iter().map(|&(k, v)| (k, v.to_owned())).collect() }
+        Settings {
+            values: DEFAULTS.iter().map(|&(k, v)| (k, v.to_owned())).collect(),
+            stored: vec![false; DEFAULTS.len()],
+            fresh_start: false,
+        }
     }
 }
 
@@ -131,9 +153,52 @@ impl Settings {
     }
 
     pub fn set(&mut self, key: &str, value: impl Into<String>) {
-        if let Some(slot) = self.values.iter_mut().find(|(k, _)| *k == key) {
-            slot.1 = value.into();
+        if let Some(i) = self.values.iter().position(|(k, _)| *k == key) {
+            self.values[i].1 = value.into();
+            self.stored[i] = true;
         }
+    }
+
+    /// Sets `key` as an inherited value nobody chose: a fresh install's
+    /// host-aware defaults, a migration, a reset. Provenance only; the
+    /// value written is the same either way.
+    pub fn set_inherited(&mut self, key: &str, value: impl Into<String>) {
+        if let Some(i) = self.values.iter().position(|(k, _)| *k == key) {
+            self.values[i].1 = value.into();
+            self.stored[i] = false;
+        }
+    }
+
+    /// Whether `key` was in the file this was read from, or set since:
+    /// chosen (by the player, a profile, or an earlier launcher), as against
+    /// a default nobody picked.
+    pub fn stored(&self, key: &str) -> bool {
+        self.values.iter().position(|(k, _)| *k == key).is_some_and(|i| self.stored[i])
+    }
+
+    /// Reproduce v1.0.11's missing-file launch, not the newer one-click recommendation.
+    /// No display/driver/VRAM heuristic may silently replace the title's retained density.
+    pub(crate) fn fresh_1_0_11(dlss: bool) -> Self {
+        let mut s = Self::default();
+        s.apply_16gb(dlss);
+        s.stored.fill(false);
+        s.fresh_start = true;
+        s
+    }
+
+    /// Map the user's stored launcher choice to a draw-skipping budget. Auto
+    /// historically sent nothing; a positive *explicit* millisecond value opts in.
+    pub(crate) fn pipeline_wait_ms(&self) -> Option<&str> {
+        match self.get("pipeline_wait") {
+            "" | "auto" | "off" => None,
+            "never" => Some("0"),
+            ms if ms.bytes().all(|b| b.is_ascii_digit()) && ms.parse::<u64>().is_ok() => Some(ms),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_fresh_start(&self) -> bool {
+        self.fresh_start
     }
 
     /// One click changes only these choices. Each remains editable.
@@ -213,6 +278,7 @@ impl Settings {
         for (i, (_, theirs)) in disk.values.iter().enumerate() {
             if self.values[i].1 == base.values[i].1 {
                 self.values[i].1.clone_from(theirs);
+                self.stored[i] = disk.stored[i];
             }
         }
         *base = disk;
@@ -254,7 +320,7 @@ impl Settings {
     pub fn reset(&mut self, game_dir: &str) {
         for (k, v) in DEFAULTS {
             if !RESET_KEEPS.contains(k) {
-                self.set(k, *v);
+                self.set_inherited(k, *v);
             }
         }
         self.set("game_dir", game_dir);
@@ -264,6 +330,33 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_async_is_off_and_auto_is_a_choice_not_a_migration() {
+        assert_eq!(Settings::default().get("async_compute"), "off");
+        let partial = Settings::parse("texture_detail = full\nrecording_threads = 5");
+        assert_eq!(partial.get("async_compute"), "off");
+        assert!(!partial.stored("async_compute"));
+        let explicit = Settings::parse("async_compute = auto");
+        assert_eq!(Settings::parse(&explicit.text()).get("async_compute"), "auto");
+        for dlss in [false, true] {
+            let mut chosen = explicit.clone();
+            chosen.apply_16gb(dlss);
+            assert_eq!(chosen.get("async_compute"), "off");
+            assert_eq!(chosen.get("upscaler"), if dlss { "dlss balanced" } else { "fsr balanced" });
+        }
+    }
+
+    #[test]
+    fn the_upscaler_choice_round_trips() {
+        // Round-trip fidelity only: the launcher's own default (`fsr
+        // balanced`) is PR-10's per-tier decision, not pinned here.
+        for value in ["game taa", "fsr quality", "fsr performance", "dlss balanced", "xess quality"] {
+            let mut s = Settings::default();
+            s.set("upscaler", value);
+            assert_eq!(Settings::parse(&s.text()).get("upscaler"), value);
+        }
+    }
 
     #[test]
     fn known_keys_are_read_unknown_ones_dropped_and_missing_ones_defaulted() {
@@ -423,6 +516,117 @@ mod tests {
         assert_eq!(text.matches("future_3 = kept").count(), 1);
         assert_eq!(Settings::parse(&text), s);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn parsing_keeps_the_last_value_and_the_whole_of_it() {
+        // A duplicated key: the last line wins, as in the layer's file.
+        assert_eq!(Settings::parse("upscaler = fsr quality\nupscaler = dlss quality\n").get("upscaler"), "dlss quality");
+        // A value may hold `=` of its own (the `extra` line, a path): only the first splits.
+        let s = Settings::parse("extra = LARP_X=1 LARP_Y=2\ngame_dir = D:\\a=b\n");
+        assert_eq!((s.get("extra"), s.get("game_dir")), ("LARP_X=1 LARP_Y=2", "D:\\a=b"));
+        // An empty value is a value: it replaces the default rather than falling back to it.
+        let s = Settings::parse("sharpening =\nconsole =   \n");
+        assert_eq!((s.get("sharpening"), s.get("console")), ("", ""));
+        // Spacing, blank lines, comments and a section header (this file has none of its own,
+        // but a hand-edited one might) do not hide the keys around them.
+        let s = Settings::parse("\n; upscaler = dlss quality\n# console = series-x\n[picture]\n  upscaler   =   fsr quality  \nno equals here\n");
+        assert_eq!((s.get("upscaler"), s.get("console")), ("fsr quality", "series-s"));
+        // A key is lower-case letters and underscores only: anything else is not a key of this
+        // file (a future launcher's numbered option is kept on disk by `save`, not read here).
+        let s = Settings::parse("UPSCALER = dlss quality\nfuture_2 = kept\nup scaler = dlss quality\nupscaler = fsr quality\n");
+        assert_eq!(s.get("upscaler"), "fsr quality");
+        assert_eq!(s.get("future_2"), "");
+        // Nothing at all, or nothing but space, is the defaults untouched.
+        assert_eq!(Settings::parse(""), Settings::default());
+        assert_eq!(Settings::parse("  \r\n\r\n"), Settings::default());
+    }
+
+    #[test]
+    fn the_keyboard_and_trigger_migrations_read_the_old_file() {
+        // Before the keyboard's scheme was a choice, Darner's switch said it: an old file with
+        // the switch on and no `keyboard` line keeps Darner's scheme, one without it classic.
+        assert_eq!(Settings::parse("darner_mouse = on\n").get("keyboard"), "darner");
+        assert_eq!(Settings::parse("darner_mouse = off\n").get("keyboard"), "classic");
+        assert_eq!(Settings::parse("console = series-x\n").get("keyboard"), "classic");
+        // A chosen scheme wins over the old switch, whichever way the switch stands.
+        assert_eq!(Settings::parse("keyboard = modern\ndarner_mouse = on\n").get("keyboard"), "modern");
+        assert_eq!(Settings::parse("keyboard = darner\ndarner_mouse = off\n").get("keyboard"), "darner");
+        // Before `game_seen`, `ds_triggers = off` was the written default and did nothing, so
+        // an old file's off is not a choice; beside `game_seen` (even empty) it is one.
+        assert_eq!(Settings::parse("ds_triggers = off\n").get("ds_triggers"), "on");
+        assert_eq!(Settings::parse("ds_triggers = off\ngame_seen =\n").get("ds_triggers"), "off");
+        assert_eq!(Settings::parse("game_seen = x\nds_triggers = off\n").get("ds_triggers"), "off");
+    }
+
+    #[test]
+    fn the_defaults_table_is_well_formed() {
+        let mut seen = Vec::new();
+        for &(key, _) in DEFAULTS {
+            assert!(!seen.contains(&key), "{key} twice");
+            seen.push(key);
+            assert!(!key.is_empty() && key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'), "{key} would not be read back");
+        }
+        for key in RESET_KEEPS {
+            assert!(seen.contains(key), "Reset keeps {key}, which is not a setting");
+        }
+        for key in RETIRED {
+            assert!(!seen.contains(key), "{key} is retired and a setting at once");
+        }
+        for steps in [DRAW_STEPS, DENSITY_STEPS] {
+            let mut seen = Vec::new();
+            for step in steps {
+                assert!(step.ends_with('%') && !seen.contains(step), "{step}");
+                seen.push(step);
+            }
+        }
+        // What is written is what is read back, defaults and all.
+        assert_eq!(Settings::parse(&Settings::default().text()), Settings::default());
+        // An unknown key is no key: setting it changes nothing, reading it is empty.
+        let mut s = Settings::default();
+        s.set("not_a_setting", "1");
+        assert_eq!(s, Settings::default());
+        assert_eq!(s.get("not_a_setting"), "");
+        // `on` is the one word, not a family of them.
+        for (value, on) in [("on", true), ("off", false), ("ON", false), ("1", false), ("yes", false), ("", false)] {
+            s.set("discord", value);
+            assert_eq!(s.on("discord"), on, "{value}");
+        }
+    }
+
+    #[test]
+    fn the_16gb_profile_touches_only_its_own_choices() {
+        for dlss in [false, true] {
+            let mut s = Settings::default();
+            let personal = [("language", "pt-BR"), ("resolution", "2560x1440"), ("game_dir", "D:\\Games\\x"), ("keyboard", "modern"), ("exposure", "0.5"), ("extra", "LARP_X=1")];
+            for (k, v) in personal {
+                s.set(k, v);
+            }
+            s.apply_16gb(dlss);
+            assert_eq!(s.get("upscaler"), if dlss { "dlss balanced" } else { "fsr balanced" });
+            for (k, v) in personal {
+                assert_eq!(s.get(k), v, "{k} is the player's, not the profile's");
+            }
+            // Twice is once, and what it wrote is what a restart reads.
+            let once = s.clone();
+            s.apply_16gb(dlss);
+            assert_eq!(s, once);
+            assert_eq!(Settings::parse(&s.text()), s);
+        }
+    }
+
+    #[test]
+    fn taking_in_another_windows_file_keeps_this_windows_changes() {
+        let mut base = Settings::default();
+        let mut here = base.clone();
+        here.set("upscaler", "fsr quality");
+        let mut disk = base.clone();
+        disk.set("upscaler", "dlss quality");
+        disk.set("frame_rate", "60");
+        here.take_in(&mut base, disk.clone());
+        // Changed here since the base: this window's; untouched here: the file's.
+        assert_eq!((here.get("upscaler"), here.get("frame_rate")), ("fsr quality", "60"));
+        assert_eq!(base, disk, "the base is the file as last seen");
     }
 }
 

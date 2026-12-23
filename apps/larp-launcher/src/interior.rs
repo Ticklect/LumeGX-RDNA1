@@ -254,7 +254,8 @@ impl App {
     ) {
         let tone = self.color();
         let p = ui.painter();
-        let (vs, names) = self.choices(key);
+        let choices = self.choices(key);
+        let (vs, names) = &*choices;
         let val = self.label_of(key, self.s.get(key));
         let res = if enabled {
             hit(ui, r, ("choose", key))
@@ -323,6 +324,12 @@ impl App {
         }
     }
     fn switch(&mut self, ui: &egui::Ui, r: Rect, key: &str, title: &str, note: &str, gl: &str) {
+        let on = self.s.on(key);
+        self.switch_value(ui, r, key, title, note, gl, on);
+    }
+
+    /// Drawing an inherited switch must not silently turn it into a saved choice.
+    fn switch_value(&mut self, ui: &egui::Ui, r: Rect, key: &str, title: &str, note: &str, gl: &str, mut on: bool) {
         let p = ui.painter();
         let a = self.color();
         let feature = self.highlights.find(self.page, key);
@@ -340,7 +347,6 @@ impl App {
             toggle_hovered = toggle.hovered();
         }
         let res = hit(ui, main, ("switch", key)).on_hover_text(self.t(note)).on_disabled_hover_text(self.t(note));
-        let mut on = self.s.on(key);
         if res.clicked() || toggle_clicked {
             on = !on;
             self.s.set(key, if on { "on" } else { "off" });
@@ -1275,6 +1281,11 @@ impl App {
             self.t("profiles").to_owned()
         };
         self.group(ui, &title);
+        // First run: what the two choices mean, and what a cap does not promise.
+        banner(ui, self.t("quality_intro"), false);
+        if !host.rt {
+            banner(ui, self.t("quality_no_rt"), false);
+        }
         let row = slot(ui, 80.);
         let count = profiles::PROFILES.len();
         for (i, prof) in profiles::PROFILES.iter().enumerate() {
@@ -1436,6 +1447,12 @@ impl App {
                 Then::Profile16,
             );
         }
+        // The truth table's cuts, in place: what will actually run below
+        // the title's picture, and who set it (profile, budget, fallback,
+        // default, or the player). Full table: logs/effective-settings.log.
+        let pc = self.hw.as_ref().map(profiles::Pc::of);
+        let table = crate::effective::table(&self.s, self.root.layer.as_ref(), &host, pc.as_ref());
+        banner(ui, &table.render_ui(), table.cut_count() > 0);
     }
     fn page_controls(&mut self, ui: &mut egui::Ui) {
         self.group(ui, self.t("grp_input"));
@@ -1514,17 +1531,23 @@ impl App {
         self.group(ui, self.t("grp_draws"));
         let row = slot(ui, 70.);
         self.choose(ui, cell(row, 0, 2), "recording_threads", ("beta_workers", "beta_workers_note"), "\u{e950}", true);
-        // The game's async compute runs only with its own five threads: off and dimmed with more, and
-        // with automatic, which is never five.
+        // The game's async compute runs only with its own five threads, chosen or automatic on a
+        // small PC: dimmed with more, where it cannot run. The choice itself is kept, so going
+        // back to five or automatic restores it. Where the layer would turn it on by itself
+        // (automatic on a small PC) and no choice was made, the switch shows that.
+        let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let threads = self.s.get("recording_threads");
+        let five = threads == "5" || (threads == "auto" && larp_core::recording::auto_threads(logical) == 5);
+        let inherited_on = larp_core::recording::thread_budget(logical).async_compute && self.s.get("async_compute") == "auto";
         let mut side = ui.new_child(egui::UiBuilder::new().max_rect(cell(row, 1, 2)));
-        let note = if self.s.get("recording_threads") == "5" {
+        let note = if five {
             "async_compute_note"
         } else {
-            self.s.set("async_compute", "off");
             side.disable();
             "async_compute_five"
         };
-        self.switch(&side, cell(row, 1, 2), "async_compute", "async_compute", note, "\u{e945}");
+        let effective = five && (inherited_on || self.s.on("async_compute"));
+        self.switch_value(&side, cell(row, 1, 2), "async_compute", "async_compute", note, "\u{e945}", effective);
         let row = slot(ui, 70.);
         self.switch(ui, cell(row, 0, 2), "cpu_reuse", "beta_reuse", "beta_reuse_note", "\u{e895}");
         self.switch(ui, cell(row, 1, 2), "mesh_defer", "beta_defer", "beta_defer_note", "\u{e8b1}");
