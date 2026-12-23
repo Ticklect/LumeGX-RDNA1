@@ -5,7 +5,8 @@
 //! caches go on a look once a second; a refusal comes between two looks, in a
 //! burst. So a refusal of something large asks for the same cuts now: the
 //! empty heaps of placed buffers, the kept mip textures, the host copies of
-//! windows nothing names. The level goes to critical with it, so that the
+//! windows nothing names, the command allocators not used for a while. The
+//! level goes to critical with it, so that the
 //! caches cut on their own threads (upload arenas) cut at their next look.
 //!
 //! The cuts take locks of the shadows' and the mip handles', which a thread
@@ -73,6 +74,8 @@ pub(crate) struct Given {
     pub(crate) copies: [u64; 2],
     /// Kept mip textures.
     pub(crate) kept: [u64; 2],
+    /// Command allocators; what they held the host does not say.
+    pub(crate) allocators: u64,
 }
 
 struct Desk {
@@ -83,7 +86,7 @@ struct Desk {
 }
 
 static DESK: Mutex<Desk> =
-    Mutex::new(Desk { asked: 0, made: 0, last: Given { heaps: [0; 2], copies: [0; 2], kept: [0; 2] } });
+    Mutex::new(Desk { asked: 0, made: 0, last: Given { heaps: [0; 2], copies: [0; 2], kept: [0; 2], allocators: 0 } });
 static ASKED: Condvar = Condvar::new();
 static MADE: Condvar = Condvar::new();
 
@@ -121,6 +124,7 @@ fn give_back_thread() {
             heaps: crate::heaps::let_go_empty(),
             kept: crate::mips::let_go_kept(),
             copies: crate::shadow::let_go_idle(),
+            allocators: crate::allocators::let_go_idle(),
         };
         let mut desk = desk();
         (desk.made, desk.last) = (round, given);
