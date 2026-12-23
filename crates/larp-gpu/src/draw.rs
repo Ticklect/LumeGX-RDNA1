@@ -582,17 +582,86 @@ unsafe fn replay_args(l: &ID3D12GraphicsCommandList, compute: bool, args: &[Had]
                 (k, true) if k == Arg::Table as u8 => {
                     l.SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: h.value })
                 }
-                (k, false) if k == Arg::Constants as u8 => {
-                    l.SetGraphicsRoot32BitConstants(param, h.words.len() as u32, h.words.as_ptr().cast(), 0)
-                }
-                (k, true) if k == Arg::Constants as u8 => {
-                    l.SetComputeRoot32BitConstants(param, h.words.len() as u32, h.words.as_ptr().cast(), 0)
+                (k, _) if k == Arg::Constants as u8 => {
+                    // What the item before left there, where that is known.
+                    let left = prior.filter(|&(_, records, _)| Some(param) != records).and_then(|(old, _, base)| {
+                        let b = old.get(param as usize).filter(|b| b.kind == Arg::Constants as u8)?;
+                        changed_span(&b.words, &h.words, base.filter(|&(p, _)| p == param).map(|(_, d)| d))
+                    });
+                    set_constants(l, compute, param, &h.words, left);
                 }
                 _ => {}
             }
         }
         if steps {
             crate::meshsteps::lap(replay_step(compute, h.kind));
+        }
+    }
+}
+
+/// The dwords of `new` from the first to past the last that are others than the list has: `old`,
+/// with its dword `zeroed` as the group base left it. `None` where the blocks are not of one
+/// length, or none is another. (As our own earlier `lgx-gpu` recorder sends its user words.)
+fn changed_span(old: &[u32], new: &[u32], zeroed: Option<u32>) -> Option<(usize, usize)> {
+    if old.len() != new.len() {
+        return None;
+    }
+    let (mut first, mut last) = (None, 0);
+    for (i, &word) in new.iter().enumerate() {
+        if (if zeroed == Some(i as u32) { 0 } else { old[i] }) != word {
+            first.get_or_insert(i);
+            last = i;
+        }
+    }
+    first.map(|first| (first, last + 1))
+}
+
+#[test]
+fn a_changed_span_covers_the_dwords_that_differ() {
+    assert_eq!(changed_span(&[1, 2, 3], &[1, 2, 3], None), None);
+    assert_eq!(changed_span(&[1, 2, 3], &[9, 2, 3], None), Some((0, 1)));
+    assert_eq!(changed_span(&[1, 2, 3, 4], &[1, 9, 3, 4], None), Some((1, 2)));
+    assert_eq!(changed_span(&[1, 2, 3, 4], &[1, 9, 3, 8], None), Some((1, 4)));
+    assert_eq!(changed_span(&[1, 2], &[1, 2, 3], None), None);
+    assert_eq!(changed_span(&[], &[], None), None);
+    // The group base left dword 1 at 0: a block with 0 there has nothing to send for it, one
+    // with the old value has.
+    assert_eq!(changed_span(&[1, 2, 3], &[1, 0, 3], Some(1)), None);
+    assert_eq!(changed_span(&[1, 2, 3], &[1, 2, 3], Some(1)), Some((1, 2)));
+    assert_eq!(changed_span(&[1, 2, 3], &[9, 0, 3], Some(1)), Some((0, 1)));
+}
+
+#[test]
+fn a_changed_span_over_what_is_there_gives_the_new_block() {
+    for (old, new, zeroed) in [
+        (&[1, 2, 3, 4][..], &[1, 2, 3, 9][..], None),
+        (&[1, 2, 3, 4][..], &[9, 2, 3, 8][..], None),
+        (&[1, 2, 3][..], &[9, 0, 3][..], Some(1)),
+        (&[1, 2, 3][..], &[1, 2, 9][..], Some(99)),
+        (&[0][..], &[7][..], Some(0)),
+    ] {
+        let mut there: Vec<u32> = (0..old.len()).map(|i| if zeroed == Some(i as u32) { 0 } else { old[i] }).collect();
+        if let Some((first, last)) = changed_span(old, new, zeroed) {
+            there[first..last].copy_from_slice(&new[first..last]);
+        }
+        assert_eq!(there, new);
+    }
+}
+
+/// Sets of the constants `words` of root parameter `param` the dwords `span`, all without one.
+///
+/// # Safety
+/// An open list with the root signature of `param` set at the bind point; `words` covers the
+/// parameter, and the list has its dwords outside `span`.
+unsafe fn set_constants(l: &ID3D12GraphicsCommandList, compute: bool, param: u32, words: &[u32], span: Option<(usize, usize)>) {
+    let (first, last) = span.unwrap_or((0, words.len()));
+    let (data, count) = (words[first..last].as_ptr().cast(), (last - first) as u32);
+    // SAFETY: the caller's.
+    unsafe {
+        if compute {
+            l.SetComputeRoot32BitConstants(param, count, data, first as u32);
+        } else {
+            l.SetGraphicsRoot32BitConstants(param, count, data, first as u32);
         }
     }
 }
@@ -4029,8 +4098,8 @@ impl Sent {
         })
     }
 
-    /// Sets the constants `values`, the whole of root parameter `param`,
-    /// unless the list has them there.
+    /// Sets the constants `values`, the whole of root parameter `param`:
+    /// of them what the list has not there ([`changed_span`]).
     ///
     /// # Safety
     /// An open list with the root signature of `param` set; `values` covers
@@ -4043,20 +4112,15 @@ impl Sent {
             self.same = true;
             return;
         }
-        self.same = false;
-        let had = self.at(compute, param);
+        let span = if had.kind == Arg::Constants as u8 { changed_span(&had.words, values, None) } else { None };
         had.kind = Arg::Constants as u8;
         had.words.clear();
         had.words.extend_from_slice(values);
+        self.same = false;
         add(N::RootConstants, 1);
-        let (l, count) = (&list.list(), values.len() as u32);
         // SAFETY: the caller's.
         crate::drawcalls::timed(crate::drawcalls::Call::RootConstants, || unsafe {
-            if compute {
-                l.SetComputeRoot32BitConstants(param, count, values.as_ptr().cast(), 0);
-            } else {
-                l.SetGraphicsRoot32BitConstants(param, count, values.as_ptr().cast(), 0);
-            }
+            set_constants(&list.list(), compute, param, values, span)
         })
     }
 }
