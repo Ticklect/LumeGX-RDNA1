@@ -64,7 +64,7 @@ impl Lang {
     }
 }
 
-static ES: [(&str, &str); 332] = [
+static ES: [(&str, &str); 337] = [
     ("achievement_popup", "Aviso en el juego"),
     ("achievement_popup_note", "Muestra un aviso con sonido sobre el juego al desbloquear un logro. Se guardan igual con esto apagado."),
     ("agility_missing", "Falta este componente obligatorio"),
@@ -144,6 +144,10 @@ static ES: [(&str, &str); 332] = [
     ("exposure_note", "Ajusta el brillo. Doble clic para volver a cero."),
     ("extra", "Separa las variables LARP_NOMBRE=valor con punto y coma. Consulta docs\\environment-variables.md."),
     ("extra_title", "Variables de entorno"),
+    ("fg_queue", "Generación de fotogramas más fluida (experimental)"),
+    ("fg_queue_dxgi", "La generación de fotogramas más fluida no tiene efecto ahora: {0} junto a larp.exe es de otro programa, como OptiScaler. Con él, las imágenes siguen en la cola del propio juego."),
+    ("fg_queue_note", "Las imágenes de la generación de fotogramas usan una cola propia de la tarjeta gráfica: más fluidez, sobre todo a 60 Hz. Para DLSS, FSR y MVFG. Desactivada de serie; se aplica al iniciar el juego de nuevo."),
+    ("fg_queue_warn", "La generación de fotogramas más fluida puede cerrar el juego al iniciar o durante la partida con mods, menús de mods, overlays u OptiScaler, y en algunos PC sin nada de eso. Si el juego se cierra, desactiva primero esto aquí."),
     ("first_person", "Iniciar en primera persona"),
     ("first_person_note", "Pulsa F7 para cambiar de vista durante la partida."),
     ("found", "Detectado"),
@@ -199,6 +203,7 @@ static ES: [(&str, &str); 332] = [
     ("m_deps_done", "Descarga y verificación completadas.\n\n{0}"),
     ("m_deps_first", "Faltan el SDK Agility de DirectX 12 necesario para iniciar y los componentes de reescalado de AMD y, si usas NVIDIA, DLSS.\n\n¿Descargarlos de sus fuentes oficiales? Son unos 95 MB. Se comprobarán las firmas y el SHA-256 de los archivos."),
     ("m_failed", "No se pudo iniciar. {0}"),
+    ("m_fg_queue", "{0}\n\n¿Activarla?"),
     ("m_folder", "Selecciona la carpeta que contiene game_scarlett_master.exe."),
     ("m_game_cloud", "El ejecutable está en la nube. Selecciona «Mantener siempre en este dispositivo» o copia el juego a una carpeta local."),
     ("m_game_empty", "El ejecutable ocupa {0}. Vuelve a copiar el juego completo."),
@@ -399,7 +404,7 @@ static ES: [(&str, &str); 332] = [
     ("xess_missing", "Sin instalar o incompleto. Descarga 73 MB para usar Intel XeSS (reescalado y generación de fotogramas)."),
 ];
 
-static EN: [(&str, &str); 332] = [
+static EN: [(&str, &str); 337] = [
     ("achievement_popup", "Popup in the game"),
     ("achievement_popup_note", "Shows a popup with a chime over the game when an achievement unlocks. They are kept all the same with this off."),
     ("agility_missing", "missing (required)"),
@@ -479,6 +484,10 @@ static EN: [(&str, &str); 332] = [
     ("exposure_note", "Brighter or darker picture; double-click: back to 0"),
     ("extra", "LARP_NAME=value; separated by ;  (docs\\environment-variables.md)"),
     ("extra_title", "Environment variables"),
+    ("fg_queue", "Smoother frame generation (experimental)"),
+    ("fg_queue_dxgi", "Smoother frame generation has no effect now: {0} beside larp.exe is another program's, such as OptiScaler. With it, the pictures stay on the game's own queue."),
+    ("fg_queue_note", "The pictures of frame generation get a queue of their own on the graphics card: smoother, most of all at 60 Hz. For DLSS, FSR and MVFG. Off by default; takes effect at the next start of the game."),
+    ("fg_queue_warn", "Smoother frame generation can crash the game at the start or in play with mods, mod menus, overlays or OptiScaler, and on some PCs without any of them. If the game crashes, turn this off here first."),
     ("first_person", "First-person view at the start"),
     ("first_person_note", "F7 switches while playing"),
     ("found", "found"),
@@ -534,6 +543,7 @@ static EN: [(&str, &str); 332] = [
     ("m_deps_done", "Downloaded and checked:\n\n{0}"),
     ("m_deps_first", "This folder does not have Microsoft's DirectX 12 Agility SDK yet, which LumeGX needs to start the game, nor AMD's FSR (and NVIDIA's DLSS on an NVIDIA card), which it uses for a sharper picture.\n\nDownload them now from their official sources? (About 95 MB, once. Each file's SHA-256 and publisher's signature are checked.)"),
     ("m_failed", "Could not start: {0}"),
+    ("m_fg_queue", "{0}\n\nTurn it on?"),
     ("m_folder", "Choose the folder of your copy of the game (the one with game_scarlett_master.exe)."),
     ("m_game_cloud", "game_scarlett_master.exe in this folder is a cloud file (OneDrive or similar) that is not on this PC. Right-click the game folder > Always keep on this device, or copy it to a folder outside the cloud."),
     ("m_game_empty", "game_scarlett_master.exe in this folder is {0}: the game was not copied whole (a copy or an extraction cut short). Copy the game folder again."),
@@ -734,7 +744,7 @@ static EN: [(&str, &str); 332] = [
     ("xess_missing", "not there or incomplete: Get it (73 MB) for the Intel XeSS upscaler and frame generation choices"),
 ];
 
-static PT: [(&str, &str); 332] = [
+static PT: [(&str, &str); 337] = [
     ("achievement_popup", "Aviso no jogo"),
     ("achievement_popup_note", "Mostra um aviso com som sobre o jogo quando uma conquista desbloqueia. Elas são guardadas mesmo com isto desligado."),
     ("agility_missing", "faltando (obrigatório)"),
@@ -814,6 +824,10 @@ static PT: [(&str, &str); 332] = [
     ("exposure_note", "Imagem mais clara ou mais escura; clique duplo: volta a 0"),
     ("extra", "LARP_NOME=valor; separados por ;  (docs\\environment-variables.md)"),
     ("extra_title", "Variáveis de ambiente"),
+    ("fg_queue", "Frame generation mais fluida (experimental)"),
+    ("fg_queue_dxgi", "A frame generation mais fluida não tem efeito agora: {0} ao lado do larp.exe é de outro programa, como o OptiScaler. Com ele, as imagens ficam na fila do próprio jogo."),
+    ("fg_queue_note", "As imagens da geração de quadros ganham uma fila própria na placa de vídeo: mais fluidez, sobretudo a 60 Hz. Para DLSS, FSR e MVFG. Vem desligada; vale a partir da próxima abertura do jogo."),
+    ("fg_queue_warn", "A frame generation mais fluida pode fechar o jogo na abertura ou durante a partida com mods, menus de mods, overlays ou OptiScaler, e em alguns PCs sem nada disso. Se o jogo fechar, desligue isto aqui primeiro."),
     ("first_person", "Primeira pessoa ao abrir"),
     ("first_person_note", "F7 alterna durante o jogo"),
     ("found", "encontrado"),
@@ -869,6 +883,7 @@ static PT: [(&str, &str); 332] = [
     ("m_deps_done", "Baixado e conferido:\n\n{0}"),
     ("m_deps_first", "Esta pasta ainda não tem o DirectX 12 Agility SDK da Microsoft, que o LumeGX precisa para abrir o jogo, nem o FSR da AMD (e o DLSS da NVIDIA numa placa NVIDIA), que ele usa para uma imagem mais nítida.\n\nBaixar agora das fontes oficiais? (Uns 95 MB, uma vez só. O SHA-256 e a assinatura de quem publicou cada arquivo são conferidos.)"),
     ("m_failed", "Não foi possível abrir: {0}"),
+    ("m_fg_queue", "{0}\n\nLigar?"),
     ("m_folder", "Escolha a pasta da sua cópia do jogo (a que tem o game_scarlett_master.exe)."),
     ("m_game_cloud", "O game_scarlett_master.exe desta pasta é um arquivo da nuvem (OneDrive ou parecido) que não está neste PC. Clique com o botão direito na pasta do jogo > Sempre manter neste dispositivo, ou copie-a para uma pasta fora da nuvem."),
     ("m_game_empty", "O game_scarlett_master.exe desta pasta tem {0}: o jogo não foi copiado inteiro (uma cópia ou extração interrompida). Copie a pasta do jogo de novo."),

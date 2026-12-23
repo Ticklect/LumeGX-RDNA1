@@ -3,7 +3,7 @@
 //! key, as `texts.rs`'s own; the second (`_INLINE`) by the English of a text written in the code.
 //! Machine translated, not yet read by a native speaker. A text missing here shows in English.
 #![allow(clippy::all)]
-pub static FR: [(&str, &str); 355] = [
+pub static FR: [(&str, &str); 360] = [
     ("achievement_popup", "Notification en jeu"),
     ("achievement_popup_note", "Affiche une notification sonore par-dessus le jeu quand un succès se déverrouille. Ils sont conservés même si ceci est désactivé."),
     ("agility_missing", "manquant (requis)"),
@@ -86,6 +86,10 @@ pub static FR: [(&str, &str); 355] = [
     ("exposure_note", "Image plus claire ou plus sombre ; double-clic : retour à 0"),
     ("extra", "LARP_NAME=valeur; séparées par ;  (docs\\environment-variables.md)"),
     ("extra_title", "Variables d'environnement"),
+    ("fg_queue", "Génération d'images plus fluide (expérimental)"),
+    ("fg_queue_dxgi", "La génération d'images plus fluide est sans effet pour l'instant : {0} à côté de larp.exe appartient à un autre programme, comme OptiScaler. Avec lui, les images restent sur la file du jeu."),
+    ("fg_queue_note", "Les images générées passent par leur propre file de la carte graphique : plus fluide, surtout à 60 Hz. Pour DLSS, FSR et MVFG. Désactivé par défaut ; pris en compte au prochain démarrage du jeu."),
+    ("fg_queue_warn", "La génération d'images plus fluide peut faire planter le jeu au démarrage ou en cours de partie avec des mods, menus de mods, overlays ou OptiScaler, et sur certains PC sans rien de tout cela. Si le jeu plante, désactivez d'abord ceci ici."),
     ("first_person", "Vue à la première personne au démarrage"),
     ("first_person_note", "F7 bascule en jeu"),
     ("found", "trouvé"),
@@ -147,6 +151,7 @@ pub static FR: [(&str, &str); 355] = [
     ("m_deps_done", "Téléchargé et vérifié :\n\n{0}"),
     ("m_deps_first", "Ce dossier ne contient pas encore l'Agility SDK DirectX 12 de Microsoft, dont LumeGX a besoin pour démarrer le jeu, ni le FSR d'AMD (et le DLSS de NVIDIA sur une carte NVIDIA), qu'il utilise pour une image plus nette.\n\nLes télécharger maintenant depuis leurs sources officielles ? (Environ 95 Mo, une seule fois. Le SHA-256 et la signature de l'éditeur de chaque fichier sont vérifiés.)"),
     ("m_failed", "Démarrage impossible : {0}"),
+    ("m_fg_queue", "{0}\n\nL'activer ?"),
     ("m_folder", "Choisissez le dossier de votre copie du jeu (celui qui contient game_scarlett_master.exe)."),
     ("m_game_cloud", "Dans ce dossier, game_scarlett_master.exe est un fichier cloud (OneDrive ou similaire) absent de ce PC. Clic droit sur le dossier du jeu > Toujours conserver sur cet appareil, ou copiez-le dans un dossier hors du cloud."),
     ("m_game_empty", "Dans ce dossier, game_scarlett_master.exe : {0}. Le jeu n'a pas été copié en entier (copie ou extraction interrompue). Copiez à nouveau le dossier du jeu."),
@@ -548,7 +553,7 @@ pub static FR_INLINE: [(&str, &str); 186] = [
     ("Your version is newer and will be kept.", "Votre version est plus récente et sera conservée."),
     ("missing", "manquant"),
 ];
-pub static PL: [(&str, &str); 355] = [
+pub static PL: [(&str, &str); 360] = [
     ("achievement_popup", "Powiadomienie w grze"),
     ("achievement_popup_note", "Pokazuje nad grą powiadomienie z dźwiękiem, gdy odblokujesz osiągnięcie. Są zapisywane także po wyłączeniu."),
     ("agility_missing", "brak (wymagane)"),
@@ -631,6 +636,10 @@ pub static PL: [(&str, &str); 355] = [
     ("exposure_note", "Jaśniejszy lub ciemniejszy obraz; dwuklik: powrót do 0"),
     ("extra", "LARP_NAME=wartość; rozdzielane znakiem ;  (docs\\environment-variables.md)"),
     ("extra_title", "Zmienne środowiskowe"),
+    ("fg_queue", "Płynniejsze generowanie klatek (eksperymentalne)"),
+    ("fg_queue_dxgi", "Płynniejsze generowanie klatek teraz nie działa: {0} obok larp.exe należy do innego programu, np. OptiScalera. Z nim obrazy zostają w kolejce samej gry."),
+    ("fg_queue_note", "Obrazy z generowania klatek dostają własną kolejkę karty graficznej: płynniej, zwłaszcza przy 60 Hz. Dla DLSS, FSR i MVFG. Domyślnie wyłączone; działa od następnego uruchomienia gry."),
+    ("fg_queue_warn", "Płynniejsze generowanie klatek może zamykać grę przy starcie lub w trakcie z modami, menu modów, nakładkami lub OptiScalerem, a na niektórych komputerach także bez nich. Jeśli gra się zamyka, najpierw wyłącz tę opcję tutaj."),
     ("first_person", "Widok pierwszoosobowy przy starcie"),
     ("first_person_note", "F7 przełącza podczas gry"),
     ("found", "znaleziono"),
@@ -692,6 +701,7 @@ pub static PL: [(&str, &str); 355] = [
     ("m_deps_done", "Pobrano i sprawdzono:\n\n{0}"),
     ("m_deps_first", "W tym folderze nie ma jeszcze pakietu DirectX 12 Agility SDK firmy Microsoft, którego LumeGX potrzebuje do uruchomienia gry, ani FSR firmy AMD (i DLSS firmy NVIDIA na karcie NVIDIA), używanych dla ostrzejszego obrazu.\n\nPobrać je teraz z oficjalnych źródeł? (Ok. 95 MB, jednorazowo. Sprawdzane są SHA-256 i podpis wydawcy każdego pliku.)"),
     ("m_failed", "Nie udało się uruchomić: {0}"),
+    ("m_fg_queue", "{0}\n\nWłączyć?"),
     ("m_folder", "Wybierz folder swojej kopii gry (ten z game_scarlett_master.exe)."),
     ("m_game_cloud", "game_scarlett_master.exe w tym folderze to plik w chmurze (OneDrive lub podobnej), którego nie ma na tym komputerze. Kliknij folder gry prawym przyciskiem > Zawsze przechowuj na tym urządzeniu albo skopiuj go do folderu poza chmurą."),
     ("m_game_empty", "game_scarlett_master.exe w tym folderze ma {0}: gra nie została skopiowana w całości (przerwane kopiowanie lub wypakowywanie). Skopiuj folder gry ponownie."),
@@ -1093,7 +1103,7 @@ pub static PL_INLINE: [(&str, &str); 186] = [
     ("Your version is newer and will be kept.", "Zainstalowana wersja jest nowsza i zostanie zachowana."),
     ("missing", "brak"),
 ];
-pub static RU: [(&str, &str); 355] = [
+pub static RU: [(&str, &str); 360] = [
     ("achievement_popup", "Уведомление в игре"),
     ("achievement_popup_note", "Показывает поверх игры уведомление со звуком, когда открывается достижение. Они сохраняются и при выключенном уведомлении."),
     ("agility_missing", "нет (обязателен)"),
@@ -1176,6 +1186,10 @@ pub static RU: [(&str, &str); 355] = [
     ("exposure_note", "Картинка ярче или темнее; двойной щелчок: вернуть 0"),
     ("extra", "LARP_NAME=значение; разделитель ;  (docs\\environment-variables.md)"),
     ("extra_title", "Переменные среды"),
+    ("fg_queue", "Более плавная генерация кадров (экспериментально)"),
+    ("fg_queue_dxgi", "Более плавная генерация кадров сейчас не действует: {0} рядом с larp.exe принадлежит другой программе, например OptiScaler. С ним кадры остаются в очереди самой игры."),
+    ("fg_queue_note", "Кадры генерации получают собственную очередь видеокарты: плавнее, особенно при 60 Гц. Для DLSS, FSR и MVFG. По умолчанию выключено; действует со следующего запуска игры."),
+    ("fg_queue_warn", "Более плавная генерация кадров может приводить к вылету игры при запуске или во время игры с модами, меню модов, оверлеями или OptiScaler, а на некоторых ПК и без них. Если игра вылетает, сначала выключите это здесь."),
     ("first_person", "Вид от первого лица при запуске"),
     ("first_person_note", "F7 переключает во время игры"),
     ("found", "найдено"),
@@ -1237,6 +1251,7 @@ pub static RU: [(&str, &str); 355] = [
     ("m_deps_done", "Скачано и проверено:\n\n{0}"),
     ("m_deps_first", "В этой папке ещё нет DirectX 12 Agility SDK от Microsoft, который нужен LumeGX для запуска игры, а также FSR от AMD (и DLSS от NVIDIA на карте NVIDIA) для более чёткой картинки.\n\nСкачать их сейчас из официальных источников? (Около 95 МБ, один раз. У каждого файла проверяются SHA-256 и подпись издателя.)"),
     ("m_failed", "Не удалось запустить: {0}"),
+    ("m_fg_queue", "{0}\n\nВключить?"),
     ("m_folder", "Выберите папку с вашей копией игры (ту, где лежит game_scarlett_master.exe)."),
     ("m_game_cloud", "game_scarlett_master.exe в этой папке — облачный файл (OneDrive или подобное), которого нет на этом ПК. Щёлкните папку игры правой кнопкой > «Всегда сохранять на этом устройстве» или скопируйте её в папку вне облака."),
     ("m_game_empty", "game_scarlett_master.exe в этой папке: {0} — игра скопирована не полностью (копирование или распаковка прервались). Скопируйте папку игры заново."),
@@ -1638,7 +1653,7 @@ pub static RU_INLINE: [(&str, &str); 186] = [
     ("Your version is newer and will be kept.", "Ваша версия новее и будет сохранена."),
     ("missing", "нет"),
 ];
-pub static DE: [(&str, &str); 355] = [
+pub static DE: [(&str, &str); 360] = [
     ("achievement_popup", "Hinweis im Spiel"),
     ("achievement_popup_note", "Zeigt über dem Spiel einen Hinweis mit Ton, wenn ein Erfolg freigeschaltet wird. Gespeichert werden sie auch, wenn dies aus ist."),
     ("agility_missing", "fehlt (erforderlich)"),
@@ -1721,6 +1736,10 @@ pub static DE: [(&str, &str); 355] = [
     ("exposure_note", "Helleres oder dunkleres Bild; Doppelklick: zurück auf 0"),
     ("extra", "LARP_NAME=Wert; getrennt durch ;  (docs\\environment-variables.md)"),
     ("extra_title", "Umgebungsvariablen"),
+    ("fg_queue", "Flüssigere Frame-Generierung (experimentell)"),
+    ("fg_queue_dxgi", "Die flüssigere Frame-Generierung wirkt gerade nicht: {0} neben larp.exe gehört einem anderen Programm, etwa OptiScaler. Damit bleiben die Bilder in der Warteschlange des Spiels."),
+    ("fg_queue_note", "Die Bilder der Frame-Generierung bekommen eine eigene Warteschlange der Grafikkarte: flüssiger, vor allem bei 60 Hz. Für DLSS, FSR und MVFG. Standardmäßig aus; gilt ab dem nächsten Start des Spiels."),
+    ("fg_queue_warn", "Die flüssigere Frame-Generierung kann das Spiel beim Start oder beim Spielen abstürzen lassen, mit Mods, Mod-Menüs, Overlays oder OptiScaler und auf manchen PCs auch ohne sie. Stürzt das Spiel ab, schalte zuerst dies hier aus."),
     ("first_person", "Ego-Perspektive beim Start"),
     ("first_person_note", "F7 wechselt im Spiel"),
     ("found", "gefunden"),
@@ -1782,6 +1801,7 @@ pub static DE: [(&str, &str); 355] = [
     ("m_deps_done", "Heruntergeladen und geprüft:\n\n{0}"),
     ("m_deps_first", "In diesem Ordner fehlt noch das DirectX 12 Agility SDK von Microsoft, das LumeGX zum Starten des Spiels braucht, sowie FSR von AMD (und DLSS von NVIDIA auf einer NVIDIA-Karte) für ein schärferes Bild.\n\nJetzt von den offiziellen Quellen herunterladen? (Etwa 95 MB, einmalig. SHA-256 und Herausgebersignatur jeder Datei werden geprüft.)"),
     ("m_failed", "Start fehlgeschlagen: {0}"),
+    ("m_fg_queue", "{0}\n\nEinschalten?"),
     ("m_folder", "Den Ordner der eigenen Spielkopie wählen (den mit game_scarlett_master.exe)."),
     ("m_game_cloud", "game_scarlett_master.exe in diesem Ordner ist eine Cloud-Datei (OneDrive o. Ä.), die nicht auf diesem PC liegt. Rechtsklick auf den Spielordner > Immer auf diesem Gerät behalten, oder ihn in einen Ordner außerhalb der Cloud kopieren."),
     ("m_game_empty", "game_scarlett_master.exe in diesem Ordner ist {0}: Das Spiel wurde nicht vollständig kopiert (Kopieren oder Entpacken abgebrochen). Den Spielordner erneut kopieren."),
@@ -2183,7 +2203,7 @@ pub static DE_INLINE: [(&str, &str); 186] = [
     ("Your version is newer and will be kept.", "Die eigene Version ist neuer und bleibt erhalten."),
     ("missing", "fehlt"),
 ];
-pub static TR: [(&str, &str); 355] = [
+pub static TR: [(&str, &str); 360] = [
     ("achievement_popup", "Oyun içi bildirim"),
     ("achievement_popup_note", "Bir başarım açıldığında oyunun üzerinde sesli bir bildirim gösterir. Bu kapalıyken de kaydedilirler."),
     ("agility_missing", "eksik (gerekli)"),
@@ -2266,6 +2286,10 @@ pub static TR: [(&str, &str); 355] = [
     ("exposure_note", "Daha aydınlık veya daha karanlık görüntü; çift tıklama: 0'a döner"),
     ("extra", "LARP_NAME=değer; ; ile ayrılır  (docs\\environment-variables.md)"),
     ("extra_title", "Ortam değişkenleri"),
+    ("fg_queue", "Daha akıcı kare üretimi (deneysel)"),
+    ("fg_queue_dxgi", "Daha akıcı kare üretiminin şu anda etkisi yok: larp.exe yanındaki {0} başka bir programın, örneğin OptiScaler'ın. Onunla görüntüler oyunun kendi kuyruğunda kalır."),
+    ("fg_queue_note", "Kare üretiminin görüntüleri ekran kartında kendi kuyruğunu alır: özellikle 60 Hz'de daha akıcı. DLSS, FSR ve MVFG için. Varsayılan olarak kapalı; oyunun sonraki başlatılışında geçerli olur."),
+    ("fg_queue_warn", "Daha akıcı kare üretimi; modlar, mod menüleri, katmanlar veya OptiScaler ile, bazı bilgisayarlarda bunlar olmadan da oyunu başlangıçta veya oynarken çökertebilir. Oyun çökerse önce bunu buradan kapatın."),
     ("first_person", "Başlangıçta birinci şahıs görünümü"),
     ("first_person_note", "Oynarken F7 değiştirir"),
     ("found", "bulundu"),
@@ -2327,6 +2351,7 @@ pub static TR: [(&str, &str); 355] = [
     ("m_deps_done", "İndirildi ve denetlendi:\n\n{0}"),
     ("m_deps_first", "Bu klasörde henüz LumeGX'in oyunu başlatmak için gerek duyduğu Microsoft DirectX 12 Agility SDK ve daha keskin görüntü için kullandığı AMD FSR (NVIDIA kartta NVIDIA DLSS de) yok.\n\nŞimdi resmî kaynaklarından indirilsin mi? (Yaklaşık 95 MB, bir kez. Her dosyanın SHA-256 değeri ve yayıncı imzası denetlenir.)"),
     ("m_failed", "Başlatılamadı: {0}"),
+    ("m_fg_queue", "{0}\n\nAçılsın mı?"),
     ("m_folder", "Oyun kopyanızın klasörünü seçin (game_scarlett_master.exe dosyasının bulunduğu klasör)."),
     ("m_game_cloud", "Bu klasördeki game_scarlett_master.exe, bu bilgisayarda bulunmayan bir bulut dosyası (OneDrive veya benzeri). Oyun klasörüne sağ tıklayın > Her zaman bu cihazda tut veya klasörü bulut dışında bir klasöre kopyalayın."),
     ("m_game_empty", "Bu klasördeki game_scarlett_master.exe {0}: oyun tam kopyalanmamış (yarıda kesilmiş bir kopyalama veya çıkarma). Oyun klasörünü yeniden kopyalayın."),
@@ -2728,7 +2753,7 @@ pub static TR_INLINE: [(&str, &str); 186] = [
     ("Your version is newer and will be kept.", "Sürümünüz daha yeni ve korunacak."),
     ("missing", "eksik"),
 ];
-pub static ZH_CN: [(&str, &str); 355] = [
+pub static ZH_CN: [(&str, &str); 360] = [
     ("achievement_popup", "游戏内提示"),
     ("achievement_popup_note", "解锁成就时，在游戏画面上显示带音效的提示。关闭此项后成就仍会保存。"),
     ("agility_missing", "缺失（必需）"),
@@ -2811,6 +2836,10 @@ pub static ZH_CN: [(&str, &str); 355] = [
     ("exposure_note", "画面更亮或更暗；双击：恢复为 0"),
     ("extra", "LARP_NAME=值；多个用 ; 分隔  (docs\\environment-variables.md)"),
     ("extra_title", "环境变量"),
+    ("fg_queue", "更流畅的帧生成（实验性）"),
+    ("fg_queue_dxgi", "更流畅的帧生成目前不起作用：larp.exe 旁的 {0} 属于其他程序，例如 OptiScaler。有它在时，画面仍走游戏自己的队列。"),
+    ("fg_queue_note", "帧生成的画面使用显卡上单独的队列：更流畅，在 60 Hz 下尤其明显。适用于 DLSS、FSR 和 MVFG。默认关闭；下次启动游戏时生效。"),
+    ("fg_queue_warn", "更流畅的帧生成在使用模组、模组菜单、叠加层或 OptiScaler 时可能让游戏在启动时或游玩中崩溃，在部分电脑上没有这些也会崩溃。如果游戏崩溃，请先在此处关闭它。"),
     ("first_person", "启动时使用第一人称视角"),
     ("first_person_note", "游戏中按 F7 切换"),
     ("found", "已找到"),
@@ -2872,6 +2901,7 @@ pub static ZH_CN: [(&str, &str); 355] = [
     ("m_deps_done", "已下载并校验：\n\n{0}"),
     ("m_deps_first", "此文件夹还没有 Microsoft 的 DirectX 12 Agility SDK（LumeGX 启动游戏所必需），也没有 AMD 的 FSR（NVIDIA 显卡上还有 NVIDIA 的 DLSS），它们用于让画面更清晰。\n\n现在从官方来源下载吗？（约 95 MB，仅需一次。每个文件的 SHA-256 和发行者签名都会校验。）"),
     ("m_failed", "无法启动：{0}"),
+    ("m_fg_queue", "{0}\n\n要开启吗？"),
     ("m_folder", "选择你的游戏副本所在的文件夹（包含 game_scarlett_master.exe 的那个）。"),
     ("m_game_cloud", "此文件夹中的 game_scarlett_master.exe 是云端文件（OneDrive 或类似服务），并不在这台电脑上。右键点击游戏文件夹 > 始终保留在此设备上，或将其复制到云端之外的文件夹。"),
     ("m_game_empty", "此文件夹中的 game_scarlett_master.exe 的大小为 {0}：游戏没有完整复制（复制或解压中途中断）。请重新复制游戏文件夹。"),
@@ -3273,7 +3303,7 @@ pub static ZH_CN_INLINE: [(&str, &str); 186] = [
     ("Your version is newer and will be kept.", "你的版本更新，将予以保留。"),
     ("missing", "缺失"),
 ];
-pub static ZH_TW: [(&str, &str); 355] = [
+pub static ZH_TW: [(&str, &str); 360] = [
     ("achievement_popup", "遊戲內提示"),
     ("achievement_popup_note", "解鎖成就時，在遊戲畫面上顯示帶音效的提示。關閉此項後成就仍會保存。"),
     ("agility_missing", "缺少（必要）"),
@@ -3356,6 +3386,10 @@ pub static ZH_TW: [(&str, &str); 355] = [
     ("exposure_note", "畫面更亮或更暗；按兩下：回到 0"),
     ("extra", "LARP_NAME=值；多個以 ; 分隔  (docs\\environment-variables.md)"),
     ("extra_title", "環境變數"),
+    ("fg_queue", "更流暢的影格生成（實驗性）"),
+    ("fg_queue_dxgi", "更流暢的影格生成目前沒有作用：larp.exe 旁的 {0} 屬於其他程式，例如 OptiScaler。有它在時，畫面仍走遊戲自己的佇列。"),
+    ("fg_queue_note", "影格生成的畫面使用顯示卡上單獨的佇列：更流暢，在 60 Hz 下尤其明顯。適用於 DLSS、FSR 和 MVFG。預設關閉；下次啟動遊戲時生效。"),
+    ("fg_queue_warn", "更流暢的影格生成在使用模組、模組選單、疊加層或 OptiScaler 時可能讓遊戲在啟動時或遊玩中當機，在部分電腦上沒有這些也會當機。如果遊戲當機，請先在此處關閉它。"),
     ("first_person", "啟動時使用第一人稱視角"),
     ("first_person_note", "遊戲中按 F7 切換"),
     ("found", "已找到"),
@@ -3417,6 +3451,7 @@ pub static ZH_TW: [(&str, &str); 355] = [
     ("m_deps_done", "已下載並驗證：\n\n{0}"),
     ("m_deps_first", "此資料夾尚無 Microsoft 的 DirectX 12 Agility SDK（LumeGX 啟動遊戲所必需），也沒有 AMD 的 FSR（NVIDIA 顯示卡上還有 NVIDIA 的 DLSS），它們用來讓畫面更銳利。\n\n現在從官方來源下載嗎？（約 95 MB，僅需一次。每個檔案的 SHA-256 與發行者簽章都會驗證。）"),
     ("m_failed", "無法啟動：{0}"),
+    ("m_fg_queue", "{0}\n\n要開啟嗎？"),
     ("m_folder", "選擇你的遊戲副本所在的資料夾（含有 game_scarlett_master.exe 的那個）。"),
     ("m_game_cloud", "此資料夾中的 game_scarlett_master.exe 是雲端檔案（OneDrive 或類似服務），並不在這台電腦上。在遊戲資料夾上按右鍵 > 一律保留在此裝置上，或將其複製到雲端以外的資料夾。"),
     ("m_game_empty", "此資料夾中的 game_scarlett_master.exe 的大小為 {0}：遊戲沒有完整複製（複製或解壓縮中途中斷）。請重新複製遊戲資料夾。"),

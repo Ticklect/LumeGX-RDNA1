@@ -19,6 +19,9 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("dlss_model", "e"),
     ("sharpening", "0.2"),
     ("frame_generation", "off"),
+    // The pictures of frame generation through a queue of their own: the player's choice only, as
+    // the card is lost with it on some PCs (no profile or suggestion sets it).
+    ("fg_queue", "off"),
     ("texture_detail", "full"),
     // The limit of the textures' memory: auto (the game's default), off or MB.
     ("texture_memory", "auto"),

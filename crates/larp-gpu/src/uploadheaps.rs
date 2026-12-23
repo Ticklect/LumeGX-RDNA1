@@ -112,7 +112,7 @@ pub(crate) fn own_folder() -> Option<std::path::PathBuf> {
 /// The `dxgi.dll` or `d3d12.dll` of another program that runs from our own
 /// folder (OptiScaler, say), by its name. Read once: such a file is loaded with
 /// the process, before the first device.
-pub(crate) fn proxy() -> Option<&'static str> {
+pub fn proxy() -> Option<&'static str> {
     static PROXY: OnceLock<Option<String>> = OnceLock::new();
     PROXY
         .get_or_init(|| {

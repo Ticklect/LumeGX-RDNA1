@@ -50,6 +50,9 @@ pub(super) fn listed(s: &State, i: usize) -> Vec<usize> {
     (0..o.values.len()).filter(|&j| j == now || offers(o.key, o.values[j].0, card)).collect()
 }
 
+/// Smoother frame generation, which is told of as it is turned on.
+pub(super) const FG_QUEUE: &str = "fg_present_queue";
+
 /// Every start option, by its key in `LAYOUT` (`+key`).
 pub(super) const STARTS: &[Start] = &[
     Start {
@@ -85,6 +88,9 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("LARP_DS_TRIGGERS"),
     },
     Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
+    // The graphics card's own queue for the pictures of frame generation (`larp_gpu`'s
+    // `presentqueue`): off, as the card was lost with it on some PCs.
+    Start { key: FG_QUEUE, store: Store::Menu, values: OFF_ON, first: Some("LARP_FG_PRESENT_QUEUE") },
     Start {
         key: "perf_overlay",
         store: Store::Menu,
@@ -491,6 +497,7 @@ mod tests {
                 ("prompts", "auto"),
                 ("ds_triggers", "auto"),
                 ("mfg_unlocker", "0"),
+                ("fg_present_queue", "0"),
                 ("perf_overlay", "0"),
                 ("advisor", "1"),
                 ("stretch", "0"),

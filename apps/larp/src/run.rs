@@ -762,7 +762,7 @@ pub fn menu_choices(exe: &Path, stream: Option<StreamBudget>, card: Option<u64>)
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 6] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 7] = [
         ("prompts", "LARP_PROMPTS", |v| match v {
             "xbox" => Some("xbox"),
             "playstation" => Some("playstation"),
@@ -776,6 +776,7 @@ pub fn menu_choices(exe: &Path, stream: Option<StreamBudget>, card: Option<u64>)
             _ => None,
         }),
         ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
+        ("fg_present_queue", "LARP_FG_PRESENT_QUEUE", |v| (v == "1").then_some("1")),
         ("perf_overlay", "LARP_PERF_OVERLAY", |v| match v {
             "1" => Some("1"),
             "compact" | "mini" => Some("compact"),

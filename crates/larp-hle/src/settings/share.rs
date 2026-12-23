@@ -45,7 +45,7 @@ const CONTROLS_SECTION: &str = "controls";
 /// Keys that are never exported and never imported: the memory budgets, which depend on the machine's
 /// card and memory; the menus' language and the output size, the player's own and their monitor's
 /// (a shared file would put someone else's on them).
-const EXCLUDED: &[&str] = &["stream_budget", "card_budget", "texture_memory", "language", "resolution"];
+const EXCLUDED: &[&str] = &["stream_budget", "card_budget", "fg_present_queue", "texture_memory", "language", "resolution"];
 /// The options of `settings.ini` among them.
 #[cfg(test)]
 const PERSONAL: &[&str] = &["texture_memory", "language", "resolution"];
@@ -843,7 +843,7 @@ mod tests {
             assert_eq!(excluded(def.key), PERSONAL.contains(&def.key), "{}", def.key);
         }
         for st in STARTS {
-            assert_eq!(excluded(st.key), matches!(st.key, "stream_budget" | "card_budget"), "{}", st.key);
+            assert_eq!(excluded(st.key), matches!(st.key, "stream_budget" | "card_budget" | "fg_present_queue"), "{}", st.key);
         }
         for m in mouse::CONTROLS {
             assert!(!excluded(m.key), "{} would never be exported", m.key);

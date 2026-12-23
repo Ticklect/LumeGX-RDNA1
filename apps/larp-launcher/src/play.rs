@@ -554,6 +554,7 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
         _ => "0",
     };
     menu.push(("perf_overlay", meter.into()));
+    menu.push(("fg_present_queue", if s.on("fg_queue") { "1" } else { "0" }.into()));
     (file, menu)
 }
 
@@ -753,6 +754,7 @@ const HELD: &[&[&str]] = &[
     &["m.controls"],
     &["m.ds_triggers"],
     &["m.perf_overlay"],
+    &["m.fg_present_queue"],
     // When F10's built-in defaults were restored (see `sync_from_game`); never written here.
     &["m.restored"],
     &["f.shader_notice"],
@@ -952,7 +954,7 @@ fn keys_scheme(layer: &Layer) -> String {
 /// defaults put back these as well, which it cannot itself, as PLAY gives them by the command
 /// line and by variables.
 const F10_HAS: &[&str] = &[
-    "console", "title_options", "window_mode", "resolution", "frame_rate", "exposure", "upscaler", "sharpening", "frame_generation",
+    "console", "title_options", "window_mode", "resolution", "frame_rate", "exposure", "upscaler", "sharpening", "frame_generation", "fg_queue",
     "texture_detail", "texture_memory", "stream_budget", "world_lod", "draw_scale", "crowd_density", "traffic_density", "simple_light",
     "input", "mouse_sens", "invert_y", "prompts", "ds_triggers", "first_person", "perf_panel", "shader_notice",
 ];
@@ -1121,7 +1123,7 @@ pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static s
         _ => {}
     }
     // F10 keeps the default of these as no line at all.
-    for (key, choice, default) in [("m.prompts", "prompts", "auto"), ("m.controls", "input", "auto"), ("m.perf_overlay", "perf_panel", "off")] {
+    for (key, choice, default) in [("m.prompts", "prompts", "auto"), ("m.controls", "input", "auto"), ("m.perf_overlay", "perf_panel", "off"), ("m.fg_present_queue", "fg_queue", "off")] {
         if seen.as_ref().is_some_and(|m| m.contains_key(key)) && !now.contains_key(key) {
             put(s, choice, default.to_owned());
         }
@@ -1152,6 +1154,9 @@ pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static s
         Some("default" | "normal" | "0") => put(s, "simple_light", "off".to_owned()),
         Some("simple" | "1") => put(s, "simple_light", "on".to_owned()),
         _ => {}
+    }
+    if let Some(v) = get(&menu, "fg_present_queue") {
+        put(s, "fg_queue", if v == "1" { "on" } else { "off" }.to_owned());
     }
     match get(&menu, "perf_overlay") {
         Some("0") => put(s, "perf_panel", "off".to_owned()),
@@ -1303,6 +1308,7 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
             ("controls", "LARP_CONTROLS"),
             ("ds_triggers", "LARP_DS_TRIGGERS"),
             ("perf_overlay", "LARP_PERF_OVERLAY"),
+            ("fg_present_queue", "LARP_FG_PRESENT_QUEUE"),
         ];
         for (k, v) in file.iter().chain(menu.iter()) {
             if *k == "upscaler_mode" {
@@ -1386,6 +1392,19 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         set(&mut e, "LARP_DISCORD", "1".into());
     }
     e
+}
+
+/// Whether smoother frame generation has something to do with the frame generation that `choice`
+/// runs as here ([`fg_actual`]): the layer's own (DLSS, FSR, MVFG), not Intel's.
+pub fn fg_queue_applies(actual: &str) -> bool {
+    ["dlss ", "fsr ", "mvfg "].iter().any(|g| actual.starts_with(g))
+}
+
+/// Another program's `dxgi.dll` or `d3d12.dll` beside `larp.exe` (OptiScaler, say): with one the
+/// layer keeps the pictures on the game's own queue, whatever is chosen.
+pub fn other_dxgi(layer: Option<&Layer>) -> Option<&'static str> {
+    let bin = layer?.exe.parent()?;
+    ["dxgi.dll", "d3d12.dll"].into_iter().find(|dll| bin.join(dll).is_file())
 }
 
 /// The `LARP_NAME=value` pairs of the Environment variables field, names in capitals; of a name
@@ -2580,7 +2599,7 @@ mod tests {
     /// A choice that is not a new install's for every key a Reset puts back.
     const CHANGED: &[(&str, &str)] = &[
         ("console", "ps5-pro"), ("window_mode", "windowed"), ("resolution", "2560x1440"), ("frame_rate", "40"), ("exposure", "1"),
-        ("upscaler", "fsr quality"), ("fsr_version", "newest"), ("dlss_model", "k"), ("sharpening", "0.6"), ("frame_generation", "fsr 2x"),
+        ("upscaler", "fsr quality"), ("fsr_version", "newest"), ("dlss_model", "k"), ("sharpening", "0.6"), ("frame_generation", "fsr 2x"), ("fg_queue", "on"),
         ("texture_detail", "2 levels down"), ("texture_memory", "800 MB"), ("stream_budget", "2500"), ("budget_raised", "2000"), ("input", "pad"), ("keyboard", "modern"),
         ("darner_mouse", "on"), ("mouse_sens", "1.5"), ("invert_y", "on"), ("prompts", "xbox"), ("ds_triggers", "off"), ("first_person", "on"),
         ("perf_panel", "on"), ("shader_notice", "always"), ("audio_lock", "off"), ("pipelines_at_menu", "on"), ("pipeline_wait", "8"),
@@ -2599,7 +2618,7 @@ mod tests {
         set_ini_values(&ini, &all).unwrap();
         std::fs::write(
             &menu,
-            "advisor = 0\ncard_budget = 4096\nconsole = series-x\ncontrols = pad\nds_triggers = 0\nmfg_unlocker = 1\nperf_overlay = 1\n\
+            "advisor = 0\ncard_budget = 4096\nconsole = series-x\ncontrols = pad\nds_triggers = 0\nfg_present_queue = 1\nmfg_unlocker = 1\nperf_overlay = 1\n\
              prompts = keys\nsee = 40\nstream_budget = 4000\nstretch = 1\n",
         )
         .unwrap();
@@ -2703,6 +2722,55 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&new);
         }
+    }
+
+    /// Smoother frame generation: off unless chosen, one choice with F10's, the player's variable first.
+    #[test]
+    fn smoother_frame_generation_is_the_players_choice_only() {
+        assert_eq!((Settings::default().get("fg_queue"), fresh(None).get("fg_queue")), ("off", "off"));
+        assert!(crate::profiles::PROFILES.iter().all(|p| p.values.iter().all(|(k, _)| *k != "fg_queue")));
+        let (d, layer, mut s) = played("fg-queue", true, &[("frame_generation", "fsr 2x")]);
+        let menu = layer.home.join("data").join("7952987A").join("menu_style.ini");
+        let kept = || ini_values(&menu).remove("fg_present_queue");
+        let variable = |s: &Settings, written: bool| {
+            environment(s, &layer, written, "").into_iter().find(|(k, _)| k == "LARP_FG_PRESENT_QUEUE").map(|(_, v)| v)
+        };
+        assert_eq!(kept().as_deref(), Some("0"));
+        // A launcher.ini of an earlier version names none, and starts none.
+        std::fs::write(d.join("old.ini"), "frame_generation = fsr 2x\n").unwrap();
+        assert_eq!(load_settings(&d.join("old.ini"), Some(&layer)).get("fg_queue"), "off");
+        s.set("fg_queue", "on");
+        write_as_play(&mut s, &layer);
+        assert_eq!((kept().as_deref(), variable(&s, true), variable(&s, false).as_deref()), (Some("1"), None, Some("1")));
+        s.set("extra", "LARP_FG_PRESENT_QUEUE=0");
+        assert_eq!((variable(&s, true).as_deref(), variable(&s, false).as_deref()), (Some("0"), Some("0")));
+        s.set("extra", "");
+        // Off in F10 (no line), on there, and off here again after a start that failed.
+        std::fs::write(&menu, "").unwrap();
+        s = reopened(&s, &layer);
+        assert_eq!(s.get("fg_queue"), "off");
+        write_as_play(&mut s, &layer);
+        set_ini_values(&menu, &vec![("fg_present_queue", "1".into())]).unwrap();
+        s = reopened(&s, &layer);
+        assert_eq!(s.get("fg_queue"), "on");
+        s.set("fg_queue", "off");
+        write_as_play(&mut s, &layer);
+        assert_eq!((kept().as_deref(), reopened(&s, &layer).get("fg_queue")), (Some("0"), "off"));
+        // Where it does something.
+        for (choice, nvidia, applies) in [
+            ("off", true, false), ("fsr 2x", false, true), ("mvfg 4x", false, true), ("dlss 2x", true, true), ("dlss 3x", false, true), ("xess 2x", false, false),
+        ] {
+            assert_eq!(fg_queue_applies(&fg_actual(choice, nvidia, None, true, true).0), applies, "{choice}");
+        }
+        assert!(!fg_queue_applies(&fg_actual("fsr 2x", false, None, true, false).0), "no upscaler");
+        // Another program's dxgi.dll beside larp.exe.
+        let bin = layer.exe.parent().unwrap();
+        assert_eq!(other_dxgi(Some(&layer)), None);
+        for dll in ["d3d12.dll", "dxgi.dll"] {
+            std::fs::write(bin.join(dll), "x").unwrap();
+            assert_eq!(other_dxgi(Some(&layer)), Some(dll));
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Under 2500 MB no streaming budget is kept on a card of 5 GB or more, or one not known,
@@ -2843,7 +2911,7 @@ mod tests {
                 let menu = ini_values(&menu);
                 let mut lines: Vec<(&str, &str)> = menu.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
                 lines.sort_unstable();
-                assert_eq!(lines, [("controls", "auto"), ("ds_triggers", "auto"), ("perf_overlay", "0"), ("prompts", "auto")]);
+                assert_eq!(lines, [("controls", "auto"), ("ds_triggers", "auto"), ("fg_present_queue", "0"), ("perf_overlay", "0"), ("prompts", "auto")]);
                 // The variables and the command line are those of a new install.
                 new.set("game_dir", s.get("game_dir"));
                 assert_eq!(environment(&s, &layer, true, ""), environment(&new, &layer, true, ""));
@@ -2940,7 +3008,7 @@ mod tests {
                 write_as_play(&mut s, &layer);
                 assert_default(&ini, &layer);
                 let menu = ini_values(&menu);
-                for (key, default) in [("prompts", "auto"), ("controls", "auto"), ("ds_triggers", "auto"), ("perf_overlay", "0")] {
+                for (key, default) in [("prompts", "auto"), ("controls", "auto"), ("ds_triggers", "auto"), ("perf_overlay", "0"), ("fg_present_queue", "0")] {
                     assert_eq!(menu.get(key).map_or(default, String::as_str), default, "{key}");
                 }
                 assert_eq!(arguments(&s)[4..], ["series-s", "--stream-budget", "auto"]);

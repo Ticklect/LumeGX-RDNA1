@@ -239,6 +239,8 @@ enum Then {
     Update(Release),
     ClearCache,
     Reset,
+    /// Smoother frame generation on, its warning read.
+    FgQueue,
     /// The settings files cleaned (or reset), and the unknown variables out of the launcher's list.
     CheckFix(bool, Vec<String>),
     /// The findings left as they are: their hash is remembered.
@@ -636,7 +638,7 @@ impl App {
         }
         if answer.is_none() {
             // What cannot be taken back is answered by its button only.
-            let by_button = matches!(d.yes, Then::Update(_) | Then::LabProgress(_) | Then::EndGame(_) | Then::Reset | Then::ClearCache | Then::CloseAnyway);
+            let by_button = matches!(d.yes, Then::Update(_) | Then::LabProgress(_) | Then::EndGame(_) | Then::Reset | Then::FgQueue | Then::ClearCache | Then::CloseAnyway);
             let enter = ctx.input_mut(take_enter) && !by_button;
             if enter {
                 answer = Some(1);
@@ -720,6 +722,7 @@ impl App {
             }
             Then::CheckLeave(hash) => self.s.set("check_seen", &hash),
             Then::CheckFix(reset, vars) => self.start_check_fix(reset, vars),
+            Then::FgQueue => self.s.set("fg_queue", "on"),
             Then::Reset => {
                 // (Started since the question.)
                 if paths::game_running() {
@@ -2196,6 +2199,19 @@ mod enter_key {
         assert!(tells_full("100|fsr quality", 200, "fsr balanced"));
     }
 
+    /// Only the answer to its warning turns it on.
+    #[test]
+    fn smoother_frame_generation_is_turned_on_by_the_answer_to_its_warning() {
+        let (mut app, ctx) = app("fg-queue");
+        app.ask(fmt(app.t("m_fg_queue"), &[app.t("fg_queue_warn")]), Kind::Warning, Then::FgQueue);
+        assert!(app.dialogs[0].text.contains("OptiScaler") && app.dialogs[0].text.ends_with("Turn it on?"));
+        assert!(!app.s.on("fg_queue"));
+        app.run(Then::Nothing, &ctx);
+        assert!(!app.s.on("fg_queue"));
+        app.run(Then::FgQueue, &ctx);
+        assert!(app.s.on("fg_queue"));
+    }
+
     #[test]
     fn a_held_enter_answers_nothing_and_none_ends_the_running_game() {
         let (mut app, ctx) = app("held");
@@ -2204,7 +2220,7 @@ mod enter_key {
         assert!(frame(&ctx, 0.05, Some(true), || app.show_dialog(&ctx)).is_none(), "a repeat is not an answer");
         assert!(!frame(&ctx, 0.1, Some(true), || app.keys(&ctx)));
         assert!(matches!(frame(&ctx, 0.2, Some(false), || app.show_dialog(&ctx)), Some(Then::Play(3))));
-        for then in [Then::EndGame(vec![1]), Then::Reset, Then::ClearCache, Then::CloseAnyway] {
+        for then in [Then::EndGame(vec![1]), Then::Reset, Then::FgQueue, Then::ClearCache, Then::CloseAnyway] {
             app.ask("sure?", Kind::Warning, then);
             assert!(frame(&ctx, 1., Some(false), || app.show_dialog(&ctx)).is_none(), "its button only");
             assert_eq!(app.dialogs.len(), 1);
