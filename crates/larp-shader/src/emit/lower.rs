@@ -143,7 +143,23 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let _zone = larp_tracy::zone!("shader: lower");
     let mut bad = HashMap::new();
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
+    // Every attempt that does not return grows `bad`, `ask`, `together`
+    // or `wavewise` (the arms below refuse where it does not), and those
+    // hold at most the program's values and blocks: a cap past that can
+    // only be a no-progress loop, which is refused instead of
+    // spinning a compile worker for ever. An iteration cap, not a time
+    // one: the same program must translate or refuse the same way on a
+    // busy machine as on an idle one.
+    let values: usize = parts.p.blocks.iter()
+        .map(|b| b.phis.len() + b.insts.iter().map(|i| i.writes.len()).sum::<usize>())
+        .sum();
+    let attempt_cap = values + 3 * parts.p.blocks.len() + 16;
+    let mut attempts = 0usize;
     loop {
+        attempts += 1;
+        if attempts > attempt_cap {
+            return Err(ShaderError::Unsupported { offset: 0, what: "lowering attempts that do not settle" });
+        }
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
         match Lower::new(parts, &bad, &ask, &together, &wavewise).run() {
@@ -159,6 +175,9 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
             // As one [`Stop::Retry`] an attempt, the first found deciding (the later ones
             // would have been found by the attempts after it).
             Err(Stop::Retries(found)) => {
+                if found.is_empty() {
+                    return Err(ShaderError::Unsupported { offset: 0, what: "a phi that does not settle" });
+                }
                 let mut found = found.into_iter();
                 if let Some((v, why)) = found.next()
                     && bad.insert(v, why).is_some()
@@ -16411,7 +16430,18 @@ impl<'a> Lower<'a> {
         // rounds until none is left without its edges.
         let mut zeroed = Vec::new();
         let mut marked = None;
+        // A round drains the pending joins and may ask for more; a chain
+        // of those is at most the program's joins deep. Past a generous
+        // multiple of that the rounds are re-asking the same joins, so
+        // refuse instead of spinning.
+        let phis: usize = self.x.p.blocks.iter().map(|b| b.phis.len()).sum();
+        let round_cap = 64 + 4 * phis;
+        let mut rounds = 0usize;
         loop {
+            rounds += 1;
+            if rounds > round_cap {
+                return Err(unsupported(0, "phi joins that do not settle"));
+            }
             self.fill_round(&mut zeroed, &mut marked)?;
             if self.pending_masks.is_empty()
                 && self.made_phis.is_empty()

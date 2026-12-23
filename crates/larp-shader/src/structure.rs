@@ -684,7 +684,17 @@ pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Struct
     let _zone = larp_tracy::zone!("shader: structurise");
     let mut l = Lanes::new(program)?;
     l.wide = wide.clone();
+    // Each pass that does not finish must mark at least one join wrong
+    // or derived that was not marked before, and joins are the
+    // program's phis: a pass that marks nothing new, or more passes
+    // than twice the phis, is a loop that would spin a compile worker
+    // redoing the whole program. Refuse it: the caller tries the other
+    // forms.
+    let phis: usize = program.blocks.iter().map(|b| b.phis.len()).sum();
+    let pass_cap = 2 * phis + 16;
+    let mut passes = 0usize;
     loop {
+        passes += 1;
         let execs = l.masks_in_order();
         let cond = l.paths()?;
         let (wrong, new_derived) = l.check_joins(&cond);
@@ -694,8 +704,12 @@ pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Struct
         if wrong.is_empty() && new_derived.is_empty() {
             return l.finish(&execs, &cond);
         }
+        let before = l.unresolved.len() + l.derived_phis.len();
         l.unresolved.extend(wrong);
         l.derived_phis.extend(new_derived);
+        if l.unresolved.len() + l.derived_phis.len() == before || passes > pass_cap {
+            return Err(ShaderError::Isa { offset: 0, reason: "lane conditions do not settle" });
+        }
         l.reset();
     }
 }
