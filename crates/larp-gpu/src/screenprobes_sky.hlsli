@@ -374,6 +374,97 @@ float3 openings_light(uint gi, bool use, bool any, float3 o, float3 n, float3 d,
     return all(sum == sum) && all(sum < 1e30) ? sum : 0;
 }
 
+#ifdef CAR_SHADE
+// The shade of vehicles on the ground (`LARP_PROBE_CAR_SHADE`, `crate::screenprobes::carshade`). A pixel of a vehicle
+// (the title's stencil class 2) shows its near side alone, and the march takes a surface for a few decimetres thick: a
+// ray from the road beside or under a car that passed behind that side went on through the car to the open sky. For
+// rays of the ground a vehicle is solid to CAR_DEPTH behind what is seen of it.
+static const float CAR_DEPTH = 2.0;
+// Ground: a surface that looks up.
+static const float CAR_GROUND = 0.5;
+// The simple light, which marches nothing on screen: its rays look for vehicles here (`behind_vehicle`).
+static const uint HY_CAR_SKY = 1u << 26;
+bool vehicle_at(int2 at) { return has_stencil != 0 && (stencil[at].g & 7u) == 2u; }
+// Whether a ray from the ground meets a vehicle on screen within CAR_REACH metres: past that it is over the roof.
+static const float CAR_REACH = 4.0;
+static const uint CAR_STEPS = 8;
+bool behind_vehicle(float3x3 inv, float3 o, float3 d, float2 size) {
+    [loop] for (uint i = 1; i <= CAR_STEPS; i++) {
+        float f = float(i) / CAR_STEPS;
+        float3 q = project(inv, o + d * (CAR_REACH * f * sqrt(f) + 0.03), size);
+        if (q.z <= 0.05 || any(q.xy < 0) || any(q.xy > size - 1)) return false;
+        float s = depth[int2(q.xy)];
+        if (s <= 0) continue;
+        float zs = lin_depth(s);
+        if (q.z > zs + 0.01 && q.z < zs + CAR_DEPTH && vehicle_at(int2(q.xy))) return true;
+    }
+    return false;
+}
+// The light of a ray that ends on a vehicle's unseen side: the ground's bounce, as from any other surface in shade, or
+// by night the lamps' on it.
+float3 vehicle_light(float3 ground, float albedo, float inv_k) {
+    return max(ground * albedo * inv_k, albedo * lamp_term_miss(0, false, 0, inv_k, 0));
+}
+
+// How much of its light vehicles leave each tile's ground, for the history fill (`screenprobes/histfill.rs`), which
+// moves a vehicle's shade with it. `words`: two halves, this frame's at byte `count` and the frame before's in the
+// other. A half: this frame's ray basis (36 bytes), the camera's place (12), the render size (8), then the frame, 1
+// after a camera cut, the tile's side, the tiles across, 1 once the fill has used it (76), to 80; then a tile's share
+// (0..1; 2: no ground there) and the ground's height, 8 bytes.
+static const uint CAR_HEAD = 80;
+// The light of a ray that meets a vehicle, to that of one that does not.
+static const float CAR_BOUNCE = 0.15;
+groupshared uint car_met;
+groupshared uint car_all;
+[numthreads(32, 1, 1)]
+void car_shade(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    uint t = probe_of(gid);
+    float2 size = render_size();
+    float3x3 r = basis();
+    float3x3 inv = inverse3(r);
+    int2 hi = int2(size) - 1;
+    if (gi == 0) { car_met = 0; car_all = 0; }
+    // The tile's first probe on the ground outside.
+    bool ground = false;
+    float3 x = 0, n = 0;
+    float z = 0;
+    for (uint k = 0; t < tiles && k < min(probe_sets, 4u) && !ground; k++) {
+        uint3 w = records.Load3((t + tiles * k) * 12);
+        z = asfloat(w.y);
+        n = unpack_normal(w.z);
+        int2 pixel = clamp(int2(w.x & 0x1fff, (w.x >> 13) & 0x1fff), 0, hi);
+        ground = z >= 0 && (w.x >> 31) != 0 && n.z > CAR_GROUND && !vehicle_at(pixel) && (stencil[pixel].g & stencil_bits) == 0;
+        x = position(r, pixel, z, size);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (ground) {
+        // Every second of the trace's directions.
+        float3 d = texel_direction(uint2((gi & 3) * 2 + ((gi >> 2) & 1), gi >> 2), n);
+        // By the cosine, and more the higher: what blocks a low ray in a street is mostly dark already.
+        float c = saturate(dot(d, n));
+        uint weight = uint(c * c * 4096);
+        InterlockedAdd(car_all, weight);
+        if (behind_vehicle(inv, x + n * (0.02 + 0.004 * z), d, size)) InterlockedAdd(car_met, weight);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (gi != 0) return;
+    if (t == 0) {
+        words.Store3(count, asuint(r[0]));
+        words.Store3(count + 12, asuint(r[1]));
+        words.Store3(count + 24, asuint(r[2]));
+        words.Store3(count + 36, asuint(eye()));
+        words.Store2(count + 48, asuint(size));
+        words.Store4(count + 56, uint4(value, (hygiene & HY_RESET) != 0 ? 1 : 0, probe_tile, (uint(size.x) + probe_tile - 1) / probe_tile));
+        words.Store(count + 72, 0);
+    }
+    if (t < tiles) {
+        float open = ground && car_all > 0 ? 1 - (1 - CAR_BOUNCE) * car_met / car_all : 2;
+        words.Store2(count + CAR_HEAD + t * 8, asuint(float2(open, eye().z + x.z)));
+    }
+}
+#endif
+
 // The sky term for a ray that reached nothing on screen and did not leave through an opening on it (`light`: what
 // the pass gave it so far; `openings`: [`openings_light`] for this ray; outside, `way` its [`occ_way`] and `p_open`
 // the probe's share of open sky among its settled rays). Open to the sky through the grid: the cube that way. Blocked
@@ -395,6 +486,12 @@ float3 sky_term(float3 light, bool inside, float3 o, float3 n, float3 d, float a
     if (inside) return light + openings;
     float3 ground = levels.ground * albedo * inv_k;
     if (way == OCC_WAY_BLOCKED) return ground;
+#ifdef CAR_SHADE
+    if ((hygiene & HY_CAR_SKY) != 0 && n.z > CAR_GROUND) {
+        float2 size = render_size();
+        if (behind_vehicle(inverse3(basis()), o, d, size)) return ground;
+    }
+#endif
     float3 open = cube_held(d, levels.sky) * inv_k;
     return way == OCC_WAY_UNSEEN ? lerp(ground, open, saturate(p_open)) : open;
 }

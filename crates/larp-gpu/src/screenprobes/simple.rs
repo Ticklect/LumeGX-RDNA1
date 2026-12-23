@@ -1,7 +1,8 @@
-//! `LARP_SCREEN_PROBES_LIGHT=simple`: in place of the trace, each probe is lit softly by a coarse grid of the
-//! light on screen (`screenprobes_simple.hlsl`). The lighting set is off with it ([`super::light_set`]); the
-//! placement, the kept colour and the sky's mean are the pass's own. Its programs are made only when asked for,
-//! so the trace's text and pipelines are as without it.
+//! `LARP_SCREEN_PROBES_LIGHT=simple`: in place of the trace, each probe is lit outside by day from the title's sky cube
+//! through the occupancy grid, and in rooms and by night softly by a coarse grid of the light on screen
+//! (`screenprobes_simple.hlsl`). The lighting set is off with it ([`super::light_set`]) but for the sky term
+//! ([`super::sky::sky_term`]); the placement and the kept colour are the pass's own. Its programs are made only when
+//! asked for, so the trace's text and pipelines are as without it.
 
 use std::sync::OnceLock;
 
@@ -70,25 +71,36 @@ pub(super) fn pipes(device: &ID3D12Device, pass: &Pass) -> Option<&'static Pipes
         .as_ref()
 }
 
-/// The grid from the kept colour, its held mean, then every probe's light: after the placement, with the pass's
-/// root signature, views and constants bound. With `hold` (a trace from a camera away from the main view) the grid
-/// is only read.
+fn step(l: &ID3D12GraphicsCommandList, pipe: &ID3D12PipelineState, groups: u32) {
+    // SAFETY: an open list; our pipeline, live for the process.
+    unsafe {
+        l.SetPipelineState(pipe);
+        l.Dispatch(groups, 1, 1);
+    }
+}
+
+/// The grid from the kept colour, after the placement, with the pass's root signature, views and constants bound. No
+/// barrier follows: the occupancy grid's passes, which touch nothing of it, run beside it, and [`record`] waits for it.
+pub(super) fn grid(list: &HostList, pipes: &Pipes) {
+    step(&list.list(), &pipes.grid, CELLS.div_ceil(64));
+}
+
+/// The grid's held mean and the sky's levels, then every probe's light: after [`grid`] and the occupancy grid. With
+/// `hold` (a trace from a camera away from the main view) what is kept is only read.
 pub(super) fn record(list: &HostList, list7: &ID3D12GraphicsCommandList7, pipes: &Pipes, probes: u64, hold: bool) {
     let l = &list.list();
-    let step = |pipe: &ID3D12PipelineState, groups: u32| {
-        // SAFETY: an open list; our pipeline, live for the process.
-        unsafe {
-            l.SetPipelineState(pipe);
-            l.Dispatch(groups, 1, 1);
-        }
-        super::barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
-    };
+    let wait = || super::barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
     if !hold {
-        step(&pipes.grid, CELLS.div_ceil(64));
-        step(&pipes.mean, 1);
+        wait();
+        step(l, &pipes.mean, 1);
+        wait();
     }
-    step(&pipes.probes, probes as u32);
+    step(l, &pipes.probes, probes as u32);
+    wait();
 }
+
+#[cfg(test)]
+mod street;
 
 #[cfg(test)]
 mod tests {
@@ -117,7 +129,7 @@ mod tests {
         assert!(!own.contains("simple_probes") && !own.contains("SIMPLE_AT"));
         assert!(super::source().starts_with(own) && super::source().contains("void simple_probes"));
         let at: u64 = super::SOURCE.split("static const uint SIMPLE_AT = ").nth(1).and_then(|t| t.split(';').next()).and_then(|t| t.trim().parse().ok()).expect("SIMPLE_AT");
-        let end = at + u64::from(super::CELLS) * 32 + 16;
+        let end = at + u64::from(super::CELLS) * 32 + 16 + 20;
         assert!(at >= super::super::worldcache::EMITTED_AT + 512, "the grid over the emitters' light: {at}");
         assert!(end <= 256 + 64 * 64 * 16, "the grid past the lamps' level: {end}");
     }

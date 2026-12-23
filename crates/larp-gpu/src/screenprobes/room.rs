@@ -116,6 +116,84 @@ mod tests {
         assert!(code(&off, s!("lamp_level")) != code(&on, s!("lamp_level")));
     }
 
+    /// A camera that is no camera (a block of zeros, a place that is no number or has no end) neither keeps the card in
+    /// the walk to the player's place for ever nor stays in the store as that place.
+    #[test]
+    fn a_broken_camera_ends_and_is_not_kept() {
+        let card = Card::software();
+        let text = source_with(true, false, &["WORLD_CACHE", "OCC_OWN", "OCC_NO_BODIES", "ROOM_PLACES"]);
+        let places = Places::made(&card.device, |entry| Ok(card.pso(&text, entry))).expect("the places");
+        // SAFETY: our live buffer.
+        let gpu = |r: &ID3D12Resource| unsafe { r.GetGPUVirtualAddress() };
+        let head = SLOTS * 64 + 512 * 80;
+        let player = [3.0f32, 2.0, 1.0, 1.0];
+        let camera_of = |rows: [f32; 9]| {
+            let mut c = vec![0u32; 72];
+            c[4..13].copy_from_slice(&rows.map(f32::to_bits));
+            (c[17], c[18]) = ((W as f32).to_bits(), (H as f32).to_bits());
+            card.input(&bytes32(&c))
+        };
+        let whole = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0];
+        let (nan, inf) = (f32::NAN, f32::INFINITY);
+        let cases = [
+            ("zeros", [0.0; 9], [3.0, 2.0, 1.5]),
+            ("rows without a number", [nan; 9], [3.0, 2.0, 1.5]),
+            ("a place without a number", whole, [nan; 3]),
+            ("a place without an end", whole, [inf, 2.0, 1.5]),
+            ("rows without an end", [inf; 9], [3.0, 2.0, 1.5]),
+            ("a camera", whole, [3.0, 2.0, 1.5]),
+        ];
+        for (what, rows, eye) in cases {
+            // The place kept before: whole, and broken as an earlier frame may have left it.
+            for kept in [player, [nan, nan, nan, 1.0]] {
+                let mut store = vec![0u8; STORE_BYTES as usize];
+                store[head as usize + 64..head as usize + 80].copy_from_slice(&bytes32(&kept.map(f32::to_bits)));
+                let words = card.buffer(&store);
+                // (The places write their own store, whatever is bound.)
+                // SAFETY: an open list; live buffers of at least the bytes copied.
+                unsafe { card.list.CopyBufferRegion(&places.store, 0, &words, 0, STORE_BYTES) };
+                card.run();
+                let mut g = vec![0u32; 256];
+                g[236..239].copy_from_slice(&eye.map(f32::to_bits));
+                let (camera, globals, zeros) = (camera_of(rows), card.input(&bytes32(&g)), card.buffer(&[0u8; 4096]));
+                let sky = card.buffer(&vec![0u8; SKY_BYTES as usize]);
+                let occ = card.buffer(&vec![0u8; 64 * 64 * 64 * 4 + 16]);
+                let (cpu, table) = card.pass.table(&card.device);
+                let raw = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: 64 * 64 * 64 + 4, StructureByteStride: 0, CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_RAW },
+                    },
+                };
+                let mut c = [0u32; CONSTANTS as usize];
+                (c[2], c[3], c[23], c[24], c[27]) = (W, H, 1, HY_PLACES, 1.0f32.to_bits());
+                // SAFETY: a slot of our heap; live buffers; an open list; our heap, root signature and pipelines.
+                unsafe {
+                    card.device.CreateUnorderedAccessView(&occ, None::<&ID3D12Resource>, Some(&raw), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + (8 * card.pass.step) as usize });
+                    let l = &card.list;
+                    let zero = gpu(&zeros);
+                    bind(
+                        l,
+                        &card.pass,
+                        table,
+                        &[(P_WORDS, gpu(&words)), (P_CAMERA, gpu(&camera)), (P_RECORDS, zero), (P_MEANS, zero), (P_FLAGS, zero), (P_SKY, gpu(&sky)), (P_GLOBALS, gpu(&globals))],
+                    );
+                    l.SetComputeRoot32BitConstants(P_CONSTANTS, CONSTANTS, c.as_ptr().cast(), 0);
+                    // (The occupancy grid is bound.)
+                    let g4 = [8u32, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                    l.SetComputeRoot32BitConstants(P_G4, G4_CONSTANTS, g4.as_ptr().cast(), 0);
+                    places.record(l, || card.uav_barrier());
+                }
+                assert!(card.run_within(std::time::Duration::from_secs(20)), "{what}: the pass ends");
+                let at: Vec<f32> = card.read(&places.store, head + 64, 16).chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+                assert!(at.iter().all(|v| v.is_finite()), "{what}, {kept:?} kept: the player's place is {at:?}");
+                let real = what == "a camera" || kept == player;
+                assert_eq!(at[..3] != [0.0; 3], real, "{what}, {kept:?} kept: a place there is, or none: {at:?}");
+            }
+        }
+    }
+
     /// A solid box of one colour.
     struct Solid(V3, V3, f32);
     /// Two rooms: a lit one (x 0..6, y 0..5) with a dark wall, a bright one, a couch and a window in its west wall, and a

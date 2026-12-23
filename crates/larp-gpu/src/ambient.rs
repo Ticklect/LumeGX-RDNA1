@@ -80,8 +80,12 @@ use crate::host::HostList;
 use crate::resource::HostTexture;
 
 /// `CS_ApplyCombinedDeferred_1e5750b4`: writes the lit scene's colour (its
-/// unordered view of a 16-bit float RGBA texture).
+/// unordered view of a 16-bit float RGBA texture). Its twin `CS_ApplyCombinedDeferredAddFogMod` binds the same.
 const COMBINE: &str = "577248728544d74b";
+const COMBINE_FOG_MOD: &str = "e9f044cc2135ac16";
+fn combines(hash: &str) -> bool {
+    hash == COMBINE || hash == COMBINE_FOG_MOD
+}
 /// `CS_FinalGather_1_1_1_0_a1d0fa7d`: reads the G-buffer's colour (its one
 /// view of an RGBA8 typeless texture; the RGBA8 unorm ones it reads are
 /// normals and material values: added, they tinted faces blue) and the
@@ -92,6 +96,11 @@ const GATHER: &str = "940c2635dc1312f4";
 /// final gather's view of them is one the list resolved already, which the
 /// layer does not resolve again.
 const BENT_CONES: &str = "117143a278e9a631";
+/// The same without its normals, and for every pixel (`CS_ScreenSpaceBentCones*_d66945e6`): the same two images written.
+const BENT_CONES_OTHERS: [&str; 2] = ["6edbbef18c70bf09", "fd6bee808eca9976"];
+fn makes_bent_cones(hash: &str) -> bool {
+    hash == BENT_CONES || BENT_CONES_OTHERS.contains(&hash)
+}
 /// `CS_RayMiss_de6b91a6`: writes the colour of the opaque reflections (its
 /// unordered view of an R11G11B10 texture), which the spatial filter reads.
 const RAY_MISS: &str = "06bb6e728c7c99bf";
@@ -800,9 +809,9 @@ pub(crate) fn binding(hash: Option<&str>) {
         READS_STENCIL.set(false);
     }
     let now = match hash {
-        Some(COMBINE) if on() => IS_COMBINE,
+        Some(h) if on() && combines(h) => IS_COMBINE,
         Some(GATHER) if on() => IS_GATHER,
-        Some(BENT_CONES) if on() => IS_BENT_CONES,
+        Some(h) if on() && makes_bent_cones(h) => IS_BENT_CONES,
         Some(RAY_MISS) if reflections_cleared() => IS_RAY_MISS,
         Some(h) if (probe_sweeping() || probe_rays_off()) && PROBES.contains(&h) => IS_PROBES,
         Some(PROBE_MISS) if on() && probe_hold().is_some() => IS_PROBE_MISS,
@@ -999,10 +1008,10 @@ pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, hash: 
         }
         return;
     }
-    if hash == COMBINE && interior_asked() == Interior::Show && interior_on() && GIVEN_UP.get().is_none() {
+    if combines(hash) && interior_asked() == Interior::Show && interior_on() && GIVEN_UP.get().is_none() {
         show_mask(list, state);
     }
-    if hash != COMBINE || !on() || GIVEN_UP.get().is_some() {
+    if !combines(hash) || !on() || GIVEN_UP.get().is_some() {
         return;
     }
     let fill = fill();
@@ -2424,6 +2433,15 @@ fn usable(device: &ID3D12Device) -> bool {
 #[cfg(test)]
 mod tests {
     use windows::core::s;
+
+    /// Each of the title's programs that write the lit scene or the bent cones is known, not the default one alone.
+    #[test]
+    fn the_twins_of_the_programs_are_known() {
+        assert!(["577248728544d74b", "e9f044cc2135ac16"].into_iter().all(super::combines));
+        assert!(["117143a278e9a631", "6edbbef18c70bf09", "fd6bee808eca9976"].into_iter().all(super::makes_bent_cones));
+        // The cones' dilation reads them.
+        assert!(!super::makes_bent_cones("3811b0734e389cd6") && !super::combines(super::GATHER));
+    }
 
     /// The fill's, the scaling's and the interior mask's programs compile
     /// for the profile the pass makes them with (a program that does not

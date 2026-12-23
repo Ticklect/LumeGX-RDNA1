@@ -24,7 +24,7 @@ used and the set does nothing.
 | `LARP_PROBE_OPENING_PLANE=0` | on | An opening covered at its own plane (a curtain, a blind, a shut door: most of 3 x 3 points over its face solid in the occupancy grid) gives no light. `LARP_PROBE_OPENING_LOG=1` logs each opening's points. |
 | `LARP_PROBE_WORLD_CACHE` | on (`0` or `off` leaves it out) | One light store for our probes' rays and the phone's screen (below). Off, the phone's screen has no correction at all. `LARP_PROBE_WORLD_CACHE_LOG=1` logs what it holds and answered once a second. |
 | `LARP_LIGHT_SCORE=1` | off | Once a second the room's light as numbers in the log, ray tracing on or off (below). |
-| `LARP_SCREEN_PROBES_LIGHT=simple` | off | Simple lighting in place of the trace and the rest of the set (below). |
+| `LARP_SCREEN_PROBES_LIGHT=simple` | off | Simple lighting in place of the trace and the rest of the set but the sky term (below). |
 
 The set is made of these parts:
 - the probe pass's hygiene: cut reset, kept means expiring, sun clamp, non-finite scrub, true
@@ -34,6 +34,7 @@ The set is made of these parts:
 - the lamps' level, held steady and capped against single probes by a lamp (`LARP_PROBE_STEADY_LEVEL`,
   `LARP_PROBE_LAMP_OUTLIER`);
 - a room's level from places in the room, not from what is on screen (`LARP_PROBE_ROOM_PLACES`);
+- by night the street's level from its surfaces by place, likewise (`LARP_PROBE_STREET_LIGHT`);
 - the openings and their solid-angle fill; openings covered at their own plane left out;
 - the reflections' fill and the reflections through openings;
 - the probe filter;
@@ -47,8 +48,10 @@ The set is made of these parts:
 ## What it needs from the title
 
 The pass starts at, and writes into, these title dispatches. All of them still run with the title's ray tracing off:
-- `CS_ScreenProbes_ActivateProbes`: depth, camera and probe placement. The pass starts here.
-- `CS_ScreenProbes_Inject` and `CS_ScreenProbes_RadianceSpatialFilter`: our light is written in their place.
+- `CS_ScreenProbes_ActivateProbes`: places the probes. Its records are read, nothing is taken from its dispatch: the
+  title records it in another list than the programs after it, so either can be recorded first.
+- `CS_ScreenProbes_Inject` and `CS_ScreenProbes_RadianceSpatialFilter`: our light is written in their place. Depth,
+  camera, records and frame constants come from the second one's own tables.
 - The first program that binds the title's lamps, and the tiled light list: the lamps' level.
 - `CS_FinalGather` and `CS_ScreenProbes_TemporalResolve`: the G-buffer colour and last frame's light.
 - `CS_RayMiss`: the title's sky cube. Without it interiors fall dark; the log warns when the set sees no cube.
@@ -90,9 +93,15 @@ x k / 8.
 
 ## Simple lighting (`LARP_SCREEN_PROBES_LIGHT=simple`, off)
 
-In place of the trace and the rest of the set, each probe is lit softly by a coarse grid (32 x 18) of last frame's
-colour on screen, with the sky the camera saw for the upward directions outside rooms. Diffuse light only; the
-launcher's **Simple lighting** switch sets it (with ray queries the variable does nothing).
+In place of the trace and the rest of the set. Diffuse light only; the launcher's **Simple lighting** switch sets it (with
+ray queries the variable does nothing).
+- **Outside by day** a probe's light depends on the place, not on where the camera looks: the set's sky term without the
+  rays on screen. A direction the occupancy grid leaves open takes the title's sky cube that way (its sun held), one that
+  is blocked the ground's bounce times the colour of the surfaces about the probe. Each probe looks 16 ways a frame,
+  somewhere else within each of them the next.
+- **In rooms, and outside by night**, each probe is lit softly by a coarse grid (32 x 18) of last frame's colour on
+  screen; outside the upward directions take the sky cube. Between day and night the two are blended by the cube's sky
+  level, as the reflections' fill is. This part still follows the view.
 
 The light store stays on with it. Simple lighting writes every probe's texels and mean as the trace does, so after it
 the store takes the probes' light on screen inside a room, keeps it off screen, and gives the adaptive emitters (the
@@ -122,6 +131,22 @@ Reference, the hotel room at 13:00 with ray tracing, phone up indoors: lit room 
   interiors by day, at dusk and at night, and in the street by day and in the evening.
 - **Cost:** about 1 ms a frame or less for the whole pass at 1920x1088 internal on an RDNA4 card. Lower render sizes
   cost less: reach and pixel distances scale with the render height.
+
+## The title's settings
+
+What the set takes from the title follows the title's settings:
+- **Global illumination quality** sets the probes: a tile of 32 pixels with 2 probes (low) or 4 (medium, high), or of 8
+  pixels with one (ultra). The pass takes the grid from the title's count of probes and the render size, at every size:
+  more than 65,535 probes (ultra from about 2560 x 1440) go to the card in rows, and the probe filter's buffer grows with
+  them, up to 131,072 probes; past that, unfiltered, and the log says so.
+- **Render size**: the lamps' level is taken at every size. The list of lamps and their shadow masks are known by the
+  programs that make them, not by a size.
+- **Local shadow quality, ray-traced local shadows**: the title makes the shadow masks with one of seven programs; the
+  set knows each. A mask not made in the last two frames is not read.
+- **Upscaler off**: the title's own upscaler makes the picture, and last frame's light for the bounce is kept from
+  there.
+- The log says the light, shadow and sun settings in force once a change: `the light settings in force`, a `*` at what
+  the player set.
 
 ## Known limits
 

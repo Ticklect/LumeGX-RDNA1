@@ -16,10 +16,10 @@
 
 use super::*;
 
-/// Whether the sky term is on (part of the lighting set).
+/// Whether the sky term is on (part of the lighting set; the simple light takes its light outside from it too).
 pub(super) fn sky_term() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| switch("sky term", "1").is_some_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| simple::on() || switch("sky term", "1").is_some_and(|v| v.trim() == "1"))
 }
 
 /// Whether the openings term is on (part of the lighting set).

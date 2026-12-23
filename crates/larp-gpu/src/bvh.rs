@@ -49,9 +49,11 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
 /// records after it, then a dword per triangle (the second header dword
 /// counts them), then 16-bit indices, which a block record places at up
 /// to 2 × 0x1FFFF bytes and a triangle's dword up to 254 bytes further.
-/// The end is taken from the block records (at most 4096 read); 0 if the
-/// header cannot be read. The bytes are read from the system copy of a
-/// piece's address.
+/// The end is taken from the block records a triangle can name: 2,048 of
+/// them, by the 11 bits its dword has for one, however many the header
+/// counts; 0 if the header cannot be read. What a decode reads past these
+/// bytes is zeros (`crate::rt` `DECODE`). The bytes are read from the system
+/// copy of a piece's address.
 pub(crate) fn packed_indices(ib: u64) -> u64 {
     // A piece's address is not memory: its system copy is read
     // (`crate::pieces`).
@@ -60,11 +62,25 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
         return 0;
     };
     let blocks = u64::from(d0 & 0x1FFFF);
-    let triangles = 12 + 16 * blocks;
+    if blocks > NAMED_BLOCKS {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!(blocks, "ray tracing: a packed index buffer has more blocks than a triangle can name"));
+    }
+    let mut records = vec![0u8; (blocks.min(NAMED_BLOCKS) * 16) as usize];
+    let read = crate::host::read_into((ib + 12) as *const u8, &mut records);
+    packed_len(d0, d1, read.then_some(&records))
+}
+
+/// The block records a triangle's dword can name (bits 31:21).
+const NAMED_BLOCKS: u64 = 1 << 11;
+
+/// [`packed_indices`] of a buffer with header dwords `d0` and `d1` and the block records `records` (`None`: not read,
+/// the furthest a record can name).
+fn packed_len(d0: u32, d1: u32, records: Option<&[u8]>) -> u64 {
+    let triangles = 12 + 16 * u64::from(d0 & 0x1FFFF);
     let indices = triangles + 4 * u64::from(d1);
     let mut furthest = 0u64;
-    let mut records = vec![0u8; (blocks.min(4096) * 16) as usize];
-    if !records.is_empty() && crate::host::read_into((ib + 12) as *const u8, &mut records) {
+    if let Some(records) = records {
         for r in records.chunks_exact(16) {
             let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
             let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
@@ -315,4 +331,23 @@ pub(crate) fn timing_line(by: &[(String, (u64, u64, u64))], frames: f64) {
         ms(walks.iter().map(|w| w.2).sum()),
         if walk_text.is_empty() { "none".to_owned() } else { walk_text.join(", ") },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bytes reach the furthest index of every block a triangle can name, the last one's too, and only those.
+    #[test]
+    fn a_packed_buffer_reaches_its_last_nameable_block() {
+        let mut records = vec![0u8; NAMED_BLOCKS as usize * 16];
+        let last = records.len() - 16;
+        records[last..last + 4].copy_from_slice(&(1u32 << 14).to_le_bytes());
+        records[last + 4..last + 8].copy_from_slice(&0xFFFFu32.to_le_bytes());
+        let start = |blocks: u64, triangles: u64| 12 + 16 * blocks + 4 * triangles;
+        // The last index a triangle of that block reads: 127 past the block's base.
+        assert!(packed_len(5000, 9000, Some(&records)) >= start(5000, 9000) + 2 * (0x1FFFF + 127) + 2);
+        assert_eq!(packed_len(2, 3, Some(&records[..32])), start(2, 3) + 260);
+        assert_eq!(packed_len(2, 3, None), start(2, 3) + 2 * 0x1FFFF + 260);
+    }
 }

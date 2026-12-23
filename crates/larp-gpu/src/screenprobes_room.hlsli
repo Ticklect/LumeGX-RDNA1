@@ -41,15 +41,22 @@ static const float RP_GAIN_EV = 0.25;
 // The shares a frame (at 30 a second) of a place's new light and of the level's (95 % in about 0.6 s each).
 static const float RP_SHARE = 0.15;
 
+// Whether all of `v` are numbers with an end, by their bits: the compiler takes no value for a NaN, and turns `!(a < b)`
+// into `a >= b`, which a NaN fails.
+bool rp_finite(float3 v) { return all((asuint(v) & 0x7fffffffu) < 0x7f800000u); }
 // 1 where no solid cell of the grid lies between two world points, a cell at the first and a cell and a half at the
-// second left out (furniture and the surface itself).
+// second left out (furniture and the surface itself). The steps are counted (RP_STEPS of them reach past RP_REACH): as a
+// walk of a float up to the distance it never ended where the distance was a NaN, and the card hung.
+static const uint RP_STEPS = 40;
 bool rp_clear(float3 a, float3 b) {
     if ((g4_flags & G4_OCC) == 0) return true;
     int3 origin = occ_origin();
     float3 v = b - a;
     float dist = length(v);
     float3 u = dist > 0 ? v / dist : 0;
-    [loop] for (float t = occ_cell; t < dist - 1.5 * occ_cell; t += 0.8 * occ_cell) {
+    [loop] for (uint i = 0; i < RP_STEPS; i++) {
+        float t = occ_cell * (1 + 0.8 * i);
+        if (t >= dist - 1.5 * occ_cell) break;
         int cell = occ_at(int3(floor((a + u * t) / occ_cell)), origin);
         if (cell >= 0 && occ.Load(cell) == OCC_SOLID) return false;
     }
@@ -71,8 +78,10 @@ float3 rp_place(out float4 kept[2]) {
     if (!(sums.y > 0)) sums = float2(0.03, 0.02);
     else if ((hygiene & HY_RESET) == 0 && dot(de, de) < 1 && dot(df, df) < 1) sums += float2(-dot(de, df), dot(df, df));
     if (sums.y > 0.5) sums *= 0.5 / sums.y;
-    kept[0] = float4(e, sums.x);
-    kept[1] = float4(f, sums.y);
+    // A camera that is none (a block of zeros gives no direction) leaves what is kept as it is.
+    bool camera_ok = rp_finite(e) && rp_finite(f);
+    kept[0] = camera_ok ? float4(e, sums.x) : rp_finite(a.xyz) ? a : 0;
+    kept[1] = camera_ok ? float4(f, sums.y) : rp_finite(b.xyz) ? b : 0;
     float ahead = clamp(sums.x / sums.y, 0, 3);
     float2 size = render_size();
     float near = 100;
@@ -83,9 +92,12 @@ float3 rp_place(out float4 kept[2]) {
     }
     float3 now = e + f * min(ahead, max(near - 0.5, 0));
     float4 was = asfloat(words.Load4(RP_AT));
+    bool was_ok = was.w == 1 && rp_finite(was.xyz);
+    if (!camera_ok || !rp_finite(now)) return was_ok ? was.xyz : 0;
+    if (!was_ok) return now;
     float3 v = now - was.xyz;
     float dist = length(v);
-    if (was.w != 1 || (hygiene & HY_RESET) != 0 || !(dist < 8)) return now;
+    if ((hygiene & HY_RESET) != 0 || dist >= 8) return now;
     float3 at = dist > RP_LEASH ? was.xyz + v * ((dist - RP_LEASH) / dist) : was.xyz;
     return rp_clear(now, at) ? at : now;
 }

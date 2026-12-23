@@ -678,9 +678,34 @@ pub(super) mod tests {
             use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
             // SAFETY: plain creations.
             unsafe {
+                // The fast card: the system's first one is another in a remote session.
+                let fast = windows::Win32::Graphics::Dxgi::CreateDXGIFactory1::<windows::Win32::Graphics::Dxgi::IDXGIFactory6>()
+                    .and_then(|f| f.EnumAdapterByGpuPreference::<windows::Win32::Graphics::Dxgi::IDXGIAdapter1>(0, windows::Win32::Graphics::Dxgi::DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE))
+                    .and_then(|a| a.cast::<windows::core::IUnknown>())
+                    .ok();
                 let mut device: Option<ID3D12Device> = None;
-                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).expect("a device");
-                let device = device.expect("a device");
+                D3D12CreateDevice(fast.as_ref(), D3D_FEATURE_LEVEL_12_0, &mut device).expect("a device");
+                Card::of(device.expect("a device"))
+            }
+        }
+
+        /// On the system's software device: a program that never ends there takes no card with it.
+        pub(in crate::screenprobes) fn software() -> Card {
+            use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+            use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+            // SAFETY: plain creations.
+            unsafe {
+                let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("a factory");
+                let adapter: IDXGIAdapter = factory.EnumWarpAdapter().expect("the software adapter");
+                let mut device: Option<ID3D12Device> = None;
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).expect("a device");
+                Card::of(device.expect("a device"))
+            }
+        }
+
+        fn of(device: ID3D12Device) -> Card {
+            // SAFETY: plain creations.
+            unsafe {
                 let pass = Pass::new(&device).expect("the pass");
                 let queue: ID3D12CommandQueue =
                     device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).expect("a queue");
@@ -820,6 +845,12 @@ pub(super) mod tests {
         }
 
         pub(in crate::screenprobes) fn run(&self) {
+            assert!(self.run_within(std::time::Duration::MAX), "the list ends");
+        }
+
+        /// Runs the list; whether it ended within `most` (if not, nothing of the card's may be used any more).
+        pub(in crate::screenprobes) fn run_within(&self, most: std::time::Duration) -> bool {
+            let started = std::time::Instant::now();
             // SAFETY: our list, queue and fence; waited for.
             unsafe {
                 self.list.Close().expect("closed");
@@ -829,11 +860,15 @@ pub(super) mod tests {
                 self.queue.Signal(&self.fence, value).expect("signalled");
                 while self.fence.GetCompletedValue() < value {
                     assert!(self.device.GetDeviceRemovedReason().is_ok(), "the device stays");
+                    if started.elapsed() > most {
+                        return false;
+                    }
                     std::thread::yield_now();
                 }
                 self.alloc.Reset().expect("reset");
                 self.list.Reset(&self.alloc, None).expect("reset");
             }
+            true
         }
 
         /// `n` bytes of `b` from byte `at`, read back.

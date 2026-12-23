@@ -1,6 +1,9 @@
-// The probes' light without a trace (`LARP_SCREEN_PROBES_LIGHT=simple`, `screenprobes/simple.rs`): last frame's lit
-// colour of the surfaces on screen kept as a coarse grid, and each probe lit softly by it. The title's own gathers and
-// temporal resolve then filter and apply it. Appended to `screenprobes.hlsl`, whose declarations it uses.
+// The probes' light without a trace (`LARP_SCREEN_PROBES_LIGHT=simple`, `screenprobes/simple.rs`). Outside by day it
+// depends on the place alone: the title's sky cube where the occupancy grid of the world leaves the way to the sky open,
+// the ground's bounce where it does not (`sky_term`, as the trace's rays that reach nothing on screen). In rooms, and
+// outside as the day goes, last frame's lit colour of the surfaces on screen kept as a coarse grid, each probe lit softly
+// by it. The title's own gathers and temporal resolve then filter and apply it. Appended to `screenprobes.hlsl`, whose
+// declarations it uses.
 
 // The grid, in `sky` past the means kept there and past the light store's words (its counts at 256, the terms' at
 // 512, the adaptive emitters' light at 1024-1535): a cell is its light (the scene's units; w 1 once written) and its
@@ -10,6 +13,9 @@ static const uint SIMPLE_H = 18;
 static const uint SIMPLE_CELLS = SIMPLE_W * SIMPLE_H;
 static const uint SIMPLE_AT = 2048;
 static const uint SIMPLE_HELD = SIMPLE_AT + SIMPLE_CELLS * 32;
+// Behind it, the sky cube's ground (three words) and sky level, and how far it is day (`daylight_gate`: 0 at night or
+// without a cube), worked out once a frame for every probe.
+static const uint SIMPLE_CUBE = SIMPLE_HELD + 16;
 // The share of the light seen that a probe takes (under 1: our own light in that colour cannot grow without end).
 static const float SIMPLE_SHARE = 0.75;
 // The share of what the held light is above a probe's own that the probe takes: a turn to a dark corner does not go
@@ -76,6 +82,9 @@ void simple_mean(uint gi : SV_GroupIndex)
         GroupMemoryBarrierWithGroupSync();
     }
     if (gi != 0) return;
+    CubeLevels cube = cube_levels();
+    sky.Store4(SIMPLE_CUBE, asuint(float4(cube.ground, cube.sky)));
+    sky.Store(SIMPLE_CUBE + 16, asuint((g4_flags & G4_CUBE) != 0 ? daylight_gate() : 0));
     float4 old = asfloat(sky.Load4(SIMPLE_HELD));
     if (!all(abs(old) < 1e30)) old = 0;
     if (simple_sum[0].w > 0) {
@@ -89,10 +98,42 @@ void simple_mean(uint gi : SV_GroupIndex)
 
 groupshared float4 simple_light_sum[64];
 groupshared float4 simple_dir_sum[64];
+// What each thread met on its share of the way to the sky, the most of its 2 x 2 texels: `OCC_WAY_*` by bit.
+groupshared uint simple_met[64];
 
-// A group a probe slot, a thread a texel. Each thread first takes its share of the cells: a cell counts by the share
-// of the probe's surroundings it covers (its size over its distance), more in front of the probe's surface than
-// behind. The group's sum is one light and the direction most of it comes from.
+// Four of the sixteen steps of `occ_way`, every fourth from `first`: a solid cell on any of them blocks the way whatever
+// the order, so the four threads of 2 x 2 texels walk one way between them.
+uint simple_steps(float3 o, float3 n, float3 d, uint first) {
+    if ((g4_flags & G4_OCC) == 0) return 0;
+    float3 e = eye();
+    int3 origin = int3(floor(e / occ_cell)) - int(occ_cells / 2);
+    float3 from = e + o + n * (0.5 * occ_cell);
+    uint met = 0;
+    for (uint i = first; i < 16; i += 4) {
+        float t = occ_cell * (0.7 + 1.1 * i) + 0.03 * i * i;
+        int3 c = int3(floor((from + d * t) / occ_cell));
+        int cell = occ_at(c, origin);
+        if (cell < 0) break;
+        uint w = occ.Load(cell);
+        if (w == OCC_UNSEEN) met |= 1u << OCC_WAY_UNSEEN;
+#ifdef OCC_OWN
+        if (w == OCC_SOLID && occ_own(c, e, o, n, origin)) continue;
+#endif
+        if (w == OCC_SOLID) met |= 1u << OCC_WAY_BLOCKED;
+    }
+    return met;
+}
+// The way of the 2 x 2 texels q (0..15), once every thread has walked its share.
+uint simple_way(uint q) {
+    uint t = (q / 4) * 16 + (q % 4) * 2;
+    uint met = simple_met[t] | simple_met[t + 1] | simple_met[t + 8] | simple_met[t + 9];
+    return (met & (1u << OCC_WAY_BLOCKED)) != 0 ? OCC_WAY_BLOCKED : met != 0 ? OCC_WAY_UNSEEN : OCC_WAY_OPEN;
+}
+
+// A group a probe slot, a thread a texel. Where the grid is used each thread first takes its share of the cells: a cell
+// counts by the share of the probe's surroundings it covers (its size over its distance), more in front of the probe's
+// surface than behind. The group's sum is one light and the direction most of it comes from. Outside by day each 2 x 2
+// texels look for the sky through the occupancy grid, somewhere else within them each frame.
 [numthreads(8, 8, 1)]
 void simple_probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)
 {
@@ -106,9 +147,16 @@ void simple_probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi
     int2 pixel = int2(w.x & 0x1fff, (w.x >> 13) & 0x1fff);
     float3 n = unpack_normal(w.z);
     float3 x = position(r, pixel, z, size);
+    bool inside = has_stencil != 0 && (stencil[clamp(pixel, 0, int2(size) - 1)].g & stencil_bits) != 0;
+    float day = active && !inside ? asfloat(sky.Load(SIMPLE_CUBE + 16)) : 0;
+    float4 levels = asfloat(sky.Load4(SIMPLE_CUBE));
+    float3 origin = x + n * (0.02 + 0.004 * z);
+    float3 look = texel_direction_at(float2(tid.xy & 6) + 2 * ray_offset(p), n);
+    simple_met[gi] = day > 0 ? simple_steps(origin, n, look, (tid.x & 1) + (tid.y & 1) * 2) : 0;
+    if (gi == 0) probe_albedo = day > 0 ? local_albedo(pixel) : 0;
     float4 light_sum = 0;
     float4 dir_sum = 0;
-    for (uint i = gi; active && i < SIMPLE_CELLS; i += 64) {
+    for (uint i = gi; active && day < 1 && i < SIMPLE_CELLS; i += 64) {
         float4 c = asfloat(sky.Load4(SIMPLE_AT + i * 32));
         float cz = asfloat(sky.Load(SIMPLE_AT + i * 32 + 16));
         if (!(c.w > 0) || !(cz > 0)) continue;
@@ -142,10 +190,25 @@ void simple_probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi
     float inv_k = asfloat(k_now.Load(4));
     inv_k = inv_k > 0 && inv_k < 1e20 ? inv_k : 0;
     light *= SIMPLE_SHARE * inv_k;
-    // Outside a room, the upward directions see the sky the camera saw.
-    bool inside = has_stencil != 0 && (stencil[clamp(pixel, 0, int2(size) - 1)].g & stencil_bits) != 0;
-    float4 seen = asfloat(sky.Load4(0));
-    if (!inside && seen.w > 0 && all(abs(seen.rgb) < 1e30)) light = lerp(light, seen.rgb * inv_k, saturate(dir.z));
+    if (!inside && levels.w > 0) {
+        // By night the upward directions see the sky; by day each its own way, whatever is on screen.
+        if (day < 1) light = lerp(light, cube_sky(dir) * inv_k, saturate(dir.z));
+        uint way = simple_way((tid.y / 2) * 4 + tid.x / 2);
+        float p_open = 0.5;
+        if (day > 0 && way == OCC_WAY_UNSEEN) {
+            float open = 0, settled = 0;
+            for (uint q = 0; q < 16; q++) {
+                uint other = simple_way(q);
+                open += other == OCC_WAY_OPEN ? 1 : 0;
+                settled += other != OCC_WAY_UNSEEN ? 1 : 0;
+            }
+            p_open = settled > 0 ? open / settled : 0.5;
+        }
+        CubeLevels cube;
+        cube.ground = levels.rgb;
+        cube.sky = levels.w;
+        if (day > 0) light = lerp(light, sky_term(light, false, origin, n, dir, probe_albedo, inv_k, 0, way, p_open, cube), day);
+    }
     light = all(abs(light) < 1e30) ? light : 0;
     uint2 at;
     if (active && atlas_at(p, tid.xy, at)) image[at] = e5(light);

@@ -4,7 +4,7 @@ cbuffer C : register(b0) {
     uint steps; float reach; uint history_w; uint history_h;
     uint stencil_bits; uint exit_frame; uint exit_cap; uint exit_outdoors;
     // The title's probe grid: a tile's side in pixels, and the probes a tile has (its global illumination quality).
-    uint probe_tile; uint exit_deep; uint unused1; uint unused2;
+    uint probe_tile; uint exit_deep; uint lamps_held; uint unused2;
     uint unused3; uint unused4;
     uint unused5; uint probe_sets;
     // The pass's hygiene by bit (`HY_*`), the frames a kept mean lasts unrefreshed, and the share of our own
@@ -178,10 +178,22 @@ float3 kept_light(float3 k, int2 h, float3 a, float share) {
     return all(abs(left) < 1e30) ? max(left, 0) : k;
 }
 
+// The probe of a group: rows of GROUPS_ROW groups, since a dispatch takes no more than 65535 along one side and the
+// title's grid at ultra has more probes than that on a large screen. Groups past the last probe do nothing.
+static const uint GROUPS_ROW = 32768;
+uint probe_of(uint3 gid) { return gid.y * GROUPS_ROW + gid.x; }
+
+// `count` words, then the bytes of `width` as a mask of one word more: a buffer of a byte a probe need not end on a
+// word, and what lies past it is another buffer's.
 [numthreads(64, 1, 1)]
 void fill(uint3 id : SV_DispatchThreadID)
 {
     if (id.x < count) words.Store(id.x * 4, value);
+    else if (id.x == count && width != 0) {
+        uint old;
+        words.InterlockedAnd(id.x * 4, ~width, old);
+        words.InterlockedOr(id.x * 4, value & width, old);
+    }
 }
 
 [numthreads(8, 8, 1)]
@@ -571,12 +583,19 @@ float light_ceiling(bool hit, bool exited, bool inside, int2 stop_at, float3 dir
 static const uint HY_LOCAL_CAP = 1u << 23;
 static const float LOCAL_K = 8;
 
+#ifdef STREET_LIGHT
+// The street's light by place (`screenprobes_street.hlsli`, pasted at the end): its level at a world point (rgb, the
+// scene's units) and the share of it the trace takes (w: 0 by day, and while too little of the street is known).
+static const uint HY_STREET = 1u << 28;
+float4 street_light(float3 p);
+#endif
+
 // A group a probe slot, a thread a texel: the ray along the texel's direction marched against the depth.
 [numthreads(8, 8, 1)]
 void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)
 {
     // No return before the group's barriers: an inactive probe's threads march nothing and write nothing.
-    uint p = gid.x;
+    uint p = probe_of(gid);
     uint3 w = p < probes ? records.Load3(p * 12) : uint3(0, asuint(-1.0), 0);
     float z = asfloat(w.y);
     bool active = z >= 0;
@@ -619,6 +638,12 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
     int2 sky_at = 0;
     bool sky_crossed = false;
     bool inside = has_stencil != 0 && (stencil[clamp(pixel, 0, hi)].g & stencil_bits) != 0;
+#ifdef STREET_LIGHT
+    // The light of the street's surfaces at the probe's place (this frame's units), and its luminance by the share taken.
+    float4 street = active && !inside && inv_k_now > 0 && inv_k_now < 1e20 ? street_light(eye() + position(r, pixel, z, size)) : 0;
+    street.rgb *= inv_k_now;
+    float street_level = street.w * dot(street.rgb, LUMA);
+#endif
     // The loop's break, whole inside as outside: a hit reads last frame's light less our own that came round, so
     // surfaces lit only by our probes cannot hold a room at a dark fixed point of their own.
     float share = loop_share;
@@ -633,6 +658,8 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
     // Where the ray stopped on a surface (reached or rejected) and how far along it (FAR_T: it reached nothing).
     float hit_t = FAR_T;
     int2 stop_at = 0;
+    // The ray ends on a vehicle's unseen side (CAR_SHADE).
+    bool in_vehicle = false;
     for (uint i = 1; i <= (active ? steps : 0); i++) {
         float f = float(i) / steps;
         float t = reach * f * f + 0.03;
@@ -673,6 +700,14 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
             if (floor_on) light = max(light, scrubbed(saturate(a) * floor_light));
             break;
         }
+#ifdef CAR_SHADE
+        // Behind the side of a vehicle the camera sees: the vehicle is there (ground outside only).
+        if (!inside && n.z > CAR_GROUND && q.z > zs + 0.01 && q.z < zs + CAR_DEPTH && vehicle_at(int2(q.xy))) {
+            in_vehicle = true;
+            hit_t = t;
+            break;
+        }
+#endif
         last = t;
     }
     // Inside, a ray that left through an opening takes the daylight seen there.
@@ -706,10 +741,18 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
         GroupMemoryBarrierWithGroupSync();
     }
     float cap = logs[0].y > 0 ? 8 * exp2(logs[0].x / logs[0].y) : 0;
+#ifdef STREET_LIGHT
+    // A dark wall beside a lit pavement by night: its own surroundings and its few hits are dark, and holding the ray that
+    // reached the pavement to them took most of its light. The street's level there is no outlier's.
+    cap = max(cap, 8 * street_level);
+#endif
     // HY_LOCAL_CAP: held before the cap, so the hits' mean and the refill take the held light.
     if (hit && logs[0].w > 0) {
         float near_level = max(exp2(logs[0].z / logs[0].w), ceiling_base);
         if (logs[0].y >= 8) near_level = max(near_level, exp2(logs[0].x / logs[0].y));
+#ifdef STREET_LIGHT
+        near_level = max(near_level, street_level);
+#endif
         light = soft_held(light, LOCAL_K * near_level);
         lum = dot(light, float3(0.2126, 0.7152, 0.0722));
     }
@@ -720,8 +763,17 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
     // probe's share of open sky among its rays the grid or the screen settled (a surface reached or crossed is
     // blocked): what a ray through cells never seen takes as its chance of reaching the sky. Summed with the hits
     // (a probe inside has none: 0.5).
+#ifdef CAR_SHADE
+    // (A ray that met a vehicle counts by the way behind it: a vehicle says nothing of the sky above cells never seen,
+    // and counted as blocked it took the light of a broad patch of road about it.)
+    bool on_vehicle = active && !inside && (in_vehicle || ((hit || rejected) && vehicle_at(stop_at)));
+    uint way = active && !inside && (!hit || on_vehicle) ? occ_way(origin, n, dir) : OCC_WAY_BLOCKED;
+    bool met = (hit || rejected) && !on_vehicle;
+    ways[gi] = active && !inside ? float2(!met && way == OCC_WAY_OPEN ? 1 : 0, met || way == OCC_WAY_BLOCKED ? 1 : 0) : 0;
+#else
     uint way = active && !inside && !hit ? occ_way(origin, n, dir) : OCC_WAY_BLOCKED;
     ways[gi] = active && !inside ? float2(!hit && !rejected && way == OCC_WAY_OPEN ? 1 : 0, hit || rejected || way == OCC_WAY_BLOCKED ? 1 : 0) : 0;
+#endif
     GroupMemoryBarrierWithGroupSync();
     for (uint b = 32; b > 0; b >>= 1) {
         if (active && gi < b) {
@@ -755,6 +807,13 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
         // light a lamp or a window throws on that surface) low.
         if (inside && have_mean && have_surf && places_on()) fill_light = 0.5 * (hit_mean + surf);
 #endif
+#ifdef STREET_LIGHT
+        // Outside by night a surface a turn has just brought into view takes no less than the street's surfaces there.
+        if (street_level > (refilled ? dot(fill_light, LUMA) : 0)) {
+            refilled = true;
+            fill_light = street.w * street.rgb;
+        }
+#endif
     }
     // the set's openings: the room's openings' light on this ray (every thread: it has barriers).
     float3 opening_level;
@@ -781,6 +840,10 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
     }
     if (refilled) {
         light = fill_light;
+#ifdef CAR_SHADE
+    } else if (in_vehicle) {
+        light = vehicle_light(cube.ground, probe_albedo, inv_k_now);
+#endif
     } else if (active && !hit) {
         float4 seen_sky = asfloat(sky.Load4(0));
         float inv_k = inv_k_now;
@@ -810,6 +873,13 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
         if (!exited && inside) light = lamp_term_miss(light, inside, own, inv_k, ground_level);
         // the set's sky term, the set's openings: the sky cube through the occupancy grid, the openings inside.
         if (!exited && (g4_flags & (G4_SKY | G4_OPENINGS)) != 0) light = sky_term(light, inside, origin, n, dir, probe_albedo, inv_k, opening, way, p_open, cube);
+#ifdef STREET_LIGHT
+        // By night the street's level at the probe's place, in the view's stead.
+        if (street_level > 0) {
+            float3 level = lerp(lamp_term_miss(0, inside, own, inv_k, ground_level), street.rgb, street.w);
+            if (dot(level, LUMA) > dot(light, LUMA)) light = level;
+        } else
+#endif
         if (!exited && !inside) light = lamp_term_miss(light, inside, own, inv_k, ground_level);
     }
     light = scrubbed(light);
@@ -880,7 +950,7 @@ float near_texel(uint i, uint gi, float3 dir, float3 x, float own_t, out float3 
 [numthreads(64, 1, 1)]
 void filter(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 {
-    uint p = gid.x;
+    uint p = probe_of(gid);
     uint3 w = p < probes ? records.Load3(p * 12) : uint3(0, asuint(-1.0), 0);
     float z = asfloat(w.y);
     // No return before the group's barriers: an inactive probe's threads write nothing.

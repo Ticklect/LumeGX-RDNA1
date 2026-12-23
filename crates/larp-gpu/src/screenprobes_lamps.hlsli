@@ -1,7 +1,7 @@
 // The lamps' level term (the set's lamps' level, hygiene bit HY_LAMP_TERM), included by screenprobes.hlsl after its
 // views and helpers. The title's own lamps are evaluated at a sample of this frame's probes, as the title's tiled
 // light (TL_PS_*_PBR_MATERIAL_*, shaders/replace/tl_pbr_light*.hlsli) evaluates their diffuse light: the tile's
-// light list (CS_PrescalarizeLightLoop's t1+4, 240 x 136 tiles of 8 x 8 pixels, a word of a range then 12 words
+// light list (CS_PrescalarizeLightLoop's t1+4, a tile of 8 x 8 pixels at any render size, a word of a range then 12 words
 // of a bit a lamp), the interior and exterior gates (record +0x18 bits 20 and 21 against the stencil's room bit),
 // the clip planes (bit 24, +0xa0), the range window, the near fade, the shape of each type (a sphere, a spot with
 // its cone and beam, a tube, a rectangle by its corners' form factor) and the title's shadow masks (the mask
@@ -127,12 +127,15 @@ uint lamp_list_word(uint2 tile, uint slice) {
 // The title's diffuse light of lamp record `i` at camera-relative `p` with normal `n` (the scene's units, before
 // the G-buffer's colour), its shadow mask read at block `block`.
 float3 lamp_light(uint i, float3 p, float3 n, bool inside, uint2 block) {
+    // The list may be another frame's than the records: a lamp past the records bound (0: not given) is none. They are
+    // a root view, whose reads D3D12 does not keep inside the buffer.
+    if (i >= (lamps_held != 0 ? lamps_held : 384u)) return 0;
     uint at = i * 512;
     uint bits = lamps.Load(at + 24);
     if ((bits >> 17) & 1) return 0;                    // the player's figure only
     if (((bits >> 20) & 1) && !inside) return 0;       // inside rooms only
     if (((bits >> 21) & 1) && inside) return 0;        // outside only
-    float4 col = asfloat(lamp_colours.Load4((lamps.Load(at + 16) & 0x1ff) * 16));
+    float4 col = asfloat(lamp_colours.Load4(min(lamps.Load(at + 16) & 0x1ff, 383u) * 16));
     if (!(col.w > 0) || !all(col.rgb == col.rgb) || all(col.rgb <= 0)) return 0;
     float3 C = asfloat(lamps.Load3(at));
     float3 Lv = C - p;

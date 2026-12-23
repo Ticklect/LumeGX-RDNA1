@@ -52,7 +52,7 @@ const GAP: u32 = 3;
 /// one reach in a frame.
 pub(super) const ROUNDS: u32 = 4;
 
-pub(super) const SOURCE: &str = "cbuffer C : register(b0) { uint width; uint height; uint gap; uint far; };\r
+pub(super) const SOURCE: &str = "cbuffer C : register(b0) { uint width; uint height; uint gap; uint far; uint cars; };\r
 RWByteAddressBuffer words : register(u0);\r
 RWTexture2D<uint> light : register(u1);\r
 RWTexture2D<uint> counts : register(u2);\r
@@ -73,6 +73,86 @@ static const int RINGS[4] = { 3, 8, 16, 32 };\r
 // How many times the rings' reach the far round goes at depth z: 12 (384 pixels of 1920) up to 5 metres, as many less\r
 // as the ground lies further, at least 1.\r
 float far_scale(float z) { return clamp(60.0 / z, 1.0, 12.0) * width / 1920.0; }\r
+// The shade of vehicles (`cars` the bytes of one half of what the trace's `car_shade` writes; 0: none). The resolve's\r
+// light holds the shade a vehicle threw where it was in the frames before: `moved` takes it to where the vehicle is now,\r
+// and light taken from ground further off has its own shade taken out and the pixel's put in.\r
+RWByteAddressBuffer shade : register(u4);\r
+struct View { float3x3 r; float3 at; float2 size; uint frame; uint tile; uint across; };\r
+View view_at(uint b) {\r
+    View v;\r
+    v.r = float3x3(asfloat(shade.Load3(b)), asfloat(shade.Load3(b + 12)), asfloat(shade.Load3(b + 24)));\r
+    v.at = asfloat(shade.Load3(b + 36));\r
+    v.size = asfloat(shade.Load2(b + 48));\r
+    v.frame = shade.Load(b + 56);\r
+    v.tile = max(shade.Load(b + 64), 1);\r
+    v.across = shade.Load(b + 68);\r
+    return v;\r
+}\r
+// This frame's half: the later one.\r
+uint now_half() { return shade.Load(56) >= shade.Load(cars + 56) ? 0 : cars; }\r
+// The four tiles about pixel p, and the place between them.\r
+void about(float2 p, uint tile, uint across, out uint4 t, out float4 w) {\r
+    float2 c = clamp((p + 0.5) / tile - 0.5, 0, float2(across - 1, (cars - 80) / 8 / across - 1));\r
+    uint2 lo = uint2(c), up = min(lo + 1, uint2(across, (cars - 80) / 8 / across) - 1);\r
+    float2 f = c - lo;\r
+    t = uint4(lo.y * across + lo.x, lo.y * across + up.x, up.y * across + lo.x, up.y * across + up.x);\r
+    w = float4((1 - f.x) * (1 - f.y), f.x * (1 - f.y), (1 - f.x) * f.y, f.x * f.y);\r
+}\r
+// The share of its light vehicles leave the ground at pixel p, `height` high, at depth z (1: no vehicle near).\r
+float open_at(uint b, float2 p, uint tile, uint across, float height, float z) {\r
+    uint4 t;\r
+    float4 w;\r
+    about(p, tile, across, t, w);\r
+    float sum = 0, n = 0;\r
+    for (uint k = 0; k < 4; k++) {\r
+        float2 v = asfloat(shade.Load2(b + 80 + t[k] * 8));\r
+        if (v.x <= 1 && abs(v.y - height) < 0.2 + 0.03 * z) { sum += v.x * (w[k] + 0.001); n += w[k] + 0.001; }\r
+    }\r
+    return n > 0 ? sum / n : 1;\r
+}\r
+bool by_vehicle(uint b, float2 p, uint tile, uint across) {\r
+    uint4 t;\r
+    float4 w;\r
+    about(p, tile, across, t, w);\r
+    float least = 1;\r
+    for (uint k = 0; k < 4; k++) least = min(least, asfloat(shade.Load(b + 80 + t[k] * 8)));\r
+    return least < 0.985;\r
+}\r
+float3 place_of(View v, float2 p, float z) {\r
+    return z * mul(v.r, float3(2 * (p.x + 0.5) / v.size.x - 1, 1 - 2 * (p.y + 0.5) / v.size.y, 1));\r
+}\r
+// Once a frame, before the fill: the part of a ground pixel's light that is of the frames before gets the shade of now\r
+// in place of the shade then (at the ground's place in the frame before's view), so none stays behind a vehicle that\r
+// moves and none is missing where it has come to.\r
+[numthreads(8, 8, 1)]\r
+void moved(uint3 id : SV_DispatchThreadID) {\r
+    if (id.x >= width || id.y >= height) return;\r
+    uint now = now_half(), before = now == 0 ? cars : 0;\r
+    uint tile = max(shade.Load(now + 64), 1), across = shade.Load(now + 68);\r
+    if (across == 0 || !by_vehicle(now, id.xy, tile, across)) return;\r
+    uint meta = counts[id.xy];\r
+    float z = abs(depth[id.xy]);\r
+    uint c = meta & 15;\r
+    if (meta >= 64 || c < 2 || z <= 0 || shade.Load(now + 60) != 0 || shade.Load(now + 72) != 0) return;\r
+    View v = view_at(now), o = view_at(before);\r
+    if (o.frame + 1 != v.frame || o.tile != tile || o.across != across) return;\r
+    float3 p = place_of(v, id.xy, z);\r
+    float height = v.at.z + p.z;\r
+    float3 q = p + v.at - o.at;\r
+    float3 a = o.r[0], b = o.r[1], d = o.r[2];\r
+    float3x3 inv = transpose(float3x3(cross(b, d), cross(d, a), cross(a, b))) / dot(a, cross(b, d));\r
+    float3 s = mul(inv, q);\r
+    if (s.z <= 0.05) return;\r
+    float2 was = (float2(s.x, -s.y) / s.z + 1) * 0.5 * o.size - 0.5;\r
+    if (any(was < 0) || any(was > o.size - 1)) return;\r
+    float open = open_at(now, id.xy, tile, across, height, z), open_then = open_at(before, was, tile, across, height, s.z);\r
+    float share = 1.0 - 1.0 / c;\r
+    float change = open / max(open_then, 0.01);\r
+    light[id.xy] = e5(d5(light[id.xy]) * lerp(1, clamp(change, 0.2, 2), share));\r
+    // Ground that comes out from under a vehicle: its light was too little of what it gets now to go by. The fill gives\r
+    // it that of the ground about it.\r
+    if (change > 1.5) counts[id.xy] = (meta & 0xF0u) | 1;\r
+}\r
 // 1/depth at q where it shows ground within 8% of depth z, else 0.\r
 float ground_at(int2 q, float z) {\r
     if (q.x < 0 || q.y < 0 || q.x >= (int)width || q.y >= (int)height || counts[q] >= 64) return 0;\r
@@ -100,7 +180,22 @@ void fill(uint3 id : SV_DispatchThreadID) {\r
     uint2 result = uint2(light[id.xy], meta);\r
     uint c = meta & 15;\r
     float z = abs(depth[id.xy]);\r
+    // The shade was moved for this frame.\r
+    if (cars != 0 && all(id.xy == 0)) shade.Store(now_half() + 72, 1);\r
     if (meta < 64 && c + gap <= 15 && z > 0) {\r
+        bool shaded = false;\r
+        uint half_at = 0, tile = 1, across = 1;\r
+        float height = 0;\r
+        if (cars != 0) {\r
+            half_at = now_half();\r
+            tile = max(shade.Load(half_at + 64), 1);\r
+            across = shade.Load(half_at + 68);\r
+            shaded = across != 0 && by_vehicle(half_at, id.xy, tile, across);\r
+            if (shaded) {\r
+                View v = view_at(half_at);\r
+                height = v.at.z + place_of(v, id.xy, z).z;\r
+            }\r
+        }\r
         int lived[32];\r
         int best = -1;\r
         float2 g = 0;\r
@@ -120,10 +215,19 @@ void fill(uint3 id : SV_DispatchThreadID) {\r
             float3 sum = 0;\r
             float n = 0;\r
             for (uint j = 0; j < 32; j++) {\r
-                if (lived[j] >= best - 1) { sum += d5(light[int2(id.xy) + int2(DIRS[j & 7] * (RINGS[j >> 3] * scale))]); n += 1; }\r
+                if (lived[j] < best - 1) continue;\r
+                int2 q = int2(id.xy) + int2(DIRS[j & 7] * (RINGS[j >> 3] * scale));\r
+                float3 l = d5(light[q]);\r
+                if (shaded) {\r
+                    float open = open_at(half_at, q, tile, across, height, z);\r
+                    if (open < 0.5) continue;\r
+                    l /= open;\r
+                }\r
+                sum += l;\r
+                n += 1;\r
             }\r
-            float3 mean = sum / n;\r
-            if (all(mean == mean) && all(mean < 1e30)) result = uint2(e5(mean), (meta & 0xF0u) | (uint)best);\r
+            float3 mean = sum / max(n, 1) * (shaded ? open_at(half_at, id.xy, tile, across, height, z) : 1);\r
+            if (n > 0 && all(mean == mean) && all(mean < 1e30)) result = uint2(e5(mean), (meta & 0xF0u) | (uint)best);\r
         }\r
     }\r
     words.Store2((id.y * width + id.x) * 8, result);\r
@@ -140,6 +244,7 @@ void back(uint3 id : SV_DispatchThreadID) {\r
 struct Fill {
     fill: ID3D12PipelineState,
     back: ID3D12PipelineState,
+    moved: ID3D12PipelineState,
 }
 
 fn pipelines(device: &ID3D12Device, pass: &Pass) -> Option<&'static Fill> {
@@ -147,9 +252,9 @@ fn pipelines(device: &ID3D12Device, pass: &Pass) -> Option<&'static Fill> {
     MADE.get_or_init(|| {
         use windows::core::s;
         let made = || -> windows::core::Result<Fill> {
-            let codes = crate::ours::codes(SOURCE, &[s!("fill"), s!("back")], s!("cs_5_1"))?;
+            let codes = crate::ours::codes(SOURCE, &[s!("fill"), s!("back"), s!("moved")], s!("cs_5_1"))?;
             let pso = |code: &[u8]| crate::pipeline::ours_compute(device, &pass.root, &pass.root_bytes, code);
-            Ok(Fill { fill: pso(&codes[0])?, back: pso(&codes[1])? })
+            Ok(Fill { fill: pso(&codes[0])?, back: pso(&codes[1])?, moved: pso(&codes[2])? })
         };
         match made() {
             Ok(f) => Some(f),
@@ -221,6 +326,8 @@ pub(crate) fn dispatched(list: &HostList, views: &Views) -> bool {
             (d.SampleDesc.Count == 1 && d.Width == a.Width && d.Height >= a.Height).then_some((copy, stencil))
         })
         .flatten();
+    // The vehicles' shade this frame's trace wrote, and the frame before's.
+    let cars = carshade::halves();
     let Ok(list7) = list.list().cast::<ID3D12GraphicsCommandList7>() else { return false };
     let (cpu, table) = pass.table(&host.device);
     let at = |k: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + (k * pass.step) as usize };
@@ -239,7 +346,18 @@ pub(crate) fn dispatched(list: &HostList, views: &Views) -> bool {
         if let Some((copy, stencil)) = &rooms {
             host.device.CreateShaderResourceView(&copy.texture, Some(&srv(*stencil, 1)), at(1));
         }
-        bind(l, pass, table, &[(P_WORDS, scratch.GetGPUVirtualAddress())]);
+        let mut views = vec![(P_WORDS, scratch.GetGPUVirtualAddress())];
+        if let Some((halves, _)) = &cars {
+            views.push((P_MEANS, halves.GetGPUVirtualAddress()));
+            list.keep(halves);
+        }
+        bind(l, pass, table, &views);
+        if let Some((_, half)) = &cars {
+            l.SetComputeRoot32BitConstants(P_CONSTANTS, 5, [width, height, GAP, 0, *half].as_ptr().cast(), 0);
+            l.SetPipelineState(&fill.moved);
+            l.Dispatch(width.div_ceil(8), height.div_ceil(8), 1);
+            barrier(&list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+        }
     }
     for round in 0..ROUNDS {
         if round > 0 {
@@ -247,8 +365,8 @@ pub(crate) fn dispatched(list: &HostList, views: &Views) -> bool {
         }
         // SAFETY: as above.
         unsafe {
-            let constants = [width, height, GAP, if far() && round == 0 { 1 + u32::from(rooms.is_some()) } else { 0 }];
-            l.SetComputeRoot32BitConstants(P_CONSTANTS, 4, constants.as_ptr().cast(), 0);
+            let constants = [width, height, GAP, if far() && round == 0 { 1 + u32::from(rooms.is_some()) } else { 0 }, cars.as_ref().map_or(0, |c| c.1)];
+            l.SetComputeRoot32BitConstants(P_CONSTANTS, 5, constants.as_ptr().cast(), 0);
             l.SetPipelineState(&fill.fill);
             l.Dispatch(width.div_ceil(8), height.div_ceil(8), 1);
         }
