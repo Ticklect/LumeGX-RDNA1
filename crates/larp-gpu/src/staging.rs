@@ -24,8 +24,16 @@
 //! An arena that nothing waits in, whose submissions have finished and that
 //! was not cut from for [`IDLE_FRAMES`] frames is let go ([`Staging::trim`],
 //! asked by the user where a submission takes its pieces), but for the one
-//! freed last; with the card past its target (or Windows' commit left low,
-//! `crate::commitmem`), after [`IDLE_PRESSED`] frames and that one too.
+//! freed last; with the card past its target, after [`IDLE_PRESSED`] frames
+//! (that one still stays warm: upload memory is system memory, and
+//! re-making an arena inside the next burst costs more than holding one);
+//! with Windows' commit left low (`crate::commitmem`), that one too.
+//! Card pressure is latched with hysteresis ([`PressureLatch`]): a moment
+//! at the target does not release the pool, and pressure ending does not
+//! instantly make it precious again, so a reading hovering at the target
+//! cannot free arenas one burst and re-make them the next. A trim lets go
+//! of at most [`TRIM_MOST`] arenas, oldest first, so an age-synchronised
+//! cohort spreads over trims instead of landing in one submission.
 //! Only such arenas: what a submission still reads, what waits and the
 //! arena cut from now are never among them, and a cut that
 //! then lacks an arena has one made, as the first cut has.
@@ -44,6 +52,88 @@ const ARENA: u64 = 16 << 20;
 const IDLE_FRAMES: u64 = 600;
 /// The same with the card past its target.
 const IDLE_PRESSED: u64 = 8;
+/// Arenas one trim lets go at most (32 MiB of upload memory): a cohort
+/// that went idle together spreads over successive trims, oldest first,
+/// and each trim still makes progress, so all of it goes eventually.
+const TRIM_MOST: usize = 2;
+/// Frames the card must stay past its target before arenas are treated
+/// as pressed, and frames it must stay clear before they stop being:
+/// the hysteresis band around a target reading that hovers.
+const PRESSURE_SUSTAIN_FRAMES: u64 = 30;
+const PRESSURE_CLEAR_FRAMES: u64 = 120;
+
+/// Card pressure with hysteresis, by frame: `pressed` follows the raw
+/// signal only once it has held the other way for
+/// [`PRESSURE_SUSTAIN_FRAMES`] (entering) or [`PRESSURE_CLEAR_FRAMES`]
+/// (leaving); a signal that flips back sooner resets the wait, so
+/// hovering at the target never flaps the pool between releasing and
+/// keeping. Commit pressure (`crate::commitmem`) already has its own
+/// hysteresis and is not latched again here.
+#[derive(Clone, Copy, Default)]
+struct PressureLatch {
+    pressed: bool,
+    /// The frame the signal first disagreed with `pressed`, if it does.
+    since: Option<u64>,
+    /// The last frame the latch was sampled at (never goes back).
+    last: Option<u64>,
+}
+
+impl PressureLatch {
+    fn update(&mut self, signal: bool, now: u64) -> bool {
+        // A sampling gap longer than the clear window (a menu/idle
+        // stretch with no trim or large upload to sample on) re-seeds
+        // the latch from the current signal: the pre-gap state says
+        // nothing about now, and holding it would release arenas
+        // mid-burst or miss sustained pressure for a whole hold time.
+        if self.last.is_some_and(|last| now < last) {
+            return self.pressed;
+        }
+        if let Some(last) = self.last
+            && now > last
+            && now - last > PRESSURE_CLEAR_FRAMES
+        {
+            self.pressed = signal;
+            self.since = None;
+        }
+        if self.last.is_none_or(|last| now > last) {
+            self.last = Some(now);
+        }
+        if signal == self.pressed {
+            self.since = None;
+            return self.pressed;
+        }
+        let since = *self.since.get_or_insert(now);
+        let held = if signal {
+            PRESSURE_SUSTAIN_FRAMES
+        } else {
+            PRESSURE_CLEAR_FRAMES
+        };
+        if now.saturating_sub(since) >= held {
+            self.pressed = signal;
+            self.since = None;
+        }
+        self.pressed
+    }
+}
+
+/// Whether upload pools are pressed now: Windows' commit left low (at
+/// once; already hysteresis-latched there), or the card past its target
+/// sustained through [`PressureLatch`]. One latch for every user, since
+/// the pressure is the card's, not a pool's.
+fn pressed_now(commit_tight: bool) -> bool {
+    static LATCH: std::sync::Mutex<PressureLatch> = std::sync::Mutex::new(PressureLatch {
+        pressed: false,
+        since: None,
+        last: None,
+    });
+    let card = crate::cardmem::room().1 == Some(0);
+    let latched = LATCH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .update(card, crate::frame::current());
+    latched || commit_tight
+}
+
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
 
@@ -217,15 +307,24 @@ impl Staging {
     }
 
     /// The arenas let go now (module comment), `finished` being the last
-    /// submission finished, `now` the frame and `pressed` whether the card
-    /// is past its target: their buffers, for the caller to hand to
-    /// [`let_go`] with its lock let go. Called where the user's submission
-    /// takes its pieces, after [`Staging::taken`].
-    pub(crate) fn trim(&mut self, finished: u64, now: u64, pressed: bool) -> Vec<ID3D12Resource> {
+    /// submission finished, `now` the frame, `pressed` whether the pools
+    /// are pressed ([`pressed_now`]) and `keep` how many of the free
+    /// arenas stay warm regardless (none only under commit pressure):
+    /// their buffers, at most [`TRIM_MOST`], oldest first, for the
+    /// caller to hand to [`let_go`] with its lock let go. Called where
+    /// the user's submission takes its pieces, after [`Staging::taken`].
+    pub(crate) fn trim(
+        &mut self,
+        finished: u64,
+        now: u64,
+        pressed: bool,
+        keep: usize,
+    ) -> Vec<ID3D12Resource> {
         let current = self.current;
         let mut any = false;
         for (i, a) in self.arenas.iter_mut().enumerate() {
-            let free = a.buffer.is_some() && Some(i) != current && a.waiting == 0 && a.sent_in <= finished;
+            let free =
+                a.buffer.is_some() && Some(i) != current && a.waiting == 0 && a.sent_in <= finished;
             a.free_since = match free {
                 true => Some(a.free_since.unwrap_or(now)),
                 false => None,
@@ -236,9 +335,10 @@ impl Staging {
             return Vec::new();
         }
         let since: Vec<Option<u64>> = self.arenas.iter().map(|a| a.free_since).collect();
-        let (idle, keep) = if pressed { (IDLE_PRESSED, 0) } else { (IDLE_FRAMES, 1) };
+        let idle = if pressed { IDLE_PRESSED } else { IDLE_FRAMES };
         idle_arenas(&since, now, idle, keep)
             .into_iter()
+            .take(TRIM_MOST)
             .filter_map(|i| {
                 let a = &mut self.arenas[i];
                 (a.data, a.used, a.free_since) = (std::ptr::null_mut(), 0, None);
@@ -248,14 +348,21 @@ impl Staging {
     }
 
     /// [`Staging::trim`] by the host's own counts: the last submission
-    /// finished, the frame, and the card's room at the last look (read with
-    /// no lock, `crate::cardmem::room`).
+    /// finished, the frame, and the card-pressure stage (read with no
+    /// lock, `crate::cardmem::stage`: sustained over target, with grace,
+    /// where the room alone flapped at the target).
     pub(crate) fn trim_now(&mut self) -> Vec<ID3D12Resource> {
         if self.arenas.len() < 2 {
             return Vec::new();
         }
-        let pressed = crate::cardmem::room().1 == Some(0) || crate::commitmem::tight();
-        self.trim(crate::host::finished(), crate::frame::current(), pressed)
+        // One commit read, one decision: `keep` and `pressed` must not
+        // be taken from two different readings of the same signal. The
+        // card-pressure stage (pr4) presses too, beside the latch.
+        let commit_tight = crate::commitmem::tight();
+        let keep = if commit_tight { 0 } else { 1 };
+        let pressed = pressed_now(commit_tight)
+            || crate::cardmem::stage() >= crate::cardmem::Stage::HeldFree;
+        self.trim(crate::host::finished(), crate::frame::current(), pressed, keep)
     }
 }
 
@@ -273,7 +380,39 @@ pub(crate) fn let_go(arenas: Vec<ID3D12Resource>) {
 
 #[cfg(test)]
 mod tests {
-    use super::idle_arenas;
+    use super::{
+        PRESSURE_CLEAR_FRAMES, PRESSURE_SUSTAIN_FRAMES, PressureLatch, TRIM_MOST, idle_arenas,
+    };
+
+    #[test]
+    fn card_pressure_must_be_sustained_to_press_and_clear_to_release() {
+        let mut latch = PressureLatch::default();
+        // A moment past the target does not press the pool.
+        assert!(!latch.update(true, 100));
+        assert!(!latch.update(true, 100 + PRESSURE_SUSTAIN_FRAMES - 1));
+        assert!(latch.update(true, 100 + PRESSURE_SUSTAIN_FRAMES));
+        // A moment clear does not un-press it either.
+        let clear_at = 200 + PRESSURE_SUSTAIN_FRAMES;
+        assert!(latch.update(false, clear_at));
+        assert!(latch.update(false, clear_at + PRESSURE_CLEAR_FRAMES - 1));
+        assert!(!latch.update(false, clear_at + PRESSURE_CLEAR_FRAMES));
+    }
+
+    #[test]
+    fn a_hovering_target_reading_never_flaps_the_pool() {
+        let mut latch = PressureLatch::default();
+        // Alternating every few frames for far longer than either hold:
+        // each flip back resets the wait, so it never presses.
+        for frame in (0..10_000).step_by(5) {
+            assert!(!latch.update(frame % 10 == 0, frame));
+        }
+        // Once pressed, the same hovering never clears it.
+        assert!(!latch.update(true, 10_000));
+        assert!(latch.update(true, 10_000 + PRESSURE_SUSTAIN_FRAMES));
+        for frame in (10_040..20_000).step_by(5) {
+            assert!(latch.update(frame % 10 == 0, frame));
+        }
+    }
 
     #[test]
     fn an_arena_in_use_or_gone_is_never_let_go() {
@@ -303,6 +442,128 @@ mod tests {
         assert_eq!(idle_arenas(&since, 407, 8, 0), vec![0, 3]);
         // A frame count that went back lets nothing go early.
         assert!(idle_arenas(&since, 50, 8, 0).is_empty());
+    }
+    #[test]
+    fn latch_partial_progress_resets_when_the_signal_flips_back() {
+        let mut latch = PressureLatch::default();
+        // 29 of 30 sustained frames, one clear frame: the wait restarts.
+        assert!(!latch.update(true, 0));
+        assert!(!latch.update(true, PRESSURE_SUSTAIN_FRAMES - 1));
+        assert!(!latch.update(false, PRESSURE_SUSTAIN_FRAMES));
+        assert!(!latch.update(true, PRESSURE_SUSTAIN_FRAMES + 1));
+        assert!(!latch.update(
+            true,
+            PRESSURE_SUSTAIN_FRAMES + 1 + PRESSURE_SUSTAIN_FRAMES - 1
+        ));
+        assert!(latch.update(true, PRESSURE_SUSTAIN_FRAMES + 1 + PRESSURE_SUSTAIN_FRAMES));
+        // Same on the way out: 119 clear, one pressed, full 120 again.
+        // (Within the clear window of the last sample: a longer gap
+        // re-seeds the latch instead, tested separately.)
+        let t = 100;
+        assert!(latch.update(false, t));
+        assert!(latch.update(false, t + PRESSURE_CLEAR_FRAMES - 1));
+        assert!(latch.update(true, t + PRESSURE_CLEAR_FRAMES));
+        assert!(latch.update(false, t + PRESSURE_CLEAR_FRAMES + 1));
+        assert!(latch.update(
+            false,
+            t + PRESSURE_CLEAR_FRAMES + 1 + PRESSURE_CLEAR_FRAMES - 1
+        ));
+        assert!(!latch.update(false, t + PRESSURE_CLEAR_FRAMES + 1 + PRESSURE_CLEAR_FRAMES));
+    }
+
+    #[test]
+    fn latch_sparse_updates_and_a_backwards_frame() {
+        // No update for a long stretch: the next disagreeing update flips.
+        let mut latch = PressureLatch::default();
+        assert!(!latch.update(true, 10));
+        assert!(latch.update(true, 10_000));
+        // A frame count that went back never flips early (saturating_sub);
+        // the original `since` is kept, so it flips on schedule after.
+        let mut latch = PressureLatch::default();
+        assert!(!latch.update(true, 1_000));
+        assert!(!latch.update(true, 500));
+        assert!(!latch.update(true, 1_000 + PRESSURE_SUSTAIN_FRAMES - 1));
+        assert!(latch.update(true, 1_000 + PRESSURE_SUSTAIN_FRAMES));
+    }
+
+    #[test]
+    fn trim_cap_spreads_a_cohort_oldest_first_and_eventually_empties() {
+        // Models trim()'s `.take(TRIM_MOST)` over idle_arenas(keep=1):
+        // at most 2 per trim, oldest first, one warm arena survives.
+        let mut since: Vec<Option<u64>> = (0..7).map(|i| Some(i * 10)).collect();
+        let mut gone = Vec::new();
+        loop {
+            let batch: Vec<usize> = idle_arenas(&since, 100_000, 8, 1)
+                .into_iter()
+                .take(TRIM_MOST)
+                .collect();
+            if batch.is_empty() {
+                break;
+            }
+            assert!(batch.len() <= TRIM_MOST);
+            for i in batch {
+                since[i] = None;
+                gone.push(i);
+            }
+        }
+        assert_eq!(
+            gone,
+            [0, 1, 2, 3, 4, 5],
+            "oldest first; arena 6 (freed last) stays warm"
+        );
+        // keep=0 (commit pressure): everything goes, still 2 at a time.
+        let mut since: Vec<Option<u64>> = (0..5).map(|i| Some(i * 10)).collect();
+        let mut gone = Vec::new();
+        loop {
+            let batch: Vec<usize> = idle_arenas(&since, 100_000, 8, 0)
+                .into_iter()
+                .take(TRIM_MOST)
+                .collect();
+            if batch.is_empty() {
+                break;
+            }
+            for i in batch {
+                since[i] = None;
+                gone.push(i);
+            }
+        }
+        assert_eq!(gone, [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn idle_arenas_ties_and_keep_beyond_free() {
+        // Equal free_since: lower index first (sort on (since, index)).
+        assert_eq!(
+            idle_arenas(&[Some(5), Some(5), Some(5)], 1_000, 8, 0),
+            vec![0, 1, 2]
+        );
+        assert_eq!(
+            idle_arenas(&[Some(5), Some(5), Some(5)], 1_000, 8, 1),
+            vec![0, 1]
+        );
+        // keep >= free count: nothing goes, however old.
+        assert!(idle_arenas(&[Some(0), Some(0)], 1_000_000, 0, 2).is_empty());
+        assert!(idle_arenas(&[Some(0)], 1_000_000, 0, 5).is_empty());
+    }
+
+    #[test]
+    fn a_sampling_gap_reseeds_the_latch() {
+        // Pressed, then nobody samples for longer than the clear
+        // window (menu/idle): the first sample after the gap follows
+        // the current signal at once, not 120 frames later.
+        let mut latch = PressureLatch::default();
+        assert!(!latch.update(true, 0));
+        assert!(latch.update(true, PRESSURE_SUSTAIN_FRAMES));
+        let after_gap = PRESSURE_SUSTAIN_FRAMES + PRESSURE_CLEAR_FRAMES + 1;
+        assert!(!latch.update(false, after_gap), "gap re-seeds to clear");
+        // And the other way: clear before the gap, pressed after it.
+        assert!(latch.update(true, after_gap + PRESSURE_CLEAR_FRAMES + 1));
+        // A gap of exactly the clear window is not a re-seed: the
+        // normal hold still applies.
+        let mut latch = PressureLatch::default();
+        assert!(!latch.update(true, 0));
+        assert!(latch.update(true, PRESSURE_SUSTAIN_FRAMES));
+        assert!(latch.update(false, PRESSURE_SUSTAIN_FRAMES + PRESSURE_CLEAR_FRAMES));
     }
 }
 
@@ -366,12 +627,25 @@ fn big_ring_on() -> bool {
 /// [`IDLE_FRAMES`] frames (with the card past its target, at once) is let
 /// go, and no more than [`BIG_KEPT`] bytes are kept.
 mod big {
-    use super::{IDLE_FRAMES, Made};
+    use super::{IDLE_FRAMES, Made, pressed_now};
     use std::sync::Mutex;
     use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-    /// Bytes kept at most.
+    /// Bytes kept at most on a large card; scaled by the card budget
+    /// ([`big_kept_cap`], G3-03).
     pub(super) const BIG_KEPT: u64 = 256 << 20;
+
+    /// The kept cap for a card `budget`: a thirty-second of it, between
+    /// 64 MB and [`BIG_KEPT`]. Upload memory is PC RAM, not VRAM, but
+    /// on the 16 GB PCs small cards live in, commit is the same cliff.
+    fn big_kept_cap(budget: Option<u64>) -> u64 {
+        budget.map_or(BIG_KEPT, |b| (b / 32).clamp(64 << 20, BIG_KEPT))
+    }
+
+    /// Bytes of big buffers being made and not yet kept: concurrent
+    /// uploads reserve against the cap while in flight (G3-03), where
+    /// before each saw the same total and all were kept past it.
+    static RESERVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     struct Big {
         buffer: ID3D12Resource,
@@ -387,10 +661,11 @@ mod big {
     static KEPT: Mutex<Vec<Big>> = Mutex::new(Vec::new());
 
     /// Of kept buffers (bytes, free), the one for an upload of `len`
-    /// bytes: free, at least `len` and at most twice the power of two above
-    /// it, the smallest such.
+    /// bytes: free, at least `len` and at most twice it, the smallest
+    /// such (G3-03: twice the power of two above `len` accepted a
+    /// buffer near four times the upload, held against the cap).
     pub(super) fn pick(kept: &[(u64, bool)], len: u64) -> Option<usize> {
-        let most = len.next_power_of_two().saturating_mul(2);
+        let most = len.saturating_mul(2);
         kept.iter()
             .enumerate()
             .filter(|&(_, &(n, free))| free && n >= len && n <= most)
@@ -409,36 +684,87 @@ mod big {
     pub(super) fn made(len: u64, made_note: fn(bool, u64)) -> Option<Made> {
         let host = crate::host::host()?;
         let now = crate::frame::current();
-        let pressed = crate::cardmem::room().1 == Some(0) || crate::commitmem::tight();
-        let mut gone = Vec::new();
+        let commit_tight = crate::commitmem::tight();
+        let pressed = pressed_now(commit_tight)
+            || crate::cardmem::stage() >= crate::cardmem::Stage::HeldFree;
+        let mut gone: Vec<(u64, ID3D12Resource)> = Vec::new();
         {
             let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
-            let free: Vec<(u64, bool)> =
-                kept.iter().map(|b| (b.len, crate::host::references(&b.buffer) == 1)).collect();
+            let free: Vec<(u64, bool)> = kept
+                .iter()
+                .map(|b| (b.len, crate::host::references(&b.buffer) == 1))
+                .collect();
             if let Some(i) = pick(&free, len) {
                 let b = &mut kept[i];
                 b.used = now;
-                return Some(Made { buffer: b.buffer.clone(), data: b.data, own: true, len: b.len });
+                return Some(Made {
+                    buffer: b.buffer.clone(),
+                    data: b.data,
+                    own: true,
+                    len: b.len,
+                });
             }
-            // The free ones idle long enough go (dropped below, unlocked);
-            // from the back, so that `free` still names the places before.
+            // The free ones idle long enough go (retired below,
+            // unlocked), at most two a call so a cohort spreads over
+            // the calls that follow instead of landing in one
+            // allocation; from the back, so that `free` still names
+            // the places before. Under card pressure alone one stays
+            // warm, as with arenas: alternating large-upload sizes
+            // must not recreate a buffer every call. Commit pressure
+            // releases that one too. The rest stay kept (bounded by
+            // `BIG_KEPT`) for the next call.
+            let eligible = (0..kept.len())
+                .filter(|&i| free[i].1 && goes(kept[i].used, now, pressed))
+                .count();
+            let keep_warm = usize::from(pressed && !commit_tight);
             for i in (0..kept.len()).rev() {
+                if gone.len() >= 2 || gone.len() + keep_warm >= eligible {
+                    break;
+                }
                 if free[i].1 && goes(kept[i].used, now, pressed) {
-                    gone.push(kept.swap_remove(i).buffer);
+                    let b = kept.swap_remove(i);
+                    gone.push((b.len, b.buffer));
                 }
             }
         }
-        drop(gone);
+        // Through the reaper's budgeted queue, not an inline drop of up
+        // to two huge buffers on the allocation thread: the refcount-1
+        // check above already proves nothing reads them, and deferring
+        // a release-only drop is later-only, never earlier.
+        for (len, buffer) in gone {
+            crate::host::retire_release(len as usize, buffer);
+        }
         let bytes = len.next_power_of_two();
-        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
+        RESERVED.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        let made = host.upload_buffer(crate::hostmem::Pool::Upload, bytes);
+        let Some((buffer, data)) = made else {
+            RESERVED.fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        };
         crate::host::name(&buffer, || "upload memory kept for large uploads".into());
         made_note(false, bytes);
+        let cap = big_kept_cap(crate::cardmem::figures().map(|f| f.budget));
         let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
-        let total: u64 = kept.iter().map(|b| b.len).sum();
-        if total + bytes <= BIG_KEPT {
-            kept.push(Big { buffer: buffer.clone(), data, len: bytes, used: now });
+        let total: u64 = kept.iter().map(|b| b.len).sum::<u64>()
+            + RESERVED.load(std::sync::atomic::Ordering::Relaxed);
+        // This buffer's own reservation is in `total`; it is kept only
+        // if the cap holds with it, then the reservation is given back
+        // (the kept set counts it from there).
+        if total <= cap {
+            kept.push(Big {
+                buffer: buffer.clone(),
+                data,
+                len: bytes,
+                used: now,
+            });
         }
-        Some(Made { buffer, data, own: true, len: bytes })
+        RESERVED.fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
+        Some(Made {
+            buffer,
+            data,
+            own: true,
+            len: bytes,
+        })
     }
 }
 
@@ -452,8 +778,11 @@ mod big_tests {
         let mb = 1u64 << 20;
         // Held by a piece still (not free): never.
         assert_eq!(pick(&[(8 * mb, false)], 5 * mb), None);
-        // Too small, or more than twice the power of two above: no.
+        // Too small, or more than twice the upload: no. A 16 MB buffer
+        // for 5 MB (over 3x) is not taken; one is made instead.
         assert_eq!(pick(&[(4 * mb, true), (32 * mb, true)], 5 * mb), None);
+        assert_eq!(pick(&[(16 * mb, true)], 5 * mb), None);
+        assert_eq!(pick(&[(16 * mb, true)], 8 * mb), Some(0));
         // The smallest that fits.
         assert_eq!(pick(&[(16 * mb, true), (8 * mb, true), (8 * mb, false)], 5 * mb), Some(1));
         assert_eq!(pick(&[(8 * mb, true)], 8 * mb), Some(0));

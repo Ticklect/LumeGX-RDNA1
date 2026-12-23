@@ -280,6 +280,43 @@ enum SettledDrop {
 // SAFETY: `ID3D12Resource`, `Sparse`, and `Span` are free-threaded / Send.
 unsafe impl Send for SettledDrop {}
 
+impl SettledDrop {
+    /// What its drop gives back, for the reaper's budgets: a span's
+    /// chunk bytes, or an own buffer's slots (an upper bound on its
+    /// size); and how many logical objects it holds.
+    fn budget(&self) -> (usize, usize) {
+        match self {
+            SettledDrop::Span(span) => (span.bytes() as usize, 1),
+            SettledDrop::Buffer(b) => ((u64::from(b.slots) * LARGE) as usize, 2),
+        }
+    }
+}
+
+/// Settled drops handed to the reaper in chunks fitting its byte and
+/// count budgets (8 MiB / 256 objects; a single larger drop goes
+/// alone): one entry holding the whole cohort would be a single
+/// unbounded drop however the queue around it is budgeted, and bytes
+/// of 0 would hide an own buffer from the byte budget entirely.
+fn reap_settled(drops: Vec<SettledDrop>) {
+    let mut chunk: Vec<SettledDrop> = Vec::new();
+    let (mut bytes, mut count) = (0usize, 0usize);
+    for drop in drops {
+        let (b, c) = drop.budget();
+        if !chunk.is_empty()
+            && (bytes.saturating_add(b) > 8 * 1024 * 1024 || count.saturating_add(c) > 256)
+        {
+            crate::host::reap_now_counted(bytes, count, std::mem::take(&mut chunk));
+            (bytes, count) = (0, 0);
+        }
+        bytes = bytes.saturating_add(b);
+        count = count.saturating_add(c);
+        chunk.push(drop);
+    }
+    if !chunk.is_empty() {
+        crate::host::reap_now_counted(bytes, count, chunk);
+    }
+}
+
 #[derive(Default)]
 struct State {
     /// By first slot.
@@ -653,6 +690,7 @@ fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
 static SAID_SLOTS: std::sync::Once = std::sync::Once::new();
 static SAID_BUFFER: std::sync::Once = std::sync::Once::new();
 static SAID_UPLOAD: std::sync::Once = std::sync::Once::new();
+static SAID_UNREADABLE: std::sync::Once = std::sync::Once::new();
 
 fn said_once(once: &'static std::sync::Once, text: &'static str) {
     once.call_once(|| tracing::warn!("{text}"));
@@ -745,9 +783,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         s.by_object.insert(object, address);
         (address, id)
     };
-    if !settled_drop.is_empty() {
-        crate::host::reap_now(0, settled_drop);
-    }
+    reap_settled(settled_drop);
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
@@ -787,9 +823,22 @@ pub fn ended(object: usize, system: usize) {
     }
 }
 
+/// Fills `into` by `read`; if the read does not take the whole of it,
+/// `into` is zeroed whole instead, so no byte of whatever it held (or of
+/// a part-read) is uploaded. Whether the read took it whole.
+fn fill_upload(into: &mut [u8], read: impl FnOnce(&mut [u8]) -> bool) -> bool {
+    if read(into) {
+        true
+    } else {
+        into.fill(0);
+        false
+    }
+}
+
 /// `len` bytes of the system copy at `system` go up to `at` bytes into the
 /// piece `id` at `address`, queued for the next submission; dropped if the
-/// piece is gone by then.
+/// piece is gone by then. A system copy that cannot be read whole goes
+/// up as zeros ([`fill_upload`]).
 fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     if len == 0 {
         return;
@@ -804,8 +853,15 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     };
     // SAFETY: the upload memory cut for these `len` bytes.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
-    if !crate::host::read_title(system as *const u8, into) {
+    if !fill_upload(into, |into| crate::host::read_title(system as *const u8, into)) {
+        // The system copy could not be read whole: zeros go up instead
+        // of whatever the upload memory held (a degenerate piece, not
+        // garbage vertices or indices). Counted, and said once.
         add(UNREADABLE, 1);
+        said_once(
+            &SAID_UNREADABLE,
+            "pieces: a system copy could not be read; zeros went up in its place (said once; counted)",
+        );
     }
     let mut g = state();
     let s = g.get_or_insert_with(State::default);
@@ -876,9 +932,7 @@ pub(crate) fn take() -> Vec<crate::host::CopyUp> {
     let taken: u64 = copies.iter().map(|c| c.len).sum();
     s.bytes = s.bytes.saturating_sub(taken);
     drop(g);
-    if !settled_drop.is_empty() {
-        crate::host::reap_now(0, settled_drop);
-    }
+    reap_settled(settled_drop);
     if taken != 0 {
         DRAINED.notify_all();
     }
@@ -1556,5 +1610,35 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fill_upload;
+
+    #[test]
+    fn an_unreadable_piece_uploads_zeros_not_what_the_buffer_held() {
+        // The upload memory held a previous piece's bytes, and the read
+        // took only part of the range before failing: none of either
+        // may go up.
+        let mut into = [0xabu8; 8];
+        let whole = fill_upload(&mut into, |into| {
+            into[..3].copy_from_slice(&[1, 2, 3]);
+            false
+        });
+        assert!(!whole);
+        assert_eq!(into, [0; 8]);
+    }
+
+    #[test]
+    fn a_readable_piece_uploads_its_bytes_unchanged() {
+        let mut into = [0xabu8; 4];
+        let whole = fill_upload(&mut into, |into| {
+            into.copy_from_slice(&[9, 8, 7, 6]);
+            true
+        });
+        assert!(whole);
+        assert_eq!(into, [9, 8, 7, 6]);
     }
 }

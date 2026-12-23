@@ -92,10 +92,26 @@
 //! The queue's lock protects the queue: upload memory is made with no lock
 //! held and installed under the lock afterwards, what was decided before
 //! decided again there ([`upload_then`]).
+//!
+//! A host texture the host had no memory for, and a read whose pages were
+//! not all there, are both retried, backed off by frames
+//! ([`Hosted::texture`], [`Retry`]): the first was cached as null for the
+//! life of the entry, and the second showed zeros until a later event at
+//! the address, and neither was counted in a release log. The fast retries
+//! are bounded in count; past them a rate-bounded slow lane keeps retrying
+//! about every thirty seconds for as long as the entry lives, so a failure
+//! that outlasts the fast window (a card paging for minutes, pages arriving
+//! after a long stream) is never cached as null or zeros for good. A retry
+//! dropped because the waiting queue was full is re-requested by a sweep
+//! once the queue drains ([`rerequest_overflow`]), not lost. A retry reads
+//! the title memory again when it is due and its copy overwrites the
+//! texture in place; slots made null for a texture that could not be made
+//! are made again at that drain. The counts are said at info in every
+//! build ([`retry_line`]).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -263,9 +279,10 @@ fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprin
     let mut total = 0u64;
     for (start, count) in ranges {
         // (A next range starts on the placement alignment; the first at 0.)
-        total = total.next_multiple_of(PLACEMENT);
+        total = total.checked_next_multiple_of(PLACEMENT)?;
         let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
         let mut rows = vec![0u32; count as usize];
+        let mut row_bytes = vec![0u64; count as usize];
         let mut bytes = 0;
         // SAFETY: outputs for `count` subresources.
         unsafe {
@@ -276,18 +293,19 @@ fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprin
                 0,
                 Some(footprints.as_mut_ptr()),
                 Some(rows.as_mut_ptr()),
-                None,
+                Some(row_bytes.as_mut_ptr()),
                 Some(&mut bytes),
             );
         }
-        for (i, (mut footprint, rows)) in footprints.into_iter().zip(rows).enumerate() {
-            footprint.Offset += total;
+        if bytes == u64::MAX || bytes == 0 { return None; }
+        for (i, ((mut footprint, rows), row_bytes)) in footprints.into_iter().zip(rows).zip(row_bytes).enumerate() {
+            footprint.Offset = footprint.Offset.checked_add(total)?;
             let sub = start + i as u32;
             let (mip, slice) = if three_d { (sub, 0) } else { (sub % mips, sub / mips) };
-            parts.push(crate::texture::Part { mip: base + mip, slice, footprint, rows });
+            parts.push(crate::texture::Part { mip: base + mip, slice, footprint, rows, row_bytes });
             subs.push(sub);
         }
-        total += bytes;
+        total = total.checked_add(bytes)?;
     }
     Some(Footprints { parts, subresources: subs, total })
 }
@@ -477,13 +495,32 @@ pub(crate) struct Hosted {
     desc: D3D12_RESOURCE_DESC,
     /// The title's description it is made from ([`Shape`]'s).
     title: [u32; 14],
-    /// The texture and its bytes on the card, once made; `None` inside:
-    /// the host had no memory for it.
-    made: OnceLock<Option<(ID3D12Resource, u64)>>,
+    /// The texture and its bytes on the card, once made. A failure to make
+    /// it is not stored here: it is retried, bounded, after a backoff
+    /// ([`Hosted::texture`]), because the failure that matters is the
+    /// transient one under card-memory pressure, and caching it made the
+    /// texture null for the life of the entry even after space freed.
+    made: OnceLock<(ID3D12Resource, u64)>,
+    /// One maker at a time: a caller that arrives while another makes the
+    /// texture waits, then finds it made or the retry not yet due.
+    making: Mutex<()>,
+    /// Failed attempts to make it, and the frame the next may be tried.
+    attempts: AtomicU32,
+    retry_due: AtomicU64,
+    /// The frame of the first refused attempt (`u64::MAX`: none yet), for
+    /// the pop-in evidence line: how long a recovered texture was null.
+    first_refused: AtomicU64,
+    /// The frame past which a retry is attempted even while the card is
+    /// over its target ([`Hosted::texture`]): deferring for pressure is
+    /// bounded, so a card that stays over target does not leave the
+    /// texture null for good without a last attempt.
+    defer_deadline: AtomicU64,
     /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
     ready: AtomicBool,
+    /// A real event upload recorded a data copy, not merely a state transition.
+    content_copied: AtomicBool,
     /// The submission whose lists its first drain's copy went ahead of (0:
     /// not drained yet): a list of a submission before it may run before
     /// the copy ([`hold`]).
@@ -550,6 +587,341 @@ pub(crate) enum Maker {
     Slot = 2,
 }
 
+/// Fast attempts to make one host texture: the first, and retries after
+/// [`alloc_retry_delay`] frames. Past these the texture enters the slow
+/// lane instead of being given up: one attempt about every thirty
+/// seconds ([`SLOW_RETRY_DELAY`] plus stagger) for as long as its entry
+/// lives. Bounded in rate, not in count, so a card that stays full is
+/// not asked every frame for every texture it refused, and a texture
+/// refused through a long paging stretch still recovers when space
+/// frees instead of reading null for the life of the entry. The fast
+/// window (the first retry at once for a drain that follows the texture
+/// thread) covers an eviction or a scene change freeing the space.
+const ALLOC_ATTEMPTS: u32 = 6;
+
+/// Frames between slow-lane retries, of either kind, before stagger:
+/// about twenty seconds at 60 frames a second, thirty with the widest
+/// allocation stagger. Slow enough that a queue full of stuck textures
+/// is a trickle of attempts spread by stagger and the drain release
+/// budget, fast enough that recovery after pressure eases is seconds,
+/// not the rest of the session.
+const SLOW_RETRY_DELAY: u64 = 1200;
+
+/// Frames to wait after the `attempts`-th failed attempt (1-based) before
+/// the next: at once, then growing, then the slow lane's steady rate.
+fn alloc_retry_delay(attempts: u32) -> u64 {
+    match attempts {
+        0 | 1 => 0,
+        2 => 4,
+        3 => 16,
+        4 => 64,
+        5 => 256,
+        _ => SLOW_RETRY_DELAY,
+    }
+}
+
+/// A deterministic spread of `seed` over `0..=spread` frames: textures
+/// refused or missing in the same burst do not all come due in the same
+/// frame, so recovery is not a synchronised second hitch cluster at a
+/// backoff boundary. Deterministic, so a texture's schedule is stable
+/// and testable; no randomness is needed for decorrelation.
+fn stagger(seed: u64, spread: u64) -> u64 {
+    if spread == 0 {
+        return 0;
+    }
+    // SplitMix64's finaliser: cheap, and neighbouring seeds decorrelate.
+    let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (z ^ (z >> 31)) % (spread + 1)
+}
+
+/// Frames a later allocation retry may be deferred while the card is
+/// over its target, from the first failure, before it is attempted
+/// anyway: about thirty seconds at 60 frames a second. A fresh heap
+/// into an already-paging 6 GB card is the cliff this avoids; the bound
+/// keeps the texture from being abandoned without a last attempt.
+const ALLOC_DEFER_FRAMES: u64 = 1800;
+
+/// Whether an attempt may be made in `frame` after `attempts` failures
+/// with the next due in `due`. There is no attempt count at which this
+/// turns false for good: past the fast attempts the due frame simply
+/// moves at the slow lane's rate.
+fn alloc_attempt_due(_attempts: u32, due: u64, frame: u64) -> bool {
+    frame >= due
+}
+
+/// Fast reads of one placed texture retried for pages that were not
+/// there ([`read_late`]), the first read included, and the frames
+/// between them: pages the title is still bringing in arrive in frames,
+/// not seconds. Past these the slow lane re-reads at
+/// [`SLOW_RETRY_DELAY`]'s rate for as long as the entry lives, so zeros
+/// shown for pages that arrive late are never the final state; the
+/// missing-bytes pre-check keeps a still-absent texture's slow reads
+/// from detiling zeros over zeros, with a forced re-read every third
+/// slow read as arbiter ([`missing_precheck_skips`]).
+const MISSING_READS_MAX: u32 = 6;
+
+fn missing_retry_delay(tries: u32) -> u64 {
+    match tries {
+        0 => 2,
+        1 => 8,
+        2 => 32,
+        3 => 128,
+        4 => 512,
+        _ => SLOW_RETRY_DELAY,
+    }
+}
+
+/// Whether a missing-page retry with `tries` reads already made may skip
+/// its re-read when the missing-bytes measure still finds pages absent.
+/// Fast retries skip except the last fast read, which always re-reads
+/// (the measure is a working-set approximation: a committed-but-paged-out
+/// texture counts missing under it forever). In the slow lane two reads
+/// may skip and the third always re-reads, so the measure can delay
+/// recovery by at most two slow periods, never prevent it.
+fn missing_precheck_skips(tries: u32) -> bool {
+    tries > 0 && (tries.saturating_add(1) < MISSING_READS_MAX || (tries >= MISSING_READS_MAX && (tries - MISSING_READS_MAX) % 3 < 2))
+}
+
+/// Whether the overflow re-request sweep may run: a retry was dropped
+/// over [`RETRY_BOUND`], the queue has drained enough to hold what the
+/// sweep finds, and the sweep's own cadence has come due.
+fn rerequest_due(pending: bool, queued: usize, frame: u64, next_sweep: u64) -> bool {
+    pending && frame >= next_sweep && queued + 256 <= RETRY_BOUND
+}
+
+/// Retries waiting at once, of either kind, and slots waiting to be made
+/// again after one: past the retry bound a retry waits as noted state on
+/// its entry for the re-request sweep instead of in the queue, so a card
+/// or a title memory that stays broken cannot grow either without bound.
+/// Each waiting retry holds only the texture's description and shape.
+const RETRY_BOUND: usize = 4096;
+
+/// Since the start, in every build: allocation retries made, allocation
+/// retries that made the texture, reads with bytes not there and those
+/// bytes, missing-page retries queued, missing-page retries that found
+/// every byte there, retries dropped (superseded, released, or over
+/// [`RETRY_BOUND`]), retries that entered the slow lane and recoveries
+/// from it, allocation and missing-page counted apart so the line
+/// attributes the pop-in, retries dropped over the bound and later
+/// re-requested by the sweep, and reads re-queued after a panic. Said in
+/// [`take`]'s periodic line: these were diagnostics-only or uncounted,
+/// so a release log could not say whether missing pages or refused
+/// textures were its pop-in, nor how long the pop-in lasted
+/// ([`RETRY_MAX_AGE`]).
+const R_ALLOC_RETRIED: usize = 0;
+const R_ALLOC_RECOVERED: usize = 1;
+const R_MISSING_READS: usize = 2;
+const R_MISSING_BYTES: usize = 3;
+const R_MISSING_QUEUED: usize = 4;
+const R_MISSING_RECOVERED: usize = 5;
+const R_DROPPED: usize = 6;
+const R_ALLOC_SLOW: usize = 7;
+const R_MISSING_SLOW: usize = 8;
+const R_OVERFLOW: usize = 9;
+const R_REREQUESTED: usize = 10;
+const R_ALLOC_SLOW_RECOVERED: usize = 11;
+const R_MISSING_SLOW_RECOVERED: usize = 12;
+const R_PANIC_REQUEUED: usize = 13;
+static RETRY_COUNTS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+/// The longest a recovered texture spent null (allocation) or showing
+/// zeros (missing-page), in title frames since the start: the pop-in's
+/// duration, not just its count.
+static RETRY_MAX_AGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// A retry was dropped over [`RETRY_BOUND`] and not yet re-requested,
+/// and the earliest frame the re-request sweep may run again.
+static OVERFLOW_PENDING: AtomicBool = AtomicBool::new(false);
+static NEXT_SWEEP: AtomicU64 = AtomicU64::new(0);
+
+fn retry_count(which: usize, n: u64) {
+    RETRY_COUNTS[which].fetch_add(n, Relaxed);
+}
+
+#[cfg(test)]
+mod retry_policy_tests {
+    use super::*;
+
+    #[test]
+    fn allocation_retries_back_off_into_a_rate_bounded_slow_lane() {
+        assert!(alloc_attempt_due(0, 0, 0));
+        assert!(alloc_attempt_due(1, 10, 10), "the first retry is due at once");
+        assert!(!alloc_attempt_due(2, 14, 13));
+        assert!(alloc_attempt_due(2, 14, 14));
+        // No attempt count is given up for good: past the fast attempts
+        // the due frame alone decides, at the slow lane's rate.
+        for attempts in [ALLOC_ATTEMPTS, ALLOC_ATTEMPTS + 100, u32::MAX] {
+            assert!(alloc_attempt_due(attempts, 50, 50), "attempts {attempts}: still retrying");
+            assert!(!alloc_attempt_due(attempts, 51, 50), "attempts {attempts}: not before due");
+        }
+        let delays: Vec<u64> = (1..ALLOC_ATTEMPTS).map(alloc_retry_delay).collect();
+        assert_eq!(delays, [0, 4, 16, 64, 256]);
+        assert!(delays.iter().sum::<u64>() < 600, "the fast window is seconds, not minutes");
+        assert_eq!(alloc_retry_delay(ALLOC_ATTEMPTS), SLOW_RETRY_DELAY);
+        assert_eq!(alloc_retry_delay(u32::MAX), SLOW_RETRY_DELAY, "the slow rate never grows past its cap");
+    }
+
+    #[test]
+    fn stagger_spreads_a_burst_and_is_stable() {
+        assert_eq!(stagger(7, 0), 0);
+        assert_eq!(stagger(7, 64), stagger(7, 64));
+        let spread: std::collections::BTreeSet<u64> = (0..256).map(|seed| stagger(seed, 64)).collect();
+        assert!(spread.len() > 32, "neighbouring textures do not share a due frame: {}", spread.len());
+        assert!(spread.iter().all(|&d| d <= 64));
+    }
+
+    #[test]
+    fn missing_page_retries_back_off() {
+        let delays: Vec<u64> = (0..MISSING_READS_MAX - 1).map(missing_retry_delay).collect();
+        assert_eq!(delays, [2, 8, 32, 128, 512]);
+    }
+
+    #[test]
+    fn alloc_delay_saturates_and_never_shrinks() {
+        assert_eq!(alloc_retry_delay(0), 0);
+        assert_eq!(alloc_retry_delay(ALLOC_ATTEMPTS - 1), 256);
+        assert_eq!(alloc_retry_delay(ALLOC_ATTEMPTS), SLOW_RETRY_DELAY);
+        assert_eq!(alloc_retry_delay(u32::MAX), SLOW_RETRY_DELAY);
+        for attempts in 0..32 {
+            assert!(alloc_retry_delay(attempts) <= alloc_retry_delay(attempts + 1));
+        }
+    }
+
+    #[test]
+    fn alloc_due_boundary_for_every_attempt_count() {
+        for attempts in [0, 1, ALLOC_ATTEMPTS - 1, ALLOC_ATTEMPTS, ALLOC_ATTEMPTS + 1, u32::MAX] {
+            assert!(!alloc_attempt_due(attempts, 50, 49), "attempts {attempts}: not yet due");
+            assert!(alloc_attempt_due(attempts, 50, 50), "attempts {attempts}: due in its frame");
+            assert!(alloc_attempt_due(attempts, 50, 51));
+        }
+        assert!(!alloc_attempt_due(1, u64::MAX, u64::MAX - 1));
+        assert!(alloc_attempt_due(1, u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn alloc_asks_every_frame_fast_then_slow_never_stop() {
+        // Mirrors Hosted::texture off pressure: an ask attempts only when
+        // due; a failure counts one attempt and sets the next due frame to
+        // frame + delay + stagger(seed, delay / 2). Asks before the due
+        // frame consume nothing, however many arrive, and there is no
+        // frame after which asks stop attempting for good.
+        for seed in [0u64, 1, 7, 0xDEAD_BEEF, u64::MAX] {
+            let (mut attempts, mut due) = (0u32, 0u64);
+            let mut attempt_frames = Vec::new();
+            for frame in 100..=20_000 {
+                for _ in 0..4 {
+                    if alloc_attempt_due(attempts, due, frame) {
+                        attempt_frames.push(frame);
+                        attempts += 1;
+                        let delay = alloc_retry_delay(attempts);
+                        due = frame.saturating_add(delay + stagger(seed ^ u64::from(attempts), delay / 2));
+                    }
+                }
+            }
+            // The first retry is due at once (delay 0, stagger 0): frame 100
+            // attempts twice, the texture thread then a drain following it.
+            assert_eq!(attempt_frames[..2], [100, 100], "seed {seed}");
+            for (gap, delay) in attempt_frames.windows(2).skip(1).take(4).map(|w| w[1] - w[0]).zip([4, 16, 64, 256]) {
+                assert!((delay..=delay + delay / 2).contains(&gap), "seed {seed}: gap {gap} for delay {delay}");
+            }
+            assert!(attempt_frames[5] <= 100 + 6 + 24 + 96 + 384, "seed {seed}: fast window bounded");
+            // Slow lane: still attempting near frame 20000, never oftener
+            // than the slow delay, never sparser than delay plus stagger.
+            let slow = &attempt_frames[ALLOC_ATTEMPTS as usize..];
+            assert!(slow.len() >= 8, "seed {seed}: slow attempts continue: {}", slow.len());
+            for gap in slow.windows(2).map(|w| w[1] - w[0]) {
+                assert!((SLOW_RETRY_DELAY..=SLOW_RETRY_DELAY + SLOW_RETRY_DELAY / 2).contains(&gap), "seed {seed}: slow gap {gap}");
+            }
+            assert!(*attempt_frames.last().unwrap() > 18_000, "seed {seed}: not abandoned");
+        }
+    }
+
+    #[test]
+    fn stagger_stays_within_every_spread_the_retry_paths_use() {
+        // The spreads actually passed: delay / 2 (0..=600 in the slow lane), 30 (deferral),
+        // 16 (missing-page schedule). Never past the spread, always stable.
+        for spread in [0u64, 1, 2, 8, 16, 30, 32, 128, 300, 600] {
+            for seed in (0..512u64).chain([u64::MAX, 0x9E37_79B9_7F4A_7C15]) {
+                assert!(stagger(seed, spread) <= spread, "seed {seed} spread {spread}");
+                assert_eq!(stagger(seed, spread), stagger(seed, spread));
+            }
+        }
+        // A spread of 1 takes both values over neighbouring seeds.
+        let ones: std::collections::BTreeSet<u64> = (0..64).map(|seed| stagger(seed, 1)).collect();
+        assert_eq!(ones, [0, 1].into_iter().collect());
+        assert_eq!(ALLOC_DEFER_FRAMES, 1800);
+    }
+
+    #[test]
+    fn missing_delay_saturates_and_never_shrinks() {
+        assert_eq!(missing_retry_delay(MISSING_READS_MAX - 2), 512);
+        assert_eq!(missing_retry_delay(MISSING_READS_MAX - 1), SLOW_RETRY_DELAY);
+        assert_eq!(missing_retry_delay(u32::MAX), SLOW_RETRY_DELAY);
+        for tries in 0..32 {
+            assert!(missing_retry_delay(tries) <= missing_retry_delay(tries + 1));
+        }
+        let window: u64 = (0..MISSING_READS_MAX - 1).map(missing_retry_delay).sum();
+        assert_eq!(window, 682, "the whole window is about eleven seconds at 60 fps");
+    }
+
+    #[test]
+    fn missing_reads_fast_then_slow_never_stop() {
+        // Mirrors read_late + schedule_retry: a read with tries `t` that
+        // finds pages missing schedules the next read (stored tries t + 1)
+        // after missing_retry_delay(t) + stagger(address ^ t, 16), with no
+        // count at which it gives up. The pre-check may skip fast reads
+        // and two of three slow reads; the last fast read and every third
+        // slow read always re-read, as arbiter over the measure.
+        for address in [0u64, 0x1_0000, 0xDEAD_BEEF_0000] {
+            let (mut tries, mut frame) = (0u32, 0u64);
+            let mut read_frames = vec![frame];
+            while frame < 20_000 {
+                frame += missing_retry_delay(tries) + stagger(address ^ u64::from(tries), 16);
+                tries += 1;
+                read_frames.push(frame);
+            }
+            for (gap, delay) in read_frames.windows(2).take(5).map(|w| w[1] - w[0]).zip([2, 8, 32, 128, 512]) {
+                assert!((delay..=delay + 16).contains(&gap), "address {address:#x}: gap {gap} for delay {delay}");
+            }
+            assert!((682..=682 + 5 * 16).contains(&read_frames[5]), "address {address:#x}: fast window bounded");
+            for gap in read_frames.windows(2).skip(5).map(|w| w[1] - w[0]) {
+                assert!((SLOW_RETRY_DELAY..=SLOW_RETRY_DELAY + 16).contains(&gap), "address {address:#x}: slow gap {gap}");
+            }
+            assert!(read_frames.len() > 20, "address {address:#x}: reads continue");
+        }
+        assert!(!missing_precheck_skips(0), "the first read always reads");
+        for tries in 1..MISSING_READS_MAX - 1 {
+            assert!(missing_precheck_skips(tries), "tries {tries}: fast retry may skip");
+        }
+        assert!(!missing_precheck_skips(MISSING_READS_MAX - 1), "the last fast read is the arbiter");
+        let slow: Vec<bool> = (MISSING_READS_MAX..MISSING_READS_MAX + 9).map(missing_precheck_skips).collect();
+        assert_eq!(slow, [true, true, false, true, true, false, true, true, false]);
+    }
+
+    #[test]
+    fn overflow_sweep_waits_for_room_and_its_cadence() {
+        assert!(!rerequest_due(false, 0, 10_000, 0), "nothing overflowed");
+        assert!(!rerequest_due(true, RETRY_BOUND, 10_000, 0), "queue still full");
+        assert!(!rerequest_due(true, RETRY_BOUND - 255, 10_000, 0), "not enough room yet");
+        assert!(rerequest_due(true, RETRY_BOUND - 256, 10_000, 0));
+        assert!(!rerequest_due(true, 0, 599, 600), "sweep cadence not due");
+        assert!(rerequest_due(true, 0, 600, 600));
+    }
+
+    #[test]
+    fn retry_release_is_a_strict_prefix() {
+        // Queue order is release order: a huge retry at the head is
+        // released alone (at-least-one), never overtaken by the small
+        // retries behind it, so it cannot starve drain after drain.
+        assert_eq!(retry_release_prefix(&[]), 0);
+        assert_eq!(retry_release_prefix(&[64 << 20, 1, 1]), 1);
+        assert_eq!(retry_release_prefix(&[15 << 20, 64 << 20, 1 << 20]), 1);
+        assert_eq!(retry_release_prefix(&[8 << 20, 8 << 20, 1]), 2);
+        assert_eq!(retry_release_prefix(&[1; 40]), RETRY_RELEASE_COUNT);
+        assert_eq!(retry_release_prefix(&[16 << 20]), 1);
+    }
+}
+
 impl Hosted {
     /// For the levels of `shape`: described, not made yet. `None`: the
     /// description is no texture's.
@@ -560,8 +932,14 @@ impl Hosted {
             desc,
             title: shape.desc,
             made: OnceLock::new(),
+            making: Mutex::new(()),
+            attempts: AtomicU32::new(0),
+            retry_due: AtomicU64::new(0),
+            first_refused: AtomicU64::new(u64::MAX),
+            defer_deadline: AtomicU64::new(0),
             kind,
             ready: AtomicBool::new(false),
+            content_copied: AtomicBool::new(false),
             sent: AtomicU64::new(0),
             queued: Default::default(),
             left: AtomicBool::new(false),
@@ -616,57 +994,146 @@ impl Hosted {
     }
 
     /// The texture, made now if none needed it before (`by`: who asks; one
-    /// that asks while another makes it waits for that one's). `None`:
-    /// the host had no memory for it, and has none at any later ask.
+    /// that asks while another makes it waits for that one's). `None`: the
+    /// host had no memory for it at the last attempt. That is no longer
+    /// for good: a later ask retries, backed off through the fast
+    /// attempts ([`ALLOC_ATTEMPTS`]) and then at the slow lane's rate
+    /// for as long as the entry lives, so a texture refused while the
+    /// card was over its budget is made once eviction or a scene change
+    /// frees space, instead of reading null for the life of its entry.
+    /// An ask before the retry is due is `None` at once and asks the
+    /// host for nothing.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
-        self.made
-            .get_or_init(|| {
-                let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
-                let Some((texture, bytes)) = crate::resource::placed_host_texture(&self.title) else {
-                    NOT_MADE.fetch_add(1, Relaxed);
-                    return None;
-                };
-                // SAFETY: a plain query on a live resource.
-                let made = unsafe { texture.GetDesc() };
-                // What the footprints go by ([`footprints`]).
-                let d = &self.desc;
-                let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
-                    != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
-                    || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
-                if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
-                    tracing::error!(
-                        ?made,
-                        described = ?d,
-                        "texture events: a host texture was made with another description than the one its levels' \
-                         footprints were worked out from (said once; counted)"
+        if let Some((texture, _)) = self.made.get() {
+            return Some(texture);
+        }
+        let _making = self.making.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((texture, _)) = self.made.get() {
+            return Some(texture);
+        }
+        let attempts = self.attempts.load(Relaxed);
+        // A slot making (a bind or a copy recording) never attempts a
+        // retry: heap creation on a recording thread, synchronised
+        // across every slot that comes due in a frame, is a hitch the
+        // retry exists to remove. The texture thread or a drain makes
+        // it, and the slot is recovered then ([`unshown`], the holds).
+        // A first attempt by a slot is as it always was.
+        if attempts > 0 && matches!(by, Maker::Slot) {
+            return None;
+        }
+        let frame = crate::frame::current();
+        if !alloc_attempt_due(attempts, self.retry_due.load(Relaxed), frame) {
+            return None;
+        }
+        // Later retries wait while the card is still over its target:
+        // a shown texture with no room gets a heap made all the same
+        // (`crate::texheap`), and a fresh heap into an already-paging
+        // card is the cliff, not the cure. The due frame moves on
+        // without consuming an attempt, bounded by `defer_deadline`.
+        // The first retry is exempt: it is the drain after the texture
+        // thread, in the same pressure the first attempt already paid.
+        if attempts >= 2
+            && frame < self.defer_deadline.load(Relaxed)
+            && crate::cardmem::figures().is_some_and(|f| f.used > f.target())
+        {
+            let seed = self.title.iter().fold(u64::from(attempts), |a, w| a ^ u64::from(*w).rotate_left(17));
+            let due = frame.saturating_add(30 + stagger(seed, 30)).min(self.defer_deadline.load(Relaxed));
+            self.retry_due.store(due, Relaxed);
+            return None;
+        }
+        if attempts > 0 {
+            retry_count(R_ALLOC_RETRIED, 1);
+        }
+        let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
+        let Some((texture, bytes)) = crate::resource::placed_host_texture(&self.title) else {
+            let attempts = attempts.saturating_add(1);
+            self.attempts.store(attempts, Relaxed);
+            if attempts == 1 {
+                self.defer_deadline.store(frame.saturating_add(ALLOC_DEFER_FRAMES), Relaxed);
+                self.first_refused.store(frame, Relaxed);
+            }
+            let delay = alloc_retry_delay(attempts);
+            let seed = self.title.iter().fold(u64::from(attempts), |a, w| a ^ u64::from(*w).rotate_left(17));
+            self.retry_due.store(frame.saturating_add(delay + stagger(seed, delay / 2)), Relaxed);
+            NOT_MADE.fetch_add(1, Relaxed);
+            if attempts == ALLOC_ATTEMPTS {
+                retry_count(R_ALLOC_SLOW, 1);
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                if SAID.fetch_add(1, Relaxed) < 16 {
+                    tracing::warn!(
+                        attempts,
+                        "texture events: a host texture could not be placed in its fast retries: it reads null \
+                         for now and keeps retrying in the slow lane (the first few said; counted in the \
+                         texture retry line)"
                     );
                 }
-                ALIVE[0].fetch_add(1, Relaxed);
-                ALIVE[1].fetch_add(bytes, Relaxed);
-                let sized = &ALIVE_BY[size_class(bytes)];
-                sized[0].fetch_add(1, Relaxed);
-                sized[1].fetch_add(bytes, Relaxed);
-                MADE[self.kind].fetch_add(1, Relaxed);
-                MADE_BY[by as usize].fetch_add(1, Relaxed);
-                Some((texture, bytes))
-            })
-            .as_ref()
-            .map(|(texture, _)| texture)
+            }
+            return None;
+        };
+        // SAFETY: a plain query on a live resource.
+        let made = unsafe { texture.GetDesc() };
+        // What the footprints go by ([`footprints`]).
+        let d = &self.desc;
+        let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
+            != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
+            || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
+        if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
+            tracing::error!(
+                ?made,
+                described = ?d,
+                "texture events: a host texture was made with another description than the one its levels' \
+                 footprints were worked out from (said once; counted)"
+            );
+        }
+        ALIVE[0].fetch_add(1, Relaxed);
+        ALIVE[1].fetch_add(bytes, Relaxed);
+        let sized = &ALIVE_BY[size_class(bytes)];
+        sized[0].fetch_add(1, Relaxed);
+        sized[1].fetch_add(bytes, Relaxed);
+        MADE[self.kind].fetch_add(1, Relaxed);
+        MADE_BY[by as usize].fetch_add(1, Relaxed);
+        if attempts > 0 {
+            retry_count(R_ALLOC_RECOVERED, 1);
+            if attempts >= ALLOC_ATTEMPTS {
+                retry_count(R_ALLOC_SLOW_RECOVERED, 1);
+            }
+            let first = self.first_refused.load(Relaxed);
+            if first != u64::MAX {
+                RETRY_MAX_AGE[0].fetch_max(frame.saturating_sub(first), Relaxed);
+            }
+        }
+        // Only this maker sets it (under `making`), and nothing takes it
+        // but the drop.
+        let _ = self.made.set((texture, bytes));
+        self.made.get().map(|(texture, _)| texture)
     }
 
     /// The texture if it was made.
     pub(crate) fn made(&self) -> Option<&ID3D12Resource> {
-        self.made.get()?.as_ref().map(|(texture, _)| texture)
+        self.made.get().map(|(texture, _)| texture)
     }
 
     /// Its bytes on the card, if it was made.
     pub(crate) fn bytes(&self) -> Option<u64> {
-        self.made.get()?.as_ref().map(|(_, bytes)| *bytes)
+        self.made.get().map(|(_, bytes)| *bytes)
     }
 
-    /// The host had no memory for it (it never will).
+    /// The host had no memory for it through its fast retries: it is in
+    /// the slow lane, made at that rate if space frees. The kept store
+    /// does not hand a slow-lane texture out: a fresh texture is
+    /// attempted at once instead, while this one keeps retrying for the
+    /// slots already showing it. One whose fast retry is still to come
+    /// is not `unmade`: the kept store may hand it out and the retry
+    /// makes it.
     pub(crate) fn unmade(&self) -> bool {
-        matches!(self.made.get(), Some(None))
+        self.made.get().is_none() && self.attempts.load(Relaxed) >= ALLOC_ATTEMPTS
+    }
+
+    /// The frame a retry of making it is due, where one is still to come:
+    /// always, once an attempt has been refused and none has succeeded.
+    pub(crate) fn alloc_retry_due(&self) -> Option<u64> {
+        let attempts = self.attempts.load(Relaxed);
+        (self.made.get().is_none() && attempts > 0).then(|| self.retry_due.load(Relaxed))
     }
 
     /// An entry of the registry holds it from now on.
@@ -686,6 +1153,12 @@ impl Hosted {
     /// Whether it has had a drain (it is in the shader-read state).
     pub(crate) fn ready(&self) -> bool {
         self.ready.load(Relaxed)
+    }
+
+    /// Called under the submission lock after recording an actual data copy.
+    /// Waiters are polled at a subsequent drain under that same lock.
+    pub(crate) fn note_content_copy(&self) {
+        self.content_copied.store(true, Relaxed);
     }
 
     /// Its drain is recorded: its copy went ahead of submission `number`'s
@@ -708,7 +1181,7 @@ impl Hosted {
 impl Drop for Hosted {
     fn drop(&mut self) {
         // (One that left before any needed it was never made.)
-        let Some(Some((texture, bytes))) = self.made.take() else { return };
+        let Some((texture, bytes)) = self.made.take() else { return };
         ALIVE[0].fetch_sub(1, Relaxed);
         ALIVE[1].fetch_sub(bytes, Relaxed);
         let by = &ALIVE_BY[size_class(bytes)];
@@ -737,6 +1210,9 @@ struct Entry {
     kind: usize,
     shape: Arc<Shape>,
     hosted: Arc<Hosted>,
+    /// One overflowed read per live entry, not an inferred failure from a
+    /// missing resource: a made texture may still lack its upload bytes.
+    overflow_retry: Option<Box<Retry>>,
     /// For the check: the hash of the bytes read for its last upload, and
     /// the frame of its last event.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -750,6 +1226,9 @@ struct Entry {
 
 #[derive(Default)]
 struct Registry {
+    /// At most one weak recovery mark per live null descriptor. Kept apart
+    /// from the bounded queue of texture reads, which cannot identify slots.
+    retry_mirrors: retry_mirrors::RetryMirrors<Weak<Hosted>>,
     entries: BTreeMap<u64, Entry>,
     /// Title slots whose host slot shows a texture of the registry: by
     /// handle the view it was made from, and by address the handles and
@@ -789,6 +1268,7 @@ impl Registry {
     }
 
     fn forget_slot(&mut self, handle: u64) {
+        self.retry_mirrors.forget(handle);
         self.lingering.remove(&handle);
         let Some(Shown { address: at, .. }) = self.by_handle.remove(&handle) else { return };
         if let Some(slots) = self.by_address.get_mut(&at) {
@@ -855,6 +1335,20 @@ struct Late {
     hosted: Arc<Hosted>,
     shape: Arc<Shape>,
     address: u64,
+    /// Reads of this entry before this one that found pages not there
+    /// (0: its event's read). Past [`MISSING_READS_MAX`] the reads are
+    /// the slow lane's, at that rate for as long as the entry lives.
+    tries: u32,
+    /// A retry of an upload that failed before (allocation failure):
+    /// its texture may never have been drained, but it is not a first
+    /// fill a slot is waiting on in this submission, so it is never
+    /// urgent ([`Late::urgent`]): it drains as a budgeted refill, and
+    /// its read queues with the refills. Set by whoever requeues a
+    /// retry ([`Late::new_retry`]).
+    retry: bool,
+    /// The frame the first of those reads found pages not there
+    /// (0: none yet), for the pop-in evidence line.
+    missing_since: u64,
     state: Mutex<Bytes>,
     /// Told when a read ends or the upload is dropped (a drain waits for a
     /// read the texture thread is in).
@@ -880,11 +1374,62 @@ enum Bytes {
 
 impl Late {
     fn new(hosted: Arc<Hosted>, shape: Arc<Shape>, address: u64) -> Arc<Late> {
-        Arc::new(Late { hosted, shape, address, state: Mutex::new(Bytes::Waiting), settled: std::sync::Condvar::new() })
+        Arc::new(Late {
+            hosted,
+            shape,
+            address,
+            tries: 0,
+            retry: false,
+            missing_since: 0,
+            state: Mutex::new(Bytes::Waiting),
+            settled: std::sync::Condvar::new(),
+        })
+    }
+
+    /// An upload requeued after a failure: never urgent (see `retry`).
+    fn new_retry(hosted: Arc<Hosted>, shape: Arc<Shape>, address: u64) -> Arc<Late> {
+        Arc::new(Late {
+            hosted,
+            shape,
+            address,
+            tries: 0,
+            retry: true,
+            missing_since: 0,
+            state: Mutex::new(Bytes::Waiting),
+            settled: std::sync::Condvar::new(),
+        })
+    }
+
+    /// A first fill a slot made in this submission relies on: never
+    /// deferred. A retry is not independently urgent; if it precedes a
+    /// first fill of the same texture it travels with that first fill.
+    fn urgent(&self) -> bool {
+        !self.retry && !self.hosted.ready()
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, Bytes> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Queues the next missing-page read of `late`, fast or slow-lane, and
+/// counts entering the slow lane once. There is no read after which the
+/// zeros are left for good.
+fn schedule_missing_retry(late: &Late) {
+    if late.tries.saturating_add(1) == MISSING_READS_MAX {
+        retry_count(R_MISSING_SLOW, 1);
+    }
+    let due = crate::frame::current().saturating_add(missing_retry_delay(late.tries));
+    schedule_retry(late, RetryKind::Pages, due);
+}
+
+/// Own the worker's upload reservation until it becomes a Bytes::Read.
+struct PendingCharge(u64);
+impl Drop for PendingCharge {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            with_queue(|q| q.bytes = q.bytes.saturating_sub(self.0));
+        }
     }
 }
 
@@ -918,25 +1463,48 @@ fn read_late(late: &Late, by_drain: bool) {
         kept
     };
     // The host texture, if no slot needed it yet: here, on the texture
-    // thread, for nearly every one. One the host has no memory for has no
-    // copy, and its entry leaves: its views read null.
+    // thread, for nearly every one. One the host has no memory for yet
+    // has no copy this time, but its entry stays and the upload is read
+    // again when the retry is due: the refusal that matters is the
+    // transient one under card-memory pressure, and unplacing the entry
+    // here made its views read null for good even after space freed.
+    // The entry never leaves for a refusal alone: past the fast retries
+    // the slow lane keeps asking at its rate.
     if late.hosted.texture(if by_drain { Maker::Drain } else { Maker::Thread }).is_none() {
         if settle(Bytes::Read(None, 0)) {
             add(REFUSED, 1);
-            let gone = with_registry(|r| {
-                let its = r.entries.get(&late.address).is_some_and(|e| Arc::ptr_eq(&e.hosted, &late.hosted));
-                if its {
-                    r.unplace(late.address);
-                }
-                its
-            });
-            if gone {
-                told(late.address);
+            match late.hosted.alloc_retry_due() {
+                Some(due) => schedule_retry(late, RetryKind::Allocation, due),
+                // No attempt was refused (another maker made it between
+                // the ask and here): it has a resource, but not this copy.
+                None => schedule_retry(late, RetryKind::Staging, crate::frame::current().saturating_add(1)),
             }
         }
         return;
     }
+    // A retry for pages that were not there, whose pages are still not
+    // there: no detile and no upload of zeros over zeros, only the next
+    // retry. (By 64 KiB block, as the count that queued it was; a read
+    // that finds every byte there is the recovery, below.)
+    if missing_precheck_skips(late.tries) {
+        let still = missing_bytes(late.address, &late.shape.runs);
+        if still > 0 {
+            // Not counted as a read with pages not there: nothing was
+            // read, and counting every skip would inflate that counter
+            // several-fold for one texture. The arbiter reads are exempt
+            // from this pre-check and always re-read
+            // ([`missing_precheck_skips`]): the measure is a working-set
+            // approximation, and a committed-but-paged-out texture counts
+            // missing under it forever, so the re-read itself must decide
+            // regularly, in the slow lane as in the fast window.
+            if settle(Bytes::Read(None, 0)) {
+                schedule_missing_retry(late);
+            }
+            return;
+        }
+    }
     let footprints = late.shape.footprints(&late.hosted.desc);
+    let mut charge = PendingCharge(0);
     let memory = footprints.and_then(|f| {
         upload_then(
             f.total,
@@ -944,23 +1512,31 @@ fn read_late(late: &Late, by_drain: bool) {
             |q, cut| {
                 if !by_drain {
                     q.bytes += f.total;
+                    charge.0 = f.total;
                 }
                 cut
             },
         )
     });
     let (Some(f), Some((buffer, offset, at))) = (footprints, memory) else {
-        // No upload memory: the drain's turn, which goes without the copy.
-        settle(if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting });
+        // A worker that cannot stage leaves the first attempt for the drain.
+        // The drain may also run out of staging space: keep its exact content
+        // retry, even on an initial fill or immediately after allocation recovery.
+        // No layout is a different, non-recoverable case.
+        if settle(if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting })
+            && by_drain && footprints.is_some()
+        {
+            schedule_retry(late, RetryKind::Staging, crate::frame::current().saturating_add(32));
+        }
         return;
     };
     let mut hash = None;
     let reader = if by_drain { Reader::Drain } else { Reader::Thread };
-    let (detiled, _missing) = with_runs(late.address, late.shape.size, &late.shape.runs, reader, |tiled| {
+    let (detiled, missing) = with_runs(late.address, late.shape.size, &late.shape.runs, reader, |tiled| {
         if check_on() {
             hash = Some(hash_runs(tiled, &late.shape.runs));
         }
-        crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
+        crate::texture::detile_into(&late.shape.layout, tiled, at, f.total, &f.parts)
     });
     let counted = if by_drain { 0 } else { f.total };
     if !settle(Bytes::Read(detiled.then_some((buffer, offset)), counted)) {
@@ -968,10 +1544,17 @@ fn read_late(late: &Late, by_drain: bool) {
         add(READ_RELEASED, 1);
         return;
     }
+    // Bytes::Read now owns the reservation; release or the drain retires it.
+    charge.0 = 0;
     #[cfg(feature = "diagnostics")]
     add(if by_drain { DRAIN_READ_US } else { LATE_US }, began.elapsed().as_micros() as u64);
     if !detiled {
         add(NOT_DETILED, 1);
+        // Pages not there are still not there: a detile failure must
+        // not silently end the missing-page retry chain.
+        if missing > 0 {
+            schedule_missing_retry(late);
+        }
         return;
     }
     add(if by_drain { BYTES_AT_DRAIN } else { BYTES_AT_EVENT }, f.total);
@@ -979,9 +1562,26 @@ fn read_late(late: &Late, by_drain: bool) {
         add(DEFERRED, 1);
     }
     #[cfg(feature = "diagnostics")]
-    late.hosted.read_for_copy(late.address, &late.shape, _missing);
-    // (Bytes not there are counted in diagnostics builds only.)
-    if hash.is_some() || _missing > 0 {
+    late.hosted.read_for_copy(late.address, &late.shape, missing);
+    // Pages that were not there were detiled as zeros and uploaded so:
+    // read again when they may have arrived, backed off through the
+    // fast reads and then at the slow lane's rate, instead of showing
+    // the zeros until a later event happens at the address. The retry's
+    // copy overwrites the whole texture in place; slots showing it need
+    // no making again. A retry that finds every byte there is the
+    // recovery.
+    if missing > 0 {
+        schedule_missing_retry(late);
+    } else if late.tries > 0 {
+        retry_count(R_MISSING_RECOVERED, 1);
+        if late.tries >= MISSING_READS_MAX {
+            retry_count(R_MISSING_SLOW_RECOVERED, 1);
+        }
+        if late.missing_since != 0 {
+            RETRY_MAX_AGE[1].fetch_max(crate::frame::current().saturating_sub(late.missing_since), Relaxed);
+        }
+    }
+    if hash.is_some() || missing > 0 {
         with_registry(|r| {
             if let Some(e) = r.entries.get_mut(&late.address)
                 && Arc::ptr_eq(&e.hosted, &late.hosted)
@@ -992,7 +1592,7 @@ fn read_late(late: &Late, by_drain: bool) {
                 #[cfg(feature = "diagnostics")]
                 {
                     let serial = e.serial;
-                    not_there(r, (late.address, serial), &late.shape, _missing, by_drain, crate::frame::current());
+                    not_there(r, (late.address, serial), &late.shape, missing, by_drain, crate::frame::current());
                 }
             }
         });
@@ -1009,11 +1609,24 @@ fn read_texture_kept(late: &Late) {
     if read.is_err() {
         abandon_read(&mut late.state());
         late.settled.notify_all();
+        // A panicked read must not be the texture's final state either:
+        // queue it again at a backed-off due frame (never sooner than
+        // 64 frames, so a read that panics every time is a slow-lane
+        // trickle, not a spin). The entry still decides at the retry
+        // whether the memory is its to read.
+        retry_count(R_PANIC_REQUEUED, 1);
+        let alloc = late.hosted.made().is_none();
+        let delay = if alloc {
+            alloc_retry_delay(late.hosted.attempts.load(Relaxed).max(1))
+        } else {
+            missing_retry_delay(late.tries)
+        };
+        schedule_retry(late, if alloc { RetryKind::Allocation } else { RetryKind::Staging }, crate::frame::current().saturating_add(delay.max(64)));
         static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
             tracing::error!(
                 address = format_args!("{:#x}", late.address),
-                "texture events: the texture thread's read panicked; that texture goes without its copy (said once)"
+                "texture events: the texture thread's read panicked; that texture is queued again backed off (said once)"
             );
         }
     }
@@ -1045,27 +1658,53 @@ mod abandon_read_tests {
 }
 
 /// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
+/// the thread the drain reads it. The thread's queue is two lanes: an
+/// upload whose texture has never been drained (its first fill, needed
+/// before any slot can show it) goes ahead of refills of textures
+/// already showing, which keep their order among themselves, so a
+/// needed-now texture does not wait behind a cluster of refills for its
+/// detile. Nothing is reordered within a texture: its first fill is
+/// urgent and its refills are not, so they stay behind it.
 fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
+    type Work = std::sync::Arc<(Mutex<std::collections::VecDeque<Arc<Late>>>, std::sync::Condvar)>;
+    static THREAD: OnceLock<Option<Work>> = OnceLock::new();
     let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
+        let work: Work = std::sync::Arc::new((Mutex::new(std::collections::VecDeque::new()), std::sync::Condvar::new()));
+        let run = work.clone();
+        let spawned = std::thread::Builder::new().name("larp-textures".into()).spawn(move || {
             crate::host::frame_thread();
-            for late in receive {
+            loop {
+                let late = {
+                    let mut queue = run.0.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if let Some(late) = queue.pop_front() {
+                            break late;
+                        }
+                        queue = run.1.wait(queue).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
                 read_texture_kept(&late);
             }
-        };
-        match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
+        });
+        match spawned {
+            Ok(_) => Some(work),
             Err(e) => {
                 tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
                 None
             }
         }
     });
-    if let Some(send) = thread {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
+    if let Some(work) = thread {
+        let mut queue = work.0.lock().unwrap_or_else(|e| e.into_inner());
+        if late.urgent() {
+            // Behind the urgent uploads already waiting, ahead of refills.
+            let at = queue.iter().position(|waiting| !waiting.urgent()).unwrap_or(queue.len());
+            queue.insert(at, late.clone());
+        } else {
+            queue.push_back(late.clone());
+        }
+        drop(queue);
+        work.1.notify_one();
     }
 }
 
@@ -1089,6 +1728,118 @@ struct Queue {
     /// Uploads into title texture objects' host copies (the video planes),
     /// in event order, their bytes taken at the event ([`take_objects`]).
     objects: Vec<ObjectUpload>,
+    /// Uploads to read again at a frame ([`Retry`]): a host texture the
+    /// host had no memory for yet, or pages that were not there. Taken
+    /// by [`take`] when due, if the entry is still the registry's.
+    retries: Vec<Retry>,
+
+}
+
+/// An upload to read again: why, and the frame it is due. It holds no
+/// upload bytes: the bytes are read from title memory again then, as an
+/// event's are, so a retry costs nothing while it waits and shows the
+/// memory as it stands when the pages or the space have arrived.
+struct Retry {
+    hosted: Arc<Hosted>,
+    shape: Arc<Shape>,
+    address: u64,
+    /// The host texture could not be made (else: pages were not there).
+    alloc: bool,
+    /// Missing-page reads already made of it ([`Late::tries`]).
+    tries: u32,
+    due: u64,
+    /// The frame the failure this retry answers first showed (0:
+    /// unknown), for the retry line's oldest-waiting age.
+    since: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RetryKind { Allocation, Pages, Staging }
+
+impl Retry {
+    fn merge(&mut self, other: &Self) {
+        self.due = self.due.min(other.due);
+        self.alloc |= other.alloc;
+        self.tries = self.tries.max(other.tries);
+        if self.since == 0 || (other.since != 0 && other.since < self.since) {
+            self.since = other.since;
+        }
+    }
+}
+/// Merge retries of the same live resource. A full queue leaves the exact
+/// retry on its registry entry, to be replayed when there is room.
+fn schedule_retry(late: &Late, kind: RetryKind, due: u64) {
+    let alloc = kind == RetryKind::Allocation;
+    // Missing-page retries are staggered by address, as allocation
+    // retries are by description: a streaming burst's pages do not all
+    // come due in one frame. (An allocation retry's due already carries
+    // its stagger from `Hosted::texture`.)
+    let due = if alloc { due } else { due.saturating_add(stagger(late.address ^ u64::from(late.tries), 16)) };
+    let since = if alloc {
+        let first = late.hosted.first_refused.load(Relaxed);
+        if first == u64::MAX { crate::frame::current() } else { first }
+    } else if late.missing_since != 0 {
+        late.missing_since
+    } else {
+        crate::frame::current()
+    };
+    let retry = Retry {
+        hosted: late.hosted.clone(), shape: late.shape.clone(), address: late.address,
+        alloc, tries: late.tries.saturating_add(u32::from(kind == RetryKind::Pages)), due, since,
+    };
+    // Registry -> queue is also the release order. Never resurrect stale
+    // retries or publish an overflow flag without its recoverable record.
+    with_registry(|r| {
+        let Some(e) = r.entries.get_mut(&late.address).filter(|e| Arc::ptr_eq(&e.hosted, &late.hosted))
+            else { return };
+        with_queue(|q| {
+            if let Some(waiting) = q.retries.iter_mut()
+                .find(|v| v.address == late.address && Arc::ptr_eq(&v.hosted, &late.hosted)) {
+                waiting.merge(&retry);
+            } else if q.retries.len() < RETRY_BOUND {
+                let mut retry = retry;
+                if let Some(old) = e.overflow_retry.take() { retry.merge(&old); }
+                q.retries.push(retry);
+                if kind == RetryKind::Pages { retry_count(R_MISSING_QUEUED, 1); }
+            } else {
+                if let Some(old) = &mut e.overflow_retry { old.merge(&retry); }
+                else { e.overflow_retry = Some(Box::new(retry)); }
+                retry_count(R_DROPPED, 1);
+                retry_count(R_OVERFLOW, 1);
+                OVERFLOW_PENDING.store(true, Relaxed);
+            }
+        });
+    });
+}
+
+/// Requeues overflow records with their original generation, reason and
+/// deadline. No missing-page inference from an allocation or staging refusal.
+/// Drop with the entry on address reuse; only a bounded queue drains to I/O.
+fn rerequest_overflow() {
+    let frame = crate::frame::current();
+    let queued = with_queue(|q| q.retries.len());
+    if !rerequest_due(OVERFLOW_PENDING.load(Relaxed), queued, frame, NEXT_SWEEP.load(Relaxed)) {
+        return;
+    }
+    NEXT_SWEEP.store(frame.saturating_add(600), Relaxed);
+    // Only entries that actually overflowed are replayed. Scanning and
+    // publishing hold the same registry -> queue order as schedule/release.
+    with_registry(|r| with_queue(|q| {
+        OVERFLOW_PENDING.store(false, Relaxed);
+        let mut n = 0;
+        for (&address, e) in &mut r.entries {
+            if e.overflow_retry.is_none() { continue; }
+            if q.retries.len() >= RETRY_BOUND {
+                OVERFLOW_PENDING.store(true, Relaxed);
+                break;
+            }
+            let mut retry = *e.overflow_retry.take().unwrap();
+            retry.due = retry.due.max(frame.saturating_add(stagger(address, 300)));
+            q.retries.push(retry);
+            n += 1;
+        }
+        if n != 0 { retry_count(R_REREQUESTED, n); }
+    }));
 }
 // SAFETY: D3D12 objects are free-threaded; the arena's mapping is written
 // only by the thread that cut the piece.
@@ -1225,12 +1976,24 @@ enum Reader {
     Check,
 }
 
+/// The bytes of `runs` at `address` that are not there, by 64 KiB block
+/// (`crate::texture::mapped_bytes`): a measure of how much has arrived,
+/// not a promise that every byte can be read.
+fn missing_bytes(address: u64, runs: &[(u64, u64)]) -> u64 {
+    runs.iter()
+        .map(|&(at, len)| len.saturating_sub(crate::texture::mapped_bytes((address + at) as *const u8, len as usize)))
+        .sum()
+}
+
 /// `f` with `size` bytes from `address` of which only the pieces `runs`
 /// (offset, length) are read from title memory (pages not there read as
 /// zeros; counted by `reader`); the bytes between them are whatever this
-/// thread's buffer held, and nothing may look at them. Also returns, in
-/// diagnostics builds, the bytes of the runs that were not there (by
-/// 64 KiB block, `crate::texture::mapped_bytes`; 0 in other builds).
+/// thread's buffer held, and nothing may look at them. Also returns the
+/// bytes of the runs that were not there ([`missing_bytes`]), in every
+/// build: counted in release too, and a placed texture's read is retried
+/// for them ([`read_late`]). The measure is asked only of a piece the
+/// read already found not all there, so a read that succeeds pays
+/// nothing for it.
 fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, f: impl FnOnce(&[u8]) -> R) -> (R, u64) {
     READ.with(|read| {
         let mut read = read.borrow_mut();
@@ -1238,7 +2001,6 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
             read.resize(size, 0);
         }
         let bytes = &mut read[..size];
-        #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]
         let mut missing = 0;
         for &(at, len) in runs {
             let (at, len) = (at as usize, len as usize);
@@ -1246,18 +2008,37 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
             let from = address + at as u64;
             if !crate::host::read_title(from as *const u8, piece) {
                 add(UNREADABLE + reader as usize, 1);
-                #[cfg(feature = "diagnostics")]
-                {
-                    missing += (len as u64).saturating_sub(crate::texture::mapped_bytes(from as *const u8, len));
-                }
+                missing += failed_read_estimate(len as u64, crate::texture::mapped_bytes(from as *const u8, len));
                 // The piecewise copy skips what is not there: zeros first,
                 // not the bytes of an earlier read of this thread's.
                 piece.fill(0);
                 crate::host::copy_mapped(piece.as_mut_ptr(), from as *const u8, len, false);
             }
         }
+        #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+        let counted = {
+            #[cfg(feature = "diagnostics")]
+            {
+                !matches!(reader, Reader::Check)
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                true
+            }
+        };
+        if missing > 0 && counted {
+            retry_count(R_MISSING_READS, 1);
+            retry_count(R_MISSING_BYTES, missing);
+        }
         (f(bytes), missing)
     })
+}
+
+/// A failed whole read is not a clean fill. The working-set estimate samples
+/// one page per 64 KiB, so it may miss an interior hole. Keep the retry alive
+/// until an actual whole read succeeds; 1 is a lower bound, not page coverage.
+fn failed_read_estimate(len: u64, sampled_mapped: u64) -> u64 {
+    if len == 0 { 0 } else { len.saturating_sub(sampled_mapped).max(1) }
 }
 
 /// Diagnostics: the levels an entry shows were not all there at its read
@@ -1476,6 +2257,7 @@ pub(crate) fn placed(view: &View) {
                     kind,
                     shape: shape.clone(),
                     hosted: hosted.clone(),
+                    overflow_retry: None,
                     hash,
                     frame,
                     #[cfg(feature = "diagnostics")]
@@ -1490,6 +2272,8 @@ pub(crate) fn placed(view: &View) {
             && Arc::ptr_eq(&e.hosted, &hosted)
         {
             (e.hash, e.frame, e.serial, e.kind) = (hash, frame, serial, kind);
+            // A fresh event's read decides again whether pages are there.
+            e.overflow_retry = None;
             #[cfg(feature = "diagnostics")]
             {
                 e.chain = chain;
@@ -1744,8 +2528,25 @@ fn from_level(w: &mut [u32; 10], base: u32, held: u32, levels: u32) -> bool {
 /// The title slot at `handle`, noted by [`hold`] as showing the texture it
 /// judged, was not made of it (the host had no memory for it, or the view
 /// does not fit it): it reads null and shows no texture of the registry.
-pub(crate) fn unshown(handle: u64) {
-    with_registry(|r| r.forget_slot(handle));
+/// Where the texture could not be made yet and a retry is still to come,
+/// the slot is noted by its entry's address and made again at the drain
+/// that sends the retry's copy ([`take`]); without that the copy would
+/// land in a texture no slot shows, and the slot would read null until
+/// the title wrote it again.
+pub(crate) fn unshown(handle: u64, refused: Option<Weak<Hosted>>) {
+    with_registry(|r| {
+        // Remember the actual failed make, not whether it is still unmade
+        // now. A worker can make and even finish the same texture here.
+        let note = refused.and_then(|generation| {
+            let shown = r.by_handle.get(&handle)?;
+            Some((shown.address, generation))
+        });
+        r.forget_slot(handle);
+        if let Some((address, hosted)) = note {
+            r.retry_mirrors.note(handle, address, hosted);
+            MIRRORS_PENDING.store(true, Relaxed);
+        }
+    });
 }
 
 /// The title slot at `handle` shows no texture of the registry any more.
@@ -2738,6 +3539,7 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
             kind: LEVELS,
             shape,
             hosted,
+            overflow_retry: None,
             hash: None,
             frame,
             #[cfg(feature = "diagnostics")]
@@ -2825,6 +3627,7 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
     // whether or not the registry has an entry there.
     crate::descriptor::stage::left(start, end);
     with_registry(|r| {
+        r.retry_mirrors.release(start, end);
         let gone: Vec<u64> = r.entries.range(start..end).map(|(a, _)| *a).collect();
         for a in &gone {
             r.remove_entry(*a);
@@ -2861,6 +3664,11 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
             }
             q.bytes = q.bytes.saturating_sub(freed);
             q.unbind.extend(unbind);
+            // A retry of memory that is gone must not read it again: its
+            // entry has left, and the address may be another texture's.
+            let waiting = q.retries.len();
+            q.retries.retain(|r| !(start..end).contains(&r.address));
+            retry_count(R_DROPPED, (waiting - q.retries.len()) as u64);
         });
         gone.len() as u64
     })
@@ -3428,6 +4236,100 @@ fn feed(address: u64, found: Vec<crate::resource::AtAddress>, fill: Fill, counts
     uploaded
 }
 
+/// Visit destinations in event order. Only a *successful* stage can be
+/// shared with the immediately following matching destination. A failed
+/// stage is never memoised; the next allocation/read still gets its turn.
+/// Storage lives only inside this call, scoped to one immutable CPU snapshot.
+fn stage_event<J, S: Clone>(
+    jobs: Vec<J>,
+    share: bool,
+    same: impl Fn(&J, &J) -> bool,
+    mut stage: impl FnMut(&J) -> Option<S>,
+    mut publish: impl FnMut(J, S),
+) {
+    if !share {
+        for job in jobs {
+            if let Some(staged) = stage(&job) {
+                publish(job, staged);
+            }
+        }
+        return;
+    }
+    let mut reuse = None;
+    let mut jobs = jobs.into_iter().peekable();
+    while let Some(job) = jobs.next() {
+        let Some(staged) = reuse.take().or_else(|| stage(&job)) else { continue };
+        if jobs.peek().is_some_and(|next| same(&job, next)) {
+            reuse = Some(staged.clone());
+        }
+        publish(job, staged);
+    }
+}
+
+/// Every input and output coordinate must agree, not merely the address,
+/// texture format, title resource pointer, mip count, or hash.
+fn same_object_stage(
+    a: &larp_formats::texture::Layout,
+    b: &larp_formats::texture::Layout,
+    af: &Footprints,
+    bf: &Footprints,
+) -> bool {
+    af.total == bf.total
+        && af.subresources == bf.subresources
+        && a == b
+        && af.parts.len() == bf.parts.len()
+        && af.parts.iter().zip(&bf.parts).all(|(x, y)| {
+            let (xf, yf) = (&x.footprint.Footprint, &y.footprint.Footprint);
+            // A detile may have produced fewer bytes than an unusual host copy
+            // consumes. Separate allocations can contain different old bytes
+            // there. Never fan out unless all copied payload is initialised.
+            let Some(m) = a.mips.get(x.mip as usize) else { return false };
+            m.height == x.rows
+                && m.depth == xf.Depth
+                && u64::from(m.width) * u64::from(a.desc.element_bytes) == x.row_bytes
+                && x.mip == y.mip
+                && x.slice == y.slice
+                && x.rows == y.rows
+                && x.row_bytes == y.row_bytes
+                && x.footprint.Offset == y.footprint.Offset
+                && xf.Format == yf.Format
+                && xf.Width == yf.Width
+                && xf.Height == yf.Height
+                && xf.Depth == yf.Depth
+                && xf.RowPitch == yf.RowPitch
+        })
+}
+
+#[cfg(test)]
+mod stage_event_tests {
+    use super::stage_event;
+
+    #[test]
+    fn adjacent_success_only_and_publication_order() {
+        let mut tried = Vec::new();
+        let mut out = Vec::new();
+        stage_event(
+            vec![(0, 1), (1, 1), (2, 1), (3, 2), (4, 1)],
+            true,
+            |a, b| a.1 == b.1,
+            |&(i, _)| { tried.push(i); (i != 0).then_some(i) },
+            |(i, _), staged| out.push((i, staged)),
+        );
+        assert_eq!(tried, [0, 1, 3, 4]);
+        assert_eq!(out, [(1, 1), (2, 1), (3, 3), (4, 4)]);
+    }
+
+    #[test]
+    fn disabled_never_compares_or_reuses_and_failure_gets_another_try() {
+        let mut n = 0;
+        let mut out = Vec::new();
+        stage_event(vec![1, 1, 1], false, |_, _| panic!("disabled"), |_| {
+            n += 1; (n > 1).then_some(n)
+        }, |_, staged| out.push(staged));
+        assert_eq!(out, [2, 3]);
+    }
+}
+
 /// [`feed`] of the textures that have a host copy; `unmade` takes those that
 /// have none.
 fn feed_made(
@@ -3481,13 +4383,14 @@ fn feed_made(
             None => (0, vec![(0, layout.size)]),
         };
         let cached = with_objects(|o| {
-            o.fed.get(&key).and_then(|f| f.footprints.iter().find(|(at, _)| *at == first).map(|(_, f)| f.clone()))
+            o.fed.get(&key).filter(|f| std::ptr::eq(f.host.as_ptr(), Arc::as_ptr(&host)))
+                .and_then(|f| f.footprints.iter().find(|(at, _)| *at == first).map(|(_, f)| f.clone()))
         });
         let footprints = cached.or_else(|| {
             // SAFETY: a live resource.
             let f = Arc::new(footprints(&unsafe { host.texture.GetDesc() }, first, 0)?);
             with_objects(|o| {
-                if let Some(fed) = o.fed.get_mut(&key) {
+                if let Some(fed) = o.fed.get_mut(&key).filter(|f| std::ptr::eq(f.host.as_ptr(), Arc::as_ptr(&host))) {
                     fed.footprints.push((first, f.clone()));
                 }
             });
@@ -3511,37 +4414,61 @@ fn feed_made(
         if check_on() {
             hash = Some(hash_runs(tiled, &runs));
         }
-        for (resource, kind, host, layout, f, _) in jobs {
-            // A host copy fed already that misses an event keeps the last
-            // one's contents: counted apart.
-            let Some((buffer, offset, data)) = upload_then(f.total, |_| true, |_, cut| cut) else {
-                add(if host.fed() { EVENT_LOST } else { counts.left + kind }, 1);
-                continue;
-            };
-            if !crate::texture::detile_into(&layout, &tiled[..layout.size as usize], data, &f.parts) {
-                add(NOT_DETILED, 1);
-                if host.fed() {
-                    add(EVENT_LOST, 1);
+        static SHARE: OnceLock<bool> = OnceLock::new();
+        let share = jobs.len() > 1 && crate::perf_flags::env_opt_in(
+            &SHARE, "LARP_TEXTURE_EVENT_FANOUT", "share exact adjacent object texture upload stages",
+        );
+        stage_event(
+            jobs,
+            share,
+            |a, b| {
+                if !same_object_stage(&a.3, &b.3, &a.4, &b.4) { return false; }
+                // The next destination will reuse this successful stage. The
+                // byte count is avoided upload work, not host or adapter VRAM.
+                static HITS: AtomicU64 = AtomicU64::new(0);
+                static BYTES: AtomicU64 = AtomicU64::new(0);
+                let bytes = BYTES.fetch_add(a.4.total, Relaxed).wrapping_add(a.4.total);
+                let hits = HITS.fetch_add(1, Relaxed).wrapping_add(1);
+                if hits.is_power_of_two() {
+                    tracing::info!(hits, bytes, "texture fan-out: immutable object upload stages reused (cumulative)");
                 }
-                continue;
-            }
-            let copies = f
-                .parts
-                .iter()
-                .zip(&f.subresources)
-                .map(|(p, &sub)| {
-                    let mut footprint = p.footprint;
-                    footprint.Offset += offset;
-                    (sub, footprint)
-                })
-                .collect();
-            add(counts.textures + kind, 1);
-            add(counts.bytes + kind, f.total);
-            // Queued before the host copy is said fed: a list that finds it
-            // fed is submitted after this upload's drain.
-            with_queue(|q| q.objects.push(ObjectUpload { host: host.clone(), buffer, copies }));
-            fed.push((resource, host));
-        }
+                true
+            },
+            |(_, kind, host, layout, f, _)| {
+                // A host copy fed already that misses an event keeps the last
+                // one's contents: counted apart.
+                let Some((buffer, offset, data)) = upload_then(f.total, |_| true, |_, cut| cut) else {
+                    add(if host.fed() { EVENT_LOST } else { counts.left + *kind }, 1);
+                    return None;
+                };
+                if !crate::texture::detile_into(layout, &tiled[..layout.size as usize], data, f.total, &f.parts) {
+                    add(NOT_DETILED, 1);
+                    if host.fed() {
+                        add(EVENT_LOST, 1);
+                    }
+                    return None;
+                }
+                Some((buffer, offset))
+            },
+            |(resource, kind, host, _, f, _), (buffer, offset)| {
+                let copies = f
+                    .parts
+                    .iter()
+                    .zip(&f.subresources)
+                    .map(|(p, &sub)| {
+                        let mut footprint = p.footprint;
+                        footprint.Offset += offset;
+                        (sub, footprint)
+                    })
+                    .collect();
+                add(counts.textures + kind, 1);
+                add(counts.bytes + kind, f.total);
+                // Queued before the host copy is said fed: a list that finds it
+                // fed is submitted after this upload's drain.
+                with_queue(|q| q.objects.push(ObjectUpload { host: host.clone(), buffer, copies }));
+                fed.push((resource, host));
+            },
+        );
     });
     let uploaded = fed.len();
     if uploaded == 0 {
@@ -3826,6 +4753,9 @@ pub(crate) struct Drained {
 type Batch = (Vec<Pending>, Vec<u64>, Vec<(u64, Arc<Hosted>)>);
 
 impl Queue {
+    /// The whole queue at once: what the budgeted drain replaced
+    /// ([`Queue::take_selected`]), kept for its tests.
+    #[cfg(test)]
     fn drain_events(&mut self) -> Option<Batch> {
         if self.uploads.is_empty() && self.mirrors.is_empty() && self.unbind.is_empty() {
             return None;
@@ -3835,19 +4765,353 @@ impl Queue {
     }
 
     /// The uploads that wait and whose bytes are not read yet.
+    #[cfg(test)]
     fn unread(&self) -> Vec<Arc<Late>> {
         let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
         self.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
     }
+
+    /// Takes the uploads named by `chosen` (by identity, in queue order)
+    /// and every mirror and unbind waiting, leaving the rest queued for
+    /// a later drain: the budgeted drain's extraction ([`take`]). The
+    /// upload bytes counted against [`BOUND`] leave with the uploads
+    /// that held them; a deferred upload keeps its count, and a release
+    /// still finds it here and drops it.
+    fn take_selected(&mut self, chosen: &[Arc<Late>]) -> Option<Batch> {
+        if chosen.is_empty() && self.mirrors.is_empty() && self.unbind.is_empty() {
+            return None;
+        }
+        // Preserve FIFO by iterating the live queue, not the selection. For
+        // large batches use pointer identities to avoid an O(n*k) search in
+        // this locked section. Keep the usual tiny selection allocation-free.
+        let index = (chosen.len() > 8).then(|| chosen.iter().map(Arc::as_ptr)
+            .collect::<std::collections::HashSet<_>>());
+        let mut taken = Vec::new();
+        let mut kept = Vec::new();
+        for pending in std::mem::take(&mut self.uploads) {
+            let selected = match &index {
+                Some(index) => index.contains(&Arc::as_ptr(&pending.late)),
+                None => chosen.iter().any(|late| Arc::ptr_eq(late, &pending.late)),
+            };
+            if selected {
+                if let Bytes::Read(_, counted) = &*pending.late.state() {
+                    self.bytes = self.bytes.saturating_sub(*counted);
+                }
+                taken.push(pending);
+            } else {
+                kept.push(pending);
+            }
+        }
+        self.uploads = kept;
+        Some((
+            taken,
+            std::mem::take(&mut self.mirrors),
+            std::mem::take(&mut self.unbind),
+        ))
+    }
+}
+
+/// One queued upload as the drain's budget sees it ([`select_drain`]).
+#[derive(Clone, Copy)]
+struct DrainItem {
+    /// Its texture has never been drained: a first fill, needed before
+    /// any slot can show it. Never deferred and not charged to the
+    /// budget (see [`take`]).
+    urgent: bool,
+    /// The bytes its read/detile and copy move (0 when already dropped
+    /// or read with no copy).
+    bytes: u64,
+    /// What it charges the byte budget: its bytes while unread, but an
+    /// already-read refill costs the drain only recording its copy, so
+    /// it charges at most 256 KiB however large it is.
+    charge: u64,
+    /// Its texture, by identity: uploads of one texture drain in order.
+    hosted: usize,
+
+}
+
+/// Which of a snapshot of queued uploads this drain takes, in queue
+/// order, under a byte budget for the non-urgent ones. Urgent uploads
+/// always go. A non-urgent upload goes if it fits the budget left, or
+/// if no non-urgent upload has gone yet (progress: an upload larger
+/// than the whole budget still drains, alone, rather than wait
+/// forever; it is then the oldest deferred upload at the next drain).
+/// One that does not fit waits, and so does every later upload of the
+/// same texture (a later copy must not be overwritten by an earlier
+/// one draining after it); a later smaller upload of another texture
+/// may still fit. If any upload of a texture is urgent, all of them
+/// are: an earlier refill must not be left behind its own first fill.
+/// A count budget bounds the plain uploads taken however small (each
+/// still costs a copy recorded on the submission thread). A zero
+/// budget is no budget.
+fn select_drain(items: &[DrainItem], byte_budget: u64, count_budget: usize) -> Vec<bool> {
+    let urgent_hosted: std::collections::BTreeSet<usize> = items
+        .iter()
+        .filter(|item| item.urgent)
+        .map(|item| item.hosted)
+        .collect();
+    let mut deferred_hosted = std::collections::BTreeSet::new();
+    let mut spent = 0u64;
+    let mut taken_plain = 0usize;
+    let mut any_plain = false;
+    items
+        .iter()
+        .map(|item| {
+            if item.urgent || urgent_hosted.contains(&item.hosted) {
+                return true;
+            }
+            if deferred_hosted.contains(&item.hosted) {
+                return false;
+            }
+            if !any_plain
+                || ((byte_budget == 0 || spent.saturating_add(item.charge) <= byte_budget)
+                    && (count_budget == 0 || taken_plain < count_budget))
+            {
+                spent = spent.saturating_add(item.charge);
+                taken_plain += 1;
+                any_plain = true;
+                true
+            } else {
+                deferred_hosted.insert(item.hosted);
+                false
+            }
+        })
+        .collect()
+}
+
+/// The drain's budgets ([`take`]): refill bytes per drain
+/// (`LARP_DRAIN_BUDGET_MB`, default 16), microseconds spent reading
+/// refills on the submission thread (`LARP_DRAIN_BUDGET_US`, default
+/// 3000) and plain uploads per drain (`LARP_DRAIN_BUDGET_COUNT`,
+/// default 256). Each at 0 is unbounded; all of them at 0 is the old
+/// drain-everything behaviour, arrivals chased included, for an A/B.
+fn drain_budgets() -> (u64, u64, usize) {
+    static BUDGETS: OnceLock<(u64, u64, usize)> = OnceLock::new();
+    *BUDGETS.get_or_init(|| {
+        let asked = |name: &str, default: u64, most: u64| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(default)
+                .min(most)
+        };
+        (
+            asked("LARP_DRAIN_BUDGET_MB", 16, 1024) << 20,
+            asked("LARP_DRAIN_BUDGET_US", 3000, 1_000_000),
+            asked("LARP_DRAIN_BUDGET_COUNT", 256, 100_000) as usize,
+        )
+    })
 }
 
 #[cfg(test)]
 mod drain_tests;
 
+mod retry_mirrors;
+
+/// Retries due in this frame ([`Retry`]) become uploads again, ahead of
+/// the drain that takes them: read by the texture thread or by that
+/// drain, copied ahead of its submission, and the slots made null for a
+/// texture that could not be made are made again after its copy (the
+/// drain's mirrors). One whose entry has left or been replaced is
+/// dropped and counted: its address may be another texture's now, and
+/// reading it would upload that texture's bytes into this one's.
+/// Retries released to one drain, and their shapes' bytes: a recovery
+/// burst is spread over drains instead of landing as one re-read/detile/
+/// upload cluster. At least one is always released, however large, so a
+/// single huge texture cannot wait for a budget it can never fit. The
+/// rest stay waiting, counted in the retry line. At the merge with a
+/// budgeted drain these are non-urgent refills under that budget, never
+/// urgent work.
+const RETRY_RELEASE_COUNT: usize = 16;
+const RETRY_RELEASE_BYTES: u64 = 16 << 20;
+
+/// The bounded FIFO prefix that fits, with one oversized item always allowed.
+fn retry_release_prefix(sizes: &[u64]) -> usize {
+    let mut used = 0u64;
+    let mut n = 0;
+    for &bytes in sizes.iter().take(RETRY_RELEASE_COUNT) {
+        if n != 0 && used.saturating_add(bytes) > RETRY_RELEASE_BYTES {
+            break;
+        }
+        used = used.saturating_add(bytes);
+        n += 1;
+    }
+    n
+}
+
+static MIRRORS_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Check only a bounded number per drain. Recover by current Hosted identity,
+/// never by a possibly recycled address. A queued mip generation must become
+/// the visible entry first. Publishing work and retiring the memory both take
+/// registry -> queue, in that order. mirror_now re-reads the current descriptor.
+fn poll_retry_mirrors() {
+    if !MIRRORS_PENDING.load(Relaxed) {
+        return;
+    }
+    use retry_mirrors::Status::*;
+    with_registry(|r| {
+        let (entries, waiting) = (&r.entries, &r.waiting);
+        let ready = r.retry_mirrors.poll(256, |address, weak| {
+            let Some(h) = weak.upgrade() else { return Stale };
+            if entries.get(&address).is_some_and(|e| Arc::ptr_eq(&e.hosted, &h)) {
+                let data_sent = if crate::mips::is_handle(address) {
+                    h.sent.load(Relaxed) != 0
+                } else {
+                    h.content_copied.load(Relaxed)
+                };
+                if data_sent { Ready } else { Waiting }
+            } else if waiting.get(&address).is_some_and(|w| w.iter().any(|e| Arc::ptr_eq(&e.hosted, &h))) {
+                Waiting
+            } else {
+                Stale
+            }
+        });
+        MIRRORS_PENDING.store(!r.retry_mirrors.is_empty(), Relaxed);
+        if !ready.is_empty() {
+            with_queue(|q| q.mirrors.extend(ready));
+        }
+    });
+}
+
+fn requeue_due_retries() {
+    // Retries dropped over the bound are re-requested once there is
+    // room; the common drain has no overflow pending and pays one
+    // atomic load and a queue length for the check.
+    rerequest_overflow();
+    poll_retry_mirrors();
+    if with_queue(|q| q.retries.is_empty()) {
+        return;
+    }
+    let frame = crate::frame::current();
+    let due: Vec<Retry> = with_queue(|q| {
+        let (mut due, waiting): (Vec<Retry>, Vec<Retry>) =
+            std::mem::take(&mut q.retries).into_iter().partition(|r| r.due <= frame);
+        let mut sizes = [0; RETRY_RELEASE_COUNT];
+        let n = due.len().min(sizes.len());
+        for (size, item) in sizes[..n].iter_mut().zip(&due) {
+            *size = item.shape.size as u64;
+        }
+        let mut postponed = due.split_off(retry_release_prefix(&sizes[..n]));
+        postponed.extend(waiting);
+        q.retries = postponed;
+        due
+    });
+    for retry in due {
+        // Check identity AND enqueue under the registry lock. A release can
+        // either precede us, or cancel our queued read, never slip in between.
+        let late = with_registry(|r| {
+            if !r.entries.get(&retry.address).is_some_and(|e| Arc::ptr_eq(&e.hosted, &retry.hosted)) {
+                return None;
+            }
+            let mut late = Late::new_retry(retry.hosted.clone(), retry.shape.clone(), retry.address);
+            if let Some(l) = Arc::get_mut(&mut late) {
+                l.tries = retry.tries;
+                l.missing_since = retry.since;
+            }
+            retry.hosted.queued.fetch_add(1, Relaxed);
+            with_queue(|q| q.uploads.push(Pending { late: late.clone(), frame }));
+            Some(late)
+        });
+        let Some(late) = late else {
+            retry_count(R_DROPPED, 1);
+            continue;
+        };
+        send_late(&late);
+        told(retry.address);
+    }
+}
+
+/// The retry counts ([`RETRY_COUNTS`]) at info, in every build, about
+/// every 600 frames where one of them moved: a release log's answer to
+/// whether refused textures or missing pages are its pop-in, whether
+/// the retries recover them, and how long the pop-in lasted or has
+/// lasted so far.
+fn retry_line() {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let frame = crate::frame::current();
+    if frame < LAST.load(Relaxed) + 600 {
+        return;
+    }
+    LAST.store(frame, Relaxed);
+    let c: [u64; 14] = std::array::from_fn(|i| RETRY_COUNTS[i].load(Relaxed));
+    let refused = NOT_MADE.load(Relaxed);
+    let sum: u64 = c.iter().sum::<u64>() + refused;
+    if sum == SAID.swap(sum, Relaxed) {
+        return;
+    }
+    // Waiting now, of those in the slow lane, and how long the oldest
+    // has been null or showing zeros: the pop-in still on screen, aged.
+    let (waiting, slow_waiting, oldest) = with_queue(|q| {
+        let slow = q
+            .retries
+            .iter()
+            .filter(|r| {
+                if r.alloc {
+                    r.hosted.attempts.load(Relaxed) >= ALLOC_ATTEMPTS
+                } else {
+                    r.tries >= MISSING_READS_MAX
+                }
+            })
+            .count();
+        let oldest = q
+            .retries
+            .iter()
+            .filter(|r| r.since != 0)
+            .map(|r| frame.saturating_sub(r.since))
+            .max()
+            .unwrap_or(0);
+        (q.retries.len(), slow, oldest)
+    });
+    tracing::info!(
+        "texture retries since the start: host texture attempts refused {refused}, retried {}, recovered {} \
+         ({} from the slow lane, longest null {} frames); reads with pages not there {} ({:.1} MB of them), \
+         retries queued {}, recovered {} ({} from the slow lane, longest zeros {} frames); entered slow lane \
+         {} allocation, {} missing-page; dropped {}, of those over the bound {} and re-requested {}; \
+         re-queued after a panic {}; waiting now {waiting} ({slow_waiting} slow-lane, oldest {oldest} frames)",
+        c[R_ALLOC_RETRIED],
+        c[R_ALLOC_RECOVERED],
+        c[R_ALLOC_SLOW_RECOVERED],
+        RETRY_MAX_AGE[0].load(Relaxed),
+        c[R_MISSING_READS],
+        c[R_MISSING_BYTES] as f64 / 1e6,
+        c[R_MISSING_QUEUED],
+        c[R_MISSING_RECOVERED],
+        c[R_MISSING_SLOW_RECOVERED],
+        RETRY_MAX_AGE[1].load(Relaxed),
+        c[R_ALLOC_SLOW],
+        c[R_MISSING_SLOW],
+        c[R_DROPPED],
+        c[R_OVERFLOW],
+        c[R_REREQUESTED],
+        c[R_PANIC_REQUEUED],
+    );
+}
+
 /// What waits for the submission about to start (`Host::texture_send`):
 /// the uploads in event order, those that waited without bytes read and
 /// detiled now. None if nothing waits.
+///
+/// The drain works from a snapshot of the queue at its entry and under
+/// a budget ([`drain_budgets`], [`select_drain`]), so a streaming
+/// cluster that lands together cannot turn into one unbounded
+/// submission-thread stall: what does not fit stays queued for the
+/// next drain. Only refills of a texture already drained may wait:
+/// their slots go on showing the texture's current contents, so the
+/// cost is a later update, never an unfilled texture -- but a refill
+/// is often the higher mip the player is waiting to see, so what is
+/// traded is pop-in duration, and the A/B must measure mip
+/// shown-latency, not drain time alone. A first fill
+/// (never drained) is urgent and always goes, however large, and so
+/// does one that arrives while the drain reads: a slot made of it
+/// ([`hold`], the classes made at once) relies on its copy running
+/// ahead of the lists sent after the write, which deferring it past
+/// this submission would break. Refill arrivals during the drain are
+/// not chased; they are the next drain's snapshot.
 pub(crate) fn take() -> Option<Drained> {
+    requeue_due_retries();
+    retry_line();
     let _zone = larp_tracy::zone!("texture events: take for a submission");
     #[cfg(feature = "diagnostics")]
     {
@@ -3859,27 +5123,134 @@ pub(crate) fn take() -> Option<Drained> {
             mips::frame();
         }
     }
-    #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
-    // Every upload that waits has its bytes before it leaves the queue,
-    // where a release of its memory still finds it: the drain reads those
-    // the texture thread has not reached, and waits for the one it is in.
-    let (pending, mirrors, unbind) = loop {
-        let unread = with_queue(|q| q.unread());
-        for late in &unread {
-            read_late(late, true);
-        }
-        let taken = with_queue(|q| {
-            if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
-                return None;
-            }
-            Some(q.drain_events())
+    let (mut byte_budget, time_budget_us, count_budget) = drain_budgets();
+    // Backlog escalation: deferred refills hold counted upload bytes
+    // against `BOUND`, and a queue near it makes the texture thread
+    // refuse even first fills, pushing their reads onto this thread.
+    // A deep backlog therefore drains at four times the byte budget
+    // until it clears, rather than feed that loop.
+    if byte_budget > 0 && with_queue(|q| q.bytes) > BOUND / 2 {
+        byte_budget = byte_budget.saturating_mul(4);
+    }
+    let unbounded = byte_budget == 0 && time_budget_us == 0 && count_budget == 0;
+    let mut pending = Vec::new();
+    let mut mirrors = Vec::new();
+    let mut unbind = Vec::new();
+    let mut first_snapshot = true;
+    loop {
+        // The snapshot: every queued upload at entry; after that, only
+        // urgent arrivals.
+        let snapshot: Vec<(Arc<Late>, DrainItem)> = with_queue(|q| {
+            // A new first fill must take ALL predecessors on its texture,
+            // even if they were budget-deferred on the first pass of this drain.
+            let urgent_later = (!first_snapshot && !unbounded).then(|| {
+                q.uploads.iter().filter(|p| p.late.urgent())
+                    .map(|p| Arc::as_ptr(&p.late.hosted) as usize)
+                    .collect::<std::collections::BTreeSet<_>>()
+            });
+            q.uploads
+                .iter()
+                .filter(|p| urgent_later.as_ref().is_none_or(|set| set.contains(&(Arc::as_ptr(&p.late.hosted) as usize))))
+                .map(|p| {
+                    let (bytes, charge) = match &*p.late.state() {
+                        Bytes::Dropped | Bytes::Read(None, _) => (0, 0),
+                        Bytes::Read(Some(_), _) => {
+                            let bytes = p.late.shape.size as u64;
+                            (bytes, bytes.min(256 << 10))
+                        }
+                        _ => {
+                            let bytes = p.late.shape.size as u64;
+                            (bytes, bytes)
+                        }
+                    };
+                    let item = DrainItem {
+                        urgent: p.late.urgent(),
+                        bytes,
+                        charge,
+                        hosted: std::ptr::from_ref(&*p.late.hosted) as usize,
+                    };
+                    (p.late.clone(), item)
+                })
+                .collect()
         });
-        match taken {
-            Some(taken) => break taken?,
-            None => continue,
+        let items: Vec<DrainItem> = snapshot.iter().map(|(_, item)| *item).collect();
+        let selected = select_drain(&items, byte_budget, count_budget);
+        // As in [`select_drain`]: a texture with an urgent upload makes
+        // all its uploads urgent, for the time budget too.
+        let urgent_hosted: std::collections::BTreeSet<usize> = items
+            .iter()
+            .filter(|item| item.urgent)
+            .map(|item| item.hosted)
+            .collect();
+        let urgent = |item: &DrainItem| {
+            item.urgent || urgent_hosted.contains(&item.hosted)
+        };
+        // Read what the texture thread has not reached, urgent first.
+        // Past the time budget a refill not yet read waits for the next
+        // drain (the texture thread goes on with it meanwhile), and so
+        // do later uploads of its texture; one already read costs the
+        // drain only its copy and still goes.
+        let mut chosen: Vec<Arc<Late>> = Vec::new();
+        let mut deferred_hosted = std::collections::BTreeSet::new();
+        let mut read_plain = false;
+        let mut order: Vec<usize> = (0..snapshot.len()).filter(|&i| selected[i]).collect();
+        order.sort_by_key(|&i| !urgent(&items[i]));
+        for i in order {
+            let (late, item) = &snapshot[i];
+            if deferred_hosted.contains(&item.hosted) {
+                add(DRAIN_DEFERRED, 1);
+                add(DRAIN_DEFERRED_BYTES, item.bytes);
+                continue;
+            }
+            let unread = matches!(*late.state(), Bytes::Waiting | Bytes::Reading);
+            if unread && !urgent(item) {
+                if time_budget_us > 0
+                    && read_plain
+                    && began.elapsed().as_micros() as u64 > time_budget_us
+                {
+                    deferred_hosted.insert(item.hosted);
+                    add(DRAIN_DEFERRED, 1);
+                    add(DRAIN_DEFERRED_BYTES, item.bytes);
+                    continue;
+                }
+                read_plain = true;
+            }
+            if unread {
+                // Every chosen upload has its bytes before it leaves the
+                // queue, where a release of its memory still finds it:
+                // the drain reads those the texture thread has not
+                // reached, and waits for the one it is in.
+                read_late(late, true);
+            }
+            chosen.push(late.clone());
         }
-    };
+        for (i, (_, item)) in snapshot.iter().enumerate() {
+            if !selected[i] {
+                add(DRAIN_DEFERRED, 1);
+                add(DRAIN_DEFERRED_BYTES, item.bytes);
+            }
+        }
+        if let Some((taken, taken_mirrors, taken_unbind)) = with_queue(|q| q.take_selected(&chosen))
+        {
+            pending.extend(taken);
+            mirrors.extend(taken_mirrors);
+            unbind.extend(taken_unbind);
+        }
+        first_snapshot = false;
+        // Urgent arrivals while this drain read are taken now (above);
+        // refill arrivals wait for the next snapshot.
+        if !with_queue(|q| {
+            q.uploads
+                .iter()
+                .any(|p| unbounded || p.late.urgent())
+        }) {
+            break;
+        }
+    }
+    if pending.is_empty() && mirrors.is_empty() && unbind.is_empty() {
+        return None;
+    }
     add(DRAINS, 1);
     let mut uploads = Vec::with_capacity(pending.len());
     #[cfg(feature = "diagnostics")]
@@ -4326,7 +5697,11 @@ mod at {
     /// Of the slots made null at the end of a linger, those whose record
     /// names a mip handle the registry has a texture for (`super::nulled_naming`).
     pub(super) const NULLED_NAMING: usize = 169;
-    pub(super) const COUNTS: usize = 170;
+    /// Uploads the budgeted drain left queued for a later drain, and
+    /// their bytes ([`super::take`]).
+    pub(super) const DRAIN_DEFERRED: usize = 170;
+    pub(super) const DRAIN_DEFERRED_BYTES: usize = 171;
+    pub(super) const COUNTS: usize = 172;
 }
 use at::*;
 
@@ -4337,7 +5712,24 @@ fn add(i: usize, n: u64) {
     #[cfg(feature = "diagnostics")]
     FRAME[i].fetch_add(n, Relaxed);
     #[cfg(not(feature = "diagnostics"))]
-    let _ = (i, n, &FRAME);
+    let _ = &FRAME;
+    // Release subset (G4-25): missing bytes/pages, refusals, drains.
+    // The other ~160 counters stay diagnostics-only.
+    use larp_core::diag::C;
+    let c = match i {
+        REFUSED => Some(C::TexRefused),
+        NOT_DETILED => Some(C::TexNotDetiled),
+        MISSING_READS => Some(C::TexMissingReads),
+        MISSING_BYTES => Some(C::TexMissingBytes),
+        NO_MEMORY => Some(C::TexNoMemoryViews),
+        DRAINS => Some(C::TexDrains),
+        DRAIN_US => Some(C::TexDrainUs),
+        BYTES_AT_EVENT | BYTES_AT_DRAIN => Some(C::TexDetileBytes),
+        _ => None,
+    };
+    if let Some(c) = c {
+        larp_core::diag::add(c, n);
+    }
 }
 
 /// A slot showing a released texture was made null (`Host::texture_send`).
@@ -4410,7 +5802,7 @@ pub(crate) fn report(frames: f64) {
         per(NO_MEMORY),
     );
     tracing::debug!(
-        "  texture events per frame: drains {:.2} ({:.1} subresource copies, {:.2} ms); records made with no host \
+        "  texture events per frame: drains {:.2} ({:.1} subresource copies, {:.2} ms; {:.1} refill uploads, {:.1} MB, left for a later drain by its budget); records made with no host \
          texture: another description {:.1}, no entry {:.1} (expected 0 in a settled frame), a mip handle with no \
          texture yet (its creation view) {:.1} (null by design, not counted with them); views of another first level, clamped to the levels held \
          {:.1}; events naming memory an entry of another start holds {:.2}, writes of ours into an entry's range \
@@ -4418,6 +5810,8 @@ pub(crate) fn report(frames: f64) {
         per(DRAINS),
         per(COPIES),
         c[DRAIN_US] as f64 / 1e3 / frames,
+        per(DRAIN_DEFERRED),
+        mb(DRAIN_DEFERRED_BYTES),
         per(NO_TEXTURE_OTHER),
         per(NO_TEXTURE_NONE),
         per(CREATION_NULL),
@@ -4528,7 +5922,7 @@ pub(crate) fn report(frames: f64) {
          KiB/1/4 MiB/more: {by_size}), {waiting} uploads waiting ({mb_waiting:.1} MB); since \
          the start host textures made by new address/other levels/another texture/a mip handle {}, retired {}; made \
          by who needed them \
-         first, the texture thread/a drain/a bind or copy making a slot {}, the host had no memory for {}, made with \
+         first, the texture thread/a drain/a bind or copy making a slot {}, attempts the host had no memory for {}, made with \
          another description than their footprints' {} (expected 0)",
         per(RELEASES),
         per(UNMAPS),

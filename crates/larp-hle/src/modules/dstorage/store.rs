@@ -255,6 +255,17 @@ fn write_all_at(file: &std::fs::File, mut bytes: &[u8], mut at: u64) -> std::io:
     Ok(())
 }
 
+/// A short/new header or a known different identity is incompatible. An
+/// unreadable header proves neither: leave both files alone for a later run.
+fn header_matches(expected: &[u8; HEADER as usize], read: impl FnOnce(&mut [u8]) -> std::io::Result<()>) -> std::io::Result<bool> {
+    let mut found = [0; HEADER as usize];
+    match read(&mut found) {
+        Ok(()) => Ok(&found == expected),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Opens the two files (emptied if another identity made them) and reads
 /// the index.
 fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
@@ -272,11 +283,11 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     let mut header = [0u8; HEADER as usize];
     header[..16].copy_from_slice(MAGIC);
     header[16..].copy_from_slice(&identity());
-    let ours = |file: &std::fs::File| {
-        let mut found = [0u8; HEADER as usize];
-        read_all_at(file, &mut found, 0).is_ok() && found == header
-    };
-    if !(ours(&data) && ours(&index)) {
+    // Check both, even if the first was definitely stale. An I/O error
+    // on either is not permission to truncate an existing store.
+    let data_ours = header_matches(&header, |out| read_all_at(&data, out, 0))?;
+    let index_ours = header_matches(&header, |out| read_all_at(&index, out, 0))?;
+    if !(data_ours && index_ours) {
         let had = data.metadata()?.len();
         data.set_len(0)?;
         index.set_len(0)?;
@@ -897,6 +908,18 @@ mod tests {
             key,
             path: file.path.clone(),
             bytes: Kept(payload),
+        }
+    }
+
+    #[test]
+    fn unknown_header_is_not_a_format_mismatch() {
+        let header = [7; HEADER as usize];
+        assert!(header_matches(&header, |out| { out.copy_from_slice(&header); Ok(()) }).unwrap());
+        assert!(!header_matches(&header, |_| Ok(())).unwrap());
+        use std::io::ErrorKind;
+        assert!(!header_matches(&header, |_| Err(ErrorKind::UnexpectedEof.into())).unwrap());
+        for kind in [ErrorKind::Interrupted, ErrorKind::PermissionDenied, ErrorKind::Other] {
+            assert_eq!(header_matches(&header, |_| Err(kind.into())).unwrap_err().kind(), kind);
         }
     }
 

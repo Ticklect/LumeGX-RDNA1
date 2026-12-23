@@ -78,6 +78,17 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
+/// The same under card pressure (`crate::cardmem` stage held-free,
+/// G3-01): an idle chunk is held-free card memory, and the 2 s is a
+/// reuse bet the card cannot afford while paging. Still not zero: a
+/// chunk whose user went a moment ago in the same burst is likely
+/// wanted again, and unmap/remap is queue work.
+const IDLE_PRESSED_US: u64 = 100_000;
+/// The most idle-chunk bytes unmapped in one [`send`] under pressure:
+/// the unmaps are queue operations ahead of a submission's lists, and
+/// a scene change can idle hundreds of MB at once. The rest stay
+/// queued for the next submission.
+const UNMAP_PRESSED_MOST: u64 = 64 << 20;
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -380,6 +391,11 @@ impl Span {
     pub(crate) fn chunks(&self) -> (u64, u32, u32) {
         (self.sparse.id, self.first, self.last)
     }
+    /// The bytes of the chunks it holds: what its drop gives back, for
+    /// the reaper's byte budget.
+    pub(crate) fn bytes(&self) -> u64 {
+        u64::from(self.last.saturating_sub(self.first).saturating_add(1)) * self.sparse.chunk
+    }
 }
 
 impl Drop for Span {
@@ -460,13 +476,37 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
+        let pressed = crate::cardmem::stage() >= crate::cardmem::Stage::HeldFree || crate::commitmem::tight();
+        let idle_us = if pressed { IDLE_PRESSED_US } else { IDLE_US };
+        let mut unmapped = 0u64;
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if at + idle_us > now {
+                break;
+            }
+            // Byte-capped under pressure (see `UNMAP_PRESSED_MOST`); a
+            // stale entry costs nothing and is always passed over.
+            let chunk = buffers
+                .get(&id)
+                .filter(|e| {
+                    !e.dead
+                        && e.chunks
+                            .get(&c)
+                            .is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at))
+                })
+                .map_or(0, |e| e.chunk);
+            if pressed && unmapped > 0 && unmapped.saturating_add(chunk) > UNMAP_PRESSED_MOST {
                 break;
             }
             idle.pop_front();
-            let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else { continue };
-            if !e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at)) {
+            unmapped = unmapped.saturating_add(chunk);
+            let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else {
+                continue;
+            };
+            if !e
+                .chunks
+                .get(&c)
+                .is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at))
+            {
                 continue;
             }
             let Some(k) = e.chunks.remove(&c) else { continue };

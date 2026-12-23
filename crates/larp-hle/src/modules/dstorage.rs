@@ -16,6 +16,15 @@
 //! it on its queue has finished, with the first failure (in queue order)
 //! since the previous status entry, or success.
 //!
+//! Large BCPack decodes are capped in flight (see [`LARGE_BCPACK`]): a
+//! cluster of them finishing together is a completion hitch on the frame
+//! threads and a burst of detiles behind it, so past the cap a worker
+//! takes the next eligible request (a small one, another queue's, or a
+//! high-priority queue's large one, which is the title's needed-now lane
+//! and bypasses the cap) instead of starting another large decode. A
+//! large decode itself yields the processor every few thousand blocks
+//! (`larp_formats::bcpack::decode_chunked`), byte-identically.
+//!
 //! A BCPack request from a file is served from the decoded-result store
 //! when it holds the same request's bytes, and its decoded bytes are kept
 //! there when not ([`store`]); every other request is decoded.
@@ -253,7 +262,12 @@ extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     let effective = staging_override().unwrap_or_else(|| u64::from(size));
     tracing::debug!(requested = size, effective, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
-        scheduler.lock().staging = effective;
+        let mut lanes = scheduler.lock();
+        let previous = std::mem::replace(&mut lanes.staging, effective);
+        if effective > previous && lanes.starved {
+            // A queued read can now fit even without a new submit or a finish.
+            scheduler.work.notify_all();
+        }
     }
     S_OK
 }
@@ -457,6 +471,11 @@ type QueueRef = *const Instance<Queue>;
 
 /// Every queue's requests, run by a pool of workers.
 struct Scheduler {
+    /// Workers started for it, and whether they run below normal
+    /// ([`storage_workers_for`]); the large-decode cap derives from the
+    /// count.
+    workers: usize,
+    below_normal: bool,
     lanes: Mutex<Lanes>,
     /// Requests to start, or staging space freed.
     work: Condvar,
@@ -479,6 +498,20 @@ struct Lanes {
     /// Bytes of staging held by running requests, and the limit.
     staged: u64,
     staging: u64,
+    /// Large BCPack decodes running (urgent ones included), and the
+    /// most that may be running for another low/normal one to start
+    /// ([`LARGE_BCPACK`]).
+    large_running: usize,
+    large_cap: usize,
+    /// Destination bytes of the large decodes running, and the worker
+    /// count the urgent lane is bounded by.
+    large_bytes: u64,
+    workers: usize,
+    /// The oldest large front the cap has refused, and the front a
+    /// finish has reserved the next large start for: an urgent flood
+    /// cannot starve a capped front past one finish.
+    capped: Option<u64>,
+    reserved: Option<u64>,
     /// A start waited for staging space since the last finish.
     starved: bool,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
@@ -522,6 +555,9 @@ struct Job {
     /// Its destination ([`Command::Read`]), taken when it has run.
     into: Option<Destination>,
     staging: u64,
+    /// A large BCPack decode, counted against the cap until it finishes.
+    large: bool,
+    large_bytes: u64,
     queued: Stamp,
 }
 
@@ -535,7 +571,15 @@ fn scheduler() -> Option<&'static Scheduler> {
     static STARTED: std::sync::Once = std::sync::Once::new();
     let scheduler = SCHEDULER
         .get_or_init(|| {
+            let asked = std::env::var("LARP_DSTORAGE_WORKERS")
+                .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .map(|n| n.clamp(1, 64));
+            let (workers, below_normal) = storage_workers_for(larp_gpu::threadpol::usable_processors(), asked);
             Some(Scheduler {
+                workers,
+                below_normal,
                 lanes: Mutex::new(Lanes {
                     lanes: HashMap::new(),
                     destinations: Default::default(),
@@ -543,6 +587,12 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_seq: 0,
                     staged: 0,
                     staging: staging_override().unwrap_or(STAGING),
+                    large_running: 0,
+                    large_cap: large_cap_for(workers),
+                    large_bytes: 0,
+                    workers,
+                    capped: None,
+                    reserved: None,
                     starved: false,
                     clock: [0; 3],
                     now: 0,
@@ -554,12 +604,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let asked = std::env::var("LARP_DSTORAGE_WORKERS")
-            .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .map(|n| n.clamp(1, 64));
-        let (workers, below_normal) = storage_workers_for(larp_gpu::threadpol::usable_processors(), asked);
+        let (workers, below_normal) = (scheduler.workers, scheduler.below_normal);
         let started = (0..workers)
             .filter(|&i| {
                 std::thread::Builder::new()
@@ -576,6 +621,19 @@ fn scheduler() -> Option<&'static Scheduler> {
 }
 
 impl Scheduler {
+    fn wake_submitted(&self, new_reads: usize) {
+        // A status is resolved during submit or by a running read's finish;
+        // it is not a job. One new read usually needs only one sleeper.
+        // In the alternating experiment a particular sleeper may not be
+        // eligible to take work, so keep its original broadcast.
+        match new_reads {
+            0 | 1 if larp_gpu::storageworkers::counting() => self.work.notify_all(),
+            0 => (),
+            1 => self.work.notify_one(),
+            _ => self.work.notify_all(),
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -612,10 +670,12 @@ fn depth_now() -> (usize, usize) {
 /// On more than 12: 12 workers, below normal, so that a burst of reads leaves processors to the
 /// threads the frame waits for. One worker per processor took them all.
 fn storage_workers_for(logical: usize, asked: Option<usize>) -> (usize, bool) {
-    match (asked, logical.max(1)) {
-        (Some(asked), _) => (asked, false),
-        (None, logical @ ..=12) => (logical.min(4), false),
-        (None, _) => (12, true),
+    match asked {
+        Some(asked) => (asked, false),
+        None => {
+            let budget = larp_core::recording::thread_budget(logical);
+            (budget.dstorage_workers, budget.dstorage_below_normal)
+        }
     }
 }
 
@@ -642,6 +702,239 @@ fn asked_storage_workers_keep_their_count_and_normal_priority() {
     assert_eq!(storage_workers_for(32, Some(32)), (32, false));
     assert_eq!(storage_workers_for(32, Some(12)), (12, false));
     assert_eq!(storage_workers_for(8, Some(8)), (8, false));
+}
+
+#[cfg(test)]
+mod large_decode_tests {
+    use super::*;
+
+    fn request(options: u64, destination_size: u32) -> Request {
+        Request {
+            options,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size,
+            source: std::ptr::null(),
+            offset: 0,
+            source_size: destination_size,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        }
+    }
+
+    /// Lanes with one front request each: (priority, options, size).
+    fn fixture_lanes(cap: usize, fronts: &[(i8, u64, u32)]) -> Lanes {
+        let mut lanes = Lanes {
+            lanes: HashMap::new(),
+            destinations: Default::default(),
+            next_id: 0,
+            next_seq: 0,
+            staged: 0,
+            staging: STAGING,
+            large_running: 0,
+            large_cap: cap,
+            large_bytes: 0,
+            workers: 4,
+            capped: None,
+            reserved: None,
+            starved: false,
+            clock: [0; 3],
+            now: 0,
+            lane_now: [0; 3],
+        };
+        for (seq, &(priority, options, size)) in fronts.iter().enumerate() {
+            let mut lane = Lane::new(priority, 16);
+            lane.reads
+                .push_back((seq as u64, request(options, size), Stamp::now(), None));
+            lanes.lanes.insert(seq as u64, lane);
+        }
+        lanes
+    }
+
+    #[test]
+    fn only_large_bcpack_destinations_are_capped() {
+        assert!(large_bcpack(&request(7 << 1, LARGE_BCPACK)));
+        assert!(!large_bcpack(&request(7 << 1, LARGE_BCPACK - 1)));
+        assert!(!large_bcpack(&request(ZLIB, LARGE_BCPACK * 4)));
+        assert!(!large_bcpack(&request(0, LARGE_BCPACK * 4)));
+    }
+
+    #[test]
+    fn cap_holds_a_large_front_without_blocking_small_or_urgent() {
+        // Two normal large fronts, a normal small front, a high-priority
+        // large front; cap one large decode at a time.
+        let mut lanes = fixture_lanes(
+            1,
+            &[
+                (0, 7 << 1, LARGE_BCPACK),
+                (0, 7 << 1, LARGE_BCPACK),
+                (0, 7 << 1, 4096),
+                (1, 7 << 1, LARGE_BCPACK),
+            ],
+        );
+        let first = lanes.start().expect("first large starts");
+        assert!(first.large && first.seq == 0);
+        // The second large front is capped; the urgent large front
+        // (least virtual time, and past the cap) and then the small
+        // front run instead.
+        let second = lanes.start().expect("urgent large bypasses the cap");
+        assert!(second.large && second.seq == 3);
+        let third = lanes.start().expect("small starts past the cap");
+        assert!(!third.large && third.seq == 2);
+        // Only the capped front waits now, and it starves the workers
+        // until a finish wakes them. That finish reserves the next
+        // large start for it, so it goes even though the urgent decode
+        // is still running and counts against the cap.
+        assert!(lanes.start().is_none() && lanes.starved);
+        lanes.finish(&first, Ok(()));
+        let fourth = lanes
+            .start()
+            .expect("reserved front starts after one finish");
+        assert!(fourth.large && fourth.seq == 1);
+    }
+
+    #[test]
+    fn byte_cap_and_urgent_bound_hold() {
+        // Cap four by count, but two 8 MiB normal decodes already fill
+        // the byte cap (4 slots x 4 MiB): the third waits.
+        let mut lanes = fixture_lanes(
+            4,
+            &[
+                (0, 7 << 1, 8 << 20),
+                (0, 7 << 1, 8 << 20),
+                (0, 7 << 1, 8 << 20),
+            ],
+        );
+        assert!(lanes.start().is_some());
+        assert!(lanes.start().is_some());
+        assert!(lanes.start().is_none());
+        // Urgent large decodes never take the last worker: four
+        // workers, cap one, so at most three urgent run at once.
+        let mut lanes = fixture_lanes(1, &[(1, 7 << 1, LARGE_BCPACK); 5]);
+        for _ in 0..3 {
+            assert!(lanes.start().expect("urgent starts").large);
+        }
+        assert!(lanes.start().is_none(), "the last worker stays free");
+    }
+
+
+    #[test]
+    fn cancelling_the_reserved_front_does_not_strand_other_large_work() {
+        let mut s = fixture_lanes(1, &[(0,14,LARGE_BCPACK);3]);
+        let first = s.start().unwrap();
+        assert!(s.start().is_none());
+        s.finish(&first, Ok(()));
+        assert_eq!(s.reserved, Some(1));
+        assert!(s.cancel_large_front(1));
+        s.lanes.remove(&1);
+        assert_eq!(s.start().unwrap().seq, 2);
+    }
+
+    #[test]
+    fn the_incoming_decode_counts_toward_the_byte_budget() {
+        let mut s = fixture_lanes(4, &[(0,14,15 << 20),(0,14,8 << 20)]);
+        assert!(s.start().is_some());
+        assert!(s.start().is_none());
+    }
+
+    #[test]
+    fn a_capped_front_is_remembered_only_if_it_precedes_the_selected_read() {
+        for cap_first in [false, true] {
+            let fronts = if cap_first {
+                [(0, 14, LARGE_BCPACK), (0, 0, 4096)]
+            } else {
+                [(0, 0, 4096), (0, 14, LARGE_BCPACK)]
+            };
+            let mut lanes = fixture_lanes(1, &fronts);
+            lanes.large_running = 1;
+            assert!(!lanes.start().unwrap().large);
+            assert_eq!(lanes.capped, cap_first.then_some(0));
+            assert!(lanes.start().is_none());
+            assert_eq!(lanes.capped, Some(if cap_first { 0 } else { 1 }));
+        }
+    }
+
+    #[test]
+    fn submit_counts_new_reads_not_already_waiting_work() {
+        let mut lanes = fixture_lanes(1, &[(0, 0, 4096)]);
+        assert_eq!(lanes.submit(99), 0);
+        assert_eq!(lanes.submit(0), 0);
+        lanes.next_seq = 1;
+        lanes.lanes.get_mut(&0).unwrap().unsubmitted.extend(
+            (0..2).map(|_| Command::Read(request(0, 8192), None)),
+        );
+        assert_eq!(lanes.submit(0), 2);
+        assert_eq!(lanes.submit(0), 0);
+        assert_eq!(lanes.lanes[&0].reads.len(), 3);
+    }
+
+    #[test]
+    fn cap_scales_with_workers_and_never_to_zero() {
+        // The environment override is read once per process; this checks
+        // the derived shape only where no override is set.
+        if std::env::var_os("LARP_BCPACK_LARGE_CONCURRENT").is_none() {
+            assert_eq!(large_cap_for(1), 1);
+            assert_eq!(large_cap_for(4), 2);
+            assert_eq!(large_cap_for(12), 4);
+        }
+    }
+}
+
+/// A BCPack destination at least this large is a large decode: at the
+/// scalar rate (BC7 roughly 50-67 ms per MiB) 256 KiB is some 13-17 ms
+/// of one processor, long enough that several finishing together stall
+/// the frame and land a detile burst behind them. Large decodes from
+/// the low/normal priority classes run at most [`large_cap_for`] at
+/// once and at most 4 MiB of destination per cap slot (two 16 MiB
+/// decodes are not two 256 KiB ones); a high-priority queue's are the
+/// title's needed-now lane: they bypass that cap but never take the
+/// last worker (`workers - 1` large decodes at most, so a small or
+/// frame thread always has somewhere to run), and a capped front a
+/// finish has reserved the next large start for goes before them, so
+/// an urgent flood delays it by at most one finish. Small requests
+/// are uncapped. The cap never reorders a
+/// queue: only each queue's front request is ever a candidate, as
+/// before, so a capped queue waits while other queues' fronts run.
+const LARGE_BCPACK: u32 = 256 << 10;
+
+/// Whether `request` is a large BCPack decode ([`LARGE_BCPACK`]).
+fn large_bcpack(request: &Request) -> bool {
+    request.options & BCPACK != 0 && request.destination_size >= LARGE_BCPACK
+}
+
+/// How many large BCPack decodes may run at once among `workers`
+/// storage workers: half of them, so the rest stay free for small and
+/// urgent requests and the frame's threads get processors back during a
+/// streaming cluster; at least one (a single worker still decodes) and
+/// at most four (past that the cluster, not throughput, is the cost).
+/// `LARP_BCPACK_LARGE_CONCURRENT=<n>` overrides, for an A/B.
+fn large_cap_for(workers: usize) -> usize {
+    static ASKED: OnceLock<Option<usize>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        std::env::var("LARP_BCPACK_LARGE_CONCURRENT")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| if n == 0 { usize::MAX } else { n.clamp(1, 16) })
+    });
+    asked.unwrap_or_else(|| (workers / 2).clamp(1, 4))
+}
+
+/// Blocks of BCPack decoded between yield points in a large decode
+/// (`larp_formats::bcpack::decode_chunked`): 4096 blocks is 64 KiB of
+/// BC7, a few milliseconds at the scalar rate. `LARP_BCPACK_CHUNK_BLOCKS`
+/// overrides (at most a million blocks, so the records buffer stays
+/// bounded); 0 decodes without yield points, for an A/B. The cap's
+/// override likewise: `LARP_BCPACK_LARGE_CONCURRENT=0` disables it.
+fn bcpack_chunk_blocks() -> usize {
+    static CHUNK: OnceLock<usize> = OnceLock::new();
+    *CHUNK.get_or_init(|| {
+        std::env::var("LARP_BCPACK_CHUNK_BLOCKS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.min(1 << 20))
+            .unwrap_or(4096)
+    })
 }
 
 /// A worker, numbered `index` from 0: runs the next read of the most deserving queue.
@@ -730,43 +1023,135 @@ fn guarded(request: &Request, doing: &'static str, run: impl FnOnce() -> Result<
 }
 
 impl Lanes {
+    /// A reservation names a front, not a queue that may no longer
+    /// exist. Wake waiting workers when closing frees the reserved slot.
+    fn cancel_large_front(&mut self, id: u64) -> bool {
+        let Some(seq) = self.lanes.get(&id).and_then(|l| l.reads.front()).map(|r| r.0) else {
+            return false;
+        };
+        if self.capped == Some(seq) { self.capped = None; }
+        if self.reserved == Some(seq) {
+            self.reserved = None;
+            return true;
+        }
+        false
+    }
+
     /// Starts the next read of the class with the least virtual time, from
     /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any).
+    /// has room for it (or nothing else holds any) and the large-decode
+    /// cap ([`LARGE_BCPACK`]) lets it run. A front request either limit
+    /// refuses does not block the queues behind it in virtual time: the
+    /// next eligible front starts instead (a small request, or a
+    /// high-priority queue's large one, which bypasses the cap), and the
+    /// refused front keeps its place at its queue's head. Nothing
+    /// eligible while reads wait is starvation: the next finish wakes
+    /// the workers again.
     fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, id) = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
-            .min()?;
-        let lane = self.lanes.get_mut(&id)?;
-        let staging = staging_bytes(&lane.reads.front()?.1);
-        if self.staged > 0 && self.staged + staging > self.staging {
-            self.starved = true;
-            stats::refused();
-            return None;
+        // Select the least eligible front directly, using precisely the same
+        // total order as weighted round robin. No per-job allocation, sort,
+        // or second HashMap lookup while the shared worker lock is held.
+        type Order = (u64, usize, u64, u64, u64);
+        let mut best: Option<(Order, u64, bool)> = None;
+        let mut first_capped: Option<Order> = None;
+        let mut waiting = false;
+        let mut refused_staging = false;
+        for (&id, lane) in &self.lanes {
+            let Some((seq, request, _, _)) = lane.reads.front() else { continue };
+            let seq = *seq;
+            waiting = true;
+            let class = lane.class;
+            let order = (self.clock[class], class, lane.clock, seq, id);
+            // A sorted scan would already have stopped at the winner.
+            if best.is_some_and(|(winner, _, _)| order >= winner) { continue; }
+            let staging = staging_bytes(request);
+            if self.staged > 0 && self.staged + staging > self.staging {
+                refused_staging = true;
+                continue;
+            }
+            // The urgent lane: the title's high-priority class (2) is
+            // needed now and bypasses the normal cap. There is no
+            // distance or deadline in a request to rank by beyond its
+            // queue's priority, which the round robin already weights
+            // ~10x a level. It is still bounded (see `LARGE_BCPACK`):
+            // never the last worker, and never past a reserved front.
+            let large = large_bcpack(request);
+            if large && self.reserved.is_some_and(|r| r != seq) {
+                continue;
+            }
+            if large && class < 2 && self.reserved != Some(seq) {
+                let byte_cap = (self.large_cap as u64).saturating_mul(4 << 20);
+                if self.large_running >= self.large_cap
+                    || (self.large_running > 0 && self.large_bytes.saturating_add(u64::from(request.destination_size)) > byte_cap)
+                {
+                    if self.capped.is_none() && first_capped.is_none_or(|prior| order < prior) {
+                        first_capped = Some(order);
+                    }
+                    continue;
+                }
+            }
+            if large && class >= 2 {
+                let urgent_cap = if self.large_cap == usize::MAX {
+                    usize::MAX
+                } else {
+                    self.workers.saturating_sub(1).max(1)
+                };
+                if self.large_running >= urgent_cap {
+                    continue;
+                }
+            }
+            best = Some((order, staging, large));
         }
+        // Only a refusal before the winning rank was visited by the old
+        // sorted scan. Remembering one after it would change who is next
+        // under pressure. Preserve an existing reservation candidate.
+        if let Some(capped) = first_capped
+            && best.is_none_or(|(winner, _, _)| capped < winner)
+        {
+            self.capped = Some(capped.3);
+        }
+        let Some(((_, class, _, _, id), staging, large)) = best else {
+            if waiting {
+                self.starved = true;
+                if refused_staging {
+                    stats::refused();
+                }
+            }
+            return None;
+        };
+        let lane = self.lanes.get_mut(&id)?;
         let (seq, request, queued, into) = lane.reads.pop_front()?;
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
+        let large_bytes = if large { u64::from(request.destination_size) } else { 0 };
+        if large {
+            self.large_running += 1;
+            self.large_bytes += large_bytes;
+            if self.reserved == Some(seq) { self.reserved = None; }
+            if self.capped == Some(seq) { self.capped = None; }
+        }
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
         self.now = self.clock[class];
         self.clock[class] += size * COST[class];
         self.lane_now[class] = lane.clock;
         lane.clock += size;
-        Some(Job {
-            lane: id,
-            seq,
-            request,
-            into,
-            staging,
-            queued,
-        })
+        Some(Job { lane: id, seq, request, into, staging, large, large_bytes, queued })
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
         self.staged -= job.staging;
+        if job.large {
+            self.large_running = self.large_running.saturating_sub(1);
+            self.large_bytes = self.large_bytes.saturating_sub(job.large_bytes);
+            // Reserve the next large start for the oldest capped front
+            // still waiting, so urgent work cannot starve it.
+            if self.reserved.is_none()
+                && let Some(capped) = self.capped
+                && self.lanes.values().any(|l| l.reads.front().is_some_and(|r| r.0 == capped))
+            {
+                self.reserved = Some(capped);
+            }
+        }
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             if let Some(dest) = lane.running.remove(&job.seq) { self.destinations.remove(dest); }
             if let Err(hr) = result {
@@ -778,9 +1163,9 @@ impl Lanes {
 
     /// Moves a queue's enqueued commands to the workers (on the title's
     /// Submit, or because the queue fills).
-    fn submit(&mut self, id: u64) {
+    fn submit(&mut self, id: u64) -> usize {
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
-            return;
+            return 0;
         };
         // A class that had nothing waiting starts from now, not from the
         // credit it left behind.
@@ -792,9 +1177,10 @@ impl Lanes {
             self.clock[class] = self.clock[class].max(self.now);
         }
         let Some(lane) = self.lanes.get_mut(&id) else {
-            return;
+            return 0;
         };
-        if lane.reads.is_empty() {
+        let before = lane.reads.len();
+        if before == 0 {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
@@ -810,7 +1196,9 @@ impl Lanes {
             }
         }
         lane.flush();
+        let new_reads = lane.reads.len() - before;
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
+        new_reads
     }
 }
 
@@ -875,6 +1263,9 @@ fn close_lane(id: u64) {
         return;
     };
     let mut lanes = scheduler.lock();
+    if lanes.cancel_large_front(id) {
+        scheduler.work.notify_all();
+    }
     let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
     let Some(lane) = queues.get_mut(&id) else {
         return;
@@ -1058,8 +1449,8 @@ fn queue(this: QueueRef, command: Command) {
         // Full with commands the title has not submitted: nothing would
         // ever make room. They go now.
         if !lane.unsubmitted.is_empty() {
-            lanes.submit(id);
-            scheduler.work.notify_all();
+            let new_reads = lanes.submit(id);
+            scheduler.wake_submitted(new_reads);
             continue;
         }
         lanes = scheduler
@@ -1085,8 +1476,8 @@ extern "system" fn submit(this: QueueRef) {
     let mut lanes = scheduler.lock();
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::trace!(commands = pending, "dstorage: submit");
-    lanes.submit(id);
-    scheduler.work.notify_all();
+    let new_reads = lanes.submit(id);
+    scheduler.wake_submitted(new_reads);
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1290,9 +1681,19 @@ fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRES
 /// `tables`, else zlib. Returns the bytes it produced.
 fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     match tables {
-        Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
-            .map(|()| out.len())
-            .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
+        Some(tables) => stats::timed(Phase::Unpack, || {
+            // A large decode yields the processor between chunks, so a
+            // frame thread is not queued behind a whole texture; the
+            // bytes are the plain decode's either way.
+            let chunk = bcpack_chunk_blocks();
+            if chunk > 0 && large_bcpack(request) {
+                bcpack::decode_chunked(bc, source, out, tables, chunk, &mut std::thread::yield_now)
+            } else {
+                bcpack::decode(bc, source, out, tables)
+            }
+        })
+        .map(|()| out.len())
+        .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
         None => inflate(source, out).map_err(|hr| fail(request, hr, ZLIB_STAGE)),
     }
 }

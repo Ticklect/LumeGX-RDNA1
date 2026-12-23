@@ -46,7 +46,14 @@
 //! copied on the card from the texture the handle shows (the one before
 //! it), its texture becomes the handle's (the registry's entry at the
 //! handle, `crate::texevents::handle_shows`), and the slots showing the
-//! handle are made again at the next drain, after its copies.
+//! handle are made again at the next drain, after its copies. Where the
+//! texture shown already holds the change's levels whole, it simply
+//! stays, viewed from the new first level on: no new texture, no read
+//! and no card copy ([`reuse_levels`]; a drop keeps its finer levels
+//! only while the card is not over its target). A change whose new
+//! pieces no read brought whole is not exchanged over a texture already
+//! shown: its missing pieces would show as zeros, where the levels
+//! shown are whole.
 //!
 //! A texture per change, where the console mapped pages into one range: a
 //! host texture whose levels come and go in place would be a reserved
@@ -154,24 +161,32 @@
 //! (`crate::cardmem`): they may hold what the target leaves. While the
 //! card's use is far under the target nothing is dropped, and the host
 //! textures' heaps grow as they fill (`crate::texheap`). Near it they stop
-//! growing, and the kept side is dropped least recently kept first until
-//! the heaps' free space is the budget's reserve and what the use is past
-//! the target less the reserve: `free >= use + reserve - target`, so that
-//! what is in use and not free space fits under the target with the
-//! reserve, which the next textures take. With the use past the target
-//! from other pools that asks for more free space than the reserve, down
-//! to nothing kept: a heap all of whose textures went is given back to the
-//! system by the allocator. The measure is the heaps' free space and not
-//! the system's figure alone, because a dropped texture's piece goes back
-//! to its heap and the heap stays while a texture is in it: the memory in
-//! use does not fall at once, and dropping while it is above a limit
-//! emptied the store (in a driven run with a limit of 15 GB, 3.4 GB of kept
-//! textures went in six seconds with the use unchanged, and nothing was
-//! kept after). Looked
-//! at once a frame, where a texture is kept or a submission is sent
-//! ([`submission`]); the bytes dropped count as free until their textures
-//! can have gone. Nothing a user holds is dropped. The title's pool count never holds a kept texture: the release
-//! counts as before.
+//! growing, and the kept side is trimmed ([`Store::trim`], G4-01):
+//! heap-aware, not least-recently-kept alone — a kept texture in a heap
+//! nothing else pins goes first (dropping it returns the whole heap),
+//! then by heap occupancy, LRU the tie-break — against the heaps'
+//! *usable* free space (aggregate free less the free stranded in
+//! quarter-full heaps, and the largest hole), with the demand capped
+//! (at most the reserve plus as much again past the target, twice that
+//! past the budget), a floor of kept bytes that is not crossed for a
+//! demand other pools made unmeetable, and a per-frame byte cap. The
+//! old rule, `free >= use + reserve - target` on aggregate free,
+//! annihilated the cache on a 6 GB card whose overage was other pools':
+//! some 1,343 MB of free heap space was asked of 422 MB that existed,
+//! so everything kept went, the card still paged, and the re-reads and
+//! re-detiles that followed manufactured the churn the cache exists to
+//! prevent (STUTTER-03). The measure is still the heaps' free space and
+//! not the system's figure alone, because a dropped texture's piece
+//! goes back to its heap and the heap stays while a texture is in it:
+//! the memory in use does not fall at once, and dropping while it is
+//! above a limit emptied the store (in a driven run with a limit of
+//! 15 GB, 3.4 GB of kept textures went in six seconds with the use
+//! unchanged, and nothing was kept after). Looked at once a frame,
+//! where a texture is kept or a submission is sent ([`submission`]),
+//! and again within the frame when the budget shrinks or the pressure
+//! stage rises; the bytes dropped count as free until their textures
+//! can have gone. Nothing a user holds is dropped. The title's pool
+//! count never holds a kept texture: the release counts as before.
 //!
 //! **Loaded handles.** A third kind beside the two above: a loaded
 //! texture's (one whose place constructor is `tex_init_loaded_q`, replaced
@@ -368,6 +383,12 @@ struct Change {
     /// the texture's hashes.
     found: bool,
     found_hashes: Option<Arc<Hashes>>,
+    /// The texture the handle already shows holds every level of this
+    /// change whole ([`reuse_levels`]): it stays the handle's texture,
+    /// viewed from `first` on, with no new texture, no read and no card
+    /// copy of the levels it keeps. Its name is none: the shown
+    /// texture's store entry and user are unchanged.
+    reuse: bool,
     /// With [`kept_check`]: the hashes of the pieces its reads brought.
     hashes: Hashes,
 }
@@ -539,9 +560,169 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
     OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
 }
 
-/// What waits for the submission about to start, in order.
+/// Ops held back from a drain because a texture they name could not be
+/// made yet and its retry is not due ([`op_blocked`]): their upload
+/// buffers stay alive with them, and they go to the first drain after
+/// the retry is due, in their order. Without this a refused mip texture
+/// lost its copies with the drain that could not make it, and a later
+/// retry made an empty texture. Ops naming other textures are not held:
+/// one refused texture does not stall the streaming of the rest.
+static HELD_OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
+
+/// Held ops past this are released to the drain anyway (counted as
+/// released): a card that refuses everything for the whole retry window
+/// cannot grow the held list without bound. The byte bound is the one
+/// that matters on a 6 GB card: held ops keep their upload buffers
+/// alive, and retained upload memory during a refusal burst is exactly
+/// when memory is scarcest. (Upload memory waiting for a drain is
+/// bounded at 256 MiB in `crate::texevents`; held ops get half of that.)
+const HELD_OPS_BOUND: usize = 16384;
+const HELD_OPS_BYTES: u64 = 128 << 20;
+
+/// The upload bytes an op holds: its copies' footprints, by their ends.
+fn op_bytes(op: &Op) -> u64 {
+    match op {
+        Op::Upload { copies, .. } => copies
+            .iter()
+            .map(|(_, f)| {
+                f.Offset
+                    + u64::from(f.Footprint.RowPitch)
+                        * u64::from(f.Footprint.Height)
+                        * u64::from(f.Footprint.Depth.max(1))
+            })
+            .max()
+            .unwrap_or(0),
+        Op::Copy { .. } | Op::Shows { .. } => 0,
+    }
+}
+
+/// Whether an op naming a texture made or not, whose allocation retry
+/// is due in `due`, waits past this drain in `frame`: only while a
+/// retry is still to come and not yet due. A texture never attempted,
+/// or whose retry is due, goes to the drain, which attempts it. Past
+/// the fast retries the slow lane's due frame holds the op likewise
+/// (bounded by the held-ops caps in `take`): releasing it would drop
+/// the copies, and a texture made in the slow lane would then show
+/// unfilled instead of recovering whole.
+fn op_blocked(made: bool, due: Option<u64>, frame: u64) -> bool {
+    !made && due.is_some_and(|due| frame < due)
+}
+
+#[cfg(test)]
+mod held_ops_tests {
+    use super::op_blocked;
+
+    #[test]
+    fn transitive_copies_and_views_wait_without_stalling_unrelated_uploads() {
+        let mut p = super::PendingDependencies::default();
+        assert!(p.defer(1, Some(2), None, true));
+        assert!(p.defer(2, None, Some(99), false));
+        assert!(p.defer(3, None, Some(99), false));
+        assert!(p.defer(2, Some(4), None, false));
+        assert!(p.defer(1, None, None, false));
+        assert!(!p.defer(5, None, Some(100), false));
+    }
+
+    #[test]
+    fn only_a_retry_not_yet_due_holds_an_op() {
+        assert!(op_blocked(false, Some(10), 9));
+        assert!(!op_blocked(false, Some(10), 10), "due: the drain attempts it");
+        assert!(!op_blocked(false, None, 9), "never attempted: no retry to come");
+        assert!(!op_blocked(true, Some(10), 9), "made");
+    }
+}
+
+/// A held operation is an ordering barrier only for its own resources and
+/// view handle. A blocked copy A -> B also blocks Showing B, a later write
+/// to A, and chains B -> C. Two Shows for one handle stay ordered even
+/// when they name different textures.
+#[derive(Default)]
+struct PendingDependencies {
+    textures: std::collections::HashSet<usize>,
+    handles: std::collections::HashSet<u64>,
+}
+
+impl PendingDependencies {
+    fn defer(&mut self, first: usize, second: Option<usize>, handle: Option<u64>, blocked: bool) -> bool {
+        let hold = blocked || self.textures.contains(&first)
+            || second.is_some_and(|x| self.textures.contains(&x))
+            || handle.is_some_and(|h| self.handles.contains(&h));
+        if hold {
+            self.textures.insert(first);
+            self.textures.extend(second);
+            self.handles.extend(handle);
+        }
+        hold
+    }
+}
+
+/// What waits for the submission about to start, in order: the ops held
+/// from earlier drains first, then those queued since, less those held
+/// back for a texture that could not be made yet ([`HELD_OPS`]).
 pub(crate) fn take() -> Vec<Op> {
-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+    let mut pending = HELD_OPS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ops = std::mem::take(&mut *pending);
+    let held_before = ops.len();
+    ops.extend(std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner())));
+    if ops.is_empty() {
+        return ops;
+    }
+    let frame = crate::frame::current();
+    let blocked = |hosted: &Arc<Hosted>| {
+        if hosted.made().is_some() {
+            return false;
+        }
+        // A due (or first) attempt can still fail. Check its *outcome*
+        // before handing the drain an upload or publication; otherwise
+        // the failed drain loses the source bytes and still marks Shows sent.
+        op_blocked(false, hosted.alloc_retry_due(), frame)
+            || hosted.texture(crate::texevents::Maker::Drain).is_none()
+    };
+    // The common drain: nothing held and nothing blocked, returned as
+    // queued with no partition.
+    if held_before == 0
+        && !ops.iter().any(|op| match op {
+            Op::Upload { into, .. } => blocked(into),
+            Op::Copy { from, into, .. } => blocked(from) || blocked(into),
+            Op::Shows { hosted, .. } => blocked(hosted),
+        })
+    {
+        return ops;
+    }
+    let mut deps = PendingDependencies::default();
+    let key = |t: &Arc<Hosted>| Arc::as_ptr(t) as usize;
+    let (mut held, ready): (Vec<_>, Vec<_>) = ops.into_iter().enumerate().partition(|(_, op)| match op {
+        Op::Upload { into, .. } => deps.defer(key(into), None, None, blocked(into)),
+        Op::Copy { from, into, .. } =>
+            deps.defer(key(from), Some(key(into)), None, blocked(from) || blocked(into)),
+        Op::Shows { handle, hosted } => deps.defer(key(hosted), None, Some(*handle), blocked(hosted)),
+    });
+    if held.len() > held_before {
+        REUSED[OPS_HELD].fetch_add((held.len() - held_before) as u64, Relaxed);
+    }
+    if held_before > held.len() {
+        REUSED[OPS_RELEASED].fetch_add((held_before - held.len()) as u64, Relaxed);
+    }
+    let mut ready = ready;
+    let mut held_bytes: u64 = held.iter().fold(0u64, |n, (_, op)| n.saturating_add(op_bytes(op)));
+    let mut excess = 0;
+    while held.len() - excess > HELD_OPS_BOUND || held_bytes > HELD_OPS_BYTES {
+        if excess >= held.len() {
+            break;
+        }
+        held_bytes = held_bytes.saturating_sub(op_bytes(&held[excess].1));
+        excess += 1;
+    }
+    if excess > 0 {
+        REUSED[OPS_RELEASED].fetch_add(excess as u64, Relaxed);
+        // Preserve the original relative order even in the pressure
+        // fallback: a forced copy must not pass an earlier ready write.
+        ready.extend(held.drain(..excess));
+        ready.sort_unstable_by_key(|(index, _)| *index);
+        tracing::warn!(excess, "mip retry storage exhausted: forwarding in original order; withheld copies may still be unavailable");
+    }
+    *pending = held.into_iter().map(|(_, op)| op).collect();
+    ready.into_iter().map(|(_, op)| op).collect()
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -563,10 +744,130 @@ fn record_in(slots: &mut [Slot], handle: u64) -> Result<&mut Record, usize> {
     slot.record.as_mut().ok_or(STALE)
 }
 
+/// Whether a change to the levels from `first` on may keep showing the
+/// texture the handle shows, whose shape holds the levels from `held`
+/// on and which is shown from `shown_first` on: it holds every level
+/// the change asks for, whole and made, and no earlier change is still
+/// on its way (the shown texture is then the one before this change).
+/// A drop (`first` past `shown_first`) keeps the finer levels on the
+/// card, so it is taken only while the card is not over its target
+/// (`over_target`; no figures, no drop kept): under pressure the
+/// smaller texture is made and the finer levels go, as before, because
+/// freeing them is the drop's point. Growing back into levels still
+/// held, and a change to the levels already shown, always reuse: the
+/// alternative is a new texture and a card copy of every level kept,
+/// for texels already there. The view of the reused texture is clamped
+/// to `first` on by the registry's level moving
+/// (`crate::texevents::handle_shows` with the shown shape), so what is
+/// sampled is the level set asked for, at the same quality.
+#[allow(clippy::too_many_arguments)]
+fn reuse_levels(
+    shown_first: u32,
+    held: u32,
+    first: u32,
+    mips: u32,
+    whole: bool,
+    made: bool,
+    cpu_read: bool,
+    pending: bool,
+    over_target: Option<bool>,
+) -> bool {
+    whole
+        && made
+        && !cpu_read
+        && !pending
+        && first < mips
+        && held <= first
+        && (first <= shown_first || over_target == Some(false))
+}
+
+/// Since the start, in every build: changes that reused the shown
+/// texture, the kept levels' bytes whose card copy that avoided (the
+/// layout's measure), pieces of a change's new levels that no read
+/// brought whole, and incomplete changes not exchanged (the texture
+/// shown before kept, instead of zeros). Said in [`line`] when they
+/// move.
+static REUSED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+const REUSED_CHANGES: usize = 0;
+const REUSED_BYTES: usize = 1;
+const MISSING_PIECES: usize = 2;
+const INCOMPLETE_HELD: usize = 3;
+const OPS_HELD: usize = 4;
+const OPS_RELEASED: usize = 5;
+
+#[cfg(test)]
+mod reuse_tests {
+    use super::reuse_levels;
+
+    #[test]
+    fn a_drop_reuses_only_off_pressure() {
+        // Shown from 0, holding from 0, dropping to 2 of 8.
+        assert!(reuse_levels(0, 0, 2, 8, true, true, false, false, Some(false)));
+        assert!(!reuse_levels(0, 0, 2, 8, true, true, false, false, Some(true)));
+        assert!(!reuse_levels(0, 0, 2, 8, true, true, false, false, None));
+    }
+
+    #[test]
+    fn growing_back_and_no_op_reuse_even_on_pressure() {
+        // Dropped to 2 earlier by reuse: shown from 2, still holding from 0.
+        assert!(reuse_levels(2, 0, 1, 8, true, true, false, false, Some(true)));
+        assert!(reuse_levels(2, 0, 2, 8, true, true, false, false, Some(true)));
+        assert!(reuse_levels(2, 2, 2, 8, true, true, false, false, None));
+    }
+
+    #[test]
+    fn reuse_needs_the_levels_whole_made_and_nothing_pending() {
+        assert!(!reuse_levels(2, 3, 1, 8, true, true, false, false, Some(false)), "level 1 not held");
+        assert!(!reuse_levels(0, 0, 2, 8, false, true, false, false, Some(false)), "not whole");
+        assert!(!reuse_levels(0, 0, 2, 8, true, false, false, false, Some(false)), "not made");
+        assert!(!reuse_levels(0, 0, 2, 8, true, true, true, false, Some(false)), "cpu read");
+        assert!(!reuse_levels(0, 0, 2, 8, true, true, false, true, Some(false)), "a change pending");
+        assert!(!reuse_levels(0, 0, 8, 8, true, true, false, false, Some(false)), "past the levels");
+    }
+}
+
 /// Opens a change of `r` to the levels from `first` on, bringing `new`:
-/// with the store's texture of its name if it has one (no read), else a
-/// texture of its own.
+/// keeping the texture it shows where that holds the levels whole
+/// ([`reuse_levels`], no read and no copy), else with the store's
+/// texture of its name if it has one (no read), else a texture of its
+/// own.
 fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
+    let reuse = r.shown.as_ref().and_then(|(shown_first, shape, hosted)| {
+        let over_target = crate::cardmem::figures().map(|f| f.used > f.target());
+        reuse_levels(
+            *shown_first,
+            shape.levels().1,
+            first,
+            shape.layout().desc.mips,
+            r.shown_whole,
+            hosted.made().is_some(),
+            r.range.cpu_read,
+            !r.changes.is_empty(),
+            over_target,
+        )
+        .then(|| (shape.clone(), hosted.clone()))
+    });
+    if let Some((shape, hosted)) = reuse {
+        let id = r.next_change;
+        r.next_change += 1;
+        r.target = first;
+        r.changes.push_back(Change {
+            id,
+            first,
+            new,
+            shape: Some(shape),
+            hosted: Some(hosted),
+            open: 0,
+            issued: false,
+            done: BTreeSet::new(),
+            name: None,
+            found: false,
+            found_hashes: None,
+            reuse: true,
+            hashes: Hashes::new(),
+        });
+        return;
+    }
     let shape = crate::texevents::handle_shape(&r.key, first);
     let name = r.range.content.filter(|_| !r.range.cpu_read).map(|c| Name { path: c.path, index: c.index, first });
     let found = match (&shape, name) {
@@ -601,6 +902,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         name,
         found,
         found_hashes,
+        reuse: false,
         hashes: Hashes::new(),
     });
 }
@@ -704,7 +1006,7 @@ pub fn set_levels(handle: u64, first: u32) {
 /// before ([`read_into`] counts it).
 pub fn wants_reads(handle: u64) -> bool {
     with_mips(|m| match mip_record(m, handle) {
-        Ok(r) => kept_check() || !r.changes.back().is_some_and(|c| !c.issued && c.found),
+        Ok(r) => kept_check() || !r.changes.back().is_some_and(|c| !c.issued && (c.found || c.reuse)),
         Err(_) => true,
     })
 }
@@ -747,6 +1049,10 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                 }
                 let (key, kind, shifted) = (r.key, r.range.kind, r.range.shifted);
                 match r.changes.back_mut().filter(|c| !c.issued) {
+                    // A change that keeps the shown texture: as one
+                    // answered from the store, no read (but with the
+                    // check, whose reads detile into it as before).
+                    Some(c) if c.reuse && !kept_check() => None,
                     // A change answered from the store: read only for the
                     // check, which the change does not wait for.
                     Some(c) if c.found => {
@@ -1349,9 +1655,10 @@ fn detile(
             d.misplaced = true;
             continue;
         };
-        total = total.next_multiple_of(PLACEMENT);
-        f.Offset = total;
-        total += n;
+        let Some(at) = total.checked_next_multiple_of(PLACEMENT) else { d.misplaced = true; return d; };
+        let Some(end) = at.checked_add(n) else { d.misplaced = true; return d; };
+        f.Offset = at;
+        total = end;
         parts.push((level, slice, sub, f, rows, row_bytes));
     }
     if parts.is_empty() {
@@ -1379,9 +1686,9 @@ fn detile(
             parts.iter().filter(|p| p.1 == slice).collect();
         let detile_parts: Vec<crate::texture::Part> = these
             .iter()
-            .map(|&&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
+            .map(|&&(mip, _, _, footprint, rows, row_bytes)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows, row_bytes })
             .collect();
-        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
+        if !crate::texture::detile_into(r, bytes, data, total, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
@@ -1471,6 +1778,23 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
         (r.shown_name, r.shown_whole, r.shown_hashes) = (Some(name), true, c.found_hashes);
         return;
     }
+    if c.reuse {
+        // The texture shown holds these levels whole already: it stays,
+        // viewed from the change's first level on. No new texture, no
+        // card copy of the levels kept, and its store entry, user and
+        // hashes are as they were. Pieces no read brought are not
+        // missing here: the texels are the ones already on the card.
+        if !r.shown.as_ref().is_some_and(|(_, _, h)| Arc::ptr_eq(h, &hosted)) {
+            premise(PLACE, || {
+                format!("handle {handle:#x}: a change that was to keep the shown texture completes on another")
+            });
+        }
+        REUSED[REUSED_CHANGES].fetch_add(1, Relaxed);
+        REUSED[REUSED_BYTES].fetch_add(shape.layout().bytes_from(c.first), Relaxed);
+        exchange(handle, r, c.first, shape.clone(), hosted.clone(), Vec::new());
+        r.shown = Some((c.first, shape, hosted));
+        return;
+    }
     let layout = shape.layout();
     let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
     let missing = (c.new.0..c.new.1.min(layout.desc.mips))
@@ -1478,6 +1802,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
         .filter(|p| !c.done.contains(p))
         .count();
     if missing > 0 {
+        REUSED[MISSING_PIECES].fetch_add(missing as u64, Relaxed);
         premise(PLACE, || {
             format!(
                 "handle {handle:#x}: {missing} of the (level, slice) pieces of levels {}..{} it brings were in no read \
@@ -1485,6 +1810,21 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                 c.new.0, c.new.1
             )
         });
+        // Not exchanged over a texture the handle already shows: the
+        // missing pieces would show as zeros or as what the new
+        // texture's memory held, where the levels shown are whole
+        // texels a level or two coarser. The change is over (its reads
+        // are the title's to make again at its next change); the shown
+        // texture, its name and its user are untouched. A first change
+        // has nothing to keep, and is exchanged as before.
+        if let Some(shown_first) = r.shown.as_ref().map(|(first, ..)| *first) {
+            // The target goes back to what is shown, so the title's next
+            // change brings the levels this one missed again instead of
+            // keeping them from a texture that never held them.
+            r.target = shown_first;
+            REUSED[INCOMPLETE_HELD].fetch_add(1, Relaxed);
+            return;
+        }
     }
     // The levels it holds already, with nothing brought: no change.
     if c.new.0 == c.new.1 && r.shown.as_ref().is_some_and(|(first, ..)| *first == c.first) {
@@ -1521,7 +1861,16 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                 }
                 if lacking > 0 {
                     whole = false;
+                    REUSED[MISSING_PIECES].fetch_add(lacking as u64, Relaxed);
                     premise(PLACE, || format!("handle {handle:#x}: {lacking} pieces of the levels it keeps are not in its texture"));
+                    // As a change whose new pieces are missing: keep
+                    // showing the whole texture there is, and the target
+                    // goes back to it.
+                    if let Some(shown_first) = r.shown.as_ref().map(|(first, ..)| *first) {
+                        r.target = shown_first;
+                    }
+                    REUSED[INCOMPLETE_HELD].fetch_add(1, Relaxed);
+                    return;
                 }
                 add(CARD_COPIES, subresources.len() as u64);
                 add(CARD_BYTES, bytes);
@@ -1630,6 +1979,20 @@ struct Store {
     going: VecDeque<(u64, u64, u64)>,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: u64,
+    /// The budget and pressure stage at the last look: a shrink or a
+    /// stage rise earns another look within the frame ([`Store::trim`]).
+    looked_sample: Option<u64>,
+    looked_budget: u64,
+    looked_stage: u8,
+    /// The heaps' stranded free bytes and largest hole at the last fill
+    /// pass, and its frame: a pass over every heap is for now and then,
+    /// not a frame ([`Store::trim`]).
+    fill: (u64, u64, u64),
+    /// The trim token bucket (bytes, negative: overshoot debt) and when
+    /// last refilled: per second, shared by the cap and demand paths,
+    /// so one frame cannot spend the cap twice.
+    bucket: i64,
+    bucket_at: Option<std::time::Instant>,
 }
 
 impl Store {
@@ -1639,6 +2002,7 @@ impl Store {
     fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
         let Some(s) = self.by_name.get_mut(&name) else {
             add(NOT_FOUND, 1);
+            crate::cardmem::add(crate::cardmem::KEPT_MISS, 1);
             return None;
         };
         if s.key != *key {
@@ -1647,16 +2011,19 @@ impl Store {
                 format!("{name:?} (texinfo {texinfo:#x}) asked for with description {key:x?}; the store's is of {other:x?}")
             });
             add(NOT_FOUND, 1);
+            crate::cardmem::add(crate::cardmem::KEPT_MISS, 1);
             return None;
         }
         if s.hosted.unmade() {
             add(NOT_FOUND, 1);
+            crate::cardmem::add(crate::cardmem::KEPT_MISS, 1);
             return None;
         }
         if s.users == 0 {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(FROM_KEPT, 1);
+            crate::cardmem::add(crate::cardmem::KEPT_HIT, 1);
         } else {
             add(FROM_SHOWN, 1);
         }
@@ -1704,59 +2071,211 @@ impl Store {
         self.trim();
     }
 
-    /// Drops kept textures, least recently kept first, until the host
-    /// textures' heaps have the free space the card's budget asks for
-    /// (module comment, "The limit"; the bytes dropped whose textures may
-    /// not have gone yet count as free). With no budget reported, nothing
-    /// is kept. Looked at once a frame, at the first call of it: a frame
-    /// keeps tens of textures and sends tens of submissions.
+    /// The kept textures as trim candidates, with each one's heap
+    /// occupancy (`crate::texheap::occupancy`, one batch): heap-aware
+    /// eviction's input ([`plan_trim`]).
+    fn candidates(&self) -> Vec<KeptCandidate> {
+        // Unmade kept textures hold no heap: dropping one frees no
+        // VRAM, so it is no candidate here (the cap path drops by age
+        // only at commit-critical). Counting its bytes as free would
+        // be phantom reclaim.
+        let kept: Vec<(
+            u64,
+            u64,
+            &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        )> = self
+            .kept
+            .iter()
+            .filter_map(|(&since, name)| {
+                let s = self.by_name.get(name)?;
+                Some((since, s.bytes, s.hosted.made()?))
+            })
+            .collect();
+        let made: Vec<&windows::Win32::Graphics::Direct3D12::ID3D12Resource> =
+            kept.iter().map(|&(_, _, t)| t).collect();
+        let mut occupancy = crate::texheap::occupancy(&made).into_iter();
+        kept.into_iter()
+            .map(|(since, bytes, _)| KeptCandidate {
+                since,
+                bytes,
+                // No pool heap: a heap of its own (the shim retries
+                // until its heap list is complete, so a miss is not
+                // truncation), returned whole by the drop.
+                heap: occupancy.next().flatten(),
+            })
+            .collect()
+    }
+
+    /// Drops kept textures until the host textures' heaps have the
+    /// usable free space the card's budget asks for (module comment,
+    /// "The limit"; the bytes dropped whose textures may not have gone
+    /// yet count as free). Heap-aware, demand-capped, floored and
+    /// byte-capped a frame ([`plan_trim`]). With no budget reported,
+    /// nothing is kept. Looked at once a frame, at the first call of
+    /// it — a frame keeps tens of textures and sends tens of
+    /// submissions — and again within the frame when the budget shrank
+    /// by [`TRIM_SHRINK`] or the pressure stage rose, so a shrink is
+    /// answered in the frame it lands, not the next.
     fn trim(&mut self) {
         if self.kept.is_empty() {
             return;
         }
         let frame = crate::frame::current();
-        if self.looked == frame {
+        let stage = crate::cardmem::stage();
+        // A new DXGI reading can arrive within a frame. The published generation
+        // makes unchanged submissions a single atomic read rather than a LOOK lock.
+        let sample = crate::cardmem::room().0;
+        if self.looked == frame && self.looked_sample == Some(sample) && (stage as u8) <= self.looked_stage {
             return;
         }
-        self.looked = frame;
+        self.looked_sample = Some(sample);
         let Some(f) = crate::cardmem::figures() else {
-            premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
+            if self.looked == frame {
+                return;
+            }
+            self.looked = frame;
+            premise(KEPT_NO_BUDGET, || {
+                "the system reports no budget for the card's memory: nothing is kept".into()
+            });
             while self.drop_oldest(frame).is_some() {}
             return;
         };
+        let shrank =
+            self.looked_budget != 0 && f.budget.saturating_add(TRIM_SHRINK) <= self.looked_budget;
+        if self.looked == frame && !shrank && (stage as u8) <= self.looked_stage {
+            return;
+        }
+        self.looked = frame;
+        self.looked_budget = f.budget;
+        self.looked_stage = stage as u8;
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
         // `LARP_KEPT_MIPS_MB`, or on a small card (or a launch's
-        // `--card-budget` as small) its default: no more than that kept,
-        // whatever the heaps' free space says (it counts every pool's holes,
-        // which a texture of another size does not fit: #889). With
-        // Windows' commit left low, the lower of that and the pressure's
-        // (`crate::commitmem`), until it eases.
-        let pressure = crate::commitmem::kept_cap_at(crate::commitmem::level());
-        if let Some(cap) = [kept_cap().or_else(|| small_card_kept_cap(f.budget)), pressure].into_iter().flatten().min() {
-            while self.kept_bytes > cap {
-                if self.drop_oldest(frame).is_none() {
-                    break;
+        // `--card-budget` as small) its budget-scaled default: no more
+        // than that kept, whatever the heaps' free space says (it counts
+        // every pool's holes, which a texture of another size does not
+        // fit: #889). With Windows' commit left low, the lower of that
+        // and the pressure's (`crate::commitmem`), until it eases. The
+        // cap is enforced heap-aware and byte-capped a frame, but for
+        // commit-critical (cap 0), which drops all at once as before:
+        // a commit refusal ends the run, a paging frame does not.
+        let commit = crate::commitmem::kept_cap_at(crate::commitmem::level());
+        let cap = kept_cap_effective(kept_cap().or_else(|| small_card_kept_cap(f.budget)), commit);
+        // One token bucket for both paths below, refilled per second
+        // at fifteen frame caps (the paging rate), burst two: a frame
+        // cannot spend the cap twice, and fast frames do not get a
+        // larger budget than slow paging ones. Overshoot (one large
+        // texture) is charged as debt.
+        let unit = trim_frame_cap(f.budget) as i64;
+        let now = std::time::Instant::now();
+        if let Some(at) = self.bucket_at {
+            let elapsed = now.saturating_duration_since(at).as_nanos();
+            let refill = elapsed.saturating_mul(unit as u128 * 15) / 1_000_000_000;
+            self.bucket = (i128::from(self.bucket) + refill.min(i64::MAX as u128) as i128)
+                .min(i128::from(2 * unit)) as i64;
+        } else {
+            self.bucket = unit;
+        }
+        self.bucket_at = Some(now);
+        // One occupancy batch for both the cap and the demand below.
+        let mut candidates: Option<Vec<KeptCandidate>> = None;
+        if let Some(cap) = cap.filter(|&cap| self.kept_bytes > cap) {
+            if commit == Some(0) {
+                while self.kept_bytes > cap && self.drop_oldest(frame).is_some() {}
+            } else if self.bucket > 0 {
+                let excess = self.kept_bytes - cap;
+                let cands = candidates.get_or_insert_with(|| self.candidates());
+                for since in plan_trim(cands, excess, 0, 0, self.bucket as u64) {
+                    if let Some(bytes) = self.drop_kept(since, frame) {
+                        self.bucket -= bytes as i64;
+                    }
                 }
             }
         }
-        let going: u64 = self.going.iter().map(|g| g.2).sum();
-        let asked = (f.used + f.reserve()).saturating_sub(f.target());
-        if asked == 0 {
+        let over = f.used.saturating_sub(f.target());
+        let asked = if over > 0 {
+            // Demand capped: the reserve the next textures take, plus
+            // as much again for the overage (twice past the budget
+            // itself). The uncapped ask is what annihilated the cache
+            // for an overage no kept drop could answer.
+            f.reserve()
+                + over.min(if f.used > f.budget {
+                    2 * f.reserve()
+                } else {
+                    f.reserve()
+                })
+        } else {
+            kept_asked(f.used, f.reserve(), f.target())
+        };
+        if asked == 0 || self.kept.is_empty() {
             return;
         }
-        let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-        let mut free = heaps.saturating_sub(taken) + going;
-        while free < asked {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
-            free += bytes;
+        let Some([heaps, taken]) = crate::texheap::bytes() else {
+            return;
+        };
+        // Stranded free and the largest hole, from a fill pass now and
+        // then (every 30 frames, every 10 under demotion pressure).
+        let fill_every = if stage >= crate::cardmem::Stage::Demote {
+            10
+        } else {
+            30
+        };
+        if frame.saturating_sub(self.fill.2) >= fill_every || self.fill.2 == 0 {
+            if let Some(fill) = crate::texheap::fill() {
+                self.fill = (
+                    fill.iter().map(|f| f.low_free).sum(),
+                    fill.iter().map(|f| f.hole).max().unwrap_or(0),
+                    frame,
+                );
+            }
+        }
+        let going: u64 = self.going.iter().map(|g| g.2).sum();
+        let free = heaps.saturating_sub(taken) + going;
+        // Usable free: aggregate less what is stranded in quarter-full
+        // heaps, where no texture of the next frames fits whole. The
+        // largest hole is usable whatever the aggregate says.
+        let usable = free
+            .saturating_sub(self.fill.0.min(free))
+            .max(self.fill.1.min(free));
+        let need = asked.saturating_sub(usable);
+        if need == 0 {
+            return;
+        }
+        // The floor: kept bytes not crossed for this demand. Half the
+        // cap (or of what is kept), at most 256 MiB, halved at
+        // demotion pressure and past the budget: the cache that answers
+        // the next backtrack is worth more than free space that returns
+        // no heap. Commit pressure's cap already had its say above.
+        let mut floor = (cap.unwrap_or(self.kept_bytes) / 2)
+            .min(256 << 20)
+            .min(self.kept_bytes);
+        if stage >= crate::cardmem::Stage::Demote || f.used > f.budget {
+            floor /= 2;
+        }
+        let budget_drop = need.min(self.kept_bytes.saturating_sub(floor));
+        if budget_drop == 0 {
+            return;
+        }
+        // Stop early once whole heaps returned cover the overage and
+        // the reserve's hole: real VRAM back beats bytes dropped.
+        if self.bucket <= 0 {
+            return;
+        }
+        let reserve_need = f.reserve().saturating_sub(self.fill.1);
+        let cands = candidates.get_or_insert_with(|| self.candidates());
+        // The cap above may have dropped some of these already.
+        cands.retain(|c| self.kept.contains_key(&c.since));
+        for since in plan_trim(cands, budget_drop, over, reserve_need, self.bucket as u64) {
+            if let Some(bytes) = self.drop_kept(since, frame) {
+                self.bucket -= bytes as i64;
+            }
         }
     }
 
-    /// The least recently kept texture leaves the store (counted): its
-    /// bytes, none with nothing kept.
-    fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
-        let (_, name) = self.kept.pop_first()?;
+    /// The kept texture kept at `since` leaves the store (counted):
+    /// its bytes, none if it is not kept (any more).
+    fn drop_kept(&mut self, since: u64, frame: u64) -> Option<u64> {
+        let name = self.kept.remove(&since)?;
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
@@ -1766,6 +2285,124 @@ impl Store {
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
     }
+
+    /// The least recently kept texture leaves the store (counted): its
+    /// bytes, none with nothing kept.
+    fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
+        let (&since, _) = self.kept.first_key_value()?;
+        self.drop_kept(since, frame)
+    }
+}
+
+/// A budget shrink of this much earns a second trim in the frame
+/// ([`Store::trim`]).
+const TRIM_SHRINK: u64 = 32 << 20;
+
+/// The most kept bytes one trim drops in a frame for a `budget`: the
+/// drops are cheap, the re-reads they may cause are not, and a frame
+/// that drops hundreds of MB manufactures its own streaming burst.
+fn trim_frame_cap(budget: u64) -> u64 {
+    (budget / 192).clamp(8 << 20, 48 << 20)
+}
+
+/// A kept texture as [`plan_trim`] sees it: when it was kept, its
+/// bytes, and its heap's `(key, taken, size)` where it lies in a pool
+/// heap (`None`: a heap of its own, returned whole by the drop).
+#[derive(Debug, Clone, Copy)]
+struct KeptCandidate {
+    since: u64,
+    bytes: u64,
+    heap: Option<(u64, u64, u64)>,
+}
+
+/// Which kept textures to drop, in order, to drop `budget_drop` bytes
+/// (G4-01): heap-aware — a heap only kept textures pin goes first
+/// (its whole size returns), then the least other-pinned, then the
+/// emptiest heap, LRU the tie-break — byte-capped at `frame_cap` a
+/// frame (one texture may pass it, so a single large texture is never
+/// undroppable), and stopping early once the whole heaps returned
+/// cover `over` (the over-target bytes) and the dropped bytes cover
+/// `reserve_need` (the reserve less the largest hole): past that,
+/// dropping more only spends the cache. `over` and `reserve_need` of
+/// 0 (the cap path) stop on `budget_drop` alone.
+fn plan_trim(
+    candidates: &[KeptCandidate],
+    budget_drop: u64,
+    over: u64,
+    reserve_need: u64,
+    frame_cap: u64,
+) -> Vec<u64> {
+    if budget_drop == 0 || candidates.is_empty() {
+        return Vec::new();
+    }
+    // Kept bytes in each heap, for what else pins it.
+    let mut kept_in: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+    for c in candidates {
+        if let Some((key, _, _)) = c.heap {
+            *kept_in.entry(key).or_default() += c.bytes;
+        }
+    }
+    let mut order: Vec<&KeptCandidate> = candidates.iter().collect();
+    order.sort_by_key(|c| {
+        let (other, ratio, occupancy) = match c.heap {
+            // A heap of its own: nothing else pins it, all of it returns.
+            None => (0, 0, 0),
+            Some((key, taken, size)) => {
+                let kept_here = kept_in.get(&key).copied().unwrap_or(0);
+                let other = taken.saturating_sub(kept_here);
+                (
+                    other,
+                    // Releasable per dropped byte: a heap pinned by a
+                    // little shown texture but holding much kept ranks
+                    // behind emptier heaps, not ahead by absolute bytes.
+                    other.saturating_mul(1000) / kept_here.max(1),
+                    if size == 0 {
+                        1000
+                    } else {
+                        taken.saturating_mul(1000) / size
+                    },
+                )
+            }
+        };
+        (other > 0, ratio, occupancy, c.since)
+    });
+    let mut dropped = 0u64;
+    let mut releasable = 0u64;
+    let mut heap_dropped: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+    let mut heap_counted: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for c in order {
+        if dropped >= budget_drop {
+            break;
+        }
+        // The frame cap, strict but for the first texture (a single
+        // large one is never undroppable); a later one that does not
+        // fit the cap is passed over for a smaller one that does.
+        if dropped > 0 && dropped.saturating_add(c.bytes) > frame_cap {
+            continue;
+        }
+        out.push(c.since);
+        dropped = dropped.saturating_add(c.bytes);
+        match c.heap {
+            None => releasable = releasable.saturating_add(c.bytes),
+            Some((key, taken, size)) => {
+                let in_heap = heap_dropped.entry(key).or_default();
+                *in_heap += c.bytes;
+                // The heap empties when everything taken was kept and
+                // all of it went: its whole size returns.
+                if *in_heap >= taken
+                    && kept_in.get(&key).copied().unwrap_or(0) >= taken
+                    && heap_counted.insert(key)
+                {
+                    releasable = releasable.saturating_add(size);
+                }
+            }
+        }
+        if over > 0 && releasable >= over && dropped >= reserve_need {
+            break;
+        }
+    }
+    out
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: the most the store keeps, in MiB; not set (or
@@ -1782,14 +2419,19 @@ fn kept_cap() -> Option<u64> {
 }
 
 /// With `LARP_KEPT_MIPS_MB` unset, the store's cap on a card whose system
-/// budget is `budget`: 512 MiB at 8.5 GiB or less, none above. The heaps'
-/// free space counts holes no texture fits (#889), so on 8 GB cards the store
-/// grew to the edge and pushed the title's streaming out (larp-amd 5414ec2,
-/// larp-amd-rdna1's 512 MiB at 8 GiB for the RX 5700 XT, victory-bogdy's
-/// 8 GB script; upstream larp #1256).
+/// budget is `budget`: a tenth of the budget, between 256 and 512 MiB,
+/// at 8.5 GiB or less, none above (G4-01: the flat 512 MiB was a tenth
+/// of an 8 GB card's budget and a seventh of a 6 GB card's, where the
+/// cache competes with paging). The heaps' free space counts holes no
+/// texture fits (#889), so on 8 GB cards the store grew to the edge and
+/// pushed the title's streaming out (larp-amd 5414ec2, larp-amd-rdna1's
+/// 512 MiB at 8 GiB for the RX 5700 XT, victory-bogdy's 8 GB script;
+/// upstream larp #1256). Not a blind shrink: heap-aware eviction and
+/// the trim floor are what return heaps; the cap only scales the cache
+/// to the card it caches for.
 fn small_card_kept_cap(budget: u64) -> Option<u64> {
     const SMALL: u64 = 8704 << 20;
-    let cap = (budget != 0 && budget <= SMALL).then_some(512 << 20);
+    let cap = (budget != 0 && budget <= SMALL).then_some((budget / 10).clamp(256 << 20, 512 << 20));
     if let Some(bytes) = cap {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -1803,6 +2445,20 @@ fn small_card_kept_cap(budget: u64) -> Option<u64> {
     cap
 }
 
+/// The cap that holds: the lower of the store's own (`LARP_KEPT_MIPS_MB`
+/// or the small-card default) and the commit-pressure cap, where either
+/// is set; none where neither is.
+fn kept_cap_effective(own: Option<u64>, pressure: Option<u64>) -> Option<u64> {
+    [own, pressure].into_iter().flatten().min()
+}
+
+/// The free heap space the trim asks for: the use and the reserve past
+/// the target, nothing where they are at or under it.
+fn kept_asked(used: u64, reserve: u64, target: u64) -> u64 {
+    let requested = (u128::from(used) + u128::from(reserve)).saturating_sub(u128::from(target));
+    requested.min(u128::from(u64::MAX)) as u64
+}
+
 fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
     let mb: u64 = value?.trim().parse().ok()?;
     Some(mb.min(1 << 20) << 20)
@@ -1810,11 +2466,15 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{parse_kept_cap, small_card_kept_cap};
+    use super::{kept_asked, kept_cap_effective, parse_kept_cap, small_card_kept_cap};
 
     #[test]
-    fn small_cards_keep_at_most_512_mib_by_default() {
+    fn small_cards_keep_a_tenth_of_the_budget_by_default() {
         assert_eq!(small_card_kept_cap(0), None);
+        // Person 1's 5,072 MB budget: 507 MiB, near the old flat cap;
+        // a 4 GB card's budget keeps proportionally less.
+        assert_eq!(small_card_kept_cap(5072 << 20), Some((5072 << 20) / 10));
+        assert_eq!(small_card_kept_cap(3400 << 20), Some(340 << 20));
         assert_eq!(small_card_kept_cap(6 << 30), Some(512 << 20));
         assert_eq!(small_card_kept_cap(7800 << 20), Some(512 << 20));
         assert_eq!(small_card_kept_cap(12 << 30), None);
@@ -1832,7 +2492,125 @@ mod kept_cap_tests {
         // Never overflows.
         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
     }
+
+    #[test]
+    fn the_small_card_cap_holds_at_its_boundary_and_not_past_it() {
+        // 8,704 MiB (8.5 GiB) is the last budget capped; one byte past, none.
+        assert_eq!(small_card_kept_cap(8704 << 20), Some(512 << 20));
+        assert_eq!(small_card_kept_cap((8704 << 20) + 1), None);
+        assert_eq!(small_card_kept_cap(1), Some(256 << 20));
+        assert_eq!(small_card_kept_cap(2560 << 20), Some(256 << 20));
+        assert_eq!(kept_asked(u64::MAX, 1, u64::MAX), 1);
+        // The parse cap is reached exactly, and held past it.
+        assert_eq!(parse_kept_cap(Some("1048576")), Some(1 << 40));
+        assert_eq!(parse_kept_cap(Some("1048577")), Some(1 << 40));
+        assert_eq!(parse_kept_cap(Some("512.0")), None);
+        assert_eq!(parse_kept_cap(Some("  ")), None);
+    }
+
+    #[test]
+    fn the_lower_of_the_own_and_pressure_caps_holds() {
+        let mb = 1u64 << 20;
+        assert_eq!(kept_cap_effective(None, None), None);
+        assert_eq!(kept_cap_effective(Some(512 * mb), None), Some(512 * mb));
+        assert_eq!(kept_cap_effective(None, Some(256 * mb)), Some(256 * mb));
+        assert_eq!(
+            kept_cap_effective(Some(512 * mb), Some(256 * mb)),
+            Some(256 * mb)
+        );
+        assert_eq!(
+            kept_cap_effective(Some(128 * mb), Some(256 * mb)),
+            Some(128 * mb)
+        );
+        // A cap of nothing (critical pressure, or asked for) is a cap, not none.
+        assert_eq!(kept_cap_effective(Some(512 * mb), Some(0)), Some(0));
+        assert_eq!(kept_cap_effective(Some(0), None), Some(0));
+    }
+
+    #[test]
+    fn the_trim_asks_only_for_the_use_and_reserve_past_the_target() {
+        let mb = 1u64 << 20;
+        assert_eq!(kept_asked(0, 256 * mb, 4_096 * mb), 0);
+        // Exactly at the target with the reserve counted: nothing asked.
+        assert_eq!(kept_asked(3_840 * mb, 256 * mb, 4_096 * mb), 0);
+        assert_eq!(kept_asked(3_840 * mb + 1, 256 * mb, 4_096 * mb), 1);
+        // Already past the target: the whole reserve and the excess.
+        assert_eq!(kept_asked(4_200 * mb, 256 * mb, 4_096 * mb), 360 * mb);
+        assert_eq!(kept_asked(4_096 * mb, 0, 4_096 * mb), 0);
+    }
 }
+#[cfg(test)]
+mod plan_trim_tests {
+    use super::{KeptCandidate, plan_trim, trim_frame_cap};
+
+    const MB: u64 = 1 << 20;
+
+    fn kept(since: u64, mb: u64, heap: Option<(u64, u64, u64)>) -> KeptCandidate {
+        KeptCandidate {
+            since,
+            bytes: mb * MB,
+            heap: heap.map(|(k, t, s)| (k, t * MB, s * MB)),
+        }
+    }
+
+    #[test]
+    fn a_heap_only_kept_textures_pin_goes_first() {
+        // Heap 1: 32 MB heap, 4 MB taken, all of it kept (since 9, the
+        // newest). Heap 2: 32 MB, 30 taken, 4 kept (since 1, oldest).
+        // LRU alone drops heap 2's and returns nothing; heap-aware
+        // drops heap 1's and returns 32 MB.
+        let c = [kept(1, 4, Some((2, 30, 32))), kept(9, 4, Some((1, 4, 32)))];
+        assert_eq!(plan_trim(&c, 4 * MB, 0, 0, 32 * MB), [9]);
+    }
+
+    #[test]
+    fn occupancy_then_lru_break_ties() {
+        // Both heaps pinned by 8 MB of shown textures; the emptier
+        // heap's kept texture goes first despite being newer.
+        let c = [kept(1, 4, Some((1, 28, 32))), kept(2, 4, Some((2, 12, 32)))];
+        assert_eq!(plan_trim(&c, 4 * MB, 0, 0, 32 * MB), [2]);
+        // Same heap shape: least recently kept first.
+        let c = [kept(2, 4, Some((1, 12, 32))), kept(1, 4, Some((2, 12, 32)))];
+        assert_eq!(plan_trim(&c, 4 * MB, 0, 0, 32 * MB), [1]);
+    }
+
+    #[test]
+    fn a_heap_of_its_own_returns_whole() {
+        let c = [kept(1, 4, Some((1, 30, 32))), kept(2, 16, None)];
+        assert_eq!(plan_trim(&c, 16 * MB, 0, 0, 32 * MB), [2]);
+    }
+
+    #[test]
+    fn whole_heaps_returned_stop_the_trim_early() {
+        // Two empty-able heaps; the overage is 32 MB and the reserve
+        // needs 4 MB of hole: one drop answers both, the second kept
+        // texture survives a budget_drop that would have taken it.
+        let c = [kept(1, 4, Some((1, 4, 32))), kept(2, 4, Some((2, 4, 32)))];
+        assert_eq!(plan_trim(&c, 64 * MB, 32 * MB, 4 * MB, 32 * MB), [1]);
+        // Without the reserve answered, it goes on.
+        assert_eq!(plan_trim(&c, 64 * MB, 32 * MB, 8 * MB, 32 * MB), [1, 2]);
+    }
+
+    #[test]
+    fn the_frame_cap_bounds_a_trim_but_never_blocks_one_texture() {
+        let c: Vec<_> = (1..=10).map(|i| kept(i, 4, Some((i, 30, 32)))).collect();
+        let plan = plan_trim(&c, 40 * MB, 0, 0, 12 * MB);
+        assert_eq!(plan.len(), 3, "12 MB of 4 MB textures: {plan:?}");
+        // One texture larger than the cap still goes, alone.
+        let c = [kept(1, 64, None), kept(2, 4, None)];
+        assert_eq!(plan_trim(&c, 64 * MB, 0, 0, 12 * MB), [1]);
+        assert!(plan_trim(&c, 0, 0, 0, 12 * MB).is_empty());
+        assert!(plan_trim(&[], 64 * MB, 0, 0, 12 * MB).is_empty());
+    }
+
+    #[test]
+    fn the_frame_cap_scales_with_the_budget() {
+        assert_eq!(trim_frame_cap(5072 * MB), 5072 * MB / 192);
+        assert_eq!(trim_frame_cap(1 << 30), 8 * MB);
+        assert_eq!(trim_frame_cap(64 << 30), 48 * MB);
+    }
+}
+
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
 /// handles' lock.
 pub(crate) fn kept_bytes() -> u64 {
@@ -2690,7 +3468,19 @@ fn add(i: usize, n: u64) {
     #[cfg(feature = "diagnostics")]
     FRAME[i].fetch_add(n, Relaxed);
     #[cfg(not(feature = "diagnostics"))]
-    let _ = (i, n, &FRAME);
+    let _ = &FRAME;
+    // Release subset (G4-25): kept-cache hit/miss and churn.
+    use larp_core::diag::C;
+    let c = match i {
+        KEPT_ENTERED => Some(C::KeptEntered),
+        DROPPED => Some(C::KeptDropped),
+        FROM_KEPT => Some(C::KeptHit),
+        NOT_FOUND => Some(C::KeptMiss),
+        _ => None,
+    };
+    if let Some(c) = c {
+        larp_core::diag::add(c, n);
+    }
 }
 
 /// The drain made `n` slots showing a handle again (`Host::texture_send`).
@@ -2803,6 +3593,23 @@ pub(crate) fn line(frames: f64) {
     // only rise, so their sum tells.
     static SAID: AtomicU64 = AtomicU64::new(0);
     let wrong: [u64; PREMISES] = std::array::from_fn(|i| WRONG[i].load(Relaxed));
+    static REUSED_SAID: AtomicU64 = AtomicU64::new(0);
+    let reused: [u64; 6] = std::array::from_fn(|i| REUSED[i].load(Relaxed));
+    let reused_sum: u64 = reused.iter().sum();
+    if reused_sum != REUSED_SAID.swap(reused_sum, Relaxed) {
+        tracing::info!(
+            "mip handles since the start: level-set changes that kept the shown texture {} ({:.1} MB of level \
+             copies and uploads avoided, by the layout's measure); pieces of new levels no read brought whole {}; \
+             incomplete changes not exchanged, the texture shown before kept {}; drain ops held for a texture \
+             that could not be made yet {}, released to a later drain {}",
+            reused[REUSED_CHANGES],
+            reused[REUSED_BYTES] as f64 / 1e6,
+            reused[MISSING_PIECES],
+            reused[INCOMPLETE_HELD],
+            reused[OPS_HELD],
+            reused[OPS_RELEASED],
+        );
+    }
     let sum: u64 = wrong.iter().sum();
     if sum != SAID.swap(sum, Relaxed) {
         let all: Vec<String> =

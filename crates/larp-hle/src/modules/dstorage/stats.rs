@@ -37,6 +37,31 @@ pub(super) enum Served {
     Failed,
 }
 
+/// Release subset (PR-1): request outcomes, queue/status latency and
+/// BCPack decode time/bytes into the shared diagnostics counters, in
+/// every build. The full phase/kind accounting stays diagnostics-only.
+fn release_finished(request: &super::Request, served: Served) {
+    use larp_core::diag::C;
+    larp_core::diag::add(C::DstRequests, 1);
+    larp_core::diag::add(
+        match served {
+            Served::Plain => C::DstPlain,
+            Served::Decoded => C::DstDecoded,
+            Served::Stored => C::DstStored,
+            Served::Failed => C::DstFailed,
+        },
+        1,
+    );
+    if request.options & super::BCPACK != 0 {
+        larp_core::diag::add(C::BcpackBytes, u64::from(request.destination_size));
+    }
+}
+
+fn release_wait(us: u64, sum: larp_core::diag::C, max: larp_core::diag::C) {
+    larp_core::diag::add(sum, us);
+    larp_core::diag::max(max, us);
+}
+
 #[cfg(feature = "diagnostics")]
 pub(super) use on::*;
 
@@ -47,28 +72,56 @@ pub(super) use off::*;
 mod off {
     use super::{Phase, Served};
 
-    /// When a request or status entry was submitted: kept only while the storage workers'
-    /// experiment counts (`larp_gpu::storageworkers`).
+    /// When a request or status entry was submitted: one clock read,
+    /// for the release latency counters and the storage workers'
+    /// experiment (`larp_gpu::storageworkers`).
     #[derive(Clone, Copy)]
-    pub(crate) struct Stamp(Option<std::time::Instant>);
+    pub(crate) struct Stamp(std::time::Instant);
 
     impl Stamp {
         pub(crate) fn now() -> Stamp {
-            Stamp(larp_gpu::storageworkers::counting().then(std::time::Instant::now))
+            Stamp(std::time::Instant::now())
         }
 
-        /// The time since the stamp (zero when none was kept).
+        /// The time since the stamp.
         pub(crate) fn elapsed(self) -> std::time::Duration {
-            self.0.map_or(std::time::Duration::ZERO, |at| at.elapsed())
+            self.0.elapsed()
         }
     }
 
-    pub(crate) fn timed<T>(_: Phase, f: impl FnOnce() -> T) -> T {
-        f()
+    pub(crate) fn timed<T>(phase: Phase, f: impl FnOnce() -> T) -> T {
+        // Only BCPack decode is timed in release; other phases are
+        // diagnostics-only accounting.
+        if matches!(phase, Phase::Unpack) {
+            let began = std::time::Instant::now();
+            let out = f();
+            larp_core::diag::add(larp_core::diag::C::BcpackCalls, 1);
+            larp_core::diag::add(
+                larp_core::diag::C::BcpackUs,
+                began.elapsed().as_micros() as u64,
+            );
+            out
+        } else {
+            f()
+        }
     }
-    pub(crate) fn started(_: Stamp) {}
-    pub(crate) fn finished(_: &super::super::Request, _: Served) {}
-    pub(crate) fn status_written(_: Stamp) {}
+    pub(crate) fn started(queued: Stamp) {
+        super::release_wait(
+            queued.elapsed().as_micros() as u64,
+            larp_core::diag::C::DstQueueUs,
+            larp_core::diag::C::DstQueueMaxUs,
+        );
+    }
+    pub(crate) fn finished(request: &super::super::Request, served: Served) {
+        super::release_finished(request, served);
+    }
+    pub(crate) fn status_written(submitted: Stamp) {
+        super::release_wait(
+            submitted.elapsed().as_micros() as u64,
+            larp_core::diag::C::DstStatusUs,
+            larp_core::diag::C::DstStatusMaxUs,
+        );
+    }
     pub(crate) fn depth(_: usize) {}
     pub(crate) fn refused() {}
 }
@@ -149,13 +202,26 @@ mod on {
     /// Runs `f` in `phase`; a phase inside it takes its own stretch.
     pub(crate) fn timed<T>(phase: Phase, f: impl FnOnce() -> T) -> T {
         let outer = boundary(Some(phase));
+        let began = std::time::Instant::now();
         let result = f();
+        if matches!(phase, Phase::Unpack) {
+            larp_core::diag::add(larp_core::diag::C::BcpackCalls, 1);
+            larp_core::diag::add(
+                larp_core::diag::C::BcpackUs,
+                began.elapsed().as_micros() as u64,
+            );
+        }
         boundary(outer);
         result
     }
 
     /// A worker takes a request submitted at `queued`.
     pub(crate) fn started(queued: Stamp) {
+        super::release_wait(
+            queued.0.elapsed().as_micros() as u64,
+            larp_core::diag::C::DstQueueUs,
+            larp_core::diag::C::DstQueueMaxUs,
+        );
         push(&QUEUE_US, queued.0.elapsed().as_micros());
         SINCE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Instant::now);
     }
@@ -168,6 +234,7 @@ mod on {
 
     /// A worker has run `request`.
     pub(crate) fn finished(request: &Request, served: Served) {
+        super::release_finished(request, served);
         boundary(None);
         let spent = SPENT.replace([0; PHASES]);
         let options = request.options;
@@ -201,6 +268,11 @@ mod on {
     }
 
     pub(crate) fn status_written(submitted: Stamp) {
+        super::release_wait(
+            submitted.0.elapsed().as_micros() as u64,
+            larp_core::diag::C::DstStatusUs,
+            larp_core::diag::C::DstStatusMaxUs,
+        );
         push(&STATUS_US, submitted.0.elapsed().as_micros());
     }
 

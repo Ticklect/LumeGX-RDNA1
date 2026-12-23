@@ -398,13 +398,53 @@ pub(crate) struct Part {
     pub(crate) slice: u32,
     pub(crate) footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     pub(crate) rows: u32,
+    /// Useful bytes in a host row; the last row has no guaranteed trailing padding.
+    pub(crate) row_bytes: u64,
+}
+
+/// The exact range and pitches a CPU detile may borrow. A D3D12 upload
+/// footprint includes padding between rows, not after the very last row.
+fn upload_span(total: u64, offset: u64, pitch: u32, rows: u32, depth: u32, row_bytes: u64)
+    -> Option<(usize, usize, usize)>
+{
+    if row_bytes == 0 || row_bytes > u64::from(pitch) || rows == 0 || depth == 0 {
+        return None;
+    }
+    let depth_pitch = u64::from(pitch) * u64::from(rows);
+    let span = u64::from(rows).checked_mul(u64::from(depth))?.checked_sub(1)?
+        .checked_mul(u64::from(pitch))?.checked_add(row_bytes)?;
+    if offset.checked_add(span)? > total.min(isize::MAX as u64) {
+        return None;
+    }
+    Some((usize::try_from(offset).ok()?, usize::try_from(span).ok()?, usize::try_from(depth_pitch).ok()?))
+}
+
+#[cfg(test)]
+mod upload_span_tests {
+    use super::upload_span;
+
+    #[test]
+    fn last_row_is_not_pitched_out_to_the_end_of_the_mapping() {
+        assert_eq!(upload_span(4, 0, 256, 1, 1, 4), Some((0, 4, 256)));
+        assert_eq!(upload_span(904, 128, 256, 2, 2, 8), Some((128, 776, 512)));
+        assert_eq!(upload_span(903, 128, 256, 2, 2, 8), None);
+        assert_eq!(upload_span(512, 0, 256, 2, 1, 256), Some((0, 512, 512)));
+    }
+
+    #[test]
+    fn invalid_and_overflowing_host_footprints_are_not_borrowed() {
+        for (off,p,r,d,n) in [(0,256,1,1,257), (0,256,1,0,1), (0,256,0,1,1), (0,256,1,1,0),
+                               (u64::MAX,256,1,1,4),(0,u32::MAX,u32::MAX,u32::MAX,4)] {
+            assert!(upload_span(u64::MAX,off,p,r,d,n).is_none());
+        }
+    }
 }
 
 /// Detiles the subresources `parts` of a texture laid out as `layout` from
 /// `tiled` (its memory from the start, at least as far as the levels named
 /// reach) into upload memory at `data`. False if one could not be detiled
 /// (said once).
-pub(crate) fn detile_into(layout: &larp_formats::texture::Layout, tiled: &[u8], data: *mut u8, parts: &[Part]) -> bool {
+pub(crate) fn detile_into(layout: &larp_formats::texture::Layout, tiled: &[u8], data: *mut u8, total: u64, parts: &[Part]) -> bool {
     let _zone = larp_tracy::zone!("texture: detile");
     if layout.thick && crate::cardzones::times() {
         count_volume(layout);
@@ -412,10 +452,18 @@ pub(crate) fn detile_into(layout: &larp_formats::texture::Layout, tiled: &[u8], 
     for p in parts {
         let f = p.footprint.Footprint;
         let pitch = f.RowPitch as usize;
-        let len = pitch * p.rows as usize * f.Depth as usize;
-        // SAFETY: the caller's upload memory holds every part's footprint.
-        let linear = unsafe { std::slice::from_raw_parts_mut(data.add(p.footprint.Offset as usize), len) };
-        if let Err(e) = layout.detile(tiled, p.mip, p.slice, linear, pitch, pitch * p.rows as usize) {
+        let Some((offset, len, depth_pitch)) =
+            upload_span(total, p.footprint.Offset, f.RowPitch, p.rows, f.Depth, p.row_bytes)
+        else { return false };
+        let Some(m) = layout.mips.get(p.mip as usize) else { return false };
+        if u64::from(m.width) * u64::from(layout.desc.element_bytes) > p.row_bytes
+            || m.height > p.rows || m.depth > f.Depth {
+            return false;
+        }
+        // SAFETY: callers own this cut for writing; even the last subresource's
+        // slice ends within its logical allocation, not in hypothetical padding.
+        let linear = unsafe { std::slice::from_raw_parts_mut(data.add(offset), len) };
+        if let Err(e) = layout.detile(tiled, p.mip, p.slice, linear, pitch, depth_pitch) {
             once!(?e, mip = p.mip, slice = p.slice, desc = ?layout.desc, "texture of a title event not detiled");
             return false;
         }
@@ -549,7 +597,6 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
 /// at the start of its memory, and their pages are mapped first), none of
 /// one not there. With neither the first nor the last page committed the
 /// answer is none without a look at the pages between (two queries).
-#[cfg(feature = "diagnostics")]
 pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
