@@ -259,10 +259,18 @@ fn earlier_objects(placement: u64) -> usize {
     state().as_ref().map_or(0, |s| s.objects.values().filter(|&&p| p < placement).count())
 }
 
+/// Where a host copy is placed. A copy counts to the placement whose layout
+/// it is of, for what lets an earlier one's go: the title may have placed the
+/// pool anew before the copy is made.
+pub(crate) struct Spot {
+    pub(crate) heap: ID3D12Heap,
+    pub(crate) offset: u64,
+    pub(crate) placement: u64,
+}
+
 /// Where the host copy of the texture at `address`, of host description
-/// `desc`, is placed: the heap and the offset. `None`: it is made with
-/// memory of its own.
-pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
+/// `desc`, is placed. `None`: it is made with memory of its own.
+pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Spot> {
     let found = place(address, desc);
     if found.is_some() {
         COUNT[PLACED_TEXTURES].fetch_add(1, Relaxed);
@@ -272,7 +280,7 @@ pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3
 
 /// As [`texture`], for the host copy of the buffer at `address` of `size`
 /// bytes (on 64 KiB).
-pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64)> {
+pub(crate) fn buffer(address: usize, size: u64) -> Option<Spot> {
     let found = place(address, &buffer_desc(size));
     if found.is_some() {
         COUNT[PLACED_BUFFERS].fetch_add(1, Relaxed);
@@ -449,7 +457,7 @@ mod card_tests {
         let heap = heap.unwrap();
         let placed = |n: u64, kind: Kind| {
             let buffer = host.uav_buffer_from(&heap, n * MB, MB).unwrap();
-            assert!(hold(&buffer, &heap, kind));
+            assert!(hold(&buffer, &heap, kind, crate::regions::pool_placements()));
             buffer
         };
         let shadow = |n: u64| Arc::new(crate::shadow::Shadow::for_test(&placed(n, Kind::Buffer), n * MB, MB, false, false));
@@ -493,13 +501,13 @@ mod held_tests {
     }
 }
 
-/// `resource`, a host copy of `kind` placed in `heap`, holds it until the
-/// host destroys it, and is in [`PLACED_ALIVE`] till then.
+/// `resource`, a host copy of `kind` placed in `heap` by the layout of
+/// `placement` ([`Spot`]), holds it until the host destroys it, and is in [`PLACED_ALIVE`] till then.
 /// `false` where it cannot be made to (said once): the caller lets the
 /// resource go and makes the copy on its own.
-pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap, kind: Kind) -> bool {
+pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap, kind: Kind, placement: u64) -> bool {
     let holder = Box::into_raw(Box::new(Holder { methods: &HOLDER_METHODS, refs: AtomicU32::new(1), _heap: heap.clone() }));
-    placed_alive().insert(holder as usize, (crate::regions::pool_placements(), kind, resource.as_raw() as usize));
+    placed_alive().insert(holder as usize, (placement, kind, resource.as_raw() as usize));
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with, and lets
     // it go at the end of this call (the holder with it, on a refusal).
@@ -844,7 +852,7 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
 }
 
-fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
+fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Spot> {
     let range = crate::regions::pool_range_of(address)?;
     if !crate::cardmem::share_pool() {
         return None;
@@ -932,7 +940,7 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
         COUNT[UNLIKE].fetch_add(1, Relaxed);
         return None;
     }
-    Some((layout.heaps[place.heap].clone(), place.offset))
+    Some(Spot { heap: layout.heaps[place.heap].clone(), offset: place.offset, placement })
 }
 
 /// How long a thread waits for another that asks for the heap again: longer

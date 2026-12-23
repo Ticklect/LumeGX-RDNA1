@@ -2067,8 +2067,11 @@ impl Shadow {
     /// placed before (`crate::ownedslab`), so it is still zeroed.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
-            let buffer = host()?.uav_buffer_from(&heap, offset, size).filter(|buffer| crate::poolheap::hold(buffer, &heap, crate::poolheap::Kind::Buffer));
+        let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|spot| {
+            let crate::poolheap::Spot { heap, offset, placement } = spot;
+            let buffer = host()?
+                .uav_buffer_from(&heap, offset, size)
+                .filter(|buffer| crate::poolheap::hold(buffer, &heap, crate::poolheap::Kind::Buffer, placement));
             if buffer.is_none() {
                 crate::poolheap::refused();
             }
@@ -2083,7 +2086,7 @@ impl Shadow {
             // the pool's.)
             let buffer = host()?
                 .uav_buffer_from(&heap, offset, size)
-                .filter(|buffer| crate::poolheap::hold(buffer, &heap, crate::poolheap::Kind::Slab))?;
+                .filter(|buffer| crate::poolheap::hold(buffer, &heap, crate::poolheap::Kind::Slab, 0))?;
             slab = Some(placed);
             Some(buffer)
         });
