@@ -23,13 +23,13 @@ extern "system" fn create_device(
 }
 
 /// A host GPU failure ends the run like a crash: reported to the crash log,
-/// then the process ends as the console ends a title.
-fn host_gpu_failed(what: &str) -> ! {
+/// then the process ends as the console ends a title, with `code` (why the
+/// device was removed).
+fn host_gpu_failed(what: &str, code: u32) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
     larp_loader::log_crash(&format!("larp: host GPU failure: {what}"));
-    const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
     // SAFETY: ends our own process.
-    unsafe { TerminateProcess(GetCurrentProcess(), DXGI_ERROR_DEVICE_REMOVED) };
+    unsafe { TerminateProcess(GetCurrentProcess(), code) };
     unreachable!("the process has ended")
 }
 

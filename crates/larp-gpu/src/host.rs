@@ -2160,10 +2160,11 @@ pub(crate) fn private_resident() -> u64 {
 /// What the runtime does when the host GPU fails for good: report it like a
 /// crash and end the run. The console has no such state, and carrying on
 /// draws nothing at seconds per frame.
-static ON_FAILURE: OnceLock<fn(&str) -> !> = OnceLock::new();
+static ON_FAILURE: OnceLock<fn(&str, u32) -> !> = OnceLock::new();
 
-/// Sets what a host GPU failure does (the runtime's crash report).
-pub fn on_failure(report: fn(&str) -> !) {
+/// Sets what a host GPU failure does (the runtime's crash report), given what failed and the code
+/// the process is to end with ([`failure_code`]).
+pub fn on_failure(report: fn(&str, u32) -> !) {
     let _ = ON_FAILURE.set(report);
 }
 
@@ -2215,11 +2216,11 @@ pub(crate) fn frame_thread() {
 /// the command, on a D3D12 that has the layer).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     let mut text = what.to_string();
-    let mut removed = false;
+    let mut reason = None;
     if let Some(host) = host() {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
-            removed = true;
+            reason = Some(e.code().0 as u32);
             text.push_str(&format!("; device removed: {e}"));
             // A copy/upload/view thread can discover the removal before a
             // submitting thread does. Collect DRED here too, or that first
@@ -2243,6 +2244,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
             None => {}
         }
     }
+    let removed = reason.is_some();
     tracing::error!("{text}");
     #[cfg(test)]
     eprintln!("{text}");
@@ -2261,9 +2263,24 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         std::thread::sleep(std::time::Duration::from_secs(6));
     }
     match ON_FAILURE.get() {
-        Some(report) => report(&text),
+        Some(report) => report(&text, failure_code(reason)),
         None => std::process::abort(),
     }
+}
+
+/// What the process ends with at a host GPU failure: why the device was removed (hung, reset, an
+/// error of the driver), or "removed" where the failure came with no removal.
+fn failure_code(reason: Option<u32>) -> u32 {
+    reason.filter(|&code| code != 0).unwrap_or(windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED.0 as u32)
+}
+
+#[cfg(test)]
+#[test]
+fn a_failure_ends_with_the_reason_of_the_removal() {
+    assert_eq!(failure_code(Some(0x887A_0006)), 0x887A_0006, "hung");
+    assert_eq!(failure_code(Some(0x887A_0007)), 0x887A_0007, "reset");
+    assert_eq!(failure_code(None), 0x887A_0005);
+    assert_eq!(failure_code(Some(0)), 0x887A_0005);
 }
 
 /// Whether the failure text already includes a DRED report from a submission path.

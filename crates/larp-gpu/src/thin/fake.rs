@@ -682,7 +682,7 @@ fn lists_record_into_host_lists_on_the_card_beside_their_producers() {
     unsafe {
         std::env::set_var("LARP_D3D12_DEBUG", "1");
     }
-    crate::host::on_failure(|text| {
+    crate::host::on_failure(|text, _| {
         eprintln!("host failure: {text}");
         std::process::exit(3)
     });
