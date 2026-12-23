@@ -151,13 +151,18 @@ pub fn dlss_runs(layer: Option<&Layer>) -> bool {
     nvidia_dlss(layer) || helixsr_dll(layer).is_some()
 }
 
+/// What a new install starts with here: the reference profile, with DLSS where it runs. A Reset
+/// and F10's give the same.
+pub fn fresh(layer: Option<&Layer>) -> Settings {
+    let mut s = Settings::default();
+    s.apply_16gb(dlss_runs(layer));
+    s
+}
+
 /// Start a fresh install on the reference profile. An existing file, even
 /// a partial one, is a user's choice. F10 changes still sync at startup.
 pub fn load_settings(path: &Path, layer: Option<&Layer>) -> Settings {
-    let mut s = Settings::load(path);
-    if !path.is_file() {
-        s.apply_16gb(dlss_runs(layer));
-    }
+    let mut s = if path.is_file() { Settings::load(path) } else { fresh(layer) };
     in_use(&mut s);
     s
 }
@@ -798,7 +803,7 @@ pub fn take_from_game(s: &mut Settings, layer: Option<&Layer>) {
     sync_from_game(s, layer);
 }
 
-/// Every choice back to its default (but what [`crate::settings::RESET_KEEPS`] names), and with
+/// Every choice back to what a new install has here ([`fresh`]; but what [`crate::settings::RESET_KEEPS`] names), and with
 /// them everything F10 changed: the game's `settings.ini` and `menu_style.ini` are set aside, so
 /// that PLAY and the game write them anew. The keys in `controls.ini` stay, and the scheme they
 /// are of; the mouse's two options there are the launcher's and go back. How many files were set
@@ -807,7 +812,7 @@ pub fn take_from_game(s: &mut Settings, layer: Option<&Layer>) {
 pub fn reset(s: &mut Settings, layer: Option<&Layer>) -> Result<usize, String> {
     let dir = s.get("game_dir").to_owned();
     let Some(layer) = layer else {
-        s.reset(&dir);
+        s.reset(&dir, &fresh(None));
         return Ok(0);
     };
     // The language is kept, also one chosen in F10 since.
@@ -843,7 +848,7 @@ pub fn reset(s: &mut Settings, layer: Option<&Layer>) -> Result<usize, String> {
             let _ = crate::paths::write_whole(&keys, before);
         }
     })?;
-    s.reset(&dir);
+    s.reset(&dir, &fresh(Some(layer)));
     s.set("keyboard", keys_scheme(layer));
     match &id {
         Some(id) => {
@@ -876,10 +881,10 @@ const F10_HAS: &[&str] = &[
 ];
 
 /// The launcher's defaults for the options of the game's `settings.ini`, for F10's own resets
-/// (`LARP_SETTING_DEFAULTS`): as PLAY writes them with nothing chosen. Those the game's own
+/// (`LARP_SETTING_DEFAULTS`): as PLAY writes a new install's ([`fresh`]). Those the game's own
 /// default stands for are left out.
 fn setting_defaults(layer: &Layer) -> String {
-    let (file, _) = menu_choices(&Settings::default(), Some(layer));
+    let (file, _) = menu_choices(&fresh(Some(layer)), Some(layer));
     let own: Vec<(&str, &str)> = file.iter().filter(|(k, v)| *k != "language" && v != "default").map(|(k, v)| (*k, v.as_str())).collect();
     crate::profiles::encode(&own)
 }
@@ -929,8 +934,9 @@ pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static s
         }
     };
     if let Some(at) = now.get("m.restored") && seen.as_ref().is_some_and(|m| m.get("m.restored") != Some(at)) {
-        for &(key, default) in crate::settings::DEFAULTS.iter().filter(|(k, _)| F10_HAS.contains(k)) {
-            put(s, key, default.to_owned());
+        let fresh = fresh(Some(layer));
+        for &key in F10_HAS {
+            put(s, key, fresh.get(key).to_owned());
         }
         put(s, "keyboard", keys_scheme(layer));
         let want = wanted(s, layer);
@@ -2473,20 +2479,20 @@ mod tests {
         let dir = s.get("game_dir").to_owned();
         s.set("frame_rate", "60");
         write_as_play(&mut s, &layer);
-        s.reset(&dir);
-        assert_eq!(reopened(&s, &layer).get("frame_rate"), Settings::default().get("frame_rate"));
+        s.reset(&dir, &fresh(Some(&layer)));
+        assert_eq!(reopened(&s, &layer).get("frame_rate"), "30");
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// A choice off its default for every key a Reset puts back.
+    /// A choice that is not a new install's for every key a Reset puts back.
     const CHANGED: &[(&str, &str)] = &[
-        ("console", "ps5-pro"), ("window_mode", "borderless"), ("resolution", "2560x1440"), ("frame_rate", "30"), ("exposure", "1"),
-        ("upscaler", "fsr quality"), ("fsr_version", "3.1"), ("dlss_model", "k"), ("sharpening", "0.6"), ("frame_generation", "fsr 2x"),
-        ("texture_detail", "1 level down"), ("texture_memory", "800 MB"), ("stream_budget", "2500"), ("input", "pad"), ("keyboard", "modern"),
+        ("console", "ps5-pro"), ("window_mode", "windowed"), ("resolution", "2560x1440"), ("frame_rate", "40"), ("exposure", "1"),
+        ("upscaler", "fsr quality"), ("fsr_version", "newest"), ("dlss_model", "k"), ("sharpening", "0.6"), ("frame_generation", "fsr 2x"),
+        ("texture_detail", "2 levels down"), ("texture_memory", "800 MB"), ("stream_budget", "2500"), ("input", "pad"), ("keyboard", "modern"),
         ("darner_mouse", "on"), ("mouse_sens", "1.5"), ("invert_y", "on"), ("prompts", "xbox"), ("ds_triggers", "off"), ("first_person", "on"),
         ("perf_panel", "on"), ("shader_notice", "always"), ("audio_lock", "off"), ("pipelines_at_menu", "on"), ("pipeline_wait", "8"),
         ("cpu_reuse", "off"), ("mesh_defer", "off"), ("simple_light", "on"), ("recording_threads", "5"), ("async_compute", "on"),
-        ("world_lod", "0.5"), ("draw_scale", "60%"), ("crowd_density", "50%"), ("traffic_density", "25%"),
+        ("world_lod", "keep"), ("draw_scale", "60%"), ("crowd_density", "50%"), ("traffic_density", "25%"),
         ("title_options", "rt_local_shadows=low;local_shadow_quality=high"), ("check_seen", "x"), ("mfg_seen", "on"), ("files_seen", "x"),
         ("extra", "LARP_X=1"), ("close_on_play", "off"), ("achievement_popup", "off"), ("achievement_place", "top"), ("achievement_size", "large"),
     ];
@@ -2518,10 +2524,90 @@ mod tests {
         }
     }
 
+    /// Every key a Reset puts back.
+    fn put_back() -> impl Iterator<Item = &'static str> {
+        crate::settings::DEFAULTS.iter().map(|(k, _)| *k).filter(|k| !crate::settings::RESET_KEEPS.contains(k))
+    }
+
+    /// One "default": a new install opened for the first time and played, a Reset in the launcher
+    /// and F10's built-in defaults give the same choices, files, variables and command line,
+    /// whichever upscalers are here.
+    #[test]
+    fn a_reset_gives_what_a_new_install_gives() {
+        for (fsr, dlss) in [(true, false), (true, true), (false, false), (false, true)] {
+            let new = scratch("fresh-new");
+            std::fs::create_dir_all(new.join("game")).unwrap();
+            std::fs::write(new.join("game").join("MicrosoftGame.config"), "<Game><TitleId>7952987A</TitleId></Game>").unwrap();
+            // (HelixSR's DLSS, which runs on any card.)
+            let layer_with = |home: &Path| {
+                let layer = layer_in(home, fsr, false);
+                if dlss {
+                    std::fs::create_dir_all(layer.bin.join("helixsr")).unwrap();
+                    write_dll(&layer.bin.join("helixsr").join("helixsr.dll"));
+                }
+                layer
+            };
+            let new_layer = layer_with(&new);
+            let mut first = load_settings(&new.join("launcher.ini"), Some(&new_layer));
+            assert_eq!(first.get("upscaler"), if dlss { "dlss balanced" } else { "fsr balanced" });
+            first.set("game_dir", new.join("game").display().to_string());
+            sync_from_game(&mut first, Some(&new_layer));
+            apply_keyboard(&first, &new_layer).unwrap();
+            write_as_play(&mut first, &new_layer);
+            let data = |layer: &Layer, file: &str| ini_values(&layer.home.join("data").join("7952987A").join(file));
+            // Paths apart, by which the two folders differ.
+            let variables = |s: &Settings, layer: &Layer| {
+                let mut e = environment(s, layer, true, "");
+                e.iter_mut().for_each(|(_, v)| *v = v.replace(&*layer.home.display().to_string(), ""));
+                e
+            };
+
+            for by_f10 in [false, true] {
+                let (d, layer, _) = played("fresh-reset", fsr, &[]);
+                layer_with(&d);
+                let mut s = Settings::default();
+                s.set("game_dir", d.join("game").display().to_string());
+                for (k, v) in CHANGED {
+                    s.set(k, *v);
+                }
+                write_as_play(&mut s, &layer);
+                let (ini, menu) = all_changed_in_f10(&layer);
+                // Not kept apart here: a new install has no keys or language of the player's.
+                set_ini_values(&ini, &vec![("language", "default".into())]).unwrap();
+                std::fs::write(controls_ini(&layer), "sensitivity = 3\r\n").unwrap();
+                s = reopened(&s, &layer);
+                if by_f10 {
+                    write_as_play(&mut s, &layer);
+                    restored_in_f10(&ini, &menu, &layer, "1");
+                } else {
+                    reset(&mut s, Some(&layer)).unwrap();
+                }
+                s = reopened(&s, &layer);
+                apply_keyboard(&s, &layer).unwrap();
+                write_as_play(&mut s, &layer);
+                for key in put_back().filter(|k| !by_f10 || F10_HAS.contains(k) || *k == "keyboard") {
+                    assert_eq!(s.get(key), first.get(key), "{key}, fsr {fsr}, dlss {dlss}, F10 {by_f10}");
+                }
+                assert_eq!(arguments(&s)[2..], arguments(&first)[2..]);
+                let (now, want) = (data(&layer, "settings.ini"), data(&new_layer, "settings.ini"));
+                for o in larp_game::settings::SETTINGS {
+                    let of = |m: &std::collections::HashMap<String, String>| m.get(o.key).cloned().unwrap_or_else(|| "default".into());
+                    assert_eq!(of(&now), of(&want), "{}, F10 {by_f10}", o.key);
+                }
+                if !by_f10 {
+                    assert_eq!(data(&layer, "menu_style.ini"), data(&new_layer, "menu_style.ini"));
+                    assert_eq!(variables(&s, &layer), variables(&first, &new_layer));
+                }
+                let _ = std::fs::remove_dir_all(&d);
+            }
+            let _ = std::fs::remove_dir_all(&new);
+        }
+    }
+
     #[test]
     fn a_reset_leaves_nothing_of_the_launchers_or_f10s_for_the_next_start() {
-        for (key, default) in crate::settings::DEFAULTS.iter().filter(|(k, _)| !crate::settings::RESET_KEEPS.contains(k)) {
-            assert!(CHANGED.iter().any(|(k, v)| k == key && v != default), "{key}");
+        for key in put_back() {
+            assert!(CHANGED.iter().any(|(k, v)| *k == key && *v != fresh(None).get(key)), "{key}");
         }
         for reopen_first in [false, true] {
             let (d, layer, mut s) = played("reset-all", true, CHANGED);
@@ -2544,19 +2630,19 @@ mod tests {
                 apply_keyboard(&s, &layer).unwrap();
                 write_as_play(&mut s, &layer);
                 assert_default(&ini, &layer);
-                for (key, default) in crate::settings::DEFAULTS.iter().filter(|(k, _)| !crate::settings::RESET_KEEPS.contains(k)) {
-                    assert_eq!(s.get(key), if *key == "keyboard" { "custom" } else { default }, "{key}");
+                let mut new = fresh(Some(&layer));
+                for key in put_back() {
+                    assert_eq!(s.get(key), if key == "keyboard" { "custom" } else { new.get(key) }, "{key}");
                 }
                 assert_eq!(s.get("language"), language);
                 let menu = ini_values(&menu);
                 let mut lines: Vec<(&str, &str)> = menu.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
                 lines.sort_unstable();
                 assert_eq!(lines, [("controls", "auto"), ("ds_triggers", "auto"), ("perf_overlay", "0"), ("prompts", "auto")]);
-                // The variables and the command line are those of a launcher with nothing chosen.
-                let mut fresh = Settings::default();
-                fresh.set("game_dir", s.get("game_dir"));
-                assert_eq!(environment(&s, &layer, true, ""), environment(&fresh, &layer, true, ""));
-                assert_eq!(arguments(&s), arguments(&fresh));
+                // The variables and the command line are those of a new install.
+                new.set("game_dir", s.get("game_dir"));
+                assert_eq!(environment(&s, &layer, true, ""), environment(&new, &layer, true, ""));
+                assert_eq!(arguments(&s), arguments(&new));
             }
             let keys = ini_values(&controls_ini(&layer));
             let key = |k: &str| keys.get(k).map(String::as_str);
@@ -2604,7 +2690,7 @@ mod tests {
         for fsr in [true, false] {
             let given = crate::profiles::decode(&setting_defaults(&layer_in(&d, fsr, false)));
             assert!(given.iter().any(|(k, v)| k == "upscaler" && v == if fsr { "fsr" } else { "off" }));
-            assert!(given.iter().any(|(k, v)| k == "frame_rate" && v == "60"));
+            assert!(given.iter().any(|(k, v)| k == "frame_rate" && v == "30"));
             for (k, v) in given {
                 let row = larp_game::settings::SETTINGS.iter().find(|o| o.key == k).unwrap_or_else(|| panic!("{k}"));
                 assert!(row.choices.iter().any(|c| c.text == v), "{k} = {v}");
@@ -2641,8 +2727,7 @@ mod tests {
             for _ in 0..2 {
                 s = reopened(&s, &layer);
                 for key in F10_HAS {
-                    let default = crate::settings::DEFAULTS.iter().find(|(k, _)| k == key).unwrap().1;
-                    assert_eq!(s.get(key), default, "{key}");
+                    assert_eq!(s.get(key), fresh(Some(&layer)).get(key), "{key}");
                 }
                 assert_eq!(s.get("keyboard"), "custom", "the keys stay");
                 assert_eq!((s.get("audio_lock"), s.get("extra")), ("off", "LARP_X=1"), "F10 has neither");
@@ -2653,7 +2738,7 @@ mod tests {
                     assert_eq!(menu.get(key).map_or(default, String::as_str), default, "{key}");
                 }
                 assert_eq!(arguments(&s)[4..], ["series-s", "--stream-budget", "auto"]);
-                assert!(environment(&s, &layer, true, "").iter().all(|(n, _)| !n.starts_with("LARP_MOUSE_") && n != "LARP_DISPLAY_MODE"));
+                assert!(environment(&s, &layer, true, "").iter().all(|(n, _)| !n.starts_with("LARP_MOUSE_")));
             }
             // It counts once: what is chosen later stays.
             s.set("console", "series-x");
@@ -2662,9 +2747,9 @@ mod tests {
             assert_eq!(reopened(&s, &layer).get("console"), "series-x");
             // And what F10 changed after restoring again, in the same session, is taken.
             restored_in_f10(&ini, &menu, &layer, "2");
-            set_ini_values(&ini, &vec![("frame_rate", "30".into()), ("upscaler_sharpening", "0.4".into())]).unwrap();
+            set_ini_values(&ini, &vec![("frame_rate", "60".into()), ("upscaler_sharpening", "0.4".into())]).unwrap();
             s = reopened(&s, &layer);
-            assert_eq!((s.get("console"), s.get("frame_rate"), s.get("sharpening")), ("series-s", "30", "0.4"));
+            assert_eq!((s.get("console"), s.get("frame_rate"), s.get("sharpening")), ("series-s", "60", "0.4"));
             // An import is the player's choice, whatever was restored before it.
             s.set("console", "series-x");
             take_from_game(&mut s, Some(&layer));

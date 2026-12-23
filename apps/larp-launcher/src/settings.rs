@@ -4,7 +4,8 @@
 
 use std::path::Path;
 
-/// Every key with its default, in the order they are written.
+/// Every key with what it is where a file does not name it, in the order they are written. What a
+/// new install and a Reset give is `play::fresh`.
 pub const DEFAULTS: &[(&str, &str)] = &[
     ("game_dir", ""),
     ("console", "series-s"),
@@ -260,12 +261,12 @@ impl Settings {
         crate::paths::write_whole(path, output)
     }
 
-    /// The choices back to their defaults, but the game folder (`game_dir`) and what
-    /// [`RESET_KEEPS`] names.
-    pub fn reset(&mut self, game_dir: &str) {
-        for (k, v) in DEFAULTS {
+    /// The choices back to `fresh`, a new install's (`play::fresh`), but the game folder
+    /// (`game_dir`) and what [`RESET_KEEPS`] names.
+    pub fn reset(&mut self, game_dir: &str, fresh: &Settings) {
+        for (k, v) in &fresh.values {
             if !RESET_KEEPS.contains(k) {
-                self.set(k, *v);
+                self.set(k, v.as_str());
             }
         }
         self.set("game_dir", game_dir);
@@ -338,7 +339,9 @@ mod tests {
         assert!(s.on("discord"), "on without a word from the player");
         s.set("discord", "off");
         s.set("language", "pt-BR");
-        s.reset("C:\\g");
+        let mut fresh = Settings::default();
+        fresh.apply_16gb(false);
+        s.reset("C:\\g", &fresh);
         assert!(!s.on("discord"), "a Reset does not put a profile turned off back on Discord");
         assert_eq!(s.get("share_logs"), "off", "a Reset does not turn automated logs on");
         assert_eq!(s.get("logs_notice"), "answered", "nor ask again");
@@ -347,11 +350,9 @@ mod tests {
         assert_eq!(s.get("crash_seen"), "42");
         assert_eq!(s.get("nv_heap"), "2048");
         assert_eq!(s.get("game_dir"), "C:\\g");
-        // A Reset gives what a new install's profile gives: only the pipelines play needs made at the menu.
+        // Only the pipelines play needs made at the menu, and the rest of a new install's profile.
         assert!(!s.on("pipelines_at_menu"));
-        let mut fresh = Settings::default();
-        fresh.apply_16gb(false);
-        assert_eq!(fresh.get("pipelines_at_menu"), Settings::default().get("pipelines_at_menu"));
+        assert_eq!((s.get("frame_rate"), s.get("window_mode")), ("30", "borderless"));
     }
 
     #[test]

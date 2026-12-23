@@ -55,6 +55,12 @@ only on cards without ray queries; it is written to the game's `settings.ini` (`
 Nothing else is touched: frame generation, resolution, window mode, language, folders and key bindings stay. An existing
 install keeps its values until a profile is chosen.
 
+## Defaults
+
+A new install, the launcher's **Default options** and **Restore built-in defaults** in the `F10` menu give the same
+values (`play::fresh`): the 16 GB profile, on every PC, with DLSS Balanced where DLSS runs, else FSR Balanced. A reset
+keeps the game folder, the language and the keys.
+
 ## Recommend for this PC
 
 The recommendation goes by the PC's specs, not by a benchmark. It is shown with its reasons and applied only when asked.
