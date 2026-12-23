@@ -283,7 +283,7 @@ fn read_disk(dir: &Path) -> std::io::Result<Disk> {
         shaders.insert(hash.to_hex()[..16].to_owned());
     });
     Ok(Disk {
-        keys: records.iter().map(Listed::key).collect(),
+        keys: records.iter().map(|l| l.key().to_owned()).collect(),
         whole,
         shaders,
         shaders_whole,
@@ -492,16 +492,56 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
 
 /// Visit only complete records, hashing each container once from its actual bytes.
 fn visit_shaders<'a>(bytes: &'a [u8], mut visit: impl FnMut(blake3::Hash, &'a [u8])) -> u64 {
+    let (containers, whole) = containers_in(bytes);
+    for container in containers {
+        visit(blake3::hash(container), container);
+    }
+    whole
+}
+
+/// The containers of the complete records, in the file's order, and the length up to the last.
+fn containers_in(bytes: &[u8]) -> (Vec<&[u8]>, u64) {
+    let mut containers = Vec::new();
     if !bytes.starts_with(SHADERS_TAG) {
-        return 0;
+        return (containers, 0);
     }
     let mut at = Reader(&bytes[SHADERS_TAG.len()..]);
     let mut whole = SHADERS_TAG.len();
     while let Some(container) = at.u32().and_then(|len| at.bytes(len as usize)) {
         whole += 4 + container.len();
-        visit(blake3::hash(container), container);
+        containers.push(container);
     }
-    whole as u64
+    (containers, whole as u64)
+}
+
+/// `of` each of `items`, in their order, worked out on up to eight threads: the start waits for the
+/// lists of earlier runs, some 90,000 pipelines and 200 MB of programs. A part no thread could be
+/// started for is worked out on this one.
+fn in_parts<T: Sync, R: Send>(items: &[T], of: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    const LEAST: usize = 256;
+    let threads = crate::threadpol::usable_processors().clamp(1, 8);
+    let size = items.len().div_ceil(threads).max(LEAST);
+    let of = &of;
+    std::thread::scope(|scope| {
+        let parts: Vec<_> = items
+            .chunks(size)
+            .map(|part| {
+                let spawned = std::thread::Builder::new().name("larp-pipelines-lists".into()).spawn_scoped(scope, move || {
+                    larp_core::stack::commit();
+                    part.iter().map(of).collect::<Vec<R>>()
+                });
+                (part, spawned)
+            })
+            .collect();
+        let mut all = Vec::with_capacity(items.len());
+        for (part, spawned) in parts {
+            match spawned {
+                Ok(thread) => all.extend(thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))),
+                Err(_) => all.extend(part.iter().map(of)),
+            }
+        }
+        all
+    })
 }
 
 /// Where each container lies in a mapping of the file, by its whole hash.
@@ -537,11 +577,15 @@ pub(crate) fn container_bytes() -> Vec<u8> {
 pub(crate) struct ListedShaders<'a>(HashMap<String, (blake3::Hash, &'a [u8], Option<Arc<Shader>>)>, u64);
 
 impl<'a> ListedShaders<'a> {
+    /// Each container is hashed from its actual bytes, as [`visit_shaders`] does, on several threads.
     pub(crate) fn new(bytes: &'a [u8]) -> Self {
-        let mut entries = HashMap::new();
-        let whole = visit_shaders(bytes, |full, container| {
-            entries.insert(full.to_hex()[..16].to_owned(), (full, container, None));
-        });
+        let (containers, whole) = containers_in(bytes);
+        let hashes = in_parts(&containers, |container| blake3::hash(container));
+        let entries = containers
+            .into_iter()
+            .zip(hashes)
+            .map(|(container, full)| (full.to_hex()[..16].to_owned(), (full, container, None)))
+            .collect();
         Self(entries, whole)
     }
 
@@ -632,6 +676,8 @@ pub(crate) struct Listed {
     pub(crate) shaders: Vec<(&'static str, String)>,
     /// A stream's subobjects, type and data; `None` if it was no stream.
     state: Option<Vec<(u32, Vec<u8>)>>,
+    /// [`Listed::key`], once worked out: it writes the whole state out as text.
+    key: OnceLock<String>,
 }
 
 impl Listed {
@@ -669,8 +715,10 @@ impl Listed {
     }
 
     /// The key the title pipeline has across runs (`make::key_of`).
-    pub(crate) fn key(&self) -> String {
-        super::make::key_of(self.shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())), self.graphics().as_deref())
+    pub(crate) fn key(&self) -> &str {
+        self.key.get_or_init(|| {
+            super::make::key_of(self.shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())), self.graphics().as_deref())
+        })
     }
 }
 
@@ -743,7 +791,7 @@ fn listed(body: &[u8]) -> Option<Listed> {
             Some(state)
         }
     };
-    Some(Listed { shaders, state })
+    Some(Listed { shaders, state, key: OnceLock::new() })
 }
 
 /// The records of a file's bytes, and the length up to the last whole one
@@ -774,13 +822,17 @@ pub(crate) fn preload(bytes: &[u8]) -> (Vec<Listed>, ListedShaders<'_>, HashSet<
     let (list, whole) = parse(&records);
     drop(records);
     let quads = quads();
+    // Each key is worked out here, once ([`Listed::key`]).
+    in_parts(&list, |listed| {
+        listed.key();
+    });
     let mut keys = HashSet::with_capacity(list.len());
     for listed in &list {
         let key = listed.key();
-        if quads.contains(&key) && let Some(g) = listed.graphics() {
+        if quads.contains(key) && let Some(g) = listed.graphics() {
             targets.insert(g.target_set());
         }
-        keys.insert(key);
+        keys.insert(key.to_owned());
     }
     // A missing/unreadable shader file must be retried by the writer.
     if stored.1 != 0 && whole != 0 && let Ok(mut disk) = DISK.try_lock() && disk.is_none() {
@@ -1147,7 +1199,7 @@ mod tests {
     #[ignore = "offline: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
     fn the_shipped_keys_are_of_pipelines_the_title_creates() {
         let Some(dir) = std::env::var_os("LARP_LIST_BENCH_DIR").map(std::path::PathBuf::from) else { return };
-        let created: HashSet<String> = parse(&std::fs::read(dir.join(FILE)).unwrap()).0.iter().map(Listed::key).collect();
+        let created: HashSet<String> = parse(&std::fs::read(dir.join(FILE)).unwrap()).0.iter().map(|l| l.key().to_owned()).collect();
         let variants: HashSet<String> = created.iter().map(|k| super::super::make::quad_key(k)).collect();
         let text = include_str!("../../../larp-game/src/hot_pipelines/b99f876b74d4a77f.txt");
         let mut unknown = std::collections::BTreeMap::new();
@@ -1164,7 +1216,7 @@ mod tests {
         let mut stored = ListedShaders::new(&bytes);
         let shipped = super::super::shipped::parse(text);
         let mut late = 0;
-        for listed in parse(&std::fs::read(dir.join(FILE)).unwrap()).0.iter().filter(|l| shipped.late.contains_key(&l.key())) {
+        for listed in parse(&std::fs::read(dir.join(FILE)).unwrap()).0.iter().filter(|l| shipped.late.contains_key(l.key())) {
             let shaders = listed.shaders.iter().map(|(stage, hash)| stored.resolve(stage, hash)).collect::<Option<Vec<_>>>().unwrap();
             for form in super::super::make::late_forms(&super::super::make::Pending::new(shaders, listed.graphics()), &shipped) {
                 assert!(created.contains(form.key()), "{}", listed.key());
@@ -1205,6 +1257,86 @@ mod tests {
         }
         for ((lane, family), [n, programs, ms]) in rows {
             println!("{lane} | {family} | {n} | {programs} | {} s", ms / 1000);
+        }
+    }
+
+    #[test]
+    fn parts_come_back_in_order() {
+        for n in [0u32, 1, 255, 256, 257, 5_000] {
+            let items: Vec<u32> = (0..n).collect();
+            assert_eq!(in_parts(&items, |i| i * 2), items.iter().map(|i| i * 2).collect::<Vec<_>>());
+        }
+    }
+
+    /// The lists as the start reads them, and as it did before on one thread with a pipeline's key
+    /// worked out wherever it was asked for: the same keys, shaders and lanes.
+    #[test]
+    #[ignore = "offline timing: LARP_LIST_BENCH_DIR is a private, populated pipeline cache; alone"]
+    fn compare_the_reading_of_the_lists() {
+        use super::super::make::{Pending, held_for, key_of};
+        use std::time::Instant;
+        let Some(dir) = std::env::var_os("LARP_LIST_BENCH_DIR").map(std::path::PathBuf::from) else { return };
+        super::super::shipped::use_list(include_str!("../../../larp-game/src/hot_pipelines/b99f876b74d4a77f.txt"));
+        let records = std::fs::read(dir.join(FILE)).unwrap();
+        let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
+        let ms = |since: Instant| since.elapsed().as_secs_f64() * 1000.0;
+        let fresh = |l: &Listed| key_of(l.shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())), l.graphics().as_deref());
+        let resolved = |stored: &mut ListedShaders<'_>, l: &Listed| -> Vec<Arc<Shader>> {
+            l.shaders.iter().map(|(stage, hash)| stored.resolve(stage, hash).unwrap()).collect()
+        };
+        let mut expected: Option<Vec<String>> = None;
+        // (the first round of each also makes the shaders: only the later ones compare)
+        for round in 0..3 {
+            let began = Instant::now();
+            let mut entries = HashMap::new();
+            visit_shaders(&bytes, |full, container| {
+                entries.insert(full.to_hex()[..16].to_owned(), (full, container, None));
+            });
+            let mut stored = ListedShaders(entries, bytes.len() as u64);
+            let hashed = ms(began);
+            let list = parse(&records).0;
+            let parsed = ms(began);
+            let keys: Vec<String> = list.iter().map(fresh).collect();
+            let keyed = ms(began);
+            // (`probe_driver`)
+            assert_eq!(list.iter().map(fresh).filter(|k| k.is_empty()).count(), 0);
+            let probed = ms(began);
+            let old: Vec<Pending> = list
+                .iter()
+                .map(|l| {
+                    let _ = l.graphics().is_some() && fresh(l).is_empty();
+                    Pending::new(resolved(&mut stored, l), l.graphics())
+                })
+                .collect();
+            println!(
+                "before {round}: hashed {hashed:.0}, parsed {parsed:.0}, keyed {keyed:.0}, probe's keys {probed:.0}, pending {:.0} ms",
+                ms(began)
+            );
+
+            let began = Instant::now();
+            let mut stored = ListedShaders::new(&bytes);
+            let hashed = ms(began);
+            let list = parse(&records).0;
+            let parsed = ms(began);
+            in_parts(&list, |l| {
+                l.key();
+            });
+            let keyed = ms(began);
+            let new: Vec<Pending> = list
+                .iter()
+                .map(|l| Pending::keyed(resolved(&mut stored, l), l.graphics(), l.key().to_owned()))
+                .collect();
+            println!("now {round}: hashed {hashed:.0}, parsed {parsed:.0}, keyed {keyed:.0}, pending {:.0} ms", ms(began));
+
+            assert_eq!(old.len(), new.len());
+            for ((a, b), key) in old.iter().zip(&new).zip(&keys) {
+                assert!(a.key() == key && b.key() == key);
+            }
+            assert_eq!(expected.get_or_insert_with(|| keys.clone()), &keys);
+            let began = Instant::now();
+            let lanes: Vec<_> = new.iter().map(held_for).collect();
+            println!("lanes {round}: {:.0} ms", ms(began));
+            assert!(lanes == old.iter().map(held_for).collect::<Vec<_>>());
         }
     }
 

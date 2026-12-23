@@ -5,6 +5,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Loading
+
+#### Changed
+- **The menu takes input sooner at every start after the first.** LumeGX reads the list of some 88,500 pipelines from earlier runs on several threads and works out each one's name once instead of up to four times: 0.35 seconds instead of 3.8 on a Ryzen 7 5800X. The menu then no longer stands still for three seconds after the last pipeline is made, but for half a second once the game has stopped creating them. The same pipelines are made, in the same order of importance, and the world still waits for all it needs, so the picture is the same. A first start, which has no list, waits as before.
+
 ### Launcher and `F10` menu
 
 #### Changed

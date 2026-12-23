@@ -152,6 +152,11 @@ impl Pending {
 
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
         let key = key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
+        Pending::keyed(shaders, graphics, key)
+    }
+
+    /// [`Pending::new`] where the `key` of these ([`key_of`]) is known already.
+    pub(crate) fn keyed(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>, key: String) -> Pending {
         Pending {
             shaders,
             graphics,
@@ -2261,10 +2266,10 @@ fn listed() {
             let graphics = listed.graphics();
             let variant = super::quad_variants()
                 && match asked_quads {
-                    Some(asked) => graphics.is_some() && asked.contains(&listed.key()),
+                    Some(asked) => graphics.is_some() && asked.contains(listed.key()),
                     None => graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set())),
                 };
-            let p = shared(Pending::new(shaders, graphics));
+            let p = shared(Pending::keyed(shaders, graphics, listed.key().to_owned()));
             queue(&p);
             queue_late_forms(&p);
             queued += 1;
@@ -2331,7 +2336,7 @@ fn probe_driver(list: &[super::created::Listed], stored: &mut super::created::Li
     /// Pipelines made for it at most: some have no blob, others the driver had to compile.
     const TRIES: u32 = 8;
     let began = Instant::now();
-    let times: Vec<Option<u32>> = list.iter().map(|l| super::took::known(&l.key())).collect();
+    let times: Vec<Option<u32>> = list.iter().map(|l| super::took::known(l.key())).collect();
     let mut alone = None;
     let mut programs = std::collections::HashSet::new();
     let mut tries = 0;
@@ -2349,7 +2354,7 @@ fn probe_driver(list: &[super::created::Listed], stored: &mut super::created::Li
         if shaders.is_empty() || super::skipped_shader(&shaders).is_some() || left_out(&shaders).is_some() {
             continue;
         }
-        let p = shared(Pending::new(shaders, listed.graphics()));
+        let p = shared(Pending::keyed(shaders, listed.graphics(), listed.key().to_owned()));
         // (one the title has created is made or about to be)
         if p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED || p.made.get().is_some() {
             continue;
@@ -2450,19 +2455,31 @@ static DRAWN_RELEASED: AtomicBool = AtomicBool::new(false);
 
 /// Whether the title gets no input yet: from its first creation of a
 /// pipeline until the workers' queue has been empty for [`HOLD_EMPTY`]
-/// with the listed pipelines queued. The title's menu shows and its world
-/// does not start; the menu's own first batch is created within 4 s of
-/// the first creation (58,003 graphics pipelines), far
-/// faster than the workers make it, so a queue that long empty has no
-/// more coming before a button is pressed. Held once: the pipelines the title creates
-/// later (the second batch of a first run, with no list; tens in play)
-/// are made beside the title. With a `drawn` hold ([`hold_drawn`]) the
-/// first lane's queue is the one that has to stand empty.
+/// with the listed pipelines queued (less where there were any,
+/// [`hold_over`]). The title's menu shows and its world does not start; the menu's own first
+/// batch is created within 4 s of the first creation (58,003 graphics pipelines), far faster
+/// than the workers make it, so a queue that long empty has no more coming before a button is
+/// pressed. Held once: the pipelines the title creates later (the second batch of a first run,
+/// with no list; tens in play) are made beside the title. With a `drawn` hold ([`hold_drawn`])
+/// the first lane's queue is the one that has to stand empty.
 pub fn holding_input() -> bool {
     HOLD.load(Ordering::Relaxed)
 }
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
+
+/// [`HOLD_EMPTY`] at a start whose list named the title's creations ([`hold_over`]).
+const HOLD_LISTED: Duration = Duration::from_millis(500);
+
+/// Whether the hold ends with the queue `empty` for so long since the listed pipelines were
+/// queued, and the title's last creation of a pipeline so long ago (`quiet`). At a first start
+/// only the title says what there is to make, and the queue may run empty between its batches.
+/// With a list of earlier runs (`listed` of them) all of those were queued, made or not, and the
+/// title need only be done creating: 3 of the 9 seconds such a start was held had nothing to make.
+/// What it creates later is waited for before its world ([`wait_until_all_made`]), as ever.
+fn hold_over(listed: u64, empty: Duration, quiet: Duration) -> bool {
+    empty >= HOLD_EMPTY || (listed != 0 && empty >= HOLD_LISTED && quiet >= HOLD_LISTED)
+}
 
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
@@ -2723,6 +2740,8 @@ fn progress() {
         // After a `drawn` hold: when it ended, and all that was finished then.
         let mut background: Option<(Instant, u64)> = None;
         let mut idle_since: Option<Instant> = None;
+        // The title's creations so far, and since when there were no more ([`hold_over`]).
+        let mut creations = (0, Instant::now());
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let playing = in_play() && !AT_PHASES.load(Ordering::Relaxed);
@@ -2762,13 +2781,25 @@ fn progress() {
             } else if idle_since.get_or_insert_with(Instant::now).elapsed() >= HOLD_EMPTY {
                 super::kept::idle();
             }
+            let created = CREATED.iter().map(|n| n.load(Ordering::Relaxed)).sum::<u64>();
+            if creations.0 != created {
+                creations = (created, Instant::now());
+            }
+            // (before the count: all the list had is in it then)
+            let listed_queued = LISTED_QUEUED.load(Ordering::Relaxed);
             let waiting = counted();
             let made = done.load(Ordering::Relaxed).saturating_sub(batch_from);
             let of = made + waiting;
             let hold = HOLD.load(Ordering::Relaxed);
             if waiting == 0 {
+                if !listed_queued {
+                    empty_since = None;
+                }
                 let since = *empty_since.get_or_insert_with(Instant::now);
-                if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
+                if hold
+                    && listed_queued
+                    && hold_over(LISTED.load(Ordering::Relaxed), since.elapsed(), creations.1.elapsed())
+                {
                     MENU_HELD_MS.store(held_ms(), Ordering::Relaxed);
                     HOLD.store(false, Ordering::Relaxed);
                     if drawn {
@@ -4424,6 +4455,20 @@ mod tests {
         wait_shadow(&p, frame);
         assert!(started.elapsed() < Duration::from_millis(50));
         assert!(SHADOW_WAITS[1].load(Ordering::Relaxed) >= lost + 2);
+    }
+
+    #[test]
+    fn the_hold_ends_sooner_only_with_a_list_and_a_title_done_creating() {
+        let ms = Duration::from_millis;
+        // A first start: the queue may run empty between the title's batches.
+        assert!(!hold_over(0, ms(2_999), ms(2_999)));
+        assert!(hold_over(0, HOLD_EMPTY, ms(0)));
+        // With a list: both have to stand still.
+        assert!(hold_over(88_501, HOLD_LISTED, HOLD_LISTED));
+        assert!(!hold_over(88_501, HOLD_LISTED, ms(499)));
+        assert!(!hold_over(88_501, ms(499), ms(10_000)));
+        // Never longer than without one.
+        assert!(hold_over(88_501, HOLD_EMPTY, ms(0)));
     }
 
     #[test]
