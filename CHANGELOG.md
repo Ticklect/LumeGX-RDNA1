@@ -3,7 +3,7 @@
 Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [1.0.12] - unreleased
+## [1.0.12] - 2026-12-23
 
 Played on an RX 5700 XT with a Core i5-10600K and run on a Radeon AI PRO R9700. Many of the fixes below are for faults from players' logs that do not happen on our PCs, or for cards we do not have: "not seen in its own case yet" says that the version runs with the fix, and that nobody has met the fault with it to confirm that it is gone.
 
