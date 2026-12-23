@@ -907,6 +907,7 @@ pub fn load(path: PathBuf) {
             format!("; fixed by the environment: {}", fixed.join(", "))
         }
     );
+    println!("upscaler       {}", upscaler_line(&opts));
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
         let given = match (&o.env, o.running) {
             (Some((_, v)), _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
@@ -929,6 +930,25 @@ pub fn load(path: PathBuf) {
     loaded.launch = restore::read(&loaded);
     *state() = Some(loaded);
     larp_gpu::on_presenter_message(Some(presenter_message));
+}
+
+/// What the run begins with of the upscaler, its render size and the title's
+/// own anti-aliasing, the defaults too.
+fn upscaler_line(opts: &[Opt]) -> String {
+    let of = |key: &str| {
+        let o = opts.iter().find(|o| o.def.key == key);
+        let text = o.map_or_else(String::new, |o| o.env.as_ref().map_or_else(|| o.text(o.running), |(t, _)| t.clone()));
+        (text, o.and_then(Opt::written))
+    };
+    let ((upscaler, _), (mode, scale), (taa, chosen)) = (of("upscaler"), of("upscaler_mode"), of("taa"));
+    // (0.5: what `larp_gpu::dlss` renders at with nothing asked.)
+    let scale = scale.unwrap_or(0.5);
+    let taa = match chosen {
+        Some(_) => format!("{taa}, chosen"),
+        None if keep_game_taa() => "kept beside it".to_owned(),
+        None => "off beside one of the layer's".to_owned(),
+    };
+    format!("asked {upscaler}; mode {mode}, {scale:.3} of the output size each way; the title's TAA {taa}")
 }
 
 /// The title's layer settings at `settings` read as a run reads them, with no
