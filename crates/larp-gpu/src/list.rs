@@ -2713,6 +2713,10 @@ mod state {
         super::count_draw();
         crate::phases::command(crate::phases::Kind::Mesh);
         if indirect != 0 {
+            // Invisible lost work before PR-1: counted, and in the
+            // dropped-indirect total the reasons sum to.
+            larp_core::diag::add(larp_core::diag::C::IndMeshX, 1);
+            super::INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
             return;
@@ -2751,7 +2755,9 @@ fn count_draw() {
 /// signature, the title passes none), run as a plain dispatch. They run
 /// through the host's indirect execution (`State::execute_indirect`).
 /// shortcut: signatures that change root arguments are dropped (logged
-/// once per signature).
+/// once per signature). Drops whose pipeline is left out by policy are
+/// counted apart and, with `LARP_INDIRECT_POLICY_FASTPATH=1`, skip that
+/// log's global lock (`crate::indirectfast`).
 extern "system" fn execute_indirect(
     this: This,
     signature: This,
@@ -2764,6 +2770,12 @@ extern "system" fn execute_indirect(
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
+        // The drop path no counter saw (G2-01): counted, and in the
+        // dropped total, so the reasons sum to it; the fast-path report
+        // counts it too, for its own window.
+        larp_core::diag::add(larp_core::diag::C::IndLayoutNone, 1);
+        INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::indirectfast::note_layout_none();
         return;
     };
     if crate::phases::on() {
@@ -2772,7 +2784,7 @@ extern "system" fn execute_indirect(
     }
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
-    let mut ran = false;
+    let mut outcome = crate::indirectfast::Outcome::OtherDrop;
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
     {
@@ -2781,12 +2793,22 @@ extern "system" fn execute_indirect(
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         // (a non-mesh execution runs the gathered mesh ones first itself)
         with_state_as_at(this, false, SITE_INDIRECT, |list, s| {
-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+            outcome = s.execute_indirect(list, (kind, stride, max), address, counter);
             if kind != DISPATCH {
-                s.queried(list, ran);
+                s.queried(list, outcome == crate::indirectfast::Outcome::Ran);
             }
         });
     } else {
+        larp_core::diag::add(
+            if !matches!(args, [[_, ..]]) {
+                larp_core::diag::C::IndBadShape
+            } else if address.is_none() {
+                larp_core::diag::C::IndArgsNotBuffer
+            } else {
+                larp_core::diag::C::IndCountNotBuffer
+            },
+            1,
+        );
         #[cfg(feature = "diagnostics")]
         crate::pipeline::note_why(format!(
             "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",
@@ -2794,14 +2816,39 @@ extern "system" fn execute_indirect(
             count.is_null() || counter.is_some()
         ));
     }
-    if ran {
+    if outcome == crate::indirectfast::Outcome::Ran {
         return;
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if !seen.contains(&(signature as usize)) {
-        seen.push(signature as usize);
+    if outcome == crate::indirectfast::Outcome::OtherDrop {
+        crate::indirectfast::note_other();
+    }
+    // A policy left-out drop with the fast path on
+    // (`crate::indirectfast`) is counted above and in its counters, and
+    // does not take the said-once check below just to not log itself
+    // again. With the switch off this is exactly the old path.
+    if outcome == crate::indirectfast::Outcome::PolicyDrop && crate::indirectfast::on() {
+        return;
+    }
+    // Said once per signature, without a lock per drop (G2-01: ~620
+    // drops a frame took the old mutex every time). One hashed slot,
+    // one CAS: a signature whose slot another holds is not said (the
+    // counters still count it), never a warn per drop.
+    static SEEN: [std::sync::atomic::AtomicUsize; 64] =
+        [const { std::sync::atomic::AtomicUsize::new(0) }; 64];
+    let sig = signature as usize;
+    let slot = &SEEN[((sig >> 4).wrapping_mul(0x9E37_79B1) >> 26) & 63];
+    let said = sig == 0
+        || match slot.compare_exchange(
+            0,
+            sig,
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        ) {
+            Ok(_) => false,
+            Err(_) => true,
+        };
+    if !said {
         tracing::warn!(
             stride,
             ?args,
@@ -2813,8 +2860,18 @@ extern "system" fn execute_indirect(
     }
 }
 
-/// Indirect executions dropped since the last call.
+/// Indirect executions dropped since the last [`take_indirect`].
+pub(crate) fn indirect_now() -> u64 {
+    INDIRECT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Indirect executions dropped since the last call. Also says the
+/// indirect fast path's counters for the same window
+/// (`crate::indirectfast`), on this report cadence.
 pub(crate) fn take_indirect() -> u64 {
+    if let Some(line) = crate::indirectfast::take_report() {
+        tracing::info!("{line}");
+    }
     INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

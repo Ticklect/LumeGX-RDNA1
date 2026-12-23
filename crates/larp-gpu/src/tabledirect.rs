@@ -52,9 +52,27 @@
 //!
 //! Counted by bind and printed with the frame-rate line: tables bound so, tables built as
 //! before by why, exceptions resolved, spans published again, words published, pages in use.
+//!
+//! **Moved-epoch narrowing (PR-5).** `stage::moved` is global: one staged slot ending
+//! anywhere used to make every published list stale and the next bind of each republished
+//! it whole (layout parse, lay, records, group, pins, span), although only 16-51 of ~20k
+//! re-verified entries a frame had actually moved. A list whose table writes (persistent)
+//! or fill (transient) are unchanged is now revalidated against its own dependencies
+//! ([`revalidate`]): the entries whose word stands in the span with a list's work owed
+//! ([`Parts::needs`], a table entry's staged slot) must still answer with that slot.
+//! Entries looked at again and exceptions need no such check for a list that begins on
+//! the list: its begin re-verifies / re-resolves them into its own copy, as before; a
+//! list that had already begun on it is begun again, so its words and owed work are
+//! exactly what a republication would have given it. Fed-heap places stand for the run
+//! and null/other words follow from the unchanged records. On success only the list's
+//! moved count is refreshed in place: span, parts, records, pins and access group are
+//! reused and no word changes. Republication is the default; enable narrowing with
+//! `LARP_TABLE_MOVED_NARROW=1` only for testing;
+//! `LARP_TABLE_VERIFY_MOVED=1` re-lays the table at every successful revalidation and
+//! asserts every word outside an exception slot is identical to the published span.
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::{Acquire, Relaxed}};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -83,15 +101,22 @@ pub(crate) fn on() -> bool {
     }
 }
 
-/// Words in a page, pages in the buffer: 8 KiB pages, 64 MiB.
+/// Words in a page: 8 KiB pages. Pages in the buffer by the card's budget
+/// ([`crate::cardmem::table_arena_pages`], `LARP_TABLE_ARENA_PAGES`): 8,192 (64 MiB) on a large
+/// card, 4,096 (32 MiB) under a 9 GiB budget, 2,048 (16 MiB) under 4.5 GiB. The logged peak on
+/// a 6 GB card was 810 pages of the flat 8,192, and with no page free a bind builds its list as
+/// before, so a smaller arena cannot change the picture.
 const PAGE_WORDS: u32 = 2048;
-const PAGES: u32 = 8192;
+
+fn pages() -> u32 {
+    let asked = std::env::var("LARP_TABLE_ARENA_PAGES").ok().and_then(|v| v.trim().parse::<u64>().ok());
+    crate::cardmem::table_arena_pages(crate::cardmem::start_budget(), asked)
+}
 
 struct Arena {
     spans: Spans,
+    pages: u32,
     buffer: ID3D12Resource,
-    /// The buffer's raw view in each host view heap, by the heap: its slot (taken for the run).
-    views: Mutex<Vec<(usize, u32)>>,
 }
 
 // SAFETY: a D3D12 resource (free-threaded) and its mapping, written as `Spans` says.
@@ -108,15 +133,22 @@ fn arena() -> Option<&'static Arena> {
     }
     crate::host::host()?;
     *ARENA.get_or_init(|| {
-        let bytes = u64::from(PAGES) * u64::from(PAGE_WORDS) * 4;
+        let pages = pages();
+        let bytes = u64::from(pages) * u64::from(PAGE_WORDS) * 4;
         let Some((buffer, data)) = crate::host::arena_buffer(bytes) else {
             tracing::warn!("descriptor tables: no buffer for published lists, every bind builds its lists (LARP_TABLE_DIRECT)");
             return None;
         };
         // SAFETY: the buffer's mapping, `bytes` long, lives with the buffer, which the arena
         // holds for the run; nothing else writes it.
-        let spans = unsafe { Spans::new(data.cast(), PAGES, PAGE_WORDS) };
-        Some(&*Box::leak(Box::new(Arena { spans, buffer, views: Mutex::default() })))
+        let spans = unsafe { Spans::new(data.cast(), pages, PAGE_WORDS) };
+        tracing::info!(
+            pages,
+            mib = bytes >> 20,
+            budget_mib = crate::cardmem::start_budget() >> 20,
+            "descriptor tables: buffer for published lists made (LARP_TABLE_ARENA_PAGES)"
+        );
+        Some(&*Box::leak(Box::new(Arena { spans, pages, buffer })))
     })
 }
 
@@ -128,17 +160,16 @@ fn spans() -> Option<&'static Spans> {
 /// The slot of the buffer's raw view in host view heap `host`, made at its first ask: what a
 /// stage reads its tables' lists through. None without the buffer or a free slot.
 pub(crate) fn view_in(host: &crate::descriptor::host::HostHeap) -> Option<u32> {
-    let a = arena()?;
-    let key = std::ptr::from_ref(host) as usize;
-    let mut views = a.views.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&(_, slot)) = views.iter().find(|v| v.0 == key) {
+    if let Some(slot) = host.owned_cache.arena() {
         return Some(slot);
     }
-    // (Never given back: the view stands for the run.)
-    let slot = host.dynamic(1)?;
-    host.raw_at(slot, &a.buffer, 0, u64::from(PAGES) * u64::from(PAGE_WORDS) * 4);
-    views.push((key, slot));
-    Some(slot)
+    // Global arena allocation must not hold this heap's writer lock.
+    let a = arena()?;
+    host.owned_cache.try_arena(|| {
+        let slot = host.dynamic(1)?;
+        host.raw_at(slot, &a.buffer, 0, u64::from(a.pages) * u64::from(PAGE_WORDS) * 4);
+        Some(slot)
+    })
 }
 
 /// The `len` words at `offset` of a span held now (a slow read: for what is rare).
@@ -338,7 +369,10 @@ pub(crate) fn lay(
             Resolved::Exception => parts.exceptions.push(e),
         }
     }
-    parts.needs.sort_unstable_by_key(|&(e, _)| e & tablefill::INDEX);
+    // Layout runs usually arrive in entry order; only sort when they do not.
+    if !parts.needs.is_sorted_by_key(|&(e, _)| e & tablefill::INDEX) {
+        parts.needs.sort_unstable_by_key(|&(e, _)| e & tablefill::INDEX);
+    }
 }
 
 /// A published list ([`publish`]): its span, held while this is, and what a list needs of it.
@@ -351,8 +385,11 @@ pub(crate) struct Pub {
     pub(crate) table: u64,
     /// A transient table's layout (0 persistent).
     pub(crate) layout: u64,
-    /// `stage::moved` read before the pass looked at any slot.
-    pub(crate) moved: u64,
+    /// `stage::moved` read before the pass looked at any slot, refreshed in place by
+    /// [`revalidate`] when the list's own entries are found unmoved under a later count.
+    moved: AtomicU64,
+    /// Immutable: the epoch of any exception words baked into the published span.
+    published_epoch: u64,
     /// A persistent table's count of writes before the pass read its records (0 transient).
     pub(crate) writes: u64,
     pub(crate) parts: Parts,
@@ -381,6 +418,11 @@ pub(crate) struct Pub {
 }
 
 impl Pub {
+    /// The moved count this list stands under.
+    pub(crate) fn moved(&self) -> u64 {
+        self.moved.load(Acquire)
+    }
+
     /// The record entry `k` was resolved from, if this list kept it (a persistent table's).
     pub(crate) fn record(&self, k: u32) -> Option<&[u64; 4]> {
         self.records.binary_search_by_key(&k, |r| r.0).ok().map(|at| &self.records[at].1)
@@ -390,14 +432,41 @@ impl Pub {
     /// (`crate::tablefill::mark`), the count of moved slots `moved`, at `table` of heap `heap`:
     /// the mark is the one it was read under and no copy into the table is under way.
     pub(crate) fn current(&self, mark: (u64, bool), moved: u64, table: u64, heap: usize) -> bool {
-        mark == (self.writes, false) && self.moved == moved && self.table == table && self.heap == heap
+        mark == (self.writes, false) && self.moved() == moved && self.table == table && self.heap == heap
     }
 }
 
 impl Drop for Pub {
     fn drop(&mut self) {
         self.spans.release(self.span.page());
+        // The parts' vectors go back to this thread's pool for a later publish
+        // (`take_pooled_parts`): a republication otherwise allocates all five again.
+        let mut parts = std::mem::take(&mut self.parts);
+        parts.clear();
+        let bytes = parts.needs.capacity() * size_of::<(u32, u32)>()
+            + parts.verify.capacity() * size_of::<(u32, u32)>()
+            + parts.exceptions.capacity() * size_of::<u32>()
+            + parts.bytes.capacity() * size_of::<u64>()
+            + parts.fed.capacity() * size_of::<(u64, u32, bool)>();
+        if bytes <= 256 << 10 {
+            let _ = PARTS_POOL.try_with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if pool.len() < 16 {
+                    pool.push(parts);
+                }
+            });
+        }
     }
+}
+
+thread_local! {
+    /// Emptied [`Parts`] of lists dropped on this thread, for [`publish`] to refill.
+    static PARTS_POOL: RefCell<Vec<Parts>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A pooled [`Parts`] with its vectors' room kept, or a fresh one.
+fn take_pooled_parts() -> Parts {
+    PARTS_POOL.try_with(|pool| pool.borrow_mut().pop()).ok().flatten().unwrap_or_default()
 }
 
 static IDS: AtomicU64 = AtomicU64::new(1);
@@ -420,7 +489,8 @@ pub(crate) fn test_pub(spans: &'static Spans, w: &mut Writer, words: &[u32], par
         heap: 0,
         table: 0,
         layout: 0,
-        moved: 0,
+        moved: AtomicU64::new(0),
+        published_epoch: 0,
         writes: 0,
         parts,
         words: Some(words.into()),
@@ -436,7 +506,7 @@ pub(crate) fn test_pub(spans: &'static Spans, w: &mut Writer, words: &[u32], par
 thread_local! {
     /// The calling thread's page, and the vectors a pass fills and empties again.
     static WRITER: RefCell<OwnWriter> = RefCell::default();
-    static PASS: RefCell<(Vec<u32>, Vec<u32>, Parts)> = RefCell::default();
+    static PASS: RefCell<(Vec<u32>, Parts)> = RefCell::default();
 }
 
 /// Why a table is not published, or a bind builds its list as before.
@@ -509,11 +579,72 @@ pub(crate) fn complete(
     Some(done.into())
 }
 
+/// Why a list is published now, for the report: what made the previous list (if any)
+/// not current. `Moved` alone is the share [`revalidate`] exists to remove.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PublishReason {
+    /// A persistent table with no list published yet.
+    First,
+    /// Its writes count moved, the moved count did not.
+    Writes,
+    /// The moved count moved, its writes did not (revalidation failed or is off).
+    Moved,
+    /// Both counts moved.
+    WritesMoved,
+    /// A transient fill's first bind.
+    TransientFirst,
+    /// A transient fill bound again after the moved count moved.
+    TransientMoved,
+    /// Another table, heap or layout than the previous list's.
+    Other,
+}
+
+impl PublishReason {
+    fn counter(self) -> C {
+        match self {
+            PublishReason::First => C::ReasonFirst,
+            PublishReason::Writes => C::ReasonWrites,
+            PublishReason::Moved => C::ReasonMoved,
+            PublishReason::WritesMoved => C::ReasonWritesMoved,
+            PublishReason::TransientFirst => C::ReasonTransientFirst,
+            PublishReason::TransientMoved => C::ReasonTransientMoved,
+            PublishReason::Other => C::ReasonOther,
+        }
+    }
+}
+
+/// Experimental: the conservative default republishes on a moved epoch.
+fn narrow_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_opt_in(&ON, "LARP_TABLE_MOVED_NARROW", "descriptor table moved-epoch narrowing")
+}
+
+/// Whether every successful [`revalidate`] is checked by re-laying the table and
+/// asserting the published words (`LARP_TABLE_VERIFY_MOVED=1`, off: it costs a lay).
+fn verify_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_TABLE_VERIFY_MOVED").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::warn!("descriptor tables: verifying revalidated lists word by word (LARP_TABLE_VERIFY_MOVED=1)");
+        }
+        on
+    })
+}
+
+/// A bind that had begun on a revalidated list is begun again (`crate::draw`'s direct
+/// bind), so its verify/exception words and owed work match a republication's.
+pub(crate) fn note_rebegin() {
+    add(C::RevalRebegin, 1);
+}
+
 /// The list of the table at `table` of view heap `heap`, as `described` lays it out, published
 /// now on the calling thread: transient, `writes` 0; persistent, the table's count of writes
 /// read before. `whole`: read each record whole under the device's writes (a persistent
 /// table's, which other threads copy into). `completion`: a transient table's exceptions
-/// resolved before the span is written ([`Completion`]).
+/// resolved before the span is written ([`Completion`]). `reason` and `previous` (the list
+/// it replaces, if any) are counted, with how many of its words changed.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn publish(
     described: Described,
     table: u64,
@@ -521,6 +652,8 @@ pub(crate) fn publish(
     writes: u64,
     whole: bool,
     completion: Option<Completion<'_>>,
+    reason: PublishReason,
+    previous: Option<&Pub>,
 ) -> Result<Arc<Pub>, Why> {
     let host = heap.host().ok_or(Why::NoLayout)?;
     if !crate::descriptor::stage::region_in(&host.heap) {
@@ -530,10 +663,20 @@ pub(crate) fn publish(
     // (Before any slot is looked at: [`Pub::moved`].)
     let moved = crate::descriptor::stage::moved();
     let persistent = matches!(described, Described::Persistent(_));
-    PASS.with_borrow_mut(|(entries, words, parts)| {
-        entries.clear();
-        let count = tablefill::entries(described, entries).ok_or(Why::NoLayout)?;
-        let in_heap = u32::try_from(heap.end().saturating_sub(table).div_ceil(32)).unwrap_or(u32::MAX);
+    let layout = match described {
+        Described::Transient(layout) => layout,
+        _ => 0,
+    };
+    PASS.with_borrow_mut(|(words, parts)| {
+        let (count, entries) = tablefill::entries_cached(described).ok_or(Why::NoLayout)?;
+        if parts.needs.capacity() == 0
+            && parts.verify.capacity() == 0
+            && parts.exceptions.capacity() == 0
+        {
+            *parts = take_pooled_parts();
+        }
+        let in_heap =
+            u32::try_from(heap.end().saturating_sub(table).div_ceil(32)).unwrap_or(u32::MAX);
         let null = host.title_null();
         let frame = crate::descriptor::stage::use_frame();
         let mut pins = Vec::new();
@@ -542,24 +685,78 @@ pub(crate) fn publish(
         // since, `Pub::records`). A transient table is not written after its fill: its binds
         // read its records in place.
         let mut records = Vec::new();
-        lay(entries, count.max(1) as usize, in_heap, null, crate::fedonce::on(), words, parts, |e| {
-            let k = e & tablefill::INDEX;
-            let handle = table + u64::from(k) * 32;
-            let record = if whole {
-                crate::descriptor::whole_record(handle)
-            } else {
-                // SAFETY: an entry of the table in the view heap, 32 bytes, which the calling
-                // thread has just filled.
-                unsafe { (handle as *const [u64; 4]).read_unaligned() }
-            };
-            let facts = facts(&record, handle, host, frame, persistent.then_some(&mut pins));
-            let resolved = resolve(facts, null);
-            if persistent && matches!(resolved, Resolved::Need(_) | Resolved::Verify(_) | Resolved::Exception) {
-                records.push((k, record));
+        // Entries laid by class, and exceptions by why (the report's split).
+        let mut laid = [0u64; 8];
+        lay(
+            &entries,
+            count.max(1) as usize,
+            in_heap,
+            null,
+            crate::fedonce::on(),
+            words,
+            parts,
+            |e| {
+                let k = e & tablefill::INDEX;
+                let handle = table + u64::from(k) * 32;
+                let record = if whole {
+                    crate::descriptor::whole_record(handle)
+                } else {
+                    // SAFETY: an entry of the table in the view heap, 32 bytes, which the calling
+                    // thread has just filled.
+                    unsafe { (handle as *const [u64; 4]).read_unaligned() }
+                };
+                let facts = facts(
+                    &record,
+                    handle,
+                    host,
+                    frame,
+                    persistent.then_some(&mut pins),
+                );
+                let resolved = resolve(facts, null);
+                laid[match resolved {
+                    Resolved::Need(_) => 0,
+                    Resolved::Verify(_) => 1,
+                    Resolved::Fed { .. } => 2,
+                    Resolved::Word(_) => 3,
+                    Resolved::Exception => match facts {
+                        Facts::NotStaged => 4,
+                        Facts::Bytes { .. } => 5,
+                        Facts::Constants { .. } => 6,
+                        _ => 7,
+                    },
+                }] += 1;
+                if persistent
+                    && matches!(
+                        resolved,
+                        Resolved::Need(_) | Resolved::Verify(_) | Resolved::Exception
+                    )
+                {
+                    records.push((k, record));
+                }
+                resolved
+            },
+        );
+        add(C::EntriesLaid, entries.len() as u64);
+        for (counter, n) in [
+            C::NeedsLaid,
+            C::VerifyLaid,
+            C::FedLaid,
+            C::NullLaid,
+            C::ExcNotStaged,
+            C::ExcBytes,
+            C::ExcConstants,
+            C::ExcOther,
+        ]
+        .into_iter()
+        .zip(laid)
+        {
+            if n != 0 {
+                add(counter, n);
             }
-            resolved
-        });
-        records.sort_unstable_by_key(|r| r.0);
+        }
+        if !records.is_sorted_by_key(|r| r.0) {
+            records.sort_unstable_by_key(|r| r.0);
+        }
         records.dedup_by_key(|r| r.0);
         // A transient table's exceptions resolved now, for the list that binds it, before
         // the span exists: never written after, so whole before anything names it.
@@ -574,12 +771,58 @@ pub(crate) fn publish(
             add(C::AtPublication, done.len() as u64);
             (completed, completed_at) = (done, Some(c.at));
         }
-        let span = WRITER.with_borrow_mut(|w| w.publish(words)).ok_or(Why::Room)?;
+        let span = WRITER
+            .with_borrow_mut(|w| w.publish(words))
+            .ok_or(Why::Room)?;
         // (The list's own hold; the writer may move on.)
         if !spans.hold(&span) {
             return Err(Why::Room);
         }
         add(C::Published, 1);
+        add(reason.counter(), 1);
+        // Release publish attribution (G5-01), mirrored from the one
+        // classification site: `reason` as computed by the caller
+        // (pr5's PublishReason; diag.rs notes the taxonomy shift vs
+        // pr1-on-base). Entries/exceptions are read here, in the
+        // closure where they exist, and only for a publish that
+        // succeeded, so the six reasons sum to Published.
+        larp_core::diag::add(
+            match reason {
+                PublishReason::First => larp_core::diag::C::PubFirst,
+                PublishReason::Writes => larp_core::diag::C::PubMemberChanged,
+                PublishReason::Moved => larp_core::diag::C::PubMovedOnly,
+                PublishReason::WritesMoved => larp_core::diag::C::PubBoth,
+                PublishReason::TransientFirst | PublishReason::TransientMoved => {
+                    larp_core::diag::C::PubTransient
+                }
+                PublishReason::Other => larp_core::diag::C::PubOther,
+            },
+            1,
+        );
+        larp_core::diag::add(larp_core::diag::C::PubEntries, entries.len() as u64);
+        larp_core::diag::add(larp_core::diag::C::PubExceptions, parts.exceptions.len() as u64);
+        if !parts.exceptions.is_empty() {
+            larp_core::diag::add(larp_core::diag::C::PubWithExceptions, 1);
+        }
+        // How many words this list changed from the one it replaces (same table, heap
+        // and layout, same length): the unchanged share is what narrowing saves.
+        if let Some(previous) = previous
+            && previous.table == table
+            && previous.heap == std::ptr::from_ref(heap) as usize
+            && previous.layout == layout
+            && previous.span.len as usize == words.len()
+        {
+            let old = previous
+                .words
+                .as_deref()
+                .unwrap_or_else(|| words_from(previous.span.offset, words.len()));
+            if old.len() == words.len() {
+                let changed = old.iter().zip(words.iter()).filter(|(a, b)| a != b).count() as u64;
+                add(C::WordsCompared, 1);
+                add(C::WordsChanged, changed);
+                add(C::WordsUnchanged, words.len() as u64 - changed);
+            }
+        }
         let keep = !parts.exceptions.is_empty() || !parts.verify.is_empty();
         let group = group_for(parts, persistent, crate::access::groups());
         Ok(Arc::new(Pub {
@@ -587,11 +830,9 @@ pub(crate) fn publish(
             id: IDS.fetch_add(1, Relaxed),
             heap: std::ptr::from_ref(heap) as usize,
             table,
-            layout: match described {
-                Described::Transient(layout) => layout,
-                _ => 0,
-            },
-            moved,
+            layout,
+            moved: AtomicU64::new(moved),
+            published_epoch: moved,
             writes,
             parts: std::mem::take(parts),
             words: keep.then(|| words.as_slice().into()),
@@ -603,6 +844,239 @@ pub(crate) fn publish(
             spans,
         }))
     })
+}
+
+/// Whether every need still answers with its published word: `word_of` gives an
+/// entry's staged slot now, if it answers at all. An unrelated entry moving is
+/// not asked about; a member that moved (another slot, or none) refuses.
+fn needs_stand(needs: &[(u32, u32)], mut word_of: impl FnMut(u32) -> Option<u32>) -> bool {
+    needs.iter().all(|&(e, word)| word_of(e) == Some(word))
+}
+
+/// Words that differ between a published span and a fresh lay: those at an
+/// exception slot (the beginning list resolves them either way), and the first
+/// elsewhere (entry, published, fresh), which must not exist.
+fn word_diffs(old: &[u32], new: &[u32], exception: &[bool]) -> (u64, Option<(usize, u32, u32)>) {
+    let mut diffs = 0u64;
+    let mut first = None;
+    for (at, (a, b)) in old.iter().zip(new.iter()).enumerate() {
+        if a != b {
+            if exception.get(at).copied().unwrap_or(false) {
+                diffs += 1;
+            } else if first.is_none() {
+                first = Some((at, *a, *b));
+            }
+        }
+    }
+    (diffs, first)
+}
+
+/// Same epoch can only bypass rechecking the *same* table/heap/layout.
+fn revalidation_fast_path(published: (u64, usize, u64), requested: (u64, usize, u64),
+                          published_epoch: u64, requested_epoch: u64) -> Option<bool> {
+    if published != requested {
+        Some(false)
+    } else if published_epoch == requested_epoch {
+        Some(true)
+    } else {
+        None // same identity, but dependency validation still required
+    }
+}
+
+#[test]
+fn shared_epoch_does_not_establish_publication_identity() {
+    let p = (0x1000, 5, 0);
+    for different in [(0x2000, 5, 0), (0x1000, 6, 0), (0x1000, 5, 1)] {
+        assert_eq!(revalidation_fast_path(p, different, 17, 17), Some(false));
+        assert_eq!(revalidation_fast_path(p, different, 17, 18), Some(false));
+    }
+    assert_eq!(revalidation_fast_path(p, p, 17, 17), Some(true));
+    assert_eq!(revalidation_fast_path(p, p, 17, 18), None);
+}
+
+/// Whether published list `p` of the table at `table` in `heap`, described as
+/// `described`, still stands under the moved count `moved` a live list read before
+/// looking at any slot, although it was published (or last revalidated) under another:
+/// its own dependencies are checked instead of the global epoch, and on success its
+/// moved count is refreshed in place. The caller has already established that what
+/// the words were laid from is unchanged: a persistent table's writes mark is the
+/// one `p` was read under with no copy under way, or a transient fill (never written
+/// after its fill) at the same table and layout.
+///
+/// Only [`Parts::needs`] can make the span's words stale: a table entry's staged slot,
+/// which must still answer for the record `p` was made from (a persistent table's kept
+/// record, never the table's bytes a copy may have begun on) with the published word.
+/// Every way such a view ends clears or replaces its entry before moving the count
+/// (`crate::descriptor::stage`), so a slot that still answers is that view; and the
+/// calling list is live already, so a view that ends after the check keeps its slot
+/// until the list ends (the order of lists). Entries looked at again and exceptions
+/// are the beginning list's own work (its begin re-verifies / re-resolves them, and a
+/// list that had begun on `p` is begun again by the caller), fed-heap places stand
+/// for the run, and null/other words follow from the unchanged records.
+pub(crate) fn revalidate(
+    p: &Pub,
+    described: Described,
+    table: u64,
+    heap: &crate::descriptor::Heap,
+    moved: u64,
+) -> bool {
+    let layout = match described {
+        Described::Transient(layout) => layout,
+        Described::Persistent(_) => 0,
+        Described::None => return false,
+    };
+    if let Some(reuse) = revalidation_fast_path(
+        (p.table, p.heap, p.layout), (table, std::ptr::from_ref(heap) as usize, layout), p.moved(), moved,
+    ) {
+        return reuse;
+    }
+    if !narrow_on() {
+        return false;
+    }
+    let Some(host) = heap.host() else {
+        return false;
+    };
+    add(C::RevalTried, 1);
+    let frame = crate::descriptor::stage::use_frame();
+    let stands = needs_stand(&p.parts.needs, |e| {
+        let k = e & tablefill::INDEX;
+        let record = p
+            .record(k)
+            .copied()
+            .unwrap_or_else(|| crate::descriptor::whole_record(table + u64::from(k) * 32));
+        crate::descriptor::staged_of(&record)
+            .and_then(|r| {
+                if let Some(used) = crate::descriptor::stage::use_of(&r) {
+                    used.touch(frame);
+                }
+                crate::descriptor::stage::quick(&r)
+            })
+            .filter(|q| !q.carried)
+            .map(|q| q.index)
+    });
+    if !stands {
+        add(C::RevalNeedMoved, 1);
+        return false;
+    }
+    // Looked-at-again entries found moved are counted, not refused: the beginning
+    // list resolves them as exceptions, exactly as after a republication.
+    let mut verify_moved = 0u64;
+    for &(e, word) in &p.parts.verify {
+        let k = e & tablefill::INDEX;
+        let record = p
+            .record(k)
+            .copied()
+            .unwrap_or_else(|| crate::descriptor::whole_record(table + u64::from(k) * 32));
+        let stands = crate::descriptor::staged_of(&record)
+            .and_then(|r| {
+                if let Some(used) = crate::descriptor::stage::use_of(&r) {
+                    used.touch(frame);
+                }
+                crate::descriptor::stage::quick(&r)
+            })
+            .is_some_and(|q| q.index == word);
+        verify_moved += u64::from(!stands);
+    }
+    if verify_on() {
+        verify_words(p, described, table, heap, host);
+    }
+    // Another thread may have refreshed it further meanwhile; never go back.
+    p.moved.fetch_max(moved, Relaxed);
+    add(C::RevalOk, 1);
+    add(C::RevalChecked, p.parts.needs.len() as u64);
+    add(C::RevalWords, u64::from(p.span.len));
+    add(C::RevalVerify, p.parts.verify.len() as u64);
+    add(C::RevalVerifyMoved, verify_moved);
+    add(C::RevalExceptions, p.parts.exceptions.len() as u64);
+    true
+}
+
+/// `LARP_TABLE_VERIFY_MOVED=1`: the table re-laid now must give the published span's
+/// words at every entry that is not an exception in either lay (an exception's span
+/// word is the null slot or a completion; the beginning list resolves it, so the
+/// bound word is the resolver's either way). A moved count that moves during the
+/// re-lay races the check and is counted, not asserted.
+fn verify_words(
+    p: &Pub,
+    described: Described,
+    table: u64,
+    heap: &crate::descriptor::Heap,
+    host: &crate::descriptor::host::HostHeap,
+) {
+    let before = crate::descriptor::stage::moved();
+    // A copy into a persistent table beginning meanwhile races the re-lay's
+    // records that the list did not keep, as a move does.
+    let mark_ok = |p: &Pub| match described {
+        Described::Persistent(i) => tablefill::mark(i) == (p.writes, false),
+        _ => true,
+    };
+    if !mark_ok(p) {
+        add(C::VerifyRaced, 1);
+        return;
+    }
+    let Some((count, entries)) = tablefill::entries_cached(described) else {
+        return;
+    };
+    PASS.with_borrow_mut(|(words, parts)| {
+        let in_heap = u32::try_from(heap.end().saturating_sub(table).div_ceil(32)).unwrap_or(u32::MAX);
+        let null = host.title_null();
+        let frame = crate::descriptor::stage::use_frame();
+        lay(&entries, count.max(1) as usize, in_heap, null, crate::fedonce::on(), words, parts, |e| {
+            let k = e & tablefill::INDEX;
+            let handle = table + u64::from(k) * 32;
+            // A persistent table's kept record where it has one, as a bind reads;
+            // else the table's record whole (its writes mark is unchanged).
+            let record = p.record(k).copied().unwrap_or_else(|| crate::descriptor::whole_record(handle));
+            resolve(facts(&record, handle, host, frame, None), null)
+        });
+        let old = words_from(p.span.offset, p.span.len as usize);
+        if old.len() != words.len() {
+            if crate::descriptor::stage::moved() == before && mark_ok(p) {
+                panic!(
+                    "descriptor tables: revalidated list of table {table:#x} has {} words, a fresh lay {}",
+                    old.len(),
+                    words.len()
+                );
+            }
+            add(C::VerifyRaced, 1);
+            return;
+        }
+        let mut exception = vec![false; words.len()];
+        for &e in p.parts.exceptions.iter().chain(&parts.exceptions) {
+            if let Some(at) = exception.get_mut((e & tablefill::INDEX) as usize) {
+                *at = true;
+            }
+        }
+        // Entries looked at again that moved become exceptions in the fresh lay;
+        // their span word is likewise the beginning list's to resolve.
+        for &(e, _) in &p.parts.verify {
+            if parts.exceptions.contains(&e)
+                && let Some(at) = exception.get_mut((e & tablefill::INDEX) as usize)
+            {
+                *at = true;
+            }
+        }
+        let (diffs, first) = word_diffs(old, words, &exception);
+        if crate::descriptor::stage::moved() != before || !mark_ok(p) {
+            add(C::VerifyRaced, 1);
+            return;
+        }
+        assert!(
+            first.is_none(),
+            "descriptor tables: revalidated list of table {table:#x} differs from a fresh lay at {:?} (published, fresh)",
+            first
+        );
+        // Every need the published list owes is still a need with the same word.
+        for &(e, word) in &p.parts.needs {
+            assert!(
+                parts.needs.binary_search_by_key(&(e & tablefill::INDEX), |&(e, _)| e & tablefill::INDEX)
+                    .is_ok_and(|at| parts.needs[at].1 == word),
+                "descriptor tables: revalidated list of table {table:#x} need {e:#x} word {word} not in a fresh lay"
+            );
+        }
+        add(C::VerifyOk, 1);
+        add(C::VerifyExceptionDiffs, diffs);
+    });
 }
 
 /// What one look finds of `record` (at `handle`): no lock, no making. A table entry's staged
@@ -619,7 +1093,7 @@ fn facts(
     match crate::descriptor::staged_of(record) {
         Some(r) => {
             if let Some((at, len)) = stage::carried_bytes(&r) {
-                let place = host.heap_view(at, len).filter(|_| crate::heapfeed::copy_holding(at, u64::from(len)).is_some());
+                let place = host.heap_place(at, len).filter(|_| crate::heapfeed::copy_holding(at, u64::from(len)).is_some());
                 return Facts::Bytes { at, len, place };
             }
             let Some(q) = stage::quick(&r) else {
@@ -655,8 +1129,10 @@ fn facts(
 static PERSISTENT: Mutex<Vec<Option<Arc<Pub>>>> = Mutex::new(Vec::new());
 
 /// The list of persistent table `i` at `table` as it stands under the count `moved` (read by a
-/// live list): the one published, or one published now on the calling thread, the thread of
-/// the first bind after a write (a write only moves the table's count, `copy_simple`).
+/// live list): the one published (revalidated in place if only the moved count moved,
+/// [`revalidate`]; `tried` is a list the caller already revalidated and found moved), or one
+/// published now on the calling thread, the thread of the first bind after a write (a write
+/// only moves the table's count, `copy_simple`).
 ///
 /// Coherent: the table's change mark (`crate::tablefill::mark`) is read before its records and
 /// again after; a list read while a copy into the table was under way or whose count moved is
@@ -665,25 +1141,77 @@ static PERSISTENT: Mutex<Vec<Option<Arc<Pub>>>> = Mutex::new(Vec::new());
 /// across the pass: a title thread's copy into a table takes no lock of a publisher's and
 /// waits for nothing (the exclusion is the mark's: `crate::tablefill::writing`, held by
 /// `crate::descriptor::copy_simple` from before its byte copy to after its count moves).
-pub(crate) fn persistent(i: u32, table: u64, heap: &crate::descriptor::Heap, moved: u64) -> Result<Arc<Pub>, Why> {
+pub(crate) fn persistent(
+    i: u32,
+    table: u64,
+    heap: &crate::descriptor::Heap,
+    moved: u64,
+    tried: Option<u64>,
+) -> Result<Arc<Pub>, Why> {
     let key = std::ptr::from_ref(heap) as usize;
-    {
+    let old = {
         let all = PERSISTENT.lock().unwrap_or_else(|e| e.into_inner());
+        all.get(i as usize).cloned().flatten()
+    };
+    if let Some(p) = &old {
         // (The mark whole: a copy under way is no current list's, [`Pub::current`].)
-        if let Some(Some(p)) = all.get(i as usize)
-            && p.current(tablefill::mark(i), moved, table, key)
+        let mark = tablefill::mark(i);
+        if p.current(mark, moved, table, key) {
+            return Ok(p.clone());
+        }
+        // Moved-only staleness: revalidate the published list against its own
+        // entries instead of republishing it (`revalidate`), unless the caller
+        // already tried this very list and it failed.
+        if mark == (p.writes, false)
+            && tried != Some(p.id)
+            && revalidate(p, Described::Persistent(i), table, heap, moved)
         {
             return Ok(p.clone());
         }
     }
-    let p = coherent(|| tablefill::mark(i), |writes| publish(Described::Persistent(i), table, heap, writes, true, None))?;
+    let reason = match &old {
+        None => PublishReason::First,
+        Some(p) if p.table != table || p.heap != key => PublishReason::Other,
+        Some(p) => match (p.writes != tablefill::mark(i).0, p.moved() != moved) {
+            (true, true) => PublishReason::WritesMoved,
+            (true, false) => PublishReason::Writes,
+            (false, true) => PublishReason::Moved,
+            (false, false) => PublishReason::Other,
+        },
+    };
+    let p = coherent(
+        || tablefill::mark(i),
+        |writes| {
+            publish(
+                Described::Persistent(i),
+                table,
+                heap,
+                writes,
+                true,
+                None,
+                reason,
+                old.as_deref(),
+            )
+        },
+    )?;
     add(C::Republished, 1);
     let mut all = PERSISTENT.lock().unwrap_or_else(|e| e.into_inner());
     if all.len() <= i as usize {
         all.resize_with(i as usize + 1, || None);
     }
+    // Another thread's list, published or revalidated meanwhile and current now,
+    // stands: this bind takes it and the duplicate publish is dropped.
+    if let Some(q) = &all[i as usize]
+        && q.id != p.id
+        && q.current(tablefill::mark(i), moved, table, key)
+    {
+        return Ok(q.clone());
+    }
     // (Another thread's, published under a later count meanwhile, stays.)
-    if all[i as usize].as_ref().is_none_or(|q| q.writes <= p.writes) {
+    if all[i as usize]
+        .as_ref()
+        .is_none_or(|q| q.writes <= p.writes)
+    {
         all[i as usize] = Some(p.clone());
     }
     Ok(p)
@@ -702,6 +1230,7 @@ pub(crate) fn coherent<R>(mark: impl Fn() -> (u64, bool), mut pass: impl FnMut(u
             }
         }
         add(C::Torn, 1);
+        larp_core::diag::add(larp_core::diag::C::PubTornRetry, 1);
     }
     Err(Why::Written)
 }
@@ -710,6 +1239,8 @@ pub(crate) fn coherent<R>(mark: impl Fn() -> (u64, bool), mut pass: impl FnMut(u
 /// built list keeps it: owed until done, and owed again when a count it lasted until moves.
 #[derive(Default)]
 pub(crate) struct Duties {
+    /// Per command-list state, not the shared publication's latest successful check.
+    observed_epoch: u64,
     /// What it stands under: the published list, the host list, the state's live serial and
     /// part, the view heap.
     pub(crate) key: (u64, u64, u64, u64, usize),
@@ -740,6 +1271,19 @@ pub(crate) const UNTIL_OPENING: u8 = 1;
 pub(crate) const FOR_THE_LIST: u8 = 2;
 
 impl Duties {
+    /// A different thread can revalidate the same publication without revisiting
+    /// this list's cached words. Invalidate the local begin on this list's own
+    /// bind snapshot (not a later load of the shared publication epoch).
+    pub(crate) fn observe_epoch(&mut self, moved: u64) {
+        if self.observed_epoch != moved {
+            self.observed_epoch = moved;
+            if self.key != Default::default() {
+                self.key = Default::default();
+                note_rebegin();
+            }
+        }
+    }
+
     /// Anew under `key` for a list of `len` words, under `counts`, with `entries` owed.
     pub(crate) fn begin(&mut self, key: (u64, u64, u64, u64, usize), len: usize, counts: (u64, u64, u64), entries: &[(u32, u32)]) {
         self.key = key;
@@ -1121,7 +1665,7 @@ fn begin<W: Work>(
     // Exceptions resolved at publication for this list: their words are in the span, their
     // work as it was then (owed again if a count moved since); another list's are its own.
     match p.completed_at {
-        Some((at, then)) if at == (key.1, key.2, key.3, key.4) => {
+        Some((at, then)) if d.observed_epoch == p.published_epoch && at == (key.1, key.2, key.3, key.4) => {
             for &(e, word, owed, code) in &p.completed {
                 let owed = owed || then != counts;
                 d.add(e, word, owed, if code == READ_TEXTURES { UNTIL_COUNTS } else { code });
@@ -1202,6 +1746,51 @@ pub(crate) enum C {
     /// Transient spans completed at publication, and the exceptions resolved there.
     Completed,
     AtPublication,
+    /// Lists published by why ([`PublishReason`]): first, writes moved, moved count
+    /// moved alone, both, a transient fill's first bind, a transient fill after a
+    /// move, another table/heap/layout.
+    ReasonFirst,
+    ReasonWrites,
+    ReasonMoved,
+    ReasonWritesMoved,
+    ReasonTransientFirst,
+    ReasonTransientMoved,
+    ReasonOther,
+    /// Republishes compared with the list they replaced, and their words changed
+    /// and unchanged.
+    WordsCompared,
+    WordsChanged,
+    WordsUnchanged,
+    /// Entries laid at publication, by class: needs, looked at again, fed-heap
+    /// places, null words; exceptions by why: not staged yet, fed bytes with no
+    /// place, constants with no place, any other view.
+    EntriesLaid,
+    NeedsLaid,
+    VerifyLaid,
+    FedLaid,
+    NullLaid,
+    ExcNotStaged,
+    ExcBytes,
+    ExcConstants,
+    ExcOther,
+    /// Moved-only lists revalidated ([`revalidate`]): tried, kept, refused for a
+    /// need that moved; needs checked and span words kept by those kept; lists a
+    /// bind had begun on and began again; their looked-at-again entries (and those
+    /// found moved, resolved by the beginning list) and exceptions.
+    RevalTried,
+    RevalOk,
+    RevalNeedMoved,
+    RevalChecked,
+    RevalWords,
+    RevalRebegin,
+    RevalVerify,
+    RevalVerifyMoved,
+    RevalExceptions,
+    /// `LARP_TABLE_VERIFY_MOVED=1` checks passed, exception-slot words that
+    /// differed in them, and checks a move raced.
+    VerifyOk,
+    VerifyExceptionDiffs,
+    VerifyRaced,
     /// Binds of a table built as before, by why ([`Why`]).
     Fell,
 }
@@ -1281,19 +1870,71 @@ pub(crate) fn report(frames: f64) {
         local_miss,
         completed,
         at_publication,
+        reason_first,
+        reason_writes,
+        reason_moved,
+        reason_both,
+        reason_transient,
+        reason_transient_moved,
+        reason_other,
+        words_compared,
+        words_changed,
+        words_unchanged,
+        entries_laid,
+        needs_laid,
+        verify_laid,
+        fed_laid,
+        null_laid,
+        exc_not_staged,
+        exc_bytes,
+        exc_constants,
+        exc_other,
+        reval_tried,
+        reval_ok,
+        reval_refused,
+        reval_checked,
+        reval_words,
+        reval_rebegin,
+        reval_verify,
+        reval_verify_moved,
+        reval_exceptions,
+        verify_ok,
+        verify_diffs,
+        verify_raced,
     ] = std::array::from_fn(per);
-    let fell: Vec<String> = (0..WHYS).map(|w| format!("{} {:.0}", WHY[w], per(C::Fell as usize + w))).collect();
+    let fell: Vec<String> = (0..WHYS)
+        .map(|w| format!("{} {:.0}", WHY[w], per(C::Fell as usize + w)))
+        .collect();
     let (in_use, peak, words, refused) = spans().map_or((0, 0, 0, 0), Spans::counts);
+    let (layout_hits, layout_misses) = tablefill::layout_cache_counts();
+    let unchanged_share = if words_changed + words_unchanged > 0.0 {
+        100.0 * words_unchanged / (words_changed + words_unchanged)
+    } else {
+        0.0
+    };
+    let pages = arena().map_or(0, |a| a.pages);
     tracing::info!(
         "descriptor tables bound by offset (LARP_TABLE_DIRECT), per frame: {direct:.0} binds ({worked:.0} entries' list \
          work done), built as before {}; exceptions resolved {exceptions:.0} ({copies:.0} copies of a list); looked at \
-         again {verified:.0} ({verify_moved:.1} moved); lists published {published:.0}, again {republished:.0} ({torn:.1} read while written); \
+         again {verified:.0} ({verify_moved:.1} moved); lists published {published:.0}, again {republished:.0} ({torn:.1} read while written), \
+         by why {reason_first:.0} first, {reason_writes:.0} writes, {reason_moved:.0} moved alone, {reason_both:.0} writes and moved, \
+         {reason_transient:.0} transient first, {reason_transient_moved:.0} transient moved, {reason_other:.0} other; \
+         {words_compared:.0} republishes compared, {words_changed:.0} words changed, {words_unchanged:.0} unchanged ({unchanged_share:.1}%); \
+         entries laid {entries_laid:.0} ({needs_laid:.0} needs, {verify_laid:.0} looked at again, {fed_laid:.0} fed, {null_laid:.0} null; \
+         exceptions {exc_not_staged:.0} not staged, {exc_bytes:.0} fed bytes no place, {exc_constants:.0} constants no place, {exc_other:.0} other); \
+         moved-only lists revalidated {reval_ok:.0} of {reval_tried:.0} tried ({reval_refused:.0} refused, a need moved; \
+         {reval_checked:.0} needs checked, {reval_words:.0} span words kept, {reval_rebegin:.0} begun again, \
+         {reval_verify:.0} looked-at-again entries of which {reval_verify_moved:.1} moved, {reval_exceptions:.0} exceptions); \
+         verify-moved checks {verify_ok:.1} passed ({verify_diffs:.1} exception words differed, {verify_raced:.1} raced); \
+         layout entries cache {:.0} hits, {:.0} misses; \
          access groups asked {idle:.0} with nothing to do, {asks:.0} with work ({members:.0} members worked, {every:.0} \
          of them left to every bind); access groups made (shared) {made:.0}, transient groups found in the list \
          {local_hit:.0}, made in the list {local_miss:.0}, lists published with no group {no_group:.0}; spans completed \
-         at publication {completed:.0} ({at_publication:.0} exceptions resolved there), private copies per list \
-         {copies:.0}; words published {:.0}; pages in use {in_use} of {PAGES} (most {peak}); publishes refused {:.1}",
+         at publication {completed:.0} ({at_publication:.0} exceptions resolved there); \
+         words published {:.0}; pages in use {in_use} of {pages} (most {peak}); publishes refused {:.1}",
         fell.join(", "),
+        layout_hits as f64 / frames.max(1.0),
+        layout_misses as f64 / frames.max(1.0),
         words as f64 / frames.max(1.0),
         refused as f64 / frames.max(1.0),
     );

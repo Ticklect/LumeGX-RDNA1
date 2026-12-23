@@ -606,6 +606,46 @@ fn a_span_completed_at_publication_is_the_copy_a_list_would_make() {
 }
 
 #[test]
+fn shared_publication_epoch_never_refreshes_another_lists_duties() {
+    let spans = test_spans(16, 16);
+    let p = transient(spans);
+    let mut m = Mock::new(spans, false);
+    let reading = Reading { bits: &ALL, writes: &[0], picks: &[] };
+    let (mut a, mut b, mut scratch) = (Duties::default(), Duties::default(), Scratch::default());
+    for (id, d) in [(1, &mut a), (2, &mut b)] {
+        d.observe_epoch(0);
+        bind(&mut m, &p, d, key(&p, id), (0, 0, 0), reading, &mut scratch).unwrap();
+    }
+    p.moved.store(1, Relaxed); // A revalidated the shared publication.
+    a.observe_epoch(1);
+    let looks = m.looks;
+    b.observe_epoch(1); // B's current-publication fast path must still reverify.
+    bind(&mut m, &p, &mut b, key(&p, 2), (0, 0, 0), reading, &mut scratch).unwrap();
+    assert!(m.looks > looks);
+}
+
+#[test]
+fn same_list_re_resolves_published_exception_after_moved_epoch() {
+    let spans = test_spans(16, 16);
+    let mut m = Mock::new(spans, false);
+    let mut p = completed(spans, &mut m, ((1, 1, 0, 0), (0, 0, 0)));
+    // Make the cached semantic word observably different from the resolver's.
+    p.completed[0].1 = 41;
+    let reading = Reading { bits: &ALL, writes: &[0], picks: &[] };
+    let (mut d, mut scratch) = (Duties::default(), Scratch::default());
+    let k = key(&p, 1);
+    bind(&mut m, &p, &mut d, k, (0, 0, 0), reading, &mut scratch).unwrap();
+    let resolves = m.resolves;
+    p.moved.store(1, Relaxed);
+    d.observe_epoch(1);
+    let offset = bind(&mut m, &p, &mut d, k, (0, 0, 0), reading, &mut scratch).unwrap();
+    assert!(m.resolves > resolves);
+    let ix = (p.completed[0].0 & tablefill::INDEX) as usize;
+    assert_eq!(spans.words_from(offset, 4)[ix], 900);
+    assert!(d.entries.iter().all(|&(_, word)| word != 41));
+}
+
+#[test]
 fn a_completed_exception_s_work_is_owed_again_once_a_count_moved() {
     let spans = test_spans(16, 16);
     let mut m = Mock::new(spans, false);
@@ -959,4 +999,71 @@ fn a_list_s_own_exception_is_read_again_when_what_it_stood_under_moves() {
         assert_eq!(again(persistent, FOR_THE_LIST, &|m| m.live = 2), 1);
         assert_eq!(again(persistent, FOR_THE_LIST, &|m| m.list.id = 3), 1);
     }
+}
+
+#[test]
+fn revalidation_asks_only_the_lists_own_needs() {
+    // Needs: entry 0 at slot 10, entry 2 at slot 12 (as `mixed` lays them).
+    let needs = [(e(0, SRV), 10), (e(2, SRV), 12)];
+    // An unrelated entry moved: the needs still answer with their words.
+    assert!(needs_stand(&needs, |entry| {
+        match entry & tablefill::INDEX {
+            0 => Some(10),
+            2 => Some(12),
+            _ => None,
+        }
+    }));
+    // A member moved to another slot, or stopped answering: refused.
+    assert!(!needs_stand(&needs, |entry| {
+        match entry & tablefill::INDEX {
+            0 => Some(10),
+            _ => Some(99),
+        }
+    }));
+    assert!(!needs_stand(&needs, |entry| (entry & tablefill::INDEX
+        == 0)
+        .then_some(10)));
+    // No needs: nothing a move can stale in the span.
+    assert!(needs_stand(&[], |_| None));
+}
+
+#[test]
+fn a_revalidated_lists_moved_count_refreshes_in_place() {
+    let spans = test_spans(8, 16);
+    let mut w = Writer::default();
+    let p = test_pub(spans, &mut w, &[10, 11], Parts::default()).unwrap();
+    assert!(p.current((0, false), 0, 0, 0));
+    assert!(!p.current((0, false), 7, 0, 0));
+    p.moved.fetch_max(7, Relaxed);
+    assert!(p.current((0, false), 7, 0, 0));
+    // Never backwards, however the threads race.
+    p.moved.fetch_max(3, Relaxed);
+    assert_eq!(p.moved(), 7);
+}
+
+#[test]
+fn verify_words_allows_only_exception_slots_to_differ() {
+    let old = [10, 7, 12, 7];
+    // Entry 1 became a need, entry 3's exception resolved: both exception
+    // slots in one lay or the other.
+    let (diffs, first) = word_diffs(&old, &[10, 900, 12, 901], &[false, true, false, true]);
+    assert_eq!((diffs, first), (2, None));
+    // A need's word changed: the first such difference is named.
+    let (diffs, first) = word_diffs(&old, &[10, 7, 99, 7], &[false; 4]);
+    assert_eq!((diffs, first), (0, Some((2, 12, 99))));
+    assert_eq!(word_diffs(&old, &old, &[false; 4]), (0, None));
+}
+
+#[test]
+fn a_dropped_lists_parts_vectors_are_pooled_for_the_next_publish() {
+    let spans = test_spans(8, 16);
+    let mut w = Writer::default();
+    let mut parts = Parts::default();
+    parts.needs.reserve(64);
+    parts.exceptions.reserve(32);
+    let p = test_pub(spans, &mut w, &[10], parts).unwrap();
+    drop(p);
+    let pooled = take_pooled_parts();
+    assert!(pooled.needs.capacity() >= 64 && pooled.exceptions.capacity() >= 32);
+    assert!(pooled.needs.is_empty() && pooled.exceptions.is_empty());
 }

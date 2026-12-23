@@ -457,6 +457,17 @@ enum Ended {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Ended {}
 
+impl Ended {
+    /// How many logical objects its drop releases, for the reaper's
+    /// count budget.
+    fn objects(&self) -> usize {
+        match self {
+            Ended::Kept(_) => 1,
+            Ended::Set(inner) => 1 + inner.slots.len() + inner.resources.len() + inner.framed.len(),
+        }
+    }
+}
+
 impl Drop for Ended {
     fn drop(&mut self) {
         let Ended::Set(inner) = self else { return };
@@ -517,12 +528,40 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
 /// burst (a sweep's, #889: 65,537 waited at once) on the releasing thread,
 /// not on the thread that records or submits.
 fn let_go(ready: Vec<Ended>) {
-    if ready.len() >= REAPED_FROM {
-        crate::host::reap_now(0, ready);
-    } else {
+    if ready.len() < REAPED_FROM
+        && ready.iter().map(Ended::objects).fold(0usize, usize::saturating_add) < REAPED_FROM
+    {
         drop(ready);
+        return;
+    }
+    // In chunks the reaper's count budget can spread: one entry holding
+    // the whole cohort (65,537 waited at once, #889) would be a single
+    // unbounded drop however the queue around it is budgeted. A set
+    // counts its slots, resources and framed views too, not as one
+    // object, and chunks fill by that count (a single larger set goes
+    // alone). Order is preserved chunk by chunk, and every chunk is
+    // already settled, so destroying a later chunk later is safe.
+    // Bytes stay 0: a view's resource size is not known here, so the
+    // count budget is the bound for this cohort.
+    let mut chunk: Vec<Ended> = Vec::new();
+    let mut count = 0usize;
+    for ended in ready {
+        let c = ended.objects();
+        if !chunk.is_empty() && count.saturating_add(c) > REAPED_CHUNK {
+            crate::host::reap_now_counted(0, count, std::mem::take(&mut chunk));
+            count = 0;
+        }
+        count = count.saturating_add(c);
+        chunk.push(ended);
+    }
+    if !chunk.is_empty() {
+        crate::host::reap_now_counted(0, count, chunk);
     }
 }
+
+/// Ended views and sets handed to the reaper at a time ([`let_go`]):
+/// matches the reaper's per-chunk object budget.
+const REAPED_CHUNK: usize = 256;
 
 /// From this many at once the ended are released by the reaper ([`let_go`]).
 const REAPED_FROM: usize = 32;

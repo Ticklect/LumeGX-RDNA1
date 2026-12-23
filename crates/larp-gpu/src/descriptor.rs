@@ -66,7 +66,7 @@ pub(crate) struct Heap {
     /// Shader-visible view and sampler heaps get a host heap with the same
     /// descriptor order when a draw first uses them (decision 0007, step
     /// 3); slots written before wait in `pending`.
-    host: std::sync::OnceLock<Option<host::HostHeap>>,
+    host: Box<std::sync::OnceLock<Option<host::HostHeap>>>,
     pending: std::sync::Mutex<Vec<u32>>,
 }
 
@@ -316,30 +316,6 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
     }
 }
 
-/// Makes null every title slot of the shader-visible host heaps that shows
-/// one of `stale`, host resources by their interface pointer that the
-/// title released the objects of (`crate::poolheap::let_go_stale`): the
-/// slots let them go (`host::HostHeap::unmake_showing`). The slots made
-/// null.
-pub(crate) fn unmake_showing(stale: &std::collections::HashSet<usize>) -> u64 {
-    // SAFETY: null, or a list published for the run.
-    let Some(heaps) = (unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() }) else {
-        return 0;
-    };
-    heaps
-        .iter()
-        .map(|&(_, _, at)| {
-            // SAFETY: a heap is in the list until it is dropped
-            // ([`shader_slot`]).
-            let heap = unsafe { &*(at as *const Heap) };
-            match heap.host.get() {
-                Some(Some(host)) => host.unmake_showing(stale),
-                _ => 0,
-            }
-        })
-        .sum()
-}
-
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
@@ -388,6 +364,14 @@ const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
 const _: () = assert!(size_of::<RtvRecord>() <= 112);
 
 impl RtvRecord {
+    /// Whether two records name the same view of the same resource.
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        self.tag == other.tag
+            && self.described == other.described
+            && self.resource == other.resource
+            && self.desc == other.desc
+    }
+
     /// The view description in the host's type (the same layout).
     pub(crate) fn desc(
         &self,
@@ -2041,7 +2025,7 @@ pub(crate) extern "system" fn create_heap(
         desc,
         start,
         memory,
-        host: std::sync::OnceLock::new(),
+        host: Default::default(),
         pending: Default::default(),
     });
     if visible {

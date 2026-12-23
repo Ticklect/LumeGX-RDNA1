@@ -26,7 +26,8 @@
 //! (`State::table_lists`), which drops a draw that reads a table nothing
 //! described: there is no derivation from title memory to fall back on.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Mutex, OnceLock};
 
@@ -135,14 +136,185 @@ pub(crate) fn unfilled(table: u64) -> Described {
 /// [`CLASS_SHIFT`]), read from its layout now. None for no description or
 /// no layout. An entry at or past the table's size is left out (said once).
 pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
+    let (layout, persistent) = layout_of(described)?;
+    Some(parse_entries(layout, persistent, out))
+}
+
+fn layout_of(described: Described) -> Option<(u64, bool)> {
     let (layout, persistent) = match described {
         Described::None => return None,
         Described::Transient(layout) => (layout, false),
         Described::Persistent(i) => (*persistent()?.layouts.get(i as usize)?, true),
     };
-    if layout == 0 {
-        return None;
+    (layout != 0).then_some((layout, persistent))
+}
+
+/// Share parsed entries, never cached title bytes. Title objects may be freed
+/// or rebuilt at the same address while a recording thread's cache survives.
+/// Compare the full parsed layout before handing out a previously shared slice.
+pub(crate) fn entries_cached(described: Described) -> Option<(u32, Arc<[u32]>)> {
+    let (layout, persistent) = layout_of(described)?;
+    if layout_scratch_on() && layout_cache_on() {
+        return Some(scratch_entries(layout, persistent));
     }
+    let mut parsed = Vec::new();
+    let count = parse_entries(layout, persistent, &mut parsed);
+    if layout_cache_on() {
+        return Some((count, LAYOUTS.with_borrow_mut(|cache| intern_layout(cache, layout, persistent, count, parsed))));
+    }
+    LAYOUT_MISSES.fetch_add(1, Relaxed);
+    Some((count, parsed.into()))
+}
+
+type CachedLayout = (u64, bool, u32, Arc<[u32]>);
+
+fn intern_layout(cache: &mut Vec<CachedLayout>, layout: u64, persistent: bool, count: u32, parsed: Vec<u32>) -> Arc<[u32]> {
+    if let Some(entry) = cache.iter_mut().find(|entry| entry.0 == layout && entry.1 == persistent) {
+        if entry.2 == count && entry.3.as_ref() == parsed.as_slice() {
+            LAYOUT_HITS.fetch_add(1, Relaxed);
+            return entry.3.clone();
+        }
+        LAYOUT_MISSES.fetch_add(1, Relaxed);
+        entry.2 = count;
+        entry.3 = parsed.into();
+        return entry.3.clone();
+    }
+    LAYOUT_MISSES.fetch_add(1, Relaxed);
+    if cache.len() >= 128 {
+        cache.clear();
+    }
+    let entries: Arc<[u32]> = parsed.into();
+    cache.push((layout, persistent, count, entries.clone()));
+    entries
+}
+
+#[cfg(test)]
+mod recycled_layout_tests {
+    use super::*;
+    #[test]
+    fn object_address_reuse_cannot_return_old_descriptor_bindings() {
+        let mut cache = vec![];
+        let old = intern_layout(&mut cache, 32, false, 4, vec![0, 2]);
+        assert!(Arc::ptr_eq(&old, &intern_layout(&mut cache, 32, false, 4, vec![0, 2])));
+        let new = intern_layout(&mut cache, 32, false, 4, vec![1, 3]);
+        assert_eq!(old.as_ref(), &[0, 2]);
+        assert_eq!(new.as_ref(), &[1, 3]);
+        assert!(!Arc::ptr_eq(&new, &intern_layout(&mut cache, 32, false, 9, vec![1, 3])));
+    }
+}
+
+thread_local! {
+    /// Layouts this thread has parsed: (layout, persistent, slot count, entries).
+    static LAYOUTS: RefCell<Vec<CachedLayout>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Laboratory A/B: off unless explicitly set to 1. Do not log in this
+/// once-only initializer; descriptor parsing may itself enter a log subscriber.
+fn layout_scratch_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_TABLE_LAYOUT_SCRATCH").is_ok_and(|v| v.trim() == "1"))
+}
+
+fn scratch_entries(layout: u64, persistent: bool) -> (u32, Arc<[u32]>) {
+    // Parse outside the cache borrow: the parser can log a warning, and a
+    // subscriber may re-enter here. Each active parse owns its scratch.
+    let mut parsed = SCRATCH_LAYOUTS.with_borrow_mut(|cache| std::mem::take(&mut cache.scratch));
+    parsed.clear();
+    let count = parse_entries(layout, persistent, &mut parsed);
+    let entries = SCRATCH_LAYOUTS.with_borrow_mut(|cache| {
+        let entries = intern_scratch_layout(&mut cache.by_address, layout, persistent, count, &parsed);
+        // Keep only the larger of two completed parses' buffers on reentry.
+        // The wire header bounds a layout to 5 * u8::MAX entries.
+        if parsed.capacity() > cache.scratch.capacity() {
+            cache.scratch = parsed;
+        }
+        entries
+    });
+    (count, entries)
+}
+
+type ByAddress = crate::host::FastMap<(u64, bool), (u32, Arc<[u32]>)>;
+
+#[derive(Default)]
+struct LayoutCache {
+    by_address: ByAddress,
+    scratch: Vec<u32>,
+}
+
+/// An address is only a lookup hint: check count and every projected word.
+/// A shared result never borrows scratch and is valid past reuse/eviction.
+fn intern_scratch_layout(by: &mut ByAddress, layout: u64, persistent: bool, count: u32, parsed: &[u32]) -> Arc<[u32]> {
+    let key = (layout, persistent);
+    if let Some((old_count, entries)) = by.get_mut(&key) {
+        if *old_count == count && entries.as_ref() == parsed {
+            LAYOUT_HITS.fetch_add(1, Relaxed);
+        } else {
+            LAYOUT_MISSES.fetch_add(1, Relaxed);
+            *old_count = count;
+            *entries = Arc::from(parsed);
+        }
+        return entries.clone();
+    }
+    LAYOUT_MISSES.fetch_add(1, Relaxed);
+    if by.len() >= 128 {
+        by.clear();
+    }
+    let entries: Arc<[u32]> = Arc::from(parsed);
+    by.insert(key, (count, entries.clone()));
+    entries
+}
+
+#[cfg(test)]
+mod scratch_layout_tests {
+    use super::*;
+    #[test]
+    fn object_address_reuse_cannot_return_old_descriptor_bindings() {
+        let mut cache = ByAddress::default();
+        let old = intern_scratch_layout(&mut cache, 32, false, 4, &[0, 2]);
+        assert!(Arc::ptr_eq(&old, &intern_scratch_layout(&mut cache, 32, false, 4, &[0, 2])));
+        let new = intern_scratch_layout(&mut cache, 32, false, 4, &[1, 3]);
+        assert_eq!(old.as_ref(), &[0, 2]);
+        assert_eq!(new.as_ref(), &[1, 3]);
+        assert!(!Arc::ptr_eq(&new, &intern_scratch_layout(&mut cache, 32, false, 9, &[1, 3])));
+    }
+    #[test]
+    fn scratch_is_not_shared_and_rollover_preserves_old_published_layouts() {
+        let mut cache = ByAddress::default();
+        let mut scratch = vec![0, 2];
+        let old = intern_scratch_layout(&mut cache, 32, false, 4, &scratch);
+        assert!(!Arc::ptr_eq(&old, &intern_scratch_layout(&mut cache, 32, true, 4, &scratch)));
+        scratch[1] = 2 | UAV << CLASS_SHIFT;
+        let changed = intern_scratch_layout(&mut cache, 32, false, 4, &scratch);
+        for address in 100..300 {
+            intern_scratch_layout(&mut cache, address, true, 0, &[]);
+            assert!(cache.len() <= 128);
+        }
+        scratch.clear();
+        assert_eq!(old.as_ref(), &[0, 2]);
+        assert_eq!(changed.as_ref(), &[0, 2 | UAV << CLASS_SHIFT]);
+    }
+}
+
+thread_local! {
+    static SCRATCH_LAYOUTS: RefCell<LayoutCache> = RefCell::new(LayoutCache::default());
+}
+
+static LAYOUT_HITS: AtomicU64 = AtomicU64::new(0);
+static LAYOUT_MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// Layout cache hits and misses since the last call (the descriptor tables report).
+pub(crate) fn layout_cache_counts() -> (u64, u64) {
+    (LAYOUT_HITS.swap(0, Relaxed), LAYOUT_MISSES.swap(0, Relaxed))
+}
+
+fn layout_cache_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::perf_flags::speed_on("LARP_TABLE_LAYOUT_CACHE"))
+}
+
+/// A layout's entries parsed into `out`, its slot count: the runs as the
+/// title's code that fills such a table reads them.
+fn parse_entries(layout: u64, persistent: bool, out: &mut Vec<u32>) -> u32 {
     let byte = |at: u64| -> u32 {
         // SAFETY: a layout the title's fill or table object names, title
         // data that lives as long as the program or the object using it.
@@ -150,9 +322,12 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     };
     // SAFETY: as above, its slot count.
     let count = u32::from(unsafe { ((layout + 8) as *const u16).read_unaligned() });
-    // The runs as the title's code that fills such a table reads them.
     let runs = if persistent {
-        [(SRV, byte(10) + byte(11)), (UAV, byte(12) + byte(13)), (CBV, byte(15))]
+        [
+            (SRV, byte(10) + byte(11)),
+            (UAV, byte(12) + byte(13)),
+            (CBV, byte(15)),
+        ]
     } else {
         [(SRV, byte(11)), (UAV, byte(13)), (CBV, byte(15))]
     };
@@ -179,7 +354,7 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
             out.push(k | class << CLASS_SHIFT);
         }
     }
-    Some(count)
+    count
 }
 
 /// The front end's place of the title's array of persistent table objects
@@ -363,6 +538,12 @@ pub(crate) enum N {
     /// of the table so (a replacement shader, a table reached at a place
     /// the code computes).
     Bytes,
+    /// Of those entries in built lists, the ones whose bytes begin 4, 8
+    /// or 12 bytes into a 16-byte unit of the heap view and are named by
+    /// their place all the same (`LARP_HEAP_BYTES_PLACE`): before, such
+    /// an entry had no place word. A slot-alone stage still makes a view
+    /// of it (`ByteViews`), so this is entries named, not binds saved.
+    BytesSubPlace,
     ByteViews,
     ByteViewsEvery,
     /// Binds that found their table's list standing with nothing owed by
@@ -431,6 +612,16 @@ pub(crate) enum N {
     RootViewsSame,
     RootConstants,
     RootConstantsSame,
+    /// Blocks of root constants sent as their changed span alone
+    /// (`LARP_ROOT_SPAN`), and the dwords at their ends not sent.
+    RootConstantsSpan,
+    RootConstantsSpanDwords,
+    /// Words of lists copied into a bind's scratch chunk
+    /// (`crate::draw`'s chunk unification), and words of a list a copy did
+    /// not carry as the stage reads no entry there (`LARP_LIST_TRIM`): the
+    /// heap-bytes economics of a bind, in words.
+    ListWordsCopied,
+    ListWordsTrimmed,
     /// Draws and dispatches dropped for a table nothing described.
     Dropped,
     /// Fills whose layout has +10 or +12 set.
@@ -503,7 +694,7 @@ fn text(v: &[f64; COUNTS]) -> String {
     let at = |n: N| v[n as usize];
     format!(
         "{:.0} fills noted; lists built {:.0} of transient tables, {:.0} of persistent ones ({:.0} entries, {:.0} of \
-         them views named by their bytes' place in the heap view; {:.1} views made of such bytes for a stage whose program \
+         them views named by their bytes' place in the heap view, {:.0} of those beginning 4, 8 or 12 bytes into a unit; {:.1} views made of such bytes for a stage whose program \
          takes the entry as a slot alone, {:.1} of them for a program that takes every entry of the table so); binds of a standing list: {:.0} with nothing owed by the entries their stage reads ({:.0} of them with no entry of the \
          list owed: none read), {:.0} that made {:.0} entries readable; {:.0} standing lists taken again (a staged slot \
          may have moved), {:.0} with their entries' work owed again (bits emptied), {:.0} with their buffer objects' \
@@ -515,12 +706,14 @@ fn text(v: &[f64; COUNTS]) -> String {
          from a revision under other counts {:.0} ({:.0} entries taken, {:.0} found), transient lists published as \
          their layout's revision {:.0}, revision words compared {:.0} ({:.0} other than found); root \
          arguments at a bind, sent and not sent as \
-         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}{}",
+         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0} ({:.0} sent as their changed span alone, {:.0} end dwords not sent); \
+         list words copied into a bind's chunk {:.0}, words a trimmed copy left behind {:.0}{}",
         at(N::Fills),
         at(N::BuiltTransient),
         at(N::BuiltPersistent),
         at(N::Entries),
         at(N::Bytes),
+        at(N::BytesSubPlace),
         at(N::ByteViews),
         at(N::ByteViewsEvery),
         at(N::Found),
@@ -553,6 +746,10 @@ fn text(v: &[f64; COUNTS]) -> String {
         at(N::RootViewsSame),
         at(N::RootConstants),
         at(N::RootConstantsSame),
+        at(N::RootConstantsSpan),
+        at(N::RootConstantsSpanDwords),
+        at(N::ListWordsCopied),
+        at(N::ListWordsTrimmed),
         carry_check_text(v),
     )
 }
