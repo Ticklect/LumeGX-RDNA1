@@ -236,12 +236,17 @@ impl Locked {
     }
 
     /// `Locked::lend` with a limit on texture detail: whether `asked` bytes fit under the loads'
-    /// bound. The budget is raised to hold them until the hand-out's end settles it.
+    /// bound. The budget is raised to hold them until the hand-out's end settles it. The title is
+    /// told of a full pool where the load is let in only as it waited long
+    /// ([`needed::only_late`]).
     pub(super) fn admit(&self, asked: u64) -> bool {
         let used = self.used();
         needed::hold_look(used);
         let Some(need) = used.checked_add(asked).filter(|&need| need <= self.load_cap()) else { return false };
         self.set_budget(self.budget().max(need.saturating_add(0xFFFF) & !0xFFFF));
+        if needed::only_late(used, need) {
+            self.starve();
+        }
         true
     }
 
@@ -645,6 +650,41 @@ pub(super) mod tests {
             assert_eq!(t.budget(), to);
         }
         T_PAUSE.store(0, Relaxed);
+    }
+
+    /// With a limit a load refused for long has the bound it has without one, a retry without the
+    /// lock knows it, and the title is told.
+    #[test]
+    fn a_late_load_has_its_bound_with_a_limit_too() {
+        let _serial = limited(186 * MIB, 2000 * MIB, 2000 * MIB, 300 * MIB);
+        crate::cardmem::set_room(Some(0));
+        let t = Locked::take();
+        t.settle();
+        for (who, most) in [
+            (needed::Who::Other, 2000 * MIB),
+            (needed::Who::Late, 2256 * MIB),
+            (needed::Who::Screen, 2384 * MIB),
+            (needed::Who::Script, 3977 * MIB),
+        ] {
+            needed::LOADING.set(Some(who));
+            assert_eq!(t.load_cap(), most, "{who:?}");
+            let fits = most - 2000 * MIB;
+            assert!(stays_refused(&t, fits + 1) && !t.lend(fits + 1));
+            assert!(!t.starved());
+            if fits != 0 {
+                assert!(!stays_refused(&t, fits) && t.lend(fits));
+                assert_eq!(t.starved(), who == needed::Who::Late);
+                t.unstarve();
+            }
+            t.settle();
+            assert_eq!(t.budget(), 2000 * MIB);
+        }
+        // Told as of a refused load, not as of a level that did not fit.
+        needed::LOADING.set(Some(needed::Who::Late));
+        assert!(t.lend(MIB));
+        needed::LOADING.set(None);
+        drop(t);
+        assert!(before());
     }
 
     /// The title's flag: raised for the limit alone, let be while loads are refused, and the title

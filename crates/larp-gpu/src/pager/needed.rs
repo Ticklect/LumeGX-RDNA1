@@ -21,6 +21,9 @@
 //! - for the interface's movies ([`SCREENS`]: the phone, menus, the parts of the HUD), from
 //!   their second try on, what a menu may take (`menu_ceiling`): a screen that is asked for
 //!   does not open without them, and the menu's own loan does not know the phone;
+//! - for any other refused for [`LATE`], the same less [`KEPT`], which stays for the movies
+//!   and scripts: clothes, models and the base of textures come late, not after half a minute.
+//!   The title is told of a full pool with such a loan, as if the load were still refused;
 //! - for all others what the card has free under its target, less [`RESERVE`];
 //! - with no room on the card at most [`GIVE_WAY`] past the lowered budget, and
 //!   only while the textures hold more than half their share ([`Bound`]).
@@ -80,6 +83,10 @@ const SPARE: u32 = 64;
 const RESERVE: u64 = 256 << 20;
 /// The most such loads pass the lowered budget by where the card has no room.
 const GIVE_WAY: u64 = 128 << 20;
+/// Such a load refused for this long is lent for up to [`late_ceiling`].
+const LATE: Duration = Duration::from_secs(1);
+/// What those leave of a menu's loan to the interface's movies and the scripts.
+const KEPT: u64 = 128 << 20;
 /// The longest a pass with nothing to do waits for a release.
 const NAP: Duration = Duration::from_millis(1);
 
@@ -92,6 +99,8 @@ pub(super) enum Who {
     Screen,
     /// Anyone else's.
     Other,
+    /// Anyone else's, refused for [`LATE`].
+    Late,
 }
 
 thread_local! {
@@ -203,6 +212,13 @@ struct Wait {
     stamp: Option<[u64; 4]>,
 }
 
+impl Wait {
+    /// Whether the load is refused for [`LATE`] at `now` (and is still that load: [`GONE`]).
+    fn late(&self, now: Instant) -> bool {
+        now.duration_since(self.tried) < GONE && now.duration_since(self.since) >= LATE
+    }
+}
+
 /// The loads of one store that waited since this was last said.
 #[derive(Default)]
 struct Kind {
@@ -291,7 +307,7 @@ fn needed(k: &mut Known, id: u32, source: u16) -> Option<u16> {
 }
 
 /// All a refusal for the pool's budget goes by, now: with none of it changed the same load is
-/// refused again.
+/// refused again. (That a load has become [`Who::Late`] is a change.)
 fn stamp(who: Option<Who>) -> [u64; 4] {
     let t = title();
     let how = u64::from(t.streaming_pause()) | u64::from(in_menu()) << 1 | who.map_or(0, |w| w as u64 + 1) << 2;
@@ -324,6 +340,7 @@ pub unsafe fn load(id: u32, source: u16, map: *mut u8, run: impl FnOnce() -> u8)
             (_, Some(_)) => Some(Who::Script),
             // (By the wait: its store is looked up once, as the first try is refused.)
             (Lent::All, None) if k.waits.get(&id).is_some_and(|w| is_screen(w.store)) => Some(Who::Screen),
+            (Lent::All, None) if k.waits.get(&id).is_some_and(|w| w.late(Instant::now())) => Some(Who::Late),
             (Lent::All, None) => Some(Who::Other),
         };
         (script, who, k.waits.get(&id).and_then(|w| w.stamp))
@@ -561,7 +578,19 @@ pub(super) fn cap(used: u64) -> Option<u64> {
         Who::Script => OWN.load(Relaxed),
         Who::Screen => bound(used).ceiling.max(menu_ceiling(LOWERED.load(Relaxed))),
         Who::Other => bound(used).ceiling,
+        Who::Late => bound(used).ceiling.max(late_ceiling(LOWERED.load(Relaxed))),
     })
+}
+
+/// The most the pool may hold for a load refused for [`LATE`], with its budget at `lowered`.
+fn late_ceiling(lowered: u64) -> u64 {
+    menu_ceiling(lowered).saturating_sub(KEPT).max(lowered)
+}
+
+/// Whether a loan that fills the pool to `to` is made only as its load waited for so long: the
+/// title is to give memory back for it, as for a load that is refused.
+pub(super) fn only_late(used: u64, to: u64) -> bool {
+    LOADING.get() == Some(Who::Late) && to > bound(used).ceiling
 }
 
 /// Whether a hand-out of `asked` bytes on this thread is for a load that may be
@@ -580,13 +609,14 @@ impl Locked {
     /// [`Locked::lend`] outside the streaming pause, for a load: true where the
     /// budget is raised to fit the hand-out ([`lends`]). The title's flag of a
     /// refusal is set as if it had been refused while the textures are to make
-    /// room for it ([`Bound::takes_back`]).
+    /// room for it ([`Bound::takes_back`]), and with one past the bound of other
+    /// loads ([`only_late`]).
     pub(super) fn lend_needed(&self, asked: u64) -> bool {
         let used = self.used();
         hold_look(used);
         let Some(to) = lends(used, asked) else { return false };
         self.set_budget(to.max(self.budget()));
-        if bound(used).takes_back(to, detail(), SHARE.load(Relaxed)) {
+        if bound(used).takes_back(to, detail(), SHARE.load(Relaxed)) || only_late(used, to) {
             self.starve();
         }
         LOANS.fetch_add(1, Relaxed);
@@ -607,11 +637,13 @@ impl Locked {
                 share_mb = SHARE.load(Relaxed) >> 20,
                 "streamed memory: the pool is full at its {} MB and the game's loads need more: lent for them and not for \
                  texture detail, at most {:.1} MB so far, now up to {} MB by the card's room, for scripts and cutscenes to \
-                 the game's own {} MB (LARP_STREAM_LOAN_NEEDED; said at most once a minute)",
+                 the game's own {} MB, for what waited {} s to {} MB (LARP_STREAM_LOAN_NEEDED; said at most once a minute)",
                 lowered >> 20,
                 most as f64 / 1048576.0,
                 bound(used).ceiling >> 20,
-                OWN.load(Relaxed) >> 20
+                OWN.load(Relaxed) >> 20,
+                LATE.as_secs(),
+                bound(used).ceiling.max(late_ceiling(lowered)) >> 20
             );
         }
         true
@@ -947,6 +979,156 @@ pub(super) mod tests {
         assert_eq!(title().budget(), LOWER);
         WHOSE.set(Lent::Scripts);
         assert!(!try_load(5004, 6, MIB) && !try_load(5004, 6, MIB));
+    }
+
+    /// The load `id`, refused before, was first refused this much earlier.
+    fn age(id: u32, by: Duration) {
+        let mut k = known();
+        let w = k.waits.get_mut(&id).expect("it waits");
+        w.since = w.since.checked_sub(by).expect("the PC runs for that long");
+    }
+
+    /// A load refused for long is tried again though nothing else changed, and may then take what
+    /// a menu may, less what is kept for the interface.
+    #[test]
+    fn a_load_refused_for_long_is_lent_for() {
+        let _serial = full();
+        LEFT_OUT.store(0, Relaxed);
+        assert!(!try_load(1001, 6, 4 * MIB) && !try_load(1001, 6, 4 * MIB));
+        age(1001, LATE / 2);
+        assert!(!try_load(1001, 6, 4 * MIB));
+        assert_eq!(LEFT_OUT.load(Relaxed), 2, "left out, as nothing changed");
+        age(1001, LATE / 2);
+        assert!(try_load(1001, 6, 4 * MIB));
+        assert_eq!((title().budget(), title().used()), (LOWER + 4 * MIB, LOWER + 4 * MIB), "nothing for textures");
+        // In: the next of that number waits anew.
+        assert!(!try_load(1001, 6, MIB) && !try_load(1001, 6, MIB));
+        // One not tried for long is another load.
+        {
+            let mut k = known();
+            let w = k.waits.get_mut(&1001).unwrap();
+            w.since = w.since.checked_sub(GONE).unwrap();
+            w.tried = w.tried.checked_sub(GONE).unwrap();
+        }
+        assert!(!try_load(1001, 6, MIB));
+        // Up to its bound and no further; the rest is the interface's, and past it the scripts'.
+        for (id, size) in [(1002, 253 * MIB), (1003, 252 * MIB), (1004, PAGE as u64)] {
+            assert!(!try_load(id, 6, size));
+            age(id, LATE);
+            assert_eq!(try_load(id, 6, size), id == 1003, "{id}");
+        }
+        assert_eq!(title().used(), LOWER + 384 * MIB - KEPT);
+        assert!(!try_load(5001, 6, KEPT) && try_load(5001, 6, KEPT));
+        assert!(!try_load(5002, 6, MIB) && !try_load(5002, 6, MIB));
+        assert!(try_load(2, 40, MIB));
+        // With the title's own budget close by, nothing of what is kept is given.
+        assert_eq!(late_ceiling(3900 * MIB), 3900 * MIB);
+        assert_eq!(late_ceiling(3977 * MIB - 200 * MIB), 3977 * MIB - KEPT);
+    }
+
+    /// With what late loads may take used up, the title is told of a full pool by their loans and
+    /// by every load after them, and as it gives memory back the pool comes down.
+    #[test]
+    fn what_late_loads_took_comes_back() {
+        let _serial = full();
+        let told = || {
+            let t = Locked::take();
+            let told = t.starved();
+            t.unstarve();
+            told
+        };
+        for id in 1001..1005 {
+            assert!(!try_load(id, 6, 64 * MIB));
+            age(id, LATE);
+            told();
+            assert!(try_load(id, 6, 64 * MIB));
+            assert!(told(), "with no texture detail to take back too");
+        }
+        assert!(!told(), "nothing waits: no objects are thrown out for what was lent");
+        // Full for the late ones: any other load tells it, at its first try and at those left out.
+        assert!(!try_load(1005, 6, MIB) && told());
+        assert!(!try_load(1005, 6, MIB) && told());
+        age(1005, LATE);
+        assert!(!try_load(1005, 6, MIB) && told());
+        assert!(!try_load(1005, 6, MIB) && told());
+        // What it gives back goes to those that waited, not to a new one.
+        give_back(MIB);
+        assert!(!try_load(1006, 6, MIB) && told());
+        assert!(try_load(1005, 6, MIB));
+        // Down with the use to the lowered budget, where all loads are served again.
+        give_back(100 * MIB);
+        assert_eq!(title().budget(), LOWER + 156 * MIB);
+        give_back(200 * MIB);
+        assert_eq!(title().budget(), LOWER);
+        assert!(try_load(1006, 6, MIB));
+        // Under the bound of all loads a late one tells no more than another.
+        crate::cardmem::set_room(Some(RESERVE + 100 * MIB));
+        assert!(!try_load(1007, 6, 200 * MIB));
+        age(1007, LATE);
+        told();
+        assert!(try_load(1007, 6, 50 * MIB) && !told());
+    }
+
+    /// The pass goes on past an old load that does not fit: those behind it are tried.
+    #[test]
+    fn an_old_load_that_does_not_fit_holds_up_no_other_of_the_pass() {
+        let _serial = full();
+        let one = |sizes: &[(u32, u64)]| {
+            let mut fit = Vec::new();
+            pass(|| {
+                fit.extend(sizes.iter().filter(|&&(id, size)| try_load(id, 6, size)).map(|&(id, _)| id));
+                1
+            });
+            fit
+        };
+        let loads = [(1001, 300 * MIB), (1002, 8 * MIB), (5001, 8 * MIB), (1003, 8 * MIB)];
+        assert_eq!(one(&loads), []);
+        age(1001, 30 * LATE);
+        age(1003, LATE);
+        assert_eq!(one(&loads), [5001, 1003]);
+        assert_eq!(one(&loads[..2]), []);
+        age(1002, LATE);
+        assert_eq!(one(&loads[..2]), [1002]);
+    }
+
+    /// With no lowered budget, none lent, only scripts lent for, or in a menu, a load refused for
+    /// long is as any other.
+    #[test]
+    fn a_late_load_changes_nothing_where_loads_are_not_lent_for() {
+        let _serial = full();
+        for whose in [Lent::Nobody, Lent::Scripts] {
+            WHOSE.set(whose);
+            assert!(!try_load(1001, 6, MIB));
+            age(1001, LATE);
+            assert!(!try_load(1001, 6, MIB), "{whose:?}");
+        }
+        WHOSE.set(Lent::All);
+        LOWERED.store(0, Relaxed);
+        assert!(!try_load(1001, 6, MIB));
+        LOWERED.store(LOWER, Relaxed);
+        super::super::tests::T_MENU.store(true, Relaxed);
+        for (id, size) in [(1002, 385 * MIB), (1003, 384 * MIB)] {
+            let first = try_load(id, 6, size);
+            assert_eq!(first, id == 1003);
+            if !first {
+                age(id, LATE);
+                assert!(!try_load(id, 6, size), "a menu's bound");
+            }
+        }
+        super::super::tests::T_MENU.store(false, Relaxed);
+    }
+
+    /// In the streaming pause the pause's own loan decides, however long a load was refused.
+    #[test]
+    fn a_late_load_is_held_to_the_pauses_ceiling() {
+        let _serial = full();
+        super::super::tests::T_PAUSE.store(STREAMING_PAUSE, Relaxed);
+        crate::cardmem::set_room(Some(50 * MIB));
+        assert!(!try_load(1001, 6, 51 * MIB));
+        age(1001, LATE);
+        assert!(!try_load(1001, 6, 51 * MIB));
+        assert!(try_load(1002, 6, 50 * MIB));
+        super::super::tests::T_PAUSE.store(0, Relaxed);
     }
 
     #[test]

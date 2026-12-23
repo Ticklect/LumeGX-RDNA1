@@ -2508,7 +2508,14 @@ mod tests {
             CEILING_LOOK.store(crate::cardmem::room().0 - next(2), Relaxed);
             PAST_ROOM.set(next(3) == 0);
             needed::LOADING.set(
-                [None, None, Some(needed::Who::Script), Some(needed::Who::Other)][next(4) as usize],
+                [
+                    None,
+                    None,
+                    Some(needed::Who::Script),
+                    Some(needed::Who::Other),
+                    Some(needed::Who::Screen),
+                    Some(needed::Who::Late),
+                ][next(6) as usize],
             );
             needed::tests::set_detail(next(4) * 200 * MIB);
             needed::SHARE.store(738 * MIB, Relaxed);
