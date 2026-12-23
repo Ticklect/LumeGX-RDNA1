@@ -817,27 +817,37 @@ pub(crate) fn writer_now() -> String {
 
 /// Hands `blob` to the writer.
 fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
+    // All admitted jobs keep their existing write/retry opportunity. Only the
+    // latest in-memory candidate remains visible to readers until its own
+    // completion; jobs with identical names need not have identical bytes.
     QUEUED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(HashMap::new)
         .insert(name.to_owned(), blob.clone());
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
-    if !send(Job::Entry { name: name.to_owned(), blob, replace }) {
-        forget(name);
+    if let Err(Job::Entry { name, blob, .. }) = send(Job::Entry { name: name.to_owned(), blob, replace }) {
+        forget(&name, &blob);
     }
 }
 
-/// The entry named `name` is no longer in the queue.
-fn forget(name: &str) {
-    if let Some(queued) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+fn forget_current(queued: &mut HashMap<String, Arc<[u8]>>, name: &str, completed: &Arc<[u8]>) {
+    if queued.get(name).is_some_and(|current| Arc::ptr_eq(current, completed)) {
         queued.remove(name);
+    }
+}
+
+/// Completing an older write must not remove a newer repair for the same
+/// name. Readers can use the queued repair until its own job completes.
+fn forget(name: &str, completed: &Arc<[u8]>) {
+    if let Some(queued) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        forget_current(queued, name, completed);
     }
     COUNTS.queue.fetch_sub(1, Relaxed);
 }
 
-/// Sends `job` to the writer, started on first use; whether it went.
-fn send(job: Job) -> bool {
+/// Sends `job` to the writer, returning ownership if there is no receiver.
+fn send(job: Job) -> Result<(), Job> {
     static WRITER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
     let writer = WRITER.get_or_init(|| {
         let (sender, jobs) = channel::<Job>();
@@ -855,7 +865,7 @@ fn send(job: Job) -> bool {
                 match job {
                     Job::Entry { name, blob, replace } => {
                         write(&name, &blob, replace);
-                        forget(&name);
+                        forget(&name, &blob);
                     }
                     Job::Created => {
                         save_created();
@@ -873,9 +883,10 @@ fn send(job: Job) -> bool {
             }
         }
     });
-    writer
-        .as_ref()
-        .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
+    match writer {
+        Some(sender) => sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).map_err(|failed| failed.0),
+        None => Err(job),
+    }
 }
 
 /// Writes the entry named `name` (the writer's thread): to a temporary
@@ -931,7 +942,7 @@ pub(crate) fn save_soon() {
     }
     LAST.store(now, Relaxed);
     WRITTEN.store(written, Relaxed);
-    send(Job::Created);
+    let _ = send(Job::Created);
 }
 
 /// At the end (`end_title`): waits up to 2 s for the
@@ -1057,6 +1068,17 @@ mod tests {
         let own = places(SAMPLERS, &root_of(&[other], v));
         assert_eq!(own.len(), b"static sampler places".len() + 16);
         assert_eq!(own, places(&[], &root_of(&[other], v)));
+    }
+
+    #[test]
+    fn completing_an_old_write_does_not_forget_its_queued_repair() {
+        let old: Arc<[u8]> = Arc::from([1u8]);
+        let repair: Arc<[u8]> = Arc::from([1u8]); // equal contents, different queued job
+        let mut queued = HashMap::from([("k".to_string(), repair.clone())]);
+        forget_current(&mut queued, "k", &old);
+        assert!(Arc::ptr_eq(&queued["k"], &repair));
+        forget_current(&mut queued, "k", &repair);
+        assert!(queued.is_empty());
     }
 
     #[test]
