@@ -639,20 +639,17 @@ mod sampler {
     /// the median is a hitch, as in the full panel), the processor's
     /// row and the card's use.
     pub(in crate::overlay) fn compact(times: &VecDeque<f32>, cpu: Option<Row>, card: Option<u8>) -> Panel {
-        let (mut n, mut sum) = (0u32, 0.0f32);
-        for &ms in times.iter().rev() {
-            if sum >= RATE_OVER_MS {
-                break;
-            }
-            (n, sum) = (n + 1, sum + ms);
-        }
+        // The title rate over the last second; the interval crossing the
+        // window's edge counts only inside it (`larp_core::frametime`),
+        // where counting it whole understated the rate by ~half a frame.
+        let rate = larp_core::frametime::rate_over_window(times.iter().rev(), RATE_OVER_MS);
         let mut head = Vec::with_capacity(3);
-        if n > 0 {
-            let rate = format!("{:.0}", n as f32 * 1000.0 / sum);
+        if let Some((fps, mean)) = rate {
+            let rate = format!("{fps:.0}");
             let after = rate.chars().count() as u16 * 2 + 1;
             head.push(span(0, rate, Tone::Heading));
             head.push(span(after, "fps", Tone::Dim));
-            let at = (sum / n as f32 * 10.0).round() / 10.0;
+            let at = (mean * 10.0).round() / 10.0;
             let text = if at < 99.95 { format!("{at:.1} ms") } else { format!("{at:.0} ms") };
             head.push(span(COMPACT_COLUMNS.saturating_sub(text.len() as u16), text, Tone::Value));
         } else {
@@ -718,17 +715,11 @@ mod sampler {
                 }
                 _ => None,
             };
-            let (mut n, mut sum) = (0u32, 0.0f32);
-            for &ms in self.times.iter().rev() {
-                if sum >= RATE_OVER_MS {
-                    break;
-                }
-                (n, sum) = (n + 1, sum + ms);
-            }
+            let rate = larp_core::frametime::rate_over_window(self.times.iter().rev(), RATE_OVER_MS);
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
             let mut head = Vec::new();
-            if n > 0 {
-                let rate = format!("{:.0}", n as f32 * 1000.0 / sum);
+            if let Some((fps, mean)) = rate {
+                let rate = format!("{fps:.0}");
                 let mut after = rate.chars().count() as u16 * 2 + 1;
                 head.push(span(0, rate, Tone::Heading));
                 if let Some(shown) = shown {
@@ -738,7 +729,7 @@ mod sampler {
                     after += width + 1;
                 }
                 head.push(span(after, "fps", Tone::Dim));
-                head.push(right(format!("{:.1} ms", sum / n as f32), Tone::Value));
+                head.push(right(format!("{:.1} ms", mean), Tone::Value));
             } else {
                 head.push(span(0, "-", Tone::Dim));
                 head.push(span(3, "fps", Tone::Dim));
@@ -753,7 +744,7 @@ mod sampler {
             let groups = crate::host::host().and_then(|h| h.video_memory_groups());
             let busy = card_busy(self.used.card).map_or("-".to_owned(), |b| format!("{b}%"));
             let copied = f32::from_bits(COPIED.load(Ordering::Relaxed));
-            let frame_time = if n > 0 { format!("{:.1} ms", sum / n as f32) } else { "-".to_owned() };
+            let frame_time = rate.map_or_else(|| "-".to_owned(), |(_, mean)| format!("{mean:.1} ms"));
             rows.push(device(cpu_name(), format!("{:.1} GB  {frame_time}", gb(crate::host::private_resident()))));
             rows.extend(self.used.cpu.clone());
             if let Some((load, used, installed)) = ram() {
@@ -795,13 +786,32 @@ mod sampler {
             // frames' times (at least one frame), and the longest.
             let mut slowest: Vec<f32> = self.minute.iter().copied().collect();
             slowest.sort_by(|a, b| b.total_cmp(a));
-            let low = |share: f32| {
-                let k = ((slowest.len() as f32 * share).ceil() as usize).max(1);
-                slowest[..k].iter().sum::<f32>() / k as f32
+            // Worst-k lows (`larp_core::frametime`), each labelled with
+            // its k: a low is only as real as the frames in it. The 0.1%
+            // low is not shown until k >= 3 (n >= 3000): below that, at
+            // the frame rates this layer runs at, k was 1 and the row
+            // merely repeated the longest frame under a low's name.
+            let low = |den: usize| {
+                let k = slowest.len().div_ceil(den).max(1);
+                (slowest[..k].iter().sum::<f32>() / k as f32, k)
             };
             if slowest.len() >= LOWS_LEAST {
-                rows.push(line(larp_core::i18n::text("perf.1pct_low"), rate_and_time(low(0.01)), Tone::Value));
-                rows.push(line(larp_core::i18n::text("perf.01pct_low"), rate_and_time(low(0.001)), Tone::Value));
+                let (low1, k1) = low(100);
+                rows.push(line(
+                    &format!("{} (k={k1})", larp_core::i18n::text("perf.1pct_low")),
+                    rate_and_time(low1),
+                    Tone::Value,
+                ));
+                if slowest.len() >= 3000 {
+                    let (low01, k01) = low(1000);
+                    rows.push(line(
+                        &format!("{} (k={k01})", larp_core::i18n::text("perf.01pct_low")),
+                        rate_and_time(low01),
+                        Tone::Value,
+                    ));
+                } else {
+                    rows.push(line(larp_core::i18n::text("perf.01pct_low"), "-", Tone::Dim));
+                }
                 rows.push(line(larp_core::i18n::text("perf.longest"), rate_and_time(slowest[0]), Tone::Dim));
             } else {
                 for key in ["perf.1pct_low", "perf.01pct_low", "perf.longest"] {
@@ -862,6 +872,7 @@ mod sampler {
             let (dispatches, kind, [rw, rh, ow, oh]) = crate::dlss::last_upscale();
             let upscaling = self.upscales.live(dispatches, now);
             let named = |kind: u32| match kind {
+                crate::dlss::DLSS if crate::dlss::helix_core() => "DLSS (HelixSR)".to_owned(),
                 crate::dlss::DLSS => "DLSS".to_owned(),
                 crate::dlss::FSR => fsr(crate::fsr::version()),
                 crate::dlss::XESS => "XeSS".to_owned(),
@@ -876,9 +887,10 @@ mod sampler {
             rows.push(line(larp_core::i18n::text("perf.upscaler"), upscaler, upscaler_tone));
             if upscaling && rw > 0 && ow > 0 {
                 let ratio = f64::from(ow) / f64::from(rw);
+                let pixels = 100.0 * f64::from(rw) * f64::from(rh) / (f64::from(ow) * f64::from(oh.max(1)));
                 let mode = match mode_key(rw, ow) {
-                    Some(key) => format!("{} {ratio:.2}x", larp_core::i18n::text(key)),
-                    None => format!("{ratio:.2}x"),
+                    Some(key) => format!("{} {ratio:.2}x · {pixels:.0}% px", larp_core::i18n::text(key)),
+                    None => format!("{ratio:.2}x · {pixels:.0}% px"),
                 };
                 rows.push(line(larp_core::i18n::text("perf.mode"), mode, Tone::Value));
                 rows.push(line(larp_core::i18n::text("perf.resolution"), format!("{rw}x{rh} > {ow}x{oh}"), Tone::Value));
@@ -886,7 +898,7 @@ mod sampler {
             // Frame generation: the generator that generates now, its
             // version (FSR's as AMD's runtime named it for the context it
             // made) and the frames shown for each of the title's.
-            let (fg, fg_tone) = match crate::dlssfg::running() {
+            let (mut fg, mut fg_tone) = match crate::dlssfg::running() {
                 // Intel's XeSS frame generation (`crate::xefg`): its version and the frames shown to each of the title's.
                 _ if crate::xefg::status().is_some() => {
                     let (v, shown) = crate::xefg::status().unwrap_or_default();
@@ -900,6 +912,17 @@ mod sampler {
                 }
                 _ => (larp_core::i18n::text("menu.choice.off").to_owned(), Tone::Dim),
             };
+            // What was asked for, where it is not what runs (a clamp, a
+            // fallback, a launcher remap): `FSR 2x (asked DLSS 4x)`.
+            let asked_suffix = crate::dlssfg::overlay_asked().or_else(|| {
+                let shown = crate::xefg::status().map(|(_, shown)| shown)?;
+                let asked = crate::xefg::asked_multiplier();
+                (shown != asked).then(|| format!("XeSS {asked}x"))
+            });
+            if let Some(asked) = asked_suffix {
+                fg = format!("{fg} (asked {asked})");
+                fg_tone = Tone::Fixed;
+            }
             rows.push(line(larp_core::i18n::text("perf.frame_gen"), fg, fg_tone));
             // AMD Anti-Lag 2: on with the frames it paced, paused while frame generation runs.
             match crate::antilag::status() {

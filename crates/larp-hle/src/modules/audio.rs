@@ -19,7 +19,7 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
@@ -655,6 +655,18 @@ struct Voice {
     skip: usize,
     ended: bool,
     trace: Trace,
+    /// Buffers reused for every frame this voice decodes, kept in the slot
+    /// between voices ([`Slot::spare`]) so a voice that starts where one
+    /// ended does not allocate its way back to the same capacities.
+    scratch: Scratch,
+}
+
+/// The decoder thread's per-voice working buffers: one gathered frame and
+/// one decoded frame. Both were allocated fresh per frame before.
+#[derive(Default)]
+struct Scratch {
+    frame: Vec<u8>,
+    decoded: Vec<i16>,
 }
 
 /// What a voice did, for the debug log when it is disabled.
@@ -691,6 +703,14 @@ struct Taken {
 struct Slot {
     voice: Mutex<Option<Voice>>,
     ring: Mutex<Taken>,
+    /// A voice is installed. The pump scans this instead of locking every
+    /// slot's voice mutex each pass: with hundreds of contexts and a pass
+    /// every few milliseconds, locking disabled slots was the scan.
+    /// Set after the voice is installed, cleared before it is taken; a
+    /// pass that races either still serialises on `voice`.
+    enabled: AtomicBool,
+    /// The last voice's scratch buffers, for the next voice on this slot.
+    spare: Mutex<Scratch>,
 }
 
 struct Xma {
@@ -850,6 +870,7 @@ impl Xma {
         *voice = Some(Voice {
             decoder,
             pcm: VecDeque::new(),
+            scratch: std::mem::take(&mut *lock(&slot.spare)),
             skip: words.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             trace: Trace {
@@ -861,6 +882,7 @@ impl Xma {
                 ended_ms: None,
             },
         });
+        slot.enabled.store(true, Ordering::Release);
         drop(voice);
         wake_decoder();
     }
@@ -872,12 +894,17 @@ impl Xma {
         let slot = &self.slots[index as usize];
         let (voice, taken, words) = {
             let mut voice = lock(&slot.voice);
+            // Publish enabled/voice under the same mutex as enable(): a
+            // racing enable must not leave a taken slot marked enabled.
+            slot.enabled.store(false, Ordering::Release);
             let ring = lock(&slot.ring);
             (voice.take(), *ring, context.snapshot(&ring))
         };
-        let Some(voice) = voice else {
+        let Some(mut voice) = voice else {
             return;
         };
+        // Keep the buffers for the next voice on this slot.
+        *lock(&slot.spare) = std::mem::take(&mut voice.scratch);
         let t = &voice.trace;
         tracing::debug!(
             index,
@@ -905,6 +932,7 @@ impl Xma {
         // decoder never holds it over decoding or copying output samples.
         let mut taken = lock(&self.slots[index as usize].ring);
         let size = context.field(0, 22, 5).max(1);
+        let was_writable = context.field(1, 31, 1) != 0;
         // The count is the title's: reduced first, so the sum stays small.
         let read = (context.field(9, 0, 5) + blocks % size) % size;
         context.set_field(9, 0, 5, read);
@@ -914,50 +942,238 @@ impl Xma {
         taken.blocks += blocks as usize;
         taken.takes += 1;
         taken.partial_takes += u32::from(blocks < size);
+        let write = context.field(0, 27, 5) % size;
         drop(taken);
-        wake_decoder();
+        // Wake the decoder when this advance changes what it can do: the
+        // ring was full and now has room, or the mixer has just taken the
+        // last block there was. An advance that leaves blocks in the ring
+        // needs no wake: the decoder's park is bounded by the nearest
+        // ring deadline, so it returns before those blocks run out. (It
+        // used to be unparked on every advance, hundreds of times a
+        // second per voice, mostly to find full rings.)
+        if blocks > 0 && (!was_writable || read == write) {
+            XMA_COUNTS[7].fetch_add(1, Ordering::Relaxed);
+            wake_decoder();
+        } else if blocks > 0 {
+            XMA_COUNTS[8].fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Fill enabled contexts one block per round, releasing the voice's
-    /// lock between blocks. Reuse the worker's list between passes.
-    fn pump(&self, busy: &mut Vec<u32>) {
+    /// lock between blocks, emptiest ring first. Reuse the worker's list
+    /// between passes. Returns how long the decoder thread may park
+    /// before the next pass is due ([`park_hint`]); an enable, or an
+    /// advance that frees a full ring or empties one, unparks it sooner.
+    ///
+    /// Order: each voice's deadline is how long its ring takes to run
+    /// dry at its sample rate, so a voice with nothing ahead of the mixer
+    /// is served before one with blocks to spare, instead of both waiting
+    /// their turn in slot order behind every other voice's block. One
+    /// block per voice per round is kept: no voice fills its whole ring
+    /// while another waits for its first block.
+    ///
+    /// Budget: a pass that has run [`PASS_BUDGET_US`] defers voices whose
+    /// rings still hold more than [`URGENT_US`] of audio to the next pass
+    /// (parked only briefly), so decode-ahead work cannot cluster into
+    /// one long highest-priority pass. Urgent voices are always served,
+    /// however long the pass has run.
+    fn pump(&self, busy: &mut Vec<Work>) -> std::time::Duration {
         let start = Instant::now();
         // Starvation counts (`health`): how long since the last pass began.
         {
             static BASE: OnceLock<Instant> = OnceLock::new();
             static LAST: AtomicU64 = AtomicU64::new(0);
-            let now = start.duration_since(*BASE.get_or_init(|| start)).as_micros() as u64 + 1;
+            let now = start
+                .duration_since(*BASE.get_or_init(|| start))
+                .as_micros() as u64
+                + 1;
             let last = LAST.swap(now, Ordering::Relaxed);
             XMA_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+            larp_core::diag::add(larp_core::diag::C::AudioPasses, 1);
             if last != 0 && now - last > 10_000 {
                 XMA_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+                larp_core::diag::add(larp_core::diag::C::AudioLate, 1);
             }
         }
         busy.clear();
-        busy.extend(0..self.slots.len() as u32);
-        let mut active = 0;
+        let mut any_enabled = false;
+        let mut refill_wait = false;
+        for (index, slot) in self.slots.iter().enumerate() {
+            if !slot.enabled.load(Ordering::Acquire) {
+                continue;
+            }
+            any_enabled = true;
+            let Some(context) = self.context(index as u32) else {
+                continue;
+            };
+            // A voice whose lock is held (enable/disable, briefly) goes
+            // last rather than blocking the scan: the mixer never takes
+            // this lock, so contention means someone else is already
+            // working on that voice.
+            let work = match slot.voice.try_lock() {
+                Ok(voice) => {
+                    let Some(voice) = &*voice else {
+                        continue;
+                    };
+                    let words = context.snapshot(&lock(&slot.ring));
+                    let Some(ahead) = ring_blocks_ahead(&words) else {
+                        continue;
+                    };
+                    if ahead >= words.field(0, 22, 5) {
+                        // Ring full (or not writable): nothing to do until
+                        // an advance frees it, which unparks the decoder.
+                        continue;
+                    }
+                    if voice.ended && voice.pcm.is_empty() && words.field(0, 20, 2) == 0 {
+                        // Out of input and none refilled yet, waiting for
+                        // a refill no command announces: the park cap is
+                        // what notices it. With a valid input again the
+                        // voice is work, and `decode` clears `ended`.
+                        refill_wait = true;
+                        continue;
+                    }
+                    Work {
+                        index: index as u32,
+                        deadline_us: deadline_us(ahead, &words),
+                        block_us: deadline_us(1, &words),
+                    }
+                }
+                Err(_) => Work {
+                    index: index as u32,
+                    deadline_us: u64::MAX,
+                    block_us: 0,
+                },
+            };
+            busy.push(work);
+        }
+        let active = busy.len();
+        if !any_enabled {
+            XMA_COUNTS[9].fetch_add(1, Ordering::Relaxed);
+        }
+        let mut blocks = 0u64;
+        let mut deferred = 0u64;
         let mut first = true;
         while !busy.is_empty() {
-            busy.retain(|&index| {
-                let Some(context) = self.context(index) else {
+            busy.sort_unstable_by_key(|w| (w.deadline_us, w.index));
+            let mut progressed = false;
+            busy.retain_mut(|work| {
+                if !first && defer(start.elapsed().as_micros() as u64, work.deadline_us) {
+                    deferred += 1;
+                    return false;
+                }
+                first = false;
+                let Some(context) = self.context(work.index) else {
                     return false;
                 };
-                let slot = &self.slots[index as usize];
+                let slot = &self.slots[work.index as usize];
                 let mut voice = lock(&slot.voice);
                 let Some(voice) = &mut *voice else {
                     return false;
                 };
-                active += u32::from(first);
-                step(context, voice, &slot.ring)
+                if step(context, voice, &slot.ring) {
+                    blocks += 1;
+                    progressed = true;
+                    work.deadline_us = work.deadline_us.saturating_add(work.block_us);
+                    true
+                } else {
+                    false
+                }
             });
-            first = false;
+            if !progressed {
+                break;
+            }
         }
         let took = start.elapsed();
+        XMA_COUNTS[4].fetch_add(took.as_micros() as u64, Ordering::Relaxed);
+        XMA_COUNTS[5].fetch_add(blocks, Ordering::Relaxed);
+        XMA_COUNTS[6].fetch_add(deferred, Ordering::Relaxed);
         if took.as_millis() >= 4 {
             XMA_COUNTS[1].fetch_add(1, Ordering::Relaxed);
-            tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
+            larp_core::diag::add(larp_core::diag::C::AudioSlow, 1);
+            tracing::debug!(
+                active,
+                blocks,
+                deferred,
+                ms = took.as_millis(),
+                "slow XMA decoding pass"
+            );
         }
+        park_hint(any_enabled, active, deferred, refill_wait)
     }
+}
+
+/// One voice's place in a pump pass: its ring runs dry in `deadline_us`
+/// if nothing is published, and each published block extends that by
+/// `block_us`.
+struct Work {
+    index: u32,
+    deadline_us: u64,
+    block_us: u64,
+}
+
+/// A pass defers non-urgent decode-ahead work after this long.
+const PASS_BUDGET_US: u64 = 3_000;
+/// A ring holding at most this much audio is always served, budget or not:
+/// about one stereo block at 48 kHz (1.33 ms) plus the pass that follows.
+const URGENT_US: u64 = 2_000;
+
+fn defer(elapsed_us: u64, deadline_us: u64) -> bool {
+    elapsed_us >= PASS_BUDGET_US && deadline_us > URGENT_US
+}
+
+/// Blocks in the ring ahead of the mixer's read block; the ring size
+/// itself when the ring is full or not writable. `None` for a context
+/// with no ring.
+fn ring_blocks_ahead(words: &ContextWords) -> Option<u32> {
+    let size = words.field(0, 22, 5);
+    if size == 0 {
+        return None;
+    }
+    if words.field(1, 31, 1) == 0 {
+        return Some(size);
+    }
+    let write = words.field(0, 27, 5) % size;
+    let read = words.field(9, 0, 5) % size;
+    Some((write + size - read) % size)
+}
+
+/// How long `blocks` ring blocks last at this context's rate and channel
+/// count, in microseconds. A block is [`SAMPLES_PER_BLOCK`] interleaved
+/// samples, so a stereo block lasts half as long as a mono one.
+fn deadline_us(blocks: u32, words: &ContextWords) -> u64 {
+    let per_channel = (SAMPLES_PER_BLOCK / words.channels()) as u64;
+    u64::from(blocks) * per_channel * 1_000_000 / u64::from(words.rate())
+}
+
+/// How long the decoder thread may park after a pass. Enables and the
+/// advances that matter unpark it at once, so these are caps for the
+/// changes no command announces (an input refill) and for returning
+/// before the nearest ring runs dry, not the normal wake path.
+fn park_hint(
+    any_enabled: bool,
+    active: usize,
+    deferred: u64,
+    refill_wait: bool,
+) -> std::time::Duration {
+    use std::time::Duration;
+    if deferred > 0 {
+        // Budgeted work remains: yield briefly, then continue it.
+        return Duration::from_micros(500);
+    }
+    if !any_enabled {
+        // Nothing to decode; an enable unparks the thread.
+        return Duration::from_millis(50);
+    }
+    if active == 0 {
+        // Every ring full, or voices waiting on refills: an advance that
+        // frees a ring unparks; the cap notices refills.
+        return Duration::from_millis(if refill_wait { 4 } else { 8 });
+    }
+    // Voices were served and their rings are as full as this pass could
+    // make them. The old fixed park: a 256-byte block lasts 2.7 ms at
+    // 48 kHz mono (1.33 ms stereo, with several blocks in a ring), and
+    // the advances that free or empty a ring unpark sooner.
+    Duration::from_millis(2)
 }
 
 /// Decode and publish at most one output block. The mixer can advance its
@@ -984,16 +1200,27 @@ fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
     // The title has taken every block there was, though the voice goes on: the decoder fell behind.
     if write == decoding.field(9, 0, 5) % size && voice.trace.produced > 0 && !voice.ended {
         XMA_COUNTS[3].fetch_add(1, Ordering::Relaxed);
+        larp_core::diag::add(larp_core::diag::C::AudioDry, 1);
     }
     let address = decoding.get(7) as usize + write as usize * BLOCK_BYTES;
     let Some(out) = heap_bytes(address as u32, BLOCK_BYTES) else {
         return false;
     };
-    for pair in out.as_chunks_mut::<2>().0 {
-        let sample = voice.pcm.pop_front().unwrap_or(0);
-        voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
+    // Drain the block in one go (the tail of an ended voice is padded
+    // with silence to a whole block, as before).
+    let take = SAMPLES_PER_BLOCK.min(voice.pcm.len());
+    let mut peak = voice.trace.peak;
+    for (pair, sample) in out
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(voice.pcm.drain(..take))
+    {
+        peak = peak.max(sample.saturating_abs());
         pair.copy_from_slice(&sample.to_le_bytes());
     }
+    out[take * 2..].fill(0);
+    voice.trace.peak = peak;
     voice.trace.produced += SAMPLES_PER_BLOCK / decoding.channels();
     publish(context, size, (write + 1) % size, ring);
     true
@@ -1038,9 +1265,9 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
             if let Some(decoder) = &mut voice.decoder
                 && !save_carry(context.words, decoder)
             {
-                let mut tail = Vec::new();
-                decoder.flush(&mut tail);
-                voice.pcm.extend(tail);
+                voice.scratch.decoded.clear();
+                decoder.flush(&mut voice.scratch.decoded);
+                voice.pcm.extend(voice.scratch.decoded.iter().copied());
             }
             voice.ended = true;
             voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
@@ -1064,26 +1291,29 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
     if at < 32 {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
     }
-    let Some(frame) = xma::read_frame(data, at) else {
+    let Some(frame) = xma::read_frame_into(data, at, &mut voice.scratch.frame) else {
         // This input is used up.
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
-    let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, context.rate()));
-    let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
+    let decoder = voice
+        .decoder
+        .get_or_insert_with(|| xma::Decoder::new(channels, context.rate()));
+    voice.scratch.decoded.clear();
     voice.trace.frames += 1;
-    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
+    if let Err(e) = decoder.decode(&voice.scratch.frame, frame.bits, &mut voice.scratch.decoded) {
         voice.trace.bad_frames += 1;
         if voice.trace.bad_frames <= 2 {
             tracing::debug!(
                 at,
                 bits = frame.bits,
-                head = ?&frame.data[..frame.data.len().min(8)],
+                head = ?&voice.scratch.frame[..voice.scratch.frame.len().min(8)],
                 %e,
                 "XMA frame did not decode"
             );
         }
     }
+    let pcm = &mut voice.scratch.decoded;
     let mut next = frame.next.unwrap_or(0);
     let loops = context.field(0, 12, 8);
     let loop_end = context.field(4, 0, 26) as usize;
@@ -1195,13 +1425,18 @@ fn voice_log(xma: &Xma) {
 
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from. The thread runs at
-/// `LARP_XMA_PRIORITY=<-2..2>` (not given: above normal). The GPU's
-/// helper and submission threads run above normal too
-/// (`LARP_HELPER_PRIORITY=1`), and on a CPU of 8 cores their ten-odd
-/// threads starved the decoder: a voice's output ring ran dry under a
-/// submission's load and the audio lagged and stuttered (#1970). At the
-/// helpers' level it takes its turn again; a user of many cores who
-/// rather keeps the decoder out of the way of everything sets 0.
+/// `LARP_XMA_PRIORITY=<-2..2>` (not given: highest, 2).
+///
+/// Highest is the budget, not a boast: this is one thread producing for
+/// the title's time-critical mixer, beside eight task workers and 2-4
+/// Opus threads that already run at highest. At above normal it queued
+/// behind all of them on a 4-core host and its rings ran dry thousands
+/// of times a window while audio as a whole used about a quarter of a
+/// core -- a latency failure, not a throughput one. The recorder room in
+/// `larp_gpu::threadpol`'s audio budget reserves its share, so raising
+/// it does not simply add a highest-priority thread to a full machine.
+/// `LARP_XMA_PRIORITY=1` restores the old level for an A/B; a user of
+/// many cores who rather keeps the decoder out of the way sets 0.
 fn wake_decoder() {
     static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
     DECODER
@@ -1209,27 +1444,28 @@ fn wake_decoder() {
             let priority = std::env::var("LARP_XMA_PRIORITY")
                 .ok()
                 .and_then(|v| v.trim().parse::<i32>().ok())
-                .map_or(1, |p| p.clamp(-2, 2));
+                .map_or(2, |p| p.clamp(-2, 2));
             tracing::info!(priority, "XMA decoder: thread (LARP_XMA_PRIORITY)");
             std::thread::Builder::new()
                 .name("larp XMA decoder".into())
                 .spawn(move || {
                     #[cfg(windows)]
                     if priority != 0 {
-                        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                        use windows_sys::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority,
+                        };
                         // SAFETY: this thread's own priority.
                         unsafe { SetThreadPriority(GetCurrentThread(), priority) };
                     }
                     // (After its own priority: that is the base the policy goes back to.)
-                    larp_gpu::threadpol::tag(larp_gpu::threadpol::Role::Audio);
+                    larp_gpu::threadpol::tag(larp_gpu::threadpol::Role::Xma);
                     let _flushed = Flushed::new();
                     let mut busy = Vec::new();
                     loop {
                         #[cfg(feature = "diagnostics")]
                         voice_log(&xma());
-                        xma().pump(&mut busy);
-                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
+                        let park = xma().pump(&mut busy);
+                        std::thread::park_timeout(park);
                     }
                 })
                 .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
@@ -1270,10 +1506,17 @@ impl Drop for Flushed {
     }
 }
 
-/// The XMA decoder's starvation counts since the last [`health`]: passes, passes of 4 ms or more,
-/// passes begun more than 10 ms after the one before, and blocks the title had taken all of
-/// before the decoder made the next.
-static XMA_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// The XMA decoder's counts since the last [`health`], in order: passes,
+/// passes of 4 ms or more, passes begun more than 10 ms after the one
+/// before, dry blocks (the title had taken every block there was before
+/// the decoder made the next -- ring-empty at publish, not a proven
+/// audible underrun), pass wall time in microseconds, blocks published,
+/// voices deferred by the pass budget, advance wakes sent, advance wakes
+/// skipped as unnecessary, and passes with no voice enabled. The busy
+/// time is what separates "starved" from "slow": dry blocks with little
+/// busy time mean the thread did not get a processor, not that decoding
+/// took long.
+static XMA_COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 /// The audio path's starvation counts of the frame-rate window just ended, for the line
 /// `larp_gpu::threadpol` says with it (`LARP_FRAME_THREADS`): the title's DSP commands
@@ -1281,9 +1524,28 @@ static XMA_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 pub fn health() -> String {
     let (calls, ms, max, long) = super::dsp::take_counts();
     let (packets, opus_ms, opus_max, early) = super::apu::take_counts();
-    let [passes, slow, late, dry] = std::array::from_fn(|i| XMA_COUNTS[i].swap(0, Ordering::Relaxed));
+    let opus_threads = super::apu::take_thread_counts()
+        .iter()
+        .map(|(packets, ms)| format!("{packets}/{ms:.0}ms"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let [
+        passes,
+        slow,
+        late,
+        dry,
+        busy_us,
+        blocks,
+        deferred,
+        wakes,
+        wake_skips,
+        idle,
+    ] = std::array::from_fn(|i| XMA_COUNTS[i].swap(0, Ordering::Relaxed));
+    let busy_ms = busy_us as f64 / 1e3;
+    // The prefix up to `dry blocks` is parsed by tools/comparar_fps.py;
+    // new counts are appended after it, never inserted before it.
     format!(
-        "dsp commands {calls} in {ms:.0} ms (longest {max:.1} ms, {long} over 5 ms); xma passes {passes}, slow(>=4 ms) {slow}, late(>10 ms gap) {late}, dry blocks {dry}; opus packets {packets} in {opus_ms:.0} ms (longest {opus_max:.1} ms), asked for before ready {early}"
+        "dsp commands {calls} in {ms:.0} ms (longest {max:.1} ms, {long} over 5 ms); xma passes {passes}, slow(>=4 ms) {slow}, late(>10 ms gap) {late}, dry blocks {dry}, busy {busy_ms:.0} ms, blocks {blocks}, deferred {deferred}, wakes {wakes}/{wake_skips} skipped, idle passes {idle}; opus packets {packets} in {opus_ms:.0} ms (longest {opus_max:.1} ms), asked for before ready {early}, by thread [{opus_threads}]"
     )
 }
 
@@ -1721,12 +1983,20 @@ mod tests {
         // SAFETY: the input allocation holds both packets.
         unsafe { std::ptr::copy_nonoverlapping(stream.as_ptr(), input.cast(), stream.len()) };
         let (mut output, mut output_apu) = (std::ptr::null_mut(), 0);
-        assert_eq!(ApuAlloc(&mut output, &mut output_apu, 4 * BLOCK_BYTES as u32, 256, 2), S_OK);
+        assert_eq!(
+            ApuAlloc(&mut output, &mut output_apu, 4 * BLOCK_BYTES as u32, 256, 2),
+            S_OK
+        );
         let mut voice = queued_voice(0);
         voice.ended = false;
         let state = std::sync::Arc::new(Xma {
             array: words.as_mut_ptr() as usize,
-            slots: vec![Slot { voice: Mutex::new(Some(voice)), ring: Mutex::new(Taken::default()) }],
+            slots: vec![Slot {
+                voice: Mutex::new(Some(voice)),
+                ring: Mutex::new(Taken::default()),
+                enabled: AtomicBool::new(true),
+                ..Slot::default()
+            }],
         });
         let context = state.context(0).unwrap();
         context.set(0, 2 | 20 << 12 | 1 << 20 | 4 << 22);
@@ -1864,6 +2134,7 @@ mod tests {
                 peak: 0,
                 ended_ms: None,
             },
+            scratch: Scratch::default(),
         }
     }
 
@@ -1873,15 +2144,22 @@ mod tests {
         let mut words = [0u32; 32];
         let state = std::sync::Arc::new(Xma {
             array: words.as_mut_ptr() as usize,
-            slots: (0..2).map(|_| Slot {
-                voice: Mutex::new(Some(queued_voice(4))),
-                ring: Mutex::new(Taken::default()),
-            }).collect(),
+            slots: (0..2)
+                .map(|_| Slot {
+                    voice: Mutex::new(Some(queued_voice(4))),
+                    ring: Mutex::new(Taken::default()),
+                    enabled: AtomicBool::new(true),
+                    ..Slot::default()
+                })
+                .collect(),
         });
         let mut outputs = Vec::new();
         for i in 0..2 {
             let (mut output, mut apu) = (std::ptr::null_mut(), 0);
-            assert_eq!(ApuAlloc(&mut output, &mut apu, 4 * BLOCK_BYTES as u32, 256, 2), S_OK);
+            assert_eq!(
+                ApuAlloc(&mut output, &mut apu, 4 * BLOCK_BYTES as u32, 256, 2),
+                S_OK
+            );
             outputs.push(output);
             let context = state.context(i).unwrap();
             context.set(0, 4 << 22);
@@ -1905,7 +2183,105 @@ mod tests {
         drop(second);
         worker.join().unwrap();
         outputs.into_iter().for_each(|p| ApuFree(p));
-        assert_eq!(first, Some(SAMPLES_PER_BLOCK), "one voice filled before the next got a turn");
+        assert_eq!(
+            first,
+            Some(SAMPLES_PER_BLOCK),
+            "one voice filled before the next got a turn"
+        );
+    }
+
+    /// The emptiest ring is served first, not the lowest slot: voice 0
+    /// has blocks ahead of the mixer and its lock is held, voice 1's ring
+    /// is empty. Voice 1 must publish its first block before the pass
+    /// reaches voice 0 (slot order would block on voice 0 first).
+    #[test]
+    fn xma_serves_the_emptiest_ring_first() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let mut words = [0u32; 32];
+        let state = std::sync::Arc::new(Xma {
+            array: words.as_mut_ptr() as usize,
+            slots: (0..2)
+                .map(|_| Slot {
+                    voice: Mutex::new(Some(queued_voice(4))),
+                    ring: Mutex::new(Taken::default()),
+                    enabled: AtomicBool::new(true),
+                    ..Slot::default()
+                })
+                .collect(),
+        });
+        let mut outputs = Vec::new();
+        for i in 0..2 {
+            let (mut output, mut apu) = (std::ptr::null_mut(), 0);
+            assert_eq!(
+                ApuAlloc(&mut output, &mut apu, 4 * BLOCK_BYTES as u32, 256, 2),
+                S_OK
+            );
+            outputs.push(output);
+            let context = state.context(i).unwrap();
+            // Ring of four, writable, 48 kHz mono. Voice 0 already has
+            // two blocks ahead of the read block; voice 1 has none.
+            context.set(0, 4 << 22 | if i == 0 { 2 << 27 } else { 0 });
+            context.set(1, 1 << 31 | 3 << 27);
+            context.set(7, apu);
+        }
+        let first_voice = lock(&state.slots[0].voice);
+        let decoder = state.clone();
+        let worker = std::thread::spawn(move || decoder.pump(&mut Vec::new()));
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let produced = loop {
+            let produced = state.slots[1]
+                .voice
+                .try_lock()
+                .ok()
+                .and_then(|v| v.as_ref().map(|v| v.trace.produced));
+            if produced.is_some_and(|n| n > 0) || Instant::now() >= deadline {
+                break produced;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        drop(first_voice);
+        worker.join().unwrap();
+        outputs.into_iter().for_each(|p| ApuFree(p));
+        assert_eq!(
+            produced,
+            Some(SAMPLES_PER_BLOCK),
+            "the empty ring was not served first"
+        );
+    }
+
+    #[test]
+    fn ring_deadlines_and_the_pass_budget() {
+        let words = |size: u32, write: u32, read: u32, writable: bool, stereo: bool| {
+            let mut w = [0u32; 16];
+            w[0] = size << 22 | write << 27;
+            w[1] = u32::from(writable) << 31 | 3 << 27 | u32::from(stereo) << 29;
+            w[9] = read;
+            ContextWords(w)
+        };
+        // Empty, partly full (wrapped), full and no ring.
+        assert_eq!(ring_blocks_ahead(&words(4, 0, 0, true, false)), Some(0));
+        assert_eq!(ring_blocks_ahead(&words(4, 1, 3, true, false)), Some(2));
+        assert_eq!(ring_blocks_ahead(&words(4, 2, 2, false, false)), Some(4));
+        assert_eq!(ring_blocks_ahead(&words(0, 0, 0, true, false)), None);
+        // A mono block at 48 kHz lasts 128/48000 s; stereo half that.
+        assert_eq!(deadline_us(1, &words(4, 0, 0, true, false)), 2_666);
+        assert_eq!(deadline_us(1, &words(4, 0, 0, true, true)), 1_333);
+        assert_eq!(deadline_us(0, &words(4, 0, 0, true, true)), 0);
+        // Budget: only non-urgent work defers, and only once over budget.
+        assert!(!defer(PASS_BUDGET_US - 1, 60_000));
+        assert!(defer(PASS_BUDGET_US, URGENT_US + 1));
+        assert!(!defer(60_000, URGENT_US));
+        assert!(!defer(60_000, 0));
+    }
+
+    #[test]
+    fn the_decoder_parks_longer_when_there_is_nothing_to_do() {
+        use std::time::Duration;
+        assert_eq!(park_hint(false, 0, 0, false), Duration::from_millis(50));
+        assert_eq!(park_hint(true, 0, 0, false), Duration::from_millis(8));
+        assert_eq!(park_hint(true, 0, 0, true), Duration::from_millis(4));
+        assert_eq!(park_hint(true, 3, 0, false), Duration::from_millis(2));
+        assert_eq!(park_hint(true, 3, 2, false), Duration::from_micros(500));
     }
 
     /// A read block past the end of the ring (6 on a ring of four) is block
@@ -2209,6 +2585,7 @@ mod tests {
                 peak: 0,
                 ended_ms: None,
             },
+            scratch: Scratch::default(),
         };
         let ring = Mutex::new(Taken::default());
         let mut decoding = DecoderContext::new(context, &ring);
@@ -2366,6 +2743,7 @@ mod tests {
                 peak: 0,
                 ended_ms: None,
             },
+            scratch: Scratch::default(),
         };
         let ring = Mutex::new(Taken::default());
         let mut decoding = DecoderContext::new(context, &ring);

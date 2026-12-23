@@ -9,14 +9,34 @@
 //! (`report_unhandled`, which the runtime calls ahead of the title's own)
 //! and appended to the crash log, with the title's last debug output, which
 //! often states the reason. Panics of ours go to the crash log too.
+//!
+//! The reporter itself must survive the crash it is reporting: in the
+//! field one system recursed through this handler 248 times into a stack
+//! overflow and no unhandled entry was ever written, so the original
+//! fault's evidence was destroyed by its own report. Hence, in order:
+//! a TLS depth guard turns any fault inside the handler (emulation
+//! included) away at the door with no allocation, formatting or logging;
+//! [`crate::crash_guard::Guard`] serialises reports across threads, caps
+//! full reports, dedupes repeats at one offset, and preserves the first
+//! fault's code/address/thread in atomics before anything heavy runs; a
+//! fixed-buffer minimal record is written and synced to the pre-opened
+//! crash log *before* the full report allocates, formats or unwinds; and
+//! appends go through one writer so entries cannot interleave mid-line.
+//! A fault inside the full report therefore leaves the minimal record and
+//! the preserved first fault behind, and later faults degrade to minimal
+//! records instead of recursing.
 
+use crate::crash_guard::{Decision, Guard, Kind as ReportKind, Minimal, Note};
 use crate::insn_counts::Kind;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use windows_sys::Win32::Foundation::{
     EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, EXCEPTION_ILLEGAL_INSTRUCTION,
-    EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_STACK_OVERFLOW, HMODULE,
+    EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_STACK_OVERFLOW,
+    GetLastError, HMODULE, SetLastError,
 };
-
+use windows_sys::Win32::Storage::FileSystem::WriteFile;
+use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, M128A, RtlLookupFunctionEntry,
     RtlVirtualUnwind, SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
@@ -25,50 +45,278 @@ use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
     GetModuleFileNameW, GetModuleHandleExW,
 };
-use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThreadId, GetCurrentThreadStackLimits, TLS_OUT_OF_INDEXES, TlsAlloc, TlsGetValue,
+    TlsSetValue,
+};
 
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 /// Frames listed per report.
 pub(crate) const MAX_FRAMES: usize = 40;
 
-/// The file crash reports are appended to, besides being printed.
-static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+/// Report serialisation, caps, dedupe and the preserved first fault.
+static GUARD: Guard = Guard::new();
+
+/// This thread's handler depth: 0 outside, 1 emulating/handling, 2
+/// reporting. A fault at depth above 0 is turned away untouched, which is
+/// what breaks handler recursion. `TLS_OUT_OF_INDEXES` until allocated
+/// (early, before title code, so the slot is a low, allocation-free TEB
+/// slot on any thread that later faults); if allocation ever failed, the
+/// [`GUARD`] owner slot still bounds report recursion on its own.
+static DEPTH_SLOT: AtomicU32 = AtomicU32::new(TLS_OUT_OF_INDEXES);
+
+fn ensure_depth_slot() {
+    if DEPTH_SLOT.load(Ordering::Acquire) != TLS_OUT_OF_INDEXES {
+        return;
+    }
+    // SAFETY: allocates a TLS index of the process.
+    let slot = unsafe { TlsAlloc() };
+    if slot != TLS_OUT_OF_INDEXES
+        && DEPTH_SLOT
+            .compare_exchange(
+                TLS_OUT_OF_INDEXES,
+                slot,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+    {
+        // Another thread won; ours leaks one slot rather than freeing a
+        // slot a faulting thread might already be reading.
+    }
+}
+
+/// The calling thread's handler depth. Preserves the last error: the
+/// handler runs between any two of the title's instructions.
+fn depth() -> usize {
+    let slot = DEPTH_SLOT.load(Ordering::Acquire);
+    if slot == TLS_OUT_OF_INDEXES {
+        return 0;
+    }
+    // SAFETY: reads the calling thread's own TLS value.
+    unsafe {
+        let error = GetLastError();
+        let value = TlsGetValue(slot).addr();
+        SetLastError(error);
+        value
+    }
+}
+
+fn set_depth(value: usize) {
+    let slot = DEPTH_SLOT.load(Ordering::Acquire);
+    if slot == TLS_OUT_OF_INDEXES {
+        return;
+    }
+    // SAFETY: writes the calling thread's own TLS value.
+    unsafe {
+        let error = GetLastError();
+        TlsSetValue(slot, std::ptr::without_provenance_mut(value));
+        SetLastError(error);
+    }
+}
+
+/// The crash log, pre-opened in append mode so the handler never opens a
+/// file (path lookup and allocation) while reporting. `writer` serialises
+/// whole entries; `minimal` is a second handle to the same file for the
+/// single small write a faulting thread makes when it cannot take the
+/// writer lock — append mode positions each write at the end, so a
+/// minimal record lands whole or not at all instead of interleaving.
+struct Log {
+    writer: std::sync::Mutex<std::fs::File>,
+    minimal: std::fs::File,
+}
+
+static LOG: std::sync::OnceLock<Log> = std::sync::OnceLock::new();
+/// Kept only so a failed pre-open can be retried from normal context.
+static LOG_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+fn open_log(file: &std::path::Path) -> Option<Log> {
+    let writer = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file)
+        .ok()?;
+    let minimal = writer.try_clone().ok()?;
+    Some(Log {
+        writer: std::sync::Mutex::new(writer),
+        minimal,
+    })
+}
 
 /// Also appends every unhandled-exception report and panic to `file`, so a
 /// crash can be read after the console is gone.
 pub fn log_crashes_to(file: std::path::PathBuf) {
-    if LOG.set(file).is_ok() {
-        let print = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            print(info);
-            append_to_log(&format!(
-                "larp: panic on thread {:?}: {info}\n{}",
-                std::thread::current().name().unwrap_or("?"),
-                title_output()
-            ));
-        }));
+    ensure_depth_slot();
+    if LOG_PATH.set(file.clone()).is_err() {
+        return;
+    }
+    if let Some(log) = open_log(&file) {
+        let _ = LOG.set(log);
+    }
+    let print = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if depth() > 0 {
+            // A panic inside the reporter: formatting the full panic here
+            // is what recursed in the field. One fixed line, then out; the
+            // minimal record of the original fault is already on disk.
+            write_minimal(&panic_record(Note::HandlerFaulted), true);
+            return;
+        }
+        set_depth(2);
+        // Minimal record first, synced, before the previous hook and the
+        // formatted report allocate anything.
+        write_minimal(&panic_record(Note::FullFollows), true);
+        print(info);
+        append_to_log(&format!(
+            "larp: panic on thread {:?}: {info}\n{}",
+            std::thread::current().name().unwrap_or("?"),
+            title_output()
+        ));
+        set_depth(0);
+    }));
+}
+
+/// A minimal record for a panic of ours, in the same entry shape.
+fn panic_record(note: Note) -> crate::crash_guard::Record {
+    // SAFETY: plain Win32 call without preconditions.
+    let thread = unsafe { GetCurrentThreadId() };
+    crate::crash_guard::minimal_record(
+        &Minimal {
+            kind: ReportKind::Panic,
+            code: 0,
+            address: 0,
+            thread,
+            rip: 0,
+            rsp: 0,
+            access: None,
+            first: GUARD.first(),
+            note,
+        },
+        Some((unix_now(), std::process::id())),
+    )
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Writes one minimal record: to stderr in a single `WriteFile` (no std
+/// lock, no allocation), and with `to_file` also to the crash log with a
+/// sync, so the evidence is on disk before any heavy reporting starts.
+fn write_minimal(record: &crate::crash_guard::Record, to_file: bool) {
+    let bytes = record.as_bytes();
+    // SAFETY: the standard error handle, or an invalid one if there is no
+    // console; `WriteFile` on it with a live buffer is the whole call.
+    unsafe {
+        let stderr = GetStdHandle(STD_ERROR_HANDLE);
+        if !stderr.is_null() && stderr as isize != -1 {
+            let mut written = 0u32;
+            WriteFile(
+                stderr,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+                &mut written,
+                null_mut(),
+            );
+        }
+    }
+    if to_file {
+        write_log_bytes(bytes, true);
+    }
+}
+
+/// Appends `bytes` to the crash log as one entry. Whole-entry writes under
+/// the writer lock are the norm; a faulting thread that cannot take the
+/// lock (another entry is mid-write, or its writer died holding it) falls
+/// back to one append-mode write on the minimal handle rather than
+/// blocking in the handler. Never panics, never formats.
+fn write_log_bytes(bytes: &[u8], sync: bool) {
+    let Some(log) = LOG.get() else {
+        // Pre-open failed at startup: retry from normal context only. The
+        // handler (depth above 0) never opens files while reporting.
+        if depth() == 0
+            && let Some(path) = LOG_PATH.get()
+            && let Some(opened) = open_log(path)
+        {
+            let _ = LOG.set(opened);
+        }
+        let Some(log) = LOG.get() else { return };
+        return write_log_bytes_locked(log, bytes, sync);
+    };
+    write_log_bytes_locked(log, bytes, sync);
+}
+
+fn write_log_bytes_locked(log: &Log, bytes: &[u8], sync: bool) {
+    use std::io::Write;
+    match log.writer.try_lock() {
+        Ok(mut writer) => {
+            let _ = writer.write_all(bytes);
+            let _ = writer.flush();
+            if sync {
+                let _ = writer.sync_data();
+            }
+        }
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+            // The previous writer panicked mid-entry; its entry may be
+            // truncated, but the file and lock are still usable.
+            let mut writer = poisoned.into_inner();
+            let _ = writer.write_all(bytes);
+            let _ = writer.flush();
+            if sync {
+                let _ = writer.sync_data();
+            }
+        }
+        Err(std::sync::TryLockError::WouldBlock) => {
+            // One write call on the append handle: whole or absent.
+            let mut minimal = &log.minimal;
+            let _ = minimal.write(bytes);
+            if sync {
+                let _ = minimal.sync_data();
+            }
+        }
     }
 }
 
 /// Appends a failure that is not an exception (the host GPU's) to the crash
 /// log, with the title's last debug output, and prints it.
 pub fn log_crash(text: &str) {
+    use std::io::Write;
     let text = format!("{text}
 {}", title_output());
-    eprint!("{text}");
+    let mut stderr = std::io::stderr().lock();
+    let _ = stderr.write_all(text.as_bytes());
+    let _ = stderr.flush();
+    drop(stderr);
     append_to_log(&text);
 }
 
-fn append_to_log(text: &str) {
+/// Flushes stdout and stderr, waiting at most `within`: the process is
+/// about to end without destructors (`TerminateProcess`), which flushes
+/// nothing, and a pipe nobody drains must not hold that exit.
+pub fn flush_logs_bounded(within: std::time::Duration) {
     use std::io::Write;
-    let Some(file) = LOG.get() else { return };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let opened = std::fs::OpenOptions::new().create(true).append(true).open(file);
-    if let Ok(mut f) = opened {
-        let _ = write!(f, "unix time {now}, process {}\n{text}\n", std::process::id());
+    let (done, wait) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new().spawn(move || {
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        let _ = done.send(());
+    });
+    if spawned.is_ok() {
+        let _ = wait.recv_timeout(within);
     }
+}
+
+/// Appends one whole entry (`unix time ..., process ...` plus `text`) in a
+/// single assembled buffer, so concurrent entries cannot interleave.
+fn append_to_log(text: &str) {
+    let entry = format!(
+        "unix time {}, process {}\n{text}\n",
+        unix_now(),
+        std::process::id()
+    );
+    write_log_bytes(entry.as_bytes(), true);
 }
 
 /// The title's last lines of debug output, kept for crash reports.
@@ -97,8 +345,15 @@ fn title_output() -> String {
     said.iter().map(|l| format!("  title said: {l}\n")).collect()
 }
 
-/// Installs the handlers; call once before running title code.
+/// Installs the handlers; call once before running title code. A second
+/// call is a no-op: registering the vectored handler twice would report
+/// every fault twice.
 pub fn report_crashes() {
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    if INSTALLED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    ensure_depth_slot();
     unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
         // SAFETY: the system passes the exception being dispatched.
         unsafe { report_unhandled(info) };
@@ -359,28 +614,51 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
 }
 
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+    // A fault inside this handler — emulation writing through a bad
+    // register, the reporter formatting on a corrupt heap — re-enters
+    // here on the same thread. Turn it away untouched: no allocation, no
+    // formatting, no logging, just the count. The original fault keeps
+    // propagating to the title's handlers or the unhandled filter, which
+    // writes its minimal record there. This is the recursion that
+    // destroyed the evidence in the field (248 reports, stack overflow,
+    // no unhandled entry).
+    if depth() > 0 {
+        GUARD.note_suppressed();
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    set_depth(1);
     // an instruction of the console's CPU this one lacks: emulated, the title goes on
     // SAFETY: the system passes valid exception pointers.
     if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == EXCEPTION_ILLEGAL_INSTRUCTION {
         // SAFETY: the faulting thread's context, for the exception being dispatched.
         let r = unsafe { crate::console_insn::emulate(&mut *(*info).ContextRecord) };
         if r != 0 {
+            set_depth(0);
             return r;
         }
     }
     // SAFETY: the system passes valid exception pointers.
     if unsafe { emulate_amd_only(info) } {
+        set_depth(0);
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
     // SAFETY: as above.
     if FATAL.contains(&unsafe { (*(*info).ExceptionRecord).ExceptionCode }) {
+        set_depth(2);
         // SAFETY: as above.
-        unsafe { report("first-chance exception", info, false) };
+        let decision = unsafe { report(ReportKind::FirstChance, info) };
+        // Stack dumps suspend other threads and allocate: only after a
+        // full report, never on a minimal/suppressed path (low stack,
+        // repeat storm, another thread already reporting).
         // SAFETY: as above.
-        if unsafe { writes_zero(&*(*info).ExceptionRecord) } && stacks_at_kill() {
+        if decision == Decision::Full
+            && unsafe { writes_zero(&*(*info).ExceptionRecord) }
+            && stacks_at_kill()
+        {
             crate::stacks::dump_stacks();
         }
     }
+    set_depth(0);
     EXCEPTION_CONTINUE_SEARCH
 }
 
@@ -409,8 +687,72 @@ fn stacks_at_kill() -> bool {
 /// # Safety
 /// `info` comes from the system, for an exception being dispatched.
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
+    if depth() > 0 {
+        // The reporter (or emulator, or panic hook) faulted and the
+        // secondary fault reached the filter. Do not report again: write
+        // one minimal record naming this fault and the preserved first
+        // crash, synced, and let the title's filter / process exit run.
+        if GUARD.claim_minimal() {
+            // SAFETY: forwarded from the caller.
+            let record =
+                unsafe { minimal_from(info, ReportKind::Unhandled, Note::HandlerFaulted, true) };
+            write_minimal(&record, true);
+        } else {
+            GUARD.note_suppressed();
+        }
+        return;
+    }
+    set_depth(2);
     // SAFETY: forwarded from the caller.
-    unsafe { report("unhandled exception", info, true) };
+    unsafe { report(ReportKind::Unhandled, info) };
+    set_depth(0);
+}
+
+/// Builds the minimal record for `info` from plain scalars copied out of
+/// the exception record: no allocation, no module lookup, no unwind, so
+/// nothing here can fault on a corrupt heap or exhausted stack.
+/// `with_first` attaches the preserved first crash when it is not this
+/// fault (the caller that just claimed it as first passes false).
+///
+/// # Safety
+/// `info` comes from the system, for an exception being dispatched.
+unsafe fn minimal_from(
+    info: *const EXCEPTION_POINTERS,
+    kind: ReportKind,
+    note: Note,
+    with_first: bool,
+) -> crate::crash_guard::Record {
+    // SAFETY: the system passes valid exception pointers.
+    let (record, context) = unsafe { (&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
+    let access = (record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
+        && record.NumberParameters >= 2)
+        .then(|| {
+            (
+                record.ExceptionInformation[0],
+                record.ExceptionInformation[1],
+            )
+        });
+    // SAFETY: plain Win32 call without preconditions.
+    let thread = unsafe { GetCurrentThreadId() };
+    let first = with_first.then(|| GUARD.first()).flatten().filter(|first| {
+        first.code != record.ExceptionCode
+            || first.address != record.ExceptionAddress as usize
+            || first.thread != thread
+    });
+    crate::crash_guard::minimal_record(
+        &Minimal {
+            kind,
+            code: record.ExceptionCode,
+            address: record.ExceptionAddress as usize,
+            thread,
+            rip: context.Rip as usize,
+            rsp: context.Rsp as usize,
+            access,
+            first,
+            note,
+        },
+        (kind == ReportKind::Unhandled).then(|| (unix_now(), std::process::id())),
+    )
 }
 
 /// The bytes at `at` as hex, as many as the longest x86 instruction (15),
@@ -472,15 +814,81 @@ unsafe fn thrown(p: &[usize]) -> String {
     }
 }
 
+/// Reports one fatal fault under the guard: minimal record first
+/// (synced to the crash log for unhandled faults), then — caps, dedupe
+/// and stack room permitting — the full allocating/formatting/unwinding
+/// report. Returns what was done, so the caller can gate heavier work
+/// (stack dumps) on a full report.
+///
 /// # Safety
 /// See [`report_unhandled`].
-unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
+unsafe fn report(kind: ReportKind, info: *const EXCEPTION_POINTERS) -> Decision {
+    // Scalars first: nothing below the claim may be needed to preserve
+    // the evidence if the full report faults.
     // SAFETY: the system passes valid exception pointers.
     let (record, context) = unsafe { (&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
     let code = record.ExceptionCode;
     let at = record.ExceptionAddress as usize;
+    let rsp = context.Rsp as usize;
+    // SAFETY: plain Win32 call without preconditions.
+    let thread = unsafe { GetCurrentThreadId() };
+    let (mut low, mut high) = (0usize, 0usize);
+    // SAFETY: writes the current thread's stack bounds.
+    unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
+    let stack_room = rsp.saturating_sub(low);
+    let Some(claim) = GUARD.try_begin(thread, kind, code, at, stack_room) else {
+        // Another thread is reporting (or died reporting): never block,
+        // never full-report. One bounded minimal record, then out. The
+        // preserved first crash rides along when it is not this fault.
+        if GUARD.claim_minimal() {
+            let note = if GUARD.owner() == thread {
+                Note::HandlerFaulted
+            } else {
+                Note::Busy
+            };
+            // SAFETY: forwarded from the caller.
+            let record = unsafe { minimal_from(info, kind, note, true) };
+            write_minimal(&record, kind == ReportKind::Unhandled);
+            return Decision::MinimalOnly;
+        }
+        GUARD.note_suppressed();
+        return Decision::Suppress;
+    };
+    // Release the slot however the full report ends. If it faults and
+    // this drop never runs, the slot stays claimed and later faults
+    // degrade to minimal records instead of recursing.
+    struct End(u32);
+    impl Drop for End {
+        fn drop(&mut self) {
+            GUARD.end(self.0);
+        }
+    }
+    let _end = End(thread);
+    match claim.decision {
+        Decision::Suppress => return Decision::Suppress,
+        Decision::MinimalOnly => {
+            // SAFETY: forwarded from the caller.
+            let record = unsafe { minimal_from(info, kind, Note::MinimalOnly, !claim.first) };
+            write_minimal(&record, kind == ReportKind::Unhandled);
+            return Decision::MinimalOnly;
+        }
+        Decision::Full => {}
+    }
+    // Evidence before expense: the minimal record is on disk (unhandled)
+    // or on stderr (first-chance, which may still be handled and so never
+    // enters `crashes.log`) before `detail`, module lookup or unwind run.
+    // SAFETY: forwarded from the caller.
+    let record = unsafe { minimal_from(info, kind, Note::FullFollows, !claim.first) };
+    write_minimal(&record, kind == ReportKind::Unhandled);
+    let what = match kind {
+        ReportKind::FirstChance => "first-chance exception",
+        ReportKind::Unhandled | ReportKind::Panic => "unhandled exception",
+    };
+    let to_file = kind == ReportKind::Unhandled;
+    // SAFETY: the system passes valid exception pointers.
+    let (record, context) = unsafe { (&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
     let p = record.ExceptionInformation;
-    let detail = if code == EXCEPTION_ACCESS_VIOLATION {
+    let detail = if code == EXCEPTION_ACCESS_VIOLATION && record.NumberParameters >= 2 {
         let kind = match p[0] {
             0 => "read",
             1 => "write",
@@ -542,15 +950,26 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         if let Some(index) = crate::tls::title_tls_index() {
             let array: usize;
             // SAFETY: the thread's TLS array pointer, a plain load.
-            unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
+            unsafe {
+                std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags))
+            };
             // SAFETY: the array has the title's slot; its block, if the
             // thread has one, is larger than the words read.
-            let block = if array == 0 { 0 } else { unsafe { ((array + index as usize * 8) as *const usize).read() } };
+            let block = if array == 0 {
+                0
+            } else {
+                unsafe { ((array + index as usize * 8) as *const usize).read() }
+            };
             if block != 0 {
                 // SAFETY: as above.
-                let words: Vec<String> =
-                    (0x180..0x1D0).step_by(8).map(|at| format!("{:#x}", unsafe { ((block + at) as *const u64).read() })).collect();
-                line(format!("  the title's thread-local block at {block:#x}, +0x180 to +0x1c8: {}", words.join(" ")));
+                let words: Vec<String> = (0x180..0x1D0)
+                    .step_by(8)
+                    .map(|at| format!("{:#x}", unsafe { ((block + at) as *const u64).read() }))
+                    .collect();
+                line(format!(
+                    "  the title's thread-local block at {block:#x}, +0x180 to +0x1c8: {}",
+                    words.join(" ")
+                ));
                 #[cfg(feature = "diagnostics")]
                 line(crate::tls_watch::at_assertion(block));
             }
@@ -562,6 +981,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         text.push_str(&said);
         append_to_log(&text);
     }
+    Decision::Full
 }
 
 /// Return addresses of the faulting thread's frames, from the faulting
@@ -682,7 +1102,11 @@ pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mu
     let (real_hi, buf_hi) = (real_lo + len, buf_lo + len);
     let moved = |x: u64| -> u64 {
         let x = x as usize;
-        (if x >= real_lo && x < real_hi { x - real_lo + buf_lo } else { x }) as u64
+        (if x >= real_lo && x < real_hi {
+            x - real_lo + buf_lo
+        } else {
+            x
+        }) as u64
     };
     let move_all = |c: &mut CONTEXT| {
         for r in [

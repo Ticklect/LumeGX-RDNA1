@@ -1,7 +1,11 @@
-//! More recording threads than the title's build has: six or eight by the
-//! host's processors (`larp_core::recording`), or what
-//! `LARP_SUBRENDER_WORKERS` asks (5, the title's own, to 8). And the title's async compute, off unless
-//! `LARP_ASYNC_COMPUTE=1` asks for it with the title's own five threads.
+//! More recording threads than the title's build has: by the host's
+//! processors (`larp_core::recording`'s thread budget: the title's own five
+//! on a PC of eight or fewer, six to twelve, eight above), or what
+//! `LARP_SUBRENDER_WORKERS` asks (5, the title's own, to 8). And the title's
+//! async compute, which runs only with the five: on by itself on a small PC,
+//! where the overlap is worth more than a sixth recording thread, off
+//! elsewhere unless `LARP_ASYNC_COMPUTE=1` asks for it;
+//! `LARP_ASYNC_COMPUTE=0` turns it off anywhere.
 //!
 //! The title records its parallel render phases on five threads, a count
 //! compiled into it: its per-thread data are static arrays of five (by the
@@ -54,6 +58,19 @@ use larp_game::subrender::{Act, By, Fill, Subrender, Table};
 
 /// The build's recording threads, and the elements it has by slot.
 const BUILT: usize = 5;
+
+/// Track slots the title has for all its contexts. With async compute each
+/// recording thread makes a second context, so the render thread's context
+/// and two a recording thread must fit: five threads take eleven, six
+/// would take thirteen. That, not a preference, is why async compute
+/// cannot run with more than the build's threads until those slots are
+/// understood well enough to extend.
+const TRACK_SLOTS: usize = 12;
+
+/// Contexts needing a track slot at `threads` recording threads.
+const fn contexts(threads: usize, async_compute: bool) -> usize {
+    1 + threads * if async_compute { 2 } else { 1 }
+}
 
 struct Live {
     table: &'static Subrender,
@@ -637,8 +654,9 @@ struct Asked {
 /// What `LARP_SUBRENDER_WORKERS` (`workers`: a number; unset or `auto`, by
 /// the host's `logical` processors, as many as the build allows if that is
 /// fewer) and
-/// `LARP_ASYNC_COMPUTE` (`async_compute`: `1` leaves it on, unset or `0`
-/// off) ask for, and what is to be said about it.
+/// `LARP_ASYNC_COMPUTE` (`async_compute`: `1` leaves it on, `0` off, unset
+/// by the thread budget: on with five threads on a small PC) ask for, and
+/// what is to be said about it.
 fn asked(workers: Option<&str>, async_compute: Option<&str>, logical: usize, most: usize) -> (Asked, Vec<String>) {
     let mut said = Vec::new();
     let workers = workers.map(str::trim).filter(|text| !text.is_empty() && !text.eq_ignore_ascii_case("auto"));
@@ -649,23 +667,35 @@ fn asked(workers: Option<&str>, async_compute: Option<&str>, logical: usize, mos
             BUILT
         }),
     };
+    if workers.is_some() && threads > BUILT && larp_core::recording::small_cpu(logical) {
+        said.push(format!(
+            "{threads} recording threads on {logical} processors oversubscribe them and turn async compute off; \
+             {BUILT} with async compute is the small PC's budget (kept as asked)"
+        ));
+    }
     let wanted = match async_compute.map(str::trim) {
-        None | Some("" | "0" | "off") => false,
+        // Unset: the budget's, which is on only where five threads are.
+        None | Some("") => larp_core::recording::thread_budget(logical).async_compute,
+        Some("0" | "off") => false,
         Some("1" | "on") => true,
         Some(text) => {
             said.push(format!("LARP_ASYNC_COMPUTE={text} is neither 0 nor 1; async compute stays off"));
             false
         }
     };
-    if wanted && threads > BUILT {
-        said.push(format!("LARP_ASYNC_COMPUTE=1 is ignored with {threads} threads: the title's async compute runs only with its own {BUILT} (LARP_SUBRENDER_WORKERS={BUILT})"));
+    let fits = contexts(threads, true) <= TRACK_SLOTS;
+    if wanted && !fits {
+        said.push(format!(
+            "async compute is ignored with {threads} threads: {} contexts would need track slots and the title has {TRACK_SLOTS}; its async compute runs only with its own {BUILT} (LARP_SUBRENDER_WORKERS={BUILT})",
+            contexts(threads, true)
+        ));
     }
-    (Asked { threads, auto: workers.is_none(), async_compute: wanted && threads <= BUILT }, said)
+    (Asked { threads, auto: workers.is_none(), async_compute: wanted && fits }, said)
 }
 
 #[cfg(test)]
 #[test]
-fn threads_by_the_processors_and_no_async_compute_where_nothing_says() {
+fn threads_by_the_processors_and_async_compute_by_the_budget_where_nothing_says() {
     let of = |workers, async_compute| {
         let (asked, said) = asked(workers, async_compute, 32, 8);
         (asked.threads, asked.async_compute, said.len())
@@ -683,13 +713,25 @@ fn threads_by_the_processors_and_no_async_compute_where_nothing_says() {
     // What is no count leaves the title its five, and is said.
     assert_eq!(of(Some("12"), None), (5, false, 1));
     assert_eq!(of(Some("5"), Some("yes")), (5, false, 1));
-    // Unset and `auto` go by the processors, a number does not.
+    // Unset and `auto` go by the processors, a number does not. On eight
+    // processors that is five threads with async compute on: never eight
+    // recording threads with it off by itself.
     for workers in [None, Some(""), Some("auto"), Some(" AUTO ")] {
-        for (logical, threads) in [(8, 6), (12, 6), (16, 8)] {
-            assert_eq!(asked(workers, None, logical, 8), (Asked { threads, auto: true, async_compute: false }, vec![]), "{workers:?}");
+        for (logical, threads, async_compute) in [(8, 5, true), (12, 6, false), (16, 8, false)] {
+            assert_eq!(asked(workers, None, logical, 8), (Asked { threads, auto: true, async_compute }, vec![]), "{workers:?}");
         }
     }
-    assert_eq!(asked(Some("8"), None, 8, 8).0, Asked { threads: 8, auto: false, async_compute: false });
+    // Five asked for on a small PC: async compute on by itself, and `0`
+    // still turns it off. More asked for there is kept, and said twice:
+    // the oversubscription, and the track slots async compute cannot fit.
+    assert_eq!(asked(Some("5"), None, 8, 8), (Asked { threads: 5, auto: false, async_compute: true }, vec![]));
+    assert_eq!(asked(Some("5"), Some("0"), 8, 8).0.async_compute, false);
+    let (eight, said) = asked(Some("8"), None, 8, 8);
+    assert_eq!(eight, Asked { threads: 8, auto: false, async_compute: false });
+    assert_eq!(said.len(), 2, "{said:?}");
+    // The track-slot arithmetic behind the five-thread limit.
+    assert_eq!([contexts(5, true), contexts(6, true), contexts(8, false)], [11, 13, 9]);
+    assert!(contexts(BUILT, true) <= TRACK_SLOTS && contexts(BUILT + 1, true) > TRACK_SLOTS);
     // A build with room for fewer threads, or none.
     assert_eq!(asked(None, None, 32, 6).0.threads, 6);
     assert_eq!(asked(None, None, 32, BUILT).0.threads, BUILT);
@@ -702,7 +744,7 @@ fn threads_by_the_processors_and_no_async_compute_where_nothing_says() {
 /// title runs.
 pub fn recording_threads(blake3_hex: &str, base: usize) {
     let Some(s) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.subrender) else {
-        tracing::warn!("hook: none for this build (recording threads); the title keeps its {BUILT} and its async compute");
+        tracing::error!("hook: none for this build (recording threads); the title keeps its {BUILT} and its async compute stays on, whatever LARP_ASYNC_COMPUTE says");
         return;
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
@@ -722,7 +764,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         // `base`; no title code has run.
         match unsafe { larp_loader::patch(base + s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0])) } {
             Ok(()) => async_on = false,
-            Err(e) => tracing::warn!("recording threads: async compute's switch at title+{:#x} not patched: {e}; it stays on", s.async_compute.rva),
+            Err(e) => tracing::error!("recording threads: async compute's switch at title+{:#x} not patched: {e}; it stays on, not as asked", s.async_compute.rva),
         }
     }
     let mut threads = BUILT;

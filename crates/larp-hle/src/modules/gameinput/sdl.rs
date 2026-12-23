@@ -39,10 +39,32 @@ use super::{
     RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
 };
 
-/// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
-/// a snapshot is at most this much older than SDL's state when a poll
-/// reads it.
+/// The thread's period while a pad is changing. XInput is read at each
+/// poll (`super::POLL`, 8 ms); a snapshot is at most this much older than
+/// SDL's state when a poll reads it. Idle pads tick slower and no pads
+/// slower still ([`tick_interval`]): the snapshot is only read every
+/// poll, so a 1 ms tick over an untouched pad bought packet-change
+/// counting granularity with a thousand wakeups a second.
 const TICK: Duration = Duration::from_millis(1);
+/// How often pads are enumerated for hotplug. `SDL_GetGamepads`
+/// allocates a list each call; a pad arriving or leaving is noticed
+/// within this, which no title can tell from instant.
+const PLUG_EVERY: Duration = Duration::from_millis(100);
+
+/// The tick period: 1 ms while a pad changed recently, 4 ms with pads
+/// present but idle (still fresher than the 8 ms poll that reads the
+/// snapshot), 50 ms with no pads at all (hotplug is then noticed within
+/// the plug interval). `since_change` is how long since any pad's state
+/// last changed, or since the thread started.
+fn tick_interval(has_pads: bool, since_change: Duration) -> Duration {
+    if !has_pads {
+        Duration::from_millis(50)
+    } else if since_change < Duration::from_millis(250) {
+        TICK
+    } else {
+        Duration::from_millis(4)
+    }
+}
 /// How long the hub's start waits for SDL to start before it gives up on it.
 const START_WAIT: Duration = Duration::from_secs(10);
 /// SDL runs a rumble for a duration; the title, as XInput, sets a speed
@@ -245,6 +267,10 @@ impl Source for Sdl {
         host::keys()
     }
 
+    fn keys_into(&mut self, out: &mut Vec<KeyState>) {
+        host::keys_into(out);
+    }
+
     /// Leaves the speeds for the thread, which owns SDL.
     fn rumbler(&self) -> Rumbler {
         let shared = self.shared.clone();
@@ -396,6 +422,10 @@ struct Thread<'a> {
     refused: Vec<u32>,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
+    /// When a pad's state last changed (or the thread started).
+    last_change: Instant,
+    /// When pads were last enumerated for hotplug.
+    last_plug: Option<Instant>,
 }
 
 /// The thread that owns SDL: starts it, tells `ready` how it went, then
@@ -415,6 +445,8 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         changes: [0; PADS],
         refused: Vec::new(),
         rumble_refused: false,
+        last_change: Instant::now(),
+        last_plug: None,
     };
     // The first poll sees the pads there are.
     thread.tick();
@@ -423,18 +455,30 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         return;
     }
     loop {
-        std::thread::sleep(TICK);
+        std::thread::sleep(thread.interval());
         thread.tick();
     }
 }
 
 impl Thread<'_> {
+    fn interval(&self) -> Duration {
+        tick_interval(
+            self.pads.iter().any(Option::is_some),
+            self.last_change.elapsed(),
+        )
+    }
+
     fn tick(&mut self) {
         pump();
         // SAFETY: SDL's call, on its thread.
         unsafe { (self.api.update_gamepads)() };
-        self.plug();
-        self.read();
+        if self.last_plug.is_none_or(|at| at.elapsed() >= PLUG_EVERY) {
+            self.last_plug = Some(Instant::now());
+            self.plug();
+        }
+        if self.read() {
+            self.last_change = Instant::now();
+        }
         self.rumble();
     }
 
@@ -451,6 +495,7 @@ impl Thread<'_> {
             if listed.contains(&pad.id) && unsafe { (self.api.gamepad_connected)(pad.gamepad) } {
                 continue;
             }
+            self.last_change = Instant::now();
             tracing::info!(slot, "host pads: disconnected: {}", pad.name);
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
@@ -478,6 +523,7 @@ impl Thread<'_> {
             }
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
+            self.last_change = Instant::now();
             tracing::info!(slot, "host pads: connected: {name}");
             let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
@@ -496,8 +542,8 @@ impl Thread<'_> {
         }
     }
 
-    /// The open pads' states into the snapshot.
-    fn read(&mut self) {
+    /// The open pads' states into the snapshot. Whether any changed.
+    fn read(&mut self) -> bool {
         let mut changed = [None; PADS];
         for (slot, pad) in self.pads.iter_mut().enumerate() {
             let Some(pad) = pad else {
@@ -514,7 +560,8 @@ impl Thread<'_> {
                 });
             }
         }
-        if changed.iter().any(Option::is_some) {
+        let any = changed.iter().any(Option::is_some);
+        if any {
             let mut snapshot = lock(&self.shared.pads);
             for (slot, pad) in changed.into_iter().enumerate() {
                 if pad.is_some() {
@@ -522,6 +569,7 @@ impl Thread<'_> {
                 }
             }
         }
+        any
     }
 
     /// Sends the speeds the title asked for, and again those held (a request
@@ -588,6 +636,28 @@ fn pump() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sdl_tick_backs_off_when_pads_are_idle_or_absent() {
+        assert_eq!(
+            tick_interval(false, Duration::ZERO),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            tick_interval(false, Duration::from_secs(60)),
+            Duration::from_millis(50)
+        );
+        assert_eq!(tick_interval(true, Duration::ZERO), TICK);
+        assert_eq!(tick_interval(true, Duration::from_millis(249)), TICK);
+        assert_eq!(
+            tick_interval(true, Duration::from_millis(250)),
+            Duration::from_millis(4)
+        );
+        assert_eq!(
+            tick_interval(true, Duration::from_secs(60)),
+            Duration::from_millis(4)
+        );
+    }
 
     #[test]
     fn touchpad_click_and_back_both_map_to_view() {

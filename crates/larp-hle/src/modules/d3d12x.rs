@@ -24,12 +24,16 @@ extern "system" fn create_device(
 
 /// A host GPU failure ends the run like a crash: reported to the crash log,
 /// then the process ends as the console ends a title.
-fn host_gpu_failed(what: &str) -> ! {
+fn host_gpu_failed(what: &str, code: u32) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
     larp_loader::log_crash(&format!("larp: host GPU failure: {what}"));
-    const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
+    // `TerminateProcess` runs no destructors and flushes nothing: what was
+    // logged (the tracing line, the crash entry) is flushed first, bounded
+    // so a stuck pipe cannot hold the exit. The code is the actual
+    // device-removed reason, not always device-removed.
+    larp_loader::flush_logs_bounded(std::time::Duration::from_millis(250));
     // SAFETY: ends our own process.
-    unsafe { TerminateProcess(GetCurrentProcess(), DXGI_ERROR_DEVICE_REMOVED) };
+    unsafe { TerminateProcess(GetCurrentProcess(), code) };
     unreachable!("the process has ended")
 }
 

@@ -68,6 +68,21 @@ pub(crate) fn opt_release_held() -> bool {
     )
 }
 
+/// Release-only retirement is destroyed in byte/count-budgeted chunks by
+/// the reaper instead of in one inline batch when a cohort is large
+/// (`crate::host::queue_release`). `LARP_REAP_BUDGET=0` restores the old
+/// whole-batch behaviour for A/B; it has no effect while
+/// `LARP_OPT_RELEASE_HELD=0` (that already drops inline).
+#[inline]
+pub(crate) fn reap_budget() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_REAP_BUDGET",
+        "byte/count-budgeted deferred destruction",
+    )
+}
+
 /// Whether to install the title's native fence wait detour on supported builds.
 pub fn opt_fence_wait() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -81,6 +96,25 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
         &ON,
         "LARP_OPT_SKIP_UNTOUCHED_LISTS",
         "skip submitting untouched title command lists",
+    )
+}
+
+/// The submission's one write-watch asking (`crate::watch::ask_once`)
+/// batches its lone ranges: known views looked up under one guards lock,
+/// overlapping ranges asked about once, coverage of the ranges asked
+/// ahead checked by binary search instead of a scan per range. All
+/// under the journal's write lock, whose hold across the kernel askings
+/// is what serialises the refresh threads behind it, so the batching
+/// shortens that hold; the askings themselves and the journal's answers
+/// are the same. `LARP_OPT_WATCH_ASK_BATCH=0` asks range by range as
+/// before, for A/B.
+#[inline]
+pub(crate) fn opt_watch_ask_batch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_WATCH_ASK_BATCH",
+        "write-watch one-asking lone ranges batched",
     )
 }
 
@@ -100,4 +134,49 @@ pub(crate) fn env_opt_in(cell: &OnceLock<bool>, var: &str, label: &str) -> bool 
 pub(crate) fn readback_snapshot() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_opt_in(&ON, "LARP_READBACK_SNAPSHOT", "readback object upload snapshots")
+}
+
+
+/// Heap-bytes-by-place for a buffer view beginning 4, 8 or 12 bytes into a
+/// 16-byte unit of the fed heap (`LARP_HEAP_BYTES_PLACE`, on unless `0` or
+/// `off`): the view is named by its place in the heap view
+/// (`larp_shader::emit::place_word`) instead of a view being made of it at
+/// every bind. The idea is larpcity/larp #6847's (Sergey Aksenov and
+/// gamingwithhomie), as carried by ka1qux/clancy-larp
+/// (`CLANCY_HEAP_BYTES_PLACE`, on for AMD except RDNA2, RDNA1 included),
+/// GPL-3.0-or-later; the encoding here is LumeGX's own. Off, only a view
+/// on 16 bytes is named by place, as before.
+#[inline]
+pub(crate) fn heap_bytes_place() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_HEAP_BYTES_PLACE", "heap bytes by place (sub-16-byte views)")
+}
+
+/// Root constants sent as their changed span alone (`LARP_ROOT_SPAN`, on
+/// unless `0` or `off`): a block of constants the list already holds but
+/// for a run of dwords is set from the first changed dword to the last,
+/// not whole. The constants the list ends with are the same either way.
+/// Root-binding elision as an idea is EXTERNAL #9's (NoMesh/LowSpec/Vodka
+/// lineage, GPL-3.0-or-later); this span form is an independent
+/// implementation of that generic mechanism, no code taken.
+#[inline]
+pub(crate) fn root_span() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_ROOT_SPAN", "root constants by changed span")
+}
+
+/// Adjacent held submission parts run as one where nothing between them
+/// is still waited for (`LARP_LIST_COALESCE`, on unless `0` or `off`):
+/// parts of a queue's held line separated only by memory-value waits that
+/// are already met go to the card in one submission, in their order.
+/// Adjacent-list coalescing as an idea is EXTERNAL #9's
+/// (NoMesh/LowSpec/Vodka lineage, GPL-3.0-or-later); this is an
+/// independent implementation of that generic mechanism, no code taken.
+/// It runs only on the synchronous submission path (timing mode,
+/// `LARP_GPU_TIMING` set): normal runs submit late, as flights, and
+/// merging flights is PR-15's to do with its settling rules.
+#[inline]
+pub(crate) fn list_coalesce() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_LIST_COALESCE", "adjacent held list coalescing")
 }

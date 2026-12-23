@@ -71,12 +71,32 @@ undocumented_unsafe_blocks = "allow"
 opt-level = 2
 
 [profile.release]
+# Kept for support: `larp.pdb` beside `larp.exe` is read at runtime
+# (`LARP_SAMPLE` names inlined frames and source lines from it through
+# DbgHelp, and crash backtraces name our frames the same way), so no
+# `strip` and no dropping the line tables either. See
+# docs/release-build.md.
 debug = "line-tables-only"
 # Across crates: every title call enters `larp-hle` and crosses into
-# `larp-gpu`, and without this nothing is inlined over that line.
-lto = "thin"
+# `larp-gpu`, and the recording threads cross crate lines thousands of
+# times a frame. Fat LTO gives the optimiser the whole program at once
+# (thin LTO only summarised the other crates), and one codegen unit
+# stops each crate being split into pieces that cannot inline into
+# each other. The cost is a longer clean build and a single large
+# link; docs/release-build.md has the thin-LTO override for quick
+# iteration builds and the PGO procedure that follows this.
+lto = "fat"
+codegen-units = 1
+# Deliberately absent, and not to be added without reading
+# docs/release-build.md: `panic = "abort"` (panics are caught on
+# purpose -- a DirectStorage or texture worker panic fails that
+# request alone, and the panic hook writes the crash log), and any
+# `target-cpu` (the instruction-set floor stays at the default
+# x86-64 baseline for the older, smaller CPUs this layer runs on;
+# SIMD that matters is chosen at runtime in the code).
 
-# The development build: release code generation plus the `diagnostics`
+# The development build: release code generation (fat LTO included, so
+# what it measures is the shipped program) plus the `diagnostics`
 # feature (`cargo build --profile diag -p larp --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]

@@ -63,7 +63,7 @@ static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimallo
     about = "Run an Xbox Series title natively on Windows"
 )]
 struct Cli {
-    /// Display language (e.g. en, de, fr, pl, tr, zh-CN, zh-TW, auto).
+    /// Display language: en, pt-BR, es, de, fr, pl, tr, zh-CN, zh-TW, or auto.
     #[arg(long, global = true, value_name = "TAG")]
     lang: Option<String>,
     #[command(subcommand)]
@@ -147,16 +147,16 @@ enum Command {
         #[arg(long, value_enum)]
         console: Option<Console>,
         /// The title's budget for streamed memory (texture levels and
-        /// geometry) in MB, in place of the one it sets for the console it
+        /// geometry) in MiB, in place of the one it sets for the console it
         /// sees: for a card with less memory than that console. Lower
         /// only; the title drops levels to fit. `auto`: chosen by the
         /// dedicated memory of the card the layer runs on.
-        #[arg(long, value_name = "MB|auto", value_parser = run::stream_budget_arg)]
+        #[arg(long, value_name = "MiB|auto", value_parser = run::stream_budget_arg)]
         stream_budget: Option<run::StreamBudget>,
-        /// The budget of the card's memory the layer goes by, in MB, in
+        /// The budget of the card's memory the layer goes by, in MiB, in
         /// place of the system's where it is lower: for a card other
         /// programs share, or to run as a smaller card.
-        #[arg(long, value_name = "MB")]
+        #[arg(long, value_name = "MiB")]
         card_budget: Option<u64>,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
@@ -185,7 +185,7 @@ enum Command {
     #[cfg(windows)]
     NvProfile {
         /// Set the shader heap to 1024 or 2048 MiB (requires Administrator).
-        #[arg(long, value_name = "MB")]
+        #[arg(long, value_name = "MiB")]
         mb: Option<u32>,
         /// Remove the "Larp (shader heap)" profile (requires Administrator).
         #[arg(long)]
@@ -244,13 +244,17 @@ enum SettingsAction {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Unimplemented {
+    /// Stop with an error naming the import (default).
     Trap,
+    /// Return 0 and carry on (the title may misbehave).
     Zero,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Console {
+    /// Xbox Series X: full memory and graphics settings.
     SeriesX,
+    /// Xbox Series S: less memory, lower graphics settings.
     SeriesS,
     /// A Series X that loads the title's own PS5 Pro graphics preset.
     Ps5Pro,
@@ -339,7 +343,11 @@ fn main() -> Result<()> {
         }
         #[cfg(windows)]
         Command::Adapter => {
-            let card = larp_gpu::host_adapter()?;
+            // No usable card: the error is the player's message (the
+            // cards found, what LumeGX needs), said plainly and with a
+            // failing exit, so the launcher and a terminal both see
+            // why instead of a bare HRESULT.
+            let card = larp_gpu::host_adapter().map_err(|e| anyhow::anyhow!(e.message()))?;
             println!("{}\t{}\t{:#06x}", card.name, card.memory_mb, card.vendor);
             Ok(())
         }

@@ -25,6 +25,7 @@ pub mod clzero;
 mod console_insn;
 mod insn_counts;
 mod crash;
+mod crash_guard;
 mod detour;
 mod hooks;
 pub mod prepare;
@@ -45,7 +46,8 @@ pub mod vehicle_notch;
 mod windows;
 
 pub use crash::{
-    locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
+    flush_logs_bounded, locate, log_crash, log_crashes_to, note_title_output, report_crashes,
+    report_unhandled,
 };
 pub use after::call_after;
 pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};

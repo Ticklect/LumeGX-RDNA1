@@ -18,9 +18,11 @@
 mod access;
 mod uploadheaps;
 mod submitzones;
+mod cardwait;
 mod half_check;
 mod submitgap;
 mod submitwork;
+mod critpath;
 mod feedscatter;
 mod thin;
 mod bindhead;
@@ -51,8 +53,11 @@ mod made;
 mod heaps;
 mod sparse;
 pub mod cardmem;
+mod texture_restore;
 mod commitmem;
+mod oom;
 mod hostmem;
+mod retention;
 mod poolheap;
 mod ownedslab;
 mod uppack;
@@ -118,6 +123,7 @@ pub mod hdr;
 pub(crate) mod hudless;
 mod host;
 mod indirect;
+mod indirectfast;
 mod meshrecords;
 pub mod list;
 mod listguard;
@@ -185,7 +191,7 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{
-    HostAdapter, host_adapter,
+    HostAdapter, host_adapter, require_host_device,
     WindowMessageHandler, alt_enter, ask_borderless, borderless_status, dispatch_presenter_message, dred_after_crash, name_window,
     on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report, window_name,
 };

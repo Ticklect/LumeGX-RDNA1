@@ -81,7 +81,8 @@ pub(super) fn window(frames: u64) {
         };
         let name = match r.role {
             Some(Role::TitleAudio) => "mixer",
-            Some(Role::Audio) => "xma",
+            Some(Role::Xma) => "xma",
+            Some(Role::Opus) => "opus",
             Some(role) => role.name().strip_prefix("title ").unwrap_or(role.name()),
             None => "process",
         };
@@ -95,8 +96,13 @@ pub(super) fn window(frames: u64) {
             samples.join(",")
         );
     }
-    // With priority experiments the scheduling report already drains these counters.
-    if !super::policy().frame && let Some(health) = super::HEALTH.get() {
+    // The scheduling report drains these counters whenever a policy is
+    // in force; draining here too would split one window's counts across
+    // two lines, the second near zero. Only with no policy (this report
+    // alone) are they drained here.
+    if !super::policy().any()
+        && let Some(health) = super::HEALTH.get()
+    {
         tracing::info!("thread cpu audio: {}", health());
     }
 }
@@ -138,9 +144,11 @@ mod tests {
         // SAFETY: pseudo-handle used only on this thread.
         let entry = super::super::Entry {
             id: 1,
+            created: 0,
             handle: unsafe { GetCurrentThread() } as usize,
             base: 0,
             role: Role::Record,
+            recorder: Some(0),
             room: true,
         };
         assert!(read(Some(&entry)).is_some());

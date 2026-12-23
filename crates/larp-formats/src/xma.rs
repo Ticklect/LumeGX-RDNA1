@@ -124,15 +124,41 @@ impl Cursor<'_> {
     }
 }
 
+/// A frame read into a caller's buffer ([`read_frame_into`]): everything
+/// [`Frame`] carries but the bytes, which are in that buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameMeta {
+    pub bits: usize,
+    pub start: usize,
+    pub next: Option<usize>,
+}
+
 /// Reads the frame starting at bit `start` (a frame start inside a packet's
 /// payload) of `data`, a buffer of whole packets of one stream.
 pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
+    let mut out = Vec::new();
+    let meta = read_frame_into(data, start, &mut out)?;
+    Some(Frame {
+        data: out,
+        bits: meta.bits,
+        start: meta.start,
+        next: meta.next,
+    })
+}
+
+/// [`read_frame`] into `out`, reusing its capacity: the decoder thread
+/// reads a frame per voice per few milliseconds and must not allocate for
+/// each. `out` is cleared first and holds exactly the frame's bytes on
+/// success; on `None` its contents are unspecified (a partial frame may
+/// have been gathered before the buffer ran out).
+pub fn read_frame_into(data: &[u8], start: usize, out: &mut Vec<u8>) -> Option<FrameMeta> {
+    out.clear();
     let mut cursor = Cursor { data, pos: start };
     let bits = cursor.bits(LENGTH_BITS)? as usize;
     if bits <= LENGTH_BITS as usize || bits == 0x7fff {
         return None;
     }
-    let mut out = Vec::with_capacity(bits.div_ceil(8));
+    out.reserve(bits.div_ceil(8));
     let mut cursor = Cursor { data, pos: start };
     let mut rem_bytes = bits / 8;
     while rem_bytes > 0 {
@@ -171,12 +197,7 @@ pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
     }
     let end = cursor.pos;
     let next = next_frame(data, start, end);
-    Some(Frame {
-        data: out,
-        bits,
-        start,
-        next,
-    })
+    Some(FrameMeta { bits, start, next })
 }
 
 /// Where the frame after the one at `start`..`end` begins: right after it,
@@ -617,9 +638,7 @@ const QUANT_LEN: usize = 320;
 
 fn quant_table() -> &'static [f32; QUANT_LEN] {
     static QUANT: OnceLock<[f32; QUANT_LEN]> = OnceLock::new();
-    QUANT.get_or_init(|| {
-        std::array::from_fn(|i| 10f32.powf((i as i32 + QUANT_MIN) as f32 / 20.0))
-    })
+    QUANT.get_or_init(|| std::array::from_fn(|i| 10f32.powf((i as i32 + QUANT_MIN) as f32 / 20.0)))
 }
 
 /// `ff_sine_windows`: the rising half of a sine window of length `n`.
@@ -846,13 +865,18 @@ impl Decoder {
         if carry.samples.len() != FRAME_SAMPLES / 2 * self.channels {
             return false;
         }
-        self.reset();
+        // Validate every channel before mutating any: a carry whose second
+        // channel is invalid must leave a working decoder working, not
+        // reset with its first channel already replaced.
         for c in 0..self.channels {
             let len = usize::from(carry.block_len[c]);
             if !(MIN_SUBFRAME..=FRAME_SAMPLES).contains(&len) || !len.is_power_of_two() {
                 return false;
             }
-            self.ch[c].prev_block_len = len;
+        }
+        self.reset();
+        for c in 0..self.channels {
+            self.ch[c].prev_block_len = usize::from(carry.block_len[c]);
             for i in 0..FRAME_SAMPLES / 2 {
                 self.ch[c].out[i] = carry.samples[i * self.channels + c];
             }
@@ -1382,23 +1406,97 @@ mod tests {
         for c in 0..2 {
             first.ch[c].prev_block_len = 256 >> c;
             for i in 0..FRAME_SAMPLES / 2 {
-                first.ch[c].out[i] = ((i as f32 / 40.0).sin() * 0.5) * if c == 0 { 1.0 } else { -0.25 };
+                first.ch[c].out[i] =
+                    ((i as f32 / 40.0).sin() * 0.5) * if c == 0 { 1.0 } else { -0.25 };
             }
         }
         let carry = first.carry();
-        assert_eq!((carry.block_len, carry.samples.len()), ([256, 128], FRAME_SAMPLES));
+        assert_eq!(
+            (carry.block_len, carry.samples.len()),
+            ([256, 128], FRAME_SAMPLES)
+        );
         let mut next = Decoder::new(2, 48_000);
         assert!(next.resume(&carry));
-        assert_eq!((next.ch[0].prev_block_len, next.ch[1].prev_block_len), (256, 128));
+        assert_eq!(
+            (next.ch[0].prev_block_len, next.ch[1].prev_block_len),
+            (256, 128)
+        );
         let (mut a, mut b) = (Vec::new(), Vec::new());
         first.flush(&mut a);
         next.flush(&mut b);
         assert_eq!(a, b, "the same tail");
         assert!(a.iter().any(|&s| s != 0));
 
-        assert!(!Decoder::new(1, 48_000).resume(&carry), "another channel count");
-        let bad = Carry { block_len: [100, 256], ..carry };
+        assert!(
+            !Decoder::new(1, 48_000).resume(&carry),
+            "another channel count"
+        );
+        let bad = Carry {
+            block_len: [100, 256],
+            ..carry
+        };
         assert!(!Decoder::new(2, 48_000).resume(&bad), "not a block length");
+    }
+
+    /// A carry refused for its second channel leaves the decoder it was
+    /// offered to exactly as it was: validation precedes mutation.
+    #[test]
+    fn a_refused_carry_leaves_the_decoder_unchanged() {
+        let mut decoder = Decoder::new(2, 48_000);
+        for c in 0..2 {
+            decoder.ch[c].prev_block_len = 512 >> c;
+            for i in 0..FRAME_SAMPLES / 2 {
+                decoder.ch[c].out[i] = i as f32 * 0.001 * if c == 0 { 1.0 } else { -1.0 };
+            }
+        }
+        let before = decoder.carry();
+        // First channel valid, second not: the old code reset the decoder
+        // and replaced channel 0 before discovering this.
+        let bad = Carry {
+            block_len: [128, 100],
+            samples: vec![9.0; FRAME_SAMPLES],
+        };
+        assert!(!decoder.resume(&bad));
+        let after = decoder.carry();
+        assert_eq!(after.block_len, before.block_len);
+        assert_eq!(after.samples, before.samples);
+    }
+
+    /// `read_frame_into` gathers the same bytes as `read_frame`, into a
+    /// buffer whose capacity survives from one frame to the next.
+    #[test]
+    fn reading_a_frame_into_a_reused_buffer_matches() {
+        let mut data = vec![0u8; 2 * PACKET_BYTES];
+        let header = |frames: u32, first: u32| (frames << 26) | (first << 11);
+        for i in 0..data.len() {
+            data[i] = (i * 37 % 251) as u8;
+        }
+        // Headers and length fields over the pattern, from a clean slate
+        // (`put_bits` only sets bits).
+        data[..128].fill(0);
+        put_bits(&mut data, 0, 32, header(2, 0));
+        put_bits(&mut data, HEADER_BITS, LENGTH_BITS, 400);
+        put_bits(&mut data, HEADER_BITS + 400, LENGTH_BITS, 200);
+
+        let mut scratch = Vec::new();
+        let meta = read_frame_into(&data, HEADER_BITS, &mut scratch).unwrap();
+        let frame = read_frame(&data, HEADER_BITS).unwrap();
+        assert_eq!(scratch, frame.data);
+        assert_eq!(
+            (meta.bits, meta.start, meta.next),
+            (frame.bits, frame.start, frame.next)
+        );
+        let capacity = scratch.capacity();
+        assert!(capacity >= frame.data.len());
+        let meta = read_frame_into(&data, HEADER_BITS + 400, &mut scratch).unwrap();
+        assert_eq!(meta.bits, 200);
+        assert_eq!(scratch.len(), 25);
+        assert_eq!(
+            scratch.capacity(),
+            capacity,
+            "no reallocation for a smaller frame"
+        );
+        assert_eq!(read_frame_into(&data, 3 * PACKET_BITS, &mut scratch), None);
     }
 
     /// The half frame a loud stream carries goes past full scale until the
@@ -1487,7 +1585,9 @@ mod tests {
                 -(input
                     .iter()
                     .enumerate()
-                    .map(|(k, &x)| x as f64 * (std::f64::consts::PI / n as f64 * t * (k as f64 + 0.5)).cos())
+                    .map(|(k, &x)| {
+                        x as f64 * (std::f64::consts::PI / n as f64 * t * (k as f64 + 0.5)).cos()
+                    })
                     .sum::<f64>() as f32)
             })
             .collect()
@@ -1760,15 +1860,34 @@ mod tests {
         pcm.clear();
         decoder.decode(&frame, bits, &mut pcm).unwrap();
         assert_eq!(pcm.len(), FRAME_SAMPLES * 2);
-        let energy = |ch: usize| pcm.iter().skip(ch).step_by(2).map(|&s| i64::from(s).pow(2)).sum::<i64>();
+        let energy = |ch: usize| {
+            pcm.iter()
+                .skip(ch)
+                .step_by(2)
+                .map(|&s| i64::from(s).pow(2))
+                .sum::<i64>()
+        };
         // The two channels carry the same coefficients: the stereo transform
         // (`(l - r, l + r)`) leaves the first silent and doubles the second.
         assert_eq!(energy(0), 0);
         let (got, want) = (energy(1), 1_250_019_378i64);
-        assert!((got - want).abs() <= want / 1000, "energy {got}, pinned {want}");
-        for (i, want) in [(0, -5), (1, 9), (64, -10), (255, 1645), (256, 3816), (511, 12)] {
+        assert!(
+            (got - want).abs() <= want / 1000,
+            "energy {got}, pinned {want}"
+        );
+        for (i, want) in [
+            (0, -5),
+            (1, 9),
+            (64, -10),
+            (255, 1645),
+            (256, 3816),
+            (511, 12),
+        ] {
             let got = pcm[2 * i + 1];
-            assert!((i32::from(got) - want).abs() <= 2, "sample {i}: {got}, pinned {want}");
+            assert!(
+                (i32::from(got) - want).abs() <= 2,
+                "sample {i}: {got}, pinned {want}"
+            );
         }
     }
 

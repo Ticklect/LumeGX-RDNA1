@@ -183,6 +183,32 @@ pub fn run(
     larp_gpu::threadpol::on_health(larp_hle::modules::audio::health);
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
+    // The run before ended in a host GPU failure: device-removed data on for this one, so that a failure
+    // again comes with the commands the card stood in (ka1qux/clancy-larp 90dc05b4).
+    let crashes = temp.with_file_name("crashes.log");
+    if std::env::var_os("LARP_D3D12_DRED").is_none()
+        && let Ok(text) = std::fs::read_to_string(&crashes)
+        && let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        && last_crash_was_gpu_failure(&text, now.as_secs())
+    {
+        larp_gpu::dred_after_crash();
+        println!(
+            "crashes       the last recorded crash was a host GPU failure: detailed device-removed markers are on for this one (LARP_D3D12_DRED=0 turns them off)"
+        );
+    }
+    // The host device, before the title starts and before the crash
+    // reporter is armed: on a card that cannot be one (pre-RDNA1 AMD
+    // has no enhanced barriers) the run ends here with the reason
+    // shown to the player, instead of running headless until copyback
+    // stops it seconds in. After the low-4GiB cushion above, as the
+    // device's making is what the cushion precedes; on a supported
+    // card this is the same device the title would have made first
+    // use of, only earlier.
+    if let Err(why) = larp_gpu::require_host_device() {
+        eprintln!("{why}");
+        show_unsupported_gpu(&why);
+        anyhow::bail!("no usable Direct3D 12 graphics card; the reason is above and in play.log");
+    }
     if let Some(res) = larp_hle::settings::requested_resolution() {
         crate::hooks::ui_pool_for_resolution(
             &hash,
@@ -197,19 +223,6 @@ pub fn run(
     crate::hooks::probe_tile_follows_quality(&hash, image.base());
     crate::hooks::gi_ultra_reflections(&hash, image.base());
     larp_loader::report_crashes();
-    // The run before ended in a host GPU failure: device-removed data on for this one, so that a failure
-    // again comes with the commands the card stood in (ka1qux/clancy-larp 90dc05b4).
-    let crashes = temp.with_file_name("crashes.log");
-    if std::env::var_os("LARP_D3D12_DRED").is_none()
-        && let Ok(text) = std::fs::read_to_string(&crashes)
-        && let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-        && last_crash_was_gpu_failure(&text, now.as_secs())
-    {
-        larp_gpu::dred_after_crash();
-        println!(
-            "crashes       the last run ended in a host GPU failure: device-removed data is on for this one (LARP_D3D12_DRED=0 turns it off)"
-        );
-    }
     larp_loader::log_crashes_to(crashes);
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::runtime::use_console_timers();
@@ -296,6 +309,30 @@ pub fn run(
     println!("title exited with {code}");
     Ok(())
 }
+
+/// Shows why the card cannot run LumeGX in a dialog: the launcher
+/// starts the game with no console window, so stderr alone (play.log)
+/// would leave the player with a game that silently never opens.
+/// `LARP_NO_DIALOG=1` keeps it to the log, for scripted runs.
+#[cfg(windows)]
+fn show_unsupported_gpu(why: &str) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW};
+    if std::env::var("LARP_NO_DIALOG").is_ok_and(|v| v.trim() == "1") {
+        return;
+    }
+    let wide = |text: &str| std::ffi::OsStr::new(text).encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let text = wide(why);
+    let caption = wide("LumeGX — graphics card not supported");
+    // SAFETY: both strings are NUL-terminated and outlive the call; no
+    // owner window, as the game's window does not exist yet.
+    unsafe {
+        MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+    }
+}
+
+#[cfg(not(windows))]
+fn show_unsupported_gpu(_why: &str) {}
 
 /// The title's calls into the console's ray-tracing structure builder
 /// (`XboxBvhBuilder.dll`) go to `larp_gpu::bvh`, which answers the prebuild with the host's
@@ -836,7 +873,7 @@ fn last_crash_was_gpu_failure(text: &str, now: u64) -> bool {
         .and_then(|rest| rest.split(',').next())
         .and_then(|n| n.trim().parse::<u64>().ok());
     let failure = lines.get(at + 1).is_some_and(|l| l.contains("host GPU failure"));
-    failure && when.is_some_and(|t| now.saturating_sub(t) <= 3 * 24 * 3600)
+    failure && when.is_some_and(|t| now.checked_sub(t).is_some_and(|age| age <= 3 * 24 * 3600))
 }
 
 #[cfg(test)]
@@ -856,6 +893,7 @@ larp: unhandled exception 0x80000003 at larp-image.dll+0x1330a44
     fn only_a_recent_gpu_failure_as_the_last_entry_counts() {
         let now = 1796682035 + 3600;
         assert!(last_crash_was_gpu_failure(GPU, now));
+        assert!(!last_crash_was_gpu_failure(GPU, 1796682034), "future timestamp");
         // An exception of the title after it: the last entry is not a GPU failure.
         assert!(!last_crash_was_gpu_failure(&format!("{GPU}{TITLE}"), 1796690291 + 60));
         // Older than three days.

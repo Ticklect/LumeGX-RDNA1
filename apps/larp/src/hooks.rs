@@ -100,11 +100,29 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
             return;
         }
     }
+    // A fence that never reaches its value stands here for ever in 25 ms
+    // slices — the signal held behind a queue wait, a removed device,
+    // a value nothing signals — and used to say nothing at all, so a
+    // title stopped in its own fence wait was indistinguishable from
+    // one stopped anywhere else. Said at 10 s and each doubling; the
+    // wait itself is unchanged (going on without the fence would be
+    // the title reading work the card has not done).
+    let waiting = std::time::Instant::now();
+    let mut next_say = std::time::Duration::from_secs(10);
     loop {
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
         let woken = unsafe {
             larp_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, FENCE_WAIT_TIMEOUT_MS)
         };
+        if waiting.elapsed() >= next_say {
+            tracing::warn!(
+                expected,
+                observed,
+                s = waiting.elapsed().as_secs(),
+                "hook: a title fence wait has not ended; its signal may be held behind a queue wait or the device removed"
+            );
+            next_say *= 2;
+        }
         observed = value.load(Ordering::Acquire);
         if observed == u64::MAX {
             return fallback();
@@ -2557,41 +2575,58 @@ static ORIG_VEHICLE_PARKED_DENSITY: AtomicUsize = AtomicUsize::new(0);
 static HOOK_CROWD_CAP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
 static HOOK_CROWD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
 static HOOK_TRAFFIC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
+/// The title's own density values, recorded by the detours before scaling
+/// (NaN until first called), so the log and F10 can show effective against
+/// title instead of a bare percentage of an unseen number.
+static SEEN_PED_DESIRED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(f32::NAN.to_bits());
+static SEEN_PED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(f32::NAN.to_bits());
+static SEEN_PED_SCENARIO: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(f32::NAN.to_bits());
+static SEEN_VEHICLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(f32::NAN.to_bits());
+static SEEN_VEHICLE_PARKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(f32::NAN.to_bits());
 
 macro_rules! pop_density_hook {
-    ($name:ident, $orig:ident, $scale:ident) => {
+    ($name:ident, $orig:ident, $scale:ident, $seen:ident) => {
         #[unsafe(naked)]
         extern "C" fn $name() {
             core::arch::naked_asm!(
                 "pushfq",
                 "sub rsp, 0x20",
                 "call qword ptr [rip + {orig}]",
+                // Record the title's value before scaling it: one store,
+                // no register or flag touched (pushfq already covers flags).
+                "movss dword ptr [rip + {seen}], xmm0",
                 "vmulss xmm0, xmm0, dword ptr [rip + {scale}]",
                 "add rsp, 0x20",
                 "popfq",
                 "ret",
                 orig = sym $orig,
                 scale = sym $scale,
+                seen = sym $seen,
             )
         }
     };
 }
 
-pop_density_hook!(ped_desired_scale_hook, ORIG_PED_DESIRED_SCALE, HOOK_CROWD_CAP);
-pop_density_hook!(ped_density_hook, ORIG_PED_DENSITY, HOOK_CROWD);
-pop_density_hook!(ped_scenario_density_hook, ORIG_PED_SCENARIO_DENSITY, HOOK_CROWD);
-pop_density_hook!(vehicle_density_hook, ORIG_VEHICLE_DENSITY, HOOK_TRAFFIC);
-pop_density_hook!(vehicle_parked_density_hook, ORIG_VEHICLE_PARKED_DENSITY, HOOK_TRAFFIC);
+pop_density_hook!(ped_desired_scale_hook, ORIG_PED_DESIRED_SCALE, HOOK_CROWD_CAP, SEEN_PED_DESIRED);
+pop_density_hook!(ped_density_hook, ORIG_PED_DENSITY, HOOK_CROWD, SEEN_PED);
+pop_density_hook!(ped_scenario_density_hook, ORIG_PED_SCENARIO_DENSITY, HOOK_CROWD, SEEN_PED_SCENARIO);
+pop_density_hook!(vehicle_density_hook, ORIG_VEHICLE_DENSITY, HOOK_TRAFFIC, SEEN_VEHICLE);
+pop_density_hook!(vehicle_parked_density_hook, ORIG_VEHICLE_PARKED_DENSITY, HOOK_TRAFFIC, SEEN_VEHICLE_PARKED);
 
 /// Detours the title's population density getters in the image at `base` so
 /// the crowd and traffic density sliders adjust ambient spawns live.
 pub fn population(blake3_hex: &str, base: usize) {
     let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.population.as_ref()) else {
         tracing::warn!("hook: none for this build (population): crowd/traffic sliders do nothing");
-        larp_hle::population::mark_hooked(false);
+        larp_hle::population::mark_hooked_mask(0);
         return;
     };
-    larp_hle::population::set_hook_targets(&HOOK_CROWD_CAP, &HOOK_CROWD, &HOOK_TRAFFIC);
+    larp_hle::population::set_hook_targets(
+        &HOOK_CROWD_CAP,
+        &HOOK_CROWD,
+        &HOOK_TRAFFIC,
+        [&SEEN_PED_DESIRED, &SEEN_PED, &SEEN_PED_SCENARIO, &SEEN_VEHICLE, &SEEN_VEHICLE_PARKED],
+    );
     let specs: [(&str, &larp_game::hooks::Function, usize, &AtomicUsize); 5] = [
         ("ped desired scale", &p.ped_desired_scale, ped_desired_scale_hook as *const () as usize, &ORIG_PED_DESIRED_SCALE),
         ("ped density", &p.ped_density, ped_density_hook as *const () as usize, &ORIG_PED_DENSITY),
@@ -2599,18 +2634,23 @@ pub fn population(blake3_hex: &str, base: usize) {
         ("vehicle density", &p.vehicle_density, vehicle_density_hook as *const () as usize, &ORIG_VEHICLE_DENSITY),
         ("vehicle parked density", &p.vehicle_parked_density, vehicle_parked_density_hook as *const () as usize, &ORIG_VEHICLE_PARKED_DENSITY),
     ];
-    let mut ok = true;
-    for (name, f, hook, slot) in specs {
+    let mut placed: u8 = 0;
+    for (i, (name, f, hook, slot)) in specs.into_iter().enumerate() {
         // SAFETY: exact verified prologues in mapped image `base` before title execution starts.
         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, slot) } {
-            Ok(()) => tracing::debug!("hook: {name} at title+{:#x}", f.rva),
+            Ok(()) => {
+                placed |= 1 << i;
+                tracing::debug!("hook: {name} at title+{:#x}", f.rva);
+            }
             Err(e) => {
-                ok = false;
-                tracing::warn!("hook: {name} at title+{:#x} not placed: {e}", f.rva);
+                tracing::warn!(
+                    "hook: {name} at title+{:#x} not placed: {e}; that density stays at the title's value",
+                    f.rva
+                );
             }
         }
     }
-    larp_hle::population::mark_hooked(ok);
+    larp_hle::population::mark_hooked_mask(placed);
 }
 
 /// The image's base and the shadow choice's table, for [`local_shadows_task`].

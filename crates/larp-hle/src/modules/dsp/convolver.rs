@@ -419,6 +419,13 @@ impl Convolver {
         })
     }
 
+    /// A stream with no nonzero partition always produces +0.0; the response
+    /// is immutable and already uses the baseline clean() and marker rules.
+    /// Called only at activation: do not put another branch in the audible path.
+    pub(super) fn silent(&self) -> bool {
+        self.response.0.iter().all(Option::is_none)
+    }
+
     /// Partitions of the response.
     pub(super) fn partitions(&self) -> usize {
         self.response.0.len()

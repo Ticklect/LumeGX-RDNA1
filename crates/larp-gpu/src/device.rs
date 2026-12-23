@@ -150,6 +150,18 @@ pub extern "system" fn create(
     if out.is_null() {
         return S_FALSE;
     }
+    // No host device, no device: handing the title one anyway ran it
+    // headless (lists submitted to nothing) until copyback stopped it
+    // with no hint the card was the problem. A run is gated before
+    // the title starts (`larp_gpu::require_host_device`); this is the
+    // backstop for any other way in, and answers as D3D12 does when
+    // no feature level is supported.
+    if let Err(why) = crate::host::require_host_device() {
+        tracing::error!("device: refused, no host device: {why}");
+        // SAFETY: `out` is the title's, checked non-null above.
+        unsafe { *out = std::ptr::null() };
+        return UNSUPPORTED;
+    }
     if *iid == LEVEL_IIDS[8] {
         NEWER.store(true, std::sync::atomic::Ordering::Relaxed);
     }

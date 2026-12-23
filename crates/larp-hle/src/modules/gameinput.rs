@@ -217,7 +217,37 @@ const DEVICES: usize = PADS + 2;
 
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 32;
+/// The poll period while anything is happening. The poll thread runs
+/// time-critical, so each poll preempts whatever is running -- the mixer
+/// and the XMA decoder included -- and scanning 244 virtual keys is most
+/// of its work. While nothing has happened for a while it backs off
+/// ([`poll_interval`]): the first press after an idle stretch is seen at
+/// most one idle interval late, then the period is [`POLL`] again.
 const POLL: Duration = Duration::from_millis(8);
+
+/// How long to wait before the next poll after `idle_polls` consecutive
+/// polls that saw no activity (no key, no pressed or changing pad, no
+/// mouse-driven pad, no device event). About a second of idleness
+/// doubles the period, a few seconds more doubles it again, capped at
+/// 32 ms: wakeups and keyboard scans fall to a quarter while the title
+/// sits untouched, and a press is never more than 32 ms from being seen
+/// (under half a frame at the title's usual rate). Any activity resets
+/// the streak. `LARP_INPUT_IDLE_POLL=0` keeps the fixed period, for an
+/// input-latency A/B.
+fn poll_interval(idle_polls: u32, backoff: bool) -> Duration {
+    if !backoff || idle_polls < 125 {
+        POLL
+    } else if idle_polls < 375 {
+        Duration::from_millis(16)
+    } else {
+        Duration::from_millis(32)
+    }
+}
+
+fn idle_backoff() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_INPUT_IDLE_POLL").is_ok_and(|v| v.trim() == "0"))
+}
 
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
@@ -391,6 +421,11 @@ trait Source: Send {
     fn pad(&mut self, slot: usize) -> Option<PadState>;
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
+    /// [`Source::keys`] into a reused buffer, so a poll that finds the
+    /// same keys as the last allocates nothing.
+    fn keys_into(&mut self, out: &mut Vec<KeyState>) {
+        *out = self.keys();
+    }
     /// What sets a pad's motor speeds on the host (slot; low frequency,
     /// left; high frequency, right). Apart from the source: the host's call
     /// can block, and must not hold up the readings.
@@ -441,7 +476,7 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
 
 /// The performance panel's key, F9 (`larp_gpu::overlay::perf`): each
 /// press shows or hides it. The title is not given the key.
-fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+fn perf_key(keys: &mut Vec<KeyState>) {
     const F9: u8 = 0x78;
     static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let held = keys.iter().any(|k| k.virtual_key == F9);
@@ -449,7 +484,6 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
         larp_gpu::overlay::perf::toggle();
     }
     keys.retain(|k| k.virtual_key != F9);
-    keys
 }
 
 /// Diagnostics: F7 captures the next frame with its targets
@@ -457,9 +491,10 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 /// (`larp_gpu::passrec`), starts or stops its continuous recording. The
 /// title is not given a key taken here.
 #[cfg(feature = "diagnostics")]
-fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+fn record_keys(keys: &mut Vec<KeyState>) {
     const KEYS: [u8; 2] = [0x76, 0x77];
-    static HELD: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
+    static HELD: [std::sync::atomic::AtomicBool; 2] =
+        [const { std::sync::atomic::AtomicBool::new(false) }; 2];
     let taken = [true, larp_gpu::passrec::on()];
     for (i, key) in KEYS.into_iter().enumerate() {
         if !taken[i] {
@@ -474,8 +509,12 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
             }
         }
     }
-    keys.retain(|k| !KEYS.iter().zip(taken).any(|(&key, taken)| taken && k.virtual_key == key));
-    keys
+    keys.retain(|k| {
+        !KEYS
+            .iter()
+            .zip(taken)
+            .any(|(&key, taken)| taken && k.virtual_key == key)
+    });
 }
 
 /// Extracts the settings-menu action bitmask, digital gamepad button bitmask
@@ -848,6 +887,8 @@ pub struct Hub {
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
+    /// The poll's key buffer, reused between polls.
+    keys_scratch: Mutex<Vec<KeyState>>,
 }
 
 fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -887,6 +928,7 @@ impl Hub {
                 running: Vec::new(),
             }),
             returned: Condvar::new(),
+            keys_scratch: Mutex::new(Vec::new()),
         }));
         // SAFETY: just allocated and never freed; nothing else sees it yet.
         unsafe {
@@ -904,34 +946,62 @@ impl Hub {
         larp_gpu::on_every_report(stats::report);
         larp_gpu::queue::on_present(stats::presented);
         hub.poll();
+        // Both threads run to a deadline rather than sleep-then-work, so
+        // the poll's own work does not drift the period, and both back
+        // off while idle ([`poll_interval`]).
         std::thread::spawn(move || {
             larp_gpu::threadpol::name("gameinput: poll");
             super::placement::title_thread();
             host::above_the_title();
+            let mut idle = 0u32;
+            let mut next = Instant::now() + POLL;
             loop {
-                std::thread::sleep(POLL);
-                hub.poll();
+                std::thread::sleep(next.saturating_duration_since(Instant::now()));
+                idle = if hub.poll() {
+                    0
+                } else {
+                    idle.saturating_add(1)
+                };
+                next += poll_interval(idle, idle_backoff());
+                let now = Instant::now();
+                if next < now {
+                    next = now + POLL;
+                }
             }
         });
         std::thread::spawn(move || {
             larp_gpu::threadpol::name("gameinput: rumble");
+            let mut idle = 0u32;
+            let mut next = Instant::now() + POLL;
             loop {
-                std::thread::sleep(POLL);
-                hub.rumble();
+                std::thread::sleep(next.saturating_duration_since(Instant::now()));
+                idle = if hub.rumble() {
+                    0
+                } else {
+                    idle.saturating_add(1)
+                };
+                next += poll_interval(idle, idle_backoff());
+                let now = Instant::now();
+                if next < now {
+                    next = now + POLL;
+                }
             }
         });
         hub
     }
 
     /// Sets on the host the motor levels the title asked for since the last
-    /// time, the newest per pad.
-    fn rumble(&self) {
+    /// time, the newest per pad. Whether any were set.
+    fn rumble(&self) -> bool {
+        let mut set = false;
         for (slot, wanted) in self.rumble.iter().enumerate() {
             let wanted = wanted.swap(0, Ordering::Relaxed);
             if wanted & RUMBLE_SET != 0 {
                 (lock(&self.rumbler))(slot, (wanted >> 16) as u16, wanted as u16);
+                set = true;
             }
         }
+        set
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -939,9 +1009,11 @@ impl Hub {
     }
 
     /// Reads the host once; device callbacks run on the calling thread.
-    fn poll(&self) {
+    /// Whether the poll saw activity, for the idle backoff.
+    fn poll(&self) -> bool {
         stats::poll_begins();
-        let (pads, keys) = {
+        let mut keys = std::mem::take(&mut *lock(&self.keys_scratch));
+        let pads = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
@@ -955,19 +1027,21 @@ impl Hub {
                 }
             }
             let typed = Instant::now();
-            let keys = source.keys();
+            source.keys_into(&mut keys);
             stats::poll_host(wait, typed.elapsed());
-            (pads, keys)
+            pads
         };
         #[cfg(feature = "diagnostics")]
-        let keys = record_keys(keys);
-        let keys = perf_key(keys);
+        record_keys(&mut keys);
+        perf_key(&mut keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
-        let events = self.state().poll(&self.devices, pads, keys, blocked);
+        let (events, activity) = self.state().poll(&self.devices, pads, &keys, blocked);
         stats::polled();
+        *lock(&self.keys_scratch) = keys;
         self.deliver(events);
+        activity
     }
 
     /// Runs callbacks, never under our lock: they call back into us. One
@@ -1006,19 +1080,26 @@ impl Hub {
 }
 
 impl State {
+    /// One poll's readings and device events, and whether anything was
+    /// happening (a key held, a pad pressed or changing, the mouse
+    /// driving the stand-in pad, a device event) for the idle backoff.
     fn poll(
         &mut self,
         devices: &[Device; DEVICES],
         mut pads: [Option<PadState>; PADS],
-        mut keys: Vec<KeyState>,
+        keys: &[KeyState],
         blocked: bool,
-    ) -> Vec<Event> {
+    ) -> (Vec<Event>, bool) {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
+        // Activity is judged on the raw input, before blocking: keys held
+        // to drive the settings menu must keep the poll at full rate even
+        // though the title is not given them.
+        let mut activity = !keys.is_empty() || pads.iter().flatten().any(PadState::pressed);
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
-            keys.clear();
         }
+        let keys: &[KeyState] = if blocked { &[] } else { keys };
         let any_pad = pads.iter().any(Option::is_some);
         let mapped = !blocked && maps_keys();
         if std::mem::replace(&mut self.mapped, mapped) != mapped {
@@ -1030,12 +1111,15 @@ impl State {
         // always press the pad, a host pad or not; the built-in mouse and
         // keyboard (`mouse`) then sees no window message and captures nothing.
         let typed = if mnk::enabled() && !blocked {
-            mnk::pad(&keys)
+            mnk::pad(keys)
         } else if mapped {
-            fallback(&keys)
+            fallback(keys)
         } else {
             PadState::default()
         };
+        // Mouse motion alone drives the stand-in pad with no key held;
+        // it must keep the poll at full rate while it lasts.
+        activity |= typed.pressed();
         // Every press typed is kept for the title's reads, the mouse taken or not (menus), with
         // either mouse and keyboard.
         let typing = mapped || mnk::enabled() && !blocked;
@@ -1048,14 +1132,29 @@ impl State {
             // start screen) never heard the keyboard.
             let keys = self.taps[slot].poll(typed, typing && pad.is_some(), now);
             let pad = pad.map(|p| with_keys(p, &keys));
-            self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
+            activity |= self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
-        events
+        // The keyboard's reading is only allocated when the keys changed;
+        // an unchanged poll reuses the reading already in the history.
+        let unchanged = self.slots[KEYBOARD].connected
+            && self.slots[KEYBOARD]
+                .history
+                .back()
+                .is_some_and(|r| matches!(&r.value, Value::Keys(old) if old.as_slice() == keys));
+        if !unchanged {
+            activity |= self.update(
+                devices,
+                KEYBOARD,
+                Some(Value::Keys(keys.to_vec())),
+                now,
+                &mut events,
+            );
+        }
+        (events, activity)
     }
 
     /// Records a device's state: a reading when it changed, callbacks when
-    /// the device came or went.
+    /// the device came or went. Whether anything changed.
     fn update(
         &mut self,
         devices: &[Device; DEVICES],
@@ -1063,13 +1162,15 @@ impl State {
         value: Option<Value>,
         now: u64,
         events: &mut Vec<Event>,
-    ) {
+    ) -> bool {
         let slot = &mut self.slots[index];
         let was = slot.connected;
         slot.connected = value.is_some();
+        let mut changed = was != slot.connected;
         if let Some(value) = value
             && (!was || slot.history.back().is_none_or(|r| r.value != value))
         {
+            changed = true;
             slot.sequence += 1;
             if let Value::Pad(pad) = &value {
                 stats::changed(index, slot.sequence, now, pad);
@@ -1100,6 +1201,7 @@ impl State {
                     .map(|r| r.event(index, now, current, previous)),
             );
         }
+        changed
     }
 }
 
@@ -1704,7 +1806,7 @@ mod host {
 
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
+        GetAsyncKeyState, GetKeyboardLayout, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
         XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
@@ -1856,6 +1958,10 @@ mod host {
             keys()
         }
 
+        fn keys_into(&mut self, out: &mut Vec<KeyState>) {
+            keys_into(out);
+        }
+
         fn rumbler(&self) -> Rumbler {
             Box::new(|slot, low, high| {
                 let ps_id = PS_SLOT_IDS[slot].load(Ordering::Relaxed);
@@ -1892,20 +1998,64 @@ mod host {
 
     /// Keys held down while our process has focus, none without it.
     pub(super) fn keys() -> Vec<KeyState> {
+        let mut out = Vec::new();
+        keys_into(&mut out);
+        out
+    }
+
+    /// [`keys`] into a reused buffer. The scan itself stays
+    /// `GetAsyncKeyState` per virtual key: its pressed-since-last-call
+    /// bit is what catches a tap shorter than the poll period (and, with
+    /// the idle backoff, shorter than 32 ms), which a
+    /// `GetKeyboardState` snapshot would not promise. What is cached is
+    /// the scan-code mapping, previously a `MapVirtualKeyW` call per
+    /// held key per poll.
+    pub(super) fn keys_into(out: &mut Vec<KeyState>) {
+        out.clear();
         // Whether the poll before had the focus: a press Windows remembers from before that was
         // another window's.
         static FOLLOWED: AtomicBool = AtomicBool::new(false);
         if !focused() {
             FOLLOWED.store(false, Ordering::Relaxed);
-            return Vec::new();
+            return;
         }
         let followed = FOLLOWED.swap(true, Ordering::Relaxed);
+        let codes = scan_codes();
         // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).
-        let held = (0x08..=0xFE_u8)
-            .filter(|vk| !(0x10..=0x12).contains(vk))
-            // SAFETY: plain queries.
-            .filter(|&vk| pressed(unsafe { GetAsyncKeyState(i32::from(vk)) }, followed));
-        key_states(held)
+        for vk in (0x08..=0xFE_u8).filter(|vk| !(0x10..=0x12).contains(vk)) {
+            // SAFETY: plain query.
+            if pressed(unsafe { GetAsyncKeyState(i32::from(vk)) }, followed) {
+                out.push(KeyState {
+                    scan_code: codes[usize::from(vk)],
+                    virtual_key: vk,
+                    // shortcut: no characters (code point 0);
+                    // the title reads scan codes and virtual keys only.
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    /// Virtual key to scan code for the calling thread's keyboard
+    /// layout, built once and rebuilt when the layout changes.
+    fn scan_codes() -> [u32; 256] {
+        thread_local! {
+            static CACHE: std::cell::Cell<Option<(usize, [u32; 256])>> =
+                const { std::cell::Cell::new(None) };
+        }
+        // SAFETY: plain query of the calling thread's layout.
+        let layout = unsafe { GetKeyboardLayout(0) } as usize;
+        CACHE.with(|cache| match cache.get() {
+            Some((cached, codes)) if cached == layout => codes,
+            _ => {
+                let codes = std::array::from_fn(|vk| {
+                    // SAFETY: plain query.
+                    unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC_EX) }
+                });
+                cache.set(Some((layout, codes)));
+                codes
+            }
+        })
     }
 
     /// Whether a poll takes a key as down, from `GetAsyncKeyState`'s answer: down now, or
@@ -1935,9 +2085,26 @@ mod host {
         fn a_key_tapped_between_two_polls_is_down_for_one() {
             const DOWN: i16 = i16::MIN;
             assert!(pressed(DOWN, false) && pressed(DOWN | 1, true));
-            assert!(pressed(1, true), "pressed and up again since the poll before");
-            assert!(!pressed(1, false), "pressed before the window had the focus");
+            assert!(
+                pressed(1, true),
+                "pressed and up again since the poll before"
+            );
+            assert!(
+                !pressed(1, false),
+                "pressed before the window had the focus"
+            );
             assert!(!pressed(0, true));
+        }
+
+        #[test]
+        fn the_poll_backs_off_only_after_sustained_idleness() {
+            assert_eq!(poll_interval(0, true), POLL);
+            assert_eq!(poll_interval(124, true), POLL);
+            assert_eq!(poll_interval(125, true), Duration::from_millis(16));
+            assert_eq!(poll_interval(374, true), Duration::from_millis(16));
+            assert_eq!(poll_interval(375, true), Duration::from_millis(32));
+            assert_eq!(poll_interval(100_000, true), Duration::from_millis(32));
+            assert_eq!(poll_interval(100_000, false), POLL, "backoff disabled");
         }
 
         #[test]
@@ -1953,12 +2120,10 @@ mod host {
     }
 
     fn key_states(held: impl Iterator<Item = u8>) -> Vec<KeyState> {
+        let codes = scan_codes();
         held.map(|vk| KeyState {
-            // SAFETY: plain query.
-            scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
+            scan_code: codes[usize::from(vk)],
             virtual_key: vk,
-            // shortcut: no characters (code point 0);
-            // the title reads scan codes and virtual keys only.
             ..Default::default()
         })
         .collect()

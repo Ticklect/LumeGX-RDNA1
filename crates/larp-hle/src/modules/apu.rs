@@ -153,6 +153,14 @@ pub struct Connection {
 struct State {
     /// Commands whose results are not yet dequeued, per stream.
     queued: Vec<u32>,
+    /// The decoder thread each stream's commands go to, chosen when its
+    /// first command is queued and kept for the connection's life: a
+    /// stream's commands must run in order on one thread, and choosing
+    /// again after a deactivate could let a later activate overtake it
+    /// on another thread. `None` until first queued (or with no threads).
+    thread: Vec<Option<usize>>,
+    /// Streams assigned to each decoder thread, for choosing the next.
+    assigned: Vec<usize>,
     /// One per command not yet dequeued, in the order of the commands.
     results: VecDeque<Slot>,
     /// How many at the front of `results` are there to be taken.
@@ -216,33 +224,46 @@ unsafe impl Send for Job {}
 /// milliseconds to finish: decoded there they take a large part of it (up to 415 ms of a second
 /// on a Xeon E5-2680 v4, clancy-larp's measurement; the idea of the threads is ReVIctory's).
 /// Below the highest priority they were kept from a small processor by the frame's own threads,
-/// and the sound crackled (vodka 0.5.1).
+/// and the sound crackled (vodka 0.5.1). That history is why this change does not demote them
+/// or cut their count: the count comes from the audio budget
+/// (`larp_gpu::threadpol::audio_budget`, the same 2-4 by usable processors as before, now
+/// counted in the recorder room beside the XMA decoder) and their priority stays highest.
+/// Any demotion is an A/B with underrun counting, never a blind change.
 fn decoders() -> &'static [Sender<Job>] {
     static THREADS: OnceLock<Vec<Sender<Job>>> = OnceLock::new();
     THREADS.get_or_init(|| {
         if std::env::var("LARP_OPUS_THREADS").is_ok_and(|v| v.trim() == "0") {
-            tracing::info!("audio decoder: packets are decoded in the title's calls (LARP_OPUS_THREADS=0)");
+            tracing::info!(
+                "audio decoder: packets are decoded in the title's calls (LARP_OPUS_THREADS=0)"
+            );
             return Vec::new();
         }
-        let count = (std::thread::available_parallelism().map_or(8, |n| n.get()) / 4).clamp(2, 4);
+        let count = larp_gpu::threadpol::audio_budget().opus_threads;
         let threads: Vec<_> = (0..count).filter_map(decoder).collect();
-        tracing::info!(threads = threads.len(), "audio decoder: packets are decoded on threads of ours");
+        tracing::info!(
+            threads = threads.len(),
+            "audio decoder: packets are decoded on threads of ours"
+        );
         threads
     })
 }
 
 fn decoder(i: usize) -> Option<Sender<Job>> {
     let (send, jobs) = channel::<Job>();
-    let started = std::thread::Builder::new().name(format!("larp-opus-{i}")).spawn(move || {
-        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
-        // SAFETY: this thread's own pseudo handle.
-        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
-        larp_gpu::threadpol::tag(larp_gpu::threadpol::Role::Audio);
-        let _flushed = super::audio::Flushed::new();
-        for job in jobs {
-            finish(&job);
-        }
-    });
+    let started = std::thread::Builder::new()
+        .name(format!("larp-opus-{i}"))
+        .spawn(move || {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+            };
+            // SAFETY: this thread's own pseudo handle.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+            larp_gpu::threadpol::tag(larp_gpu::threadpol::Role::Opus);
+            let _flushed = super::audio::Flushed::new();
+            for job in jobs {
+                finish(&job, Some(i));
+            }
+        });
     match started {
         Ok(_) => Some(send),
         Err(e) => {
@@ -254,10 +275,10 @@ fn decoder(i: usize) -> Option<Sender<Job>> {
 
 /// Runs a command, gives out its result and wakes the title if it is to be. Ends with the
 /// command counted off: nothing of the connection is touched after.
-fn finish(job: &Job) {
+fn finish(job: &Job, thread: Option<usize>) {
     // SAFETY: see `Job`.
     let connection = unsafe { &*job.connection };
-    let result = execute(connection, &job.id, &job.command);
+    let result = execute(connection, &job.id, &job.command, thread);
     let wake = lock(connection).done(job.n, result);
     // Not under the lock: the thread woken takes it at once.
     if wake && !connection.event.is_null() {
@@ -267,15 +288,47 @@ fn finish(job: &Job) {
     connection.running.fetch_sub(1, Ordering::Release);
 }
 
+/// The decoder thread with the fewest streams assigned to it; the first
+/// such thread, so streams queued in order spread round-robin as the old
+/// modulo spread them, and only clustered stream numbers differ.
+fn choose_thread(assigned: &[usize]) -> usize {
+    assigned
+        .iter()
+        .enumerate()
+        .min_by_key(|&(_, &count)| count)
+        .map_or(0, |(thread, _)| thread)
+}
+
 /// Packets decoded, the microseconds they took, the longest, and the times the title asked for a
 /// result still being made, since the last [`take_counts`].
 static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// The same first three counts per decoder thread (at most four, the
+/// budget's cap), so an imbalance between threads is visible in the
+/// health line instead of hidden in the total.
+static THREAD_COUNTS: [[AtomicU64; 3]; 4] = [const { [const { AtomicU64::new(0) }; 3] }; 4];
+
 /// The decoder's counts since the last call: packets, milliseconds in them, the longest in
 /// milliseconds, and the times the title came too early for a result.
 pub(super) fn take_counts() -> (u64, f64, f64, u64) {
-    let [packets, micros, longest, early] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let [packets, micros, longest, early] =
+        std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     (packets, micros as f64 / 1e3, longest as f64 / 1e3, early)
+}
+
+/// Per-thread packet counts and decode milliseconds since the last call,
+/// for the health line: `(packets, ms)` per thread that decoded any.
+pub(super) fn take_thread_counts() -> Vec<(u64, f64)> {
+    THREAD_COUNTS
+        .iter()
+        .map(|counts| {
+            let packets = counts[0].swap(0, Ordering::Relaxed);
+            let micros = counts[1].swap(0, Ordering::Relaxed);
+            counts[2].swap(0, Ordering::Relaxed);
+            (packets, micros as f64 / 1e3)
+        })
+        .filter(|&(packets, _)| packets > 0)
+        .collect()
 }
 
 fn lock(c: &Connection) -> std::sync::MutexGuard<'_, State> {
@@ -347,6 +400,8 @@ pub extern "system" fn XApuConnect(
         running: AtomicU32::new(0),
         state: Mutex::new(State {
             queued: vec![0; streams],
+            thread: vec![None; streams],
+            assigned: Vec::new(),
             results: VecDeque::new(),
             ready: 0,
             commands: 0,
@@ -426,28 +481,61 @@ pub extern "system" fn XApuEnqueueCommand(
     let n = state.commands;
     state.queued[stream] += 1;
     state.commands = n.wrapping_add(1);
-    state.results.push_back(Slot { result: None, signal: id.options & SIGNAL != 0 });
+    state.results.push_back(Slot {
+        result: None,
+        signal: id.options & SIGNAL != 0,
+    });
     if !total.is_null() {
         // SAFETY: optional out parameter.
         unsafe { total.write(state.commands) };
     }
     connection.running.fetch_add(1, Ordering::Relaxed);
-    let job = Job { connection: std::ptr::from_ref(connection), id, command, n };
+    let job = Job {
+        connection: std::ptr::from_ref(connection),
+        id,
+        command,
+        n,
+    };
     // All of a stream's commands go to one thread, sent under the queue's lock: they run in the
-    // order they were queued.
-    let left = match threads.get(stream % threads.len().max(1)) {
+    // order they were queued. Which thread is the least loaded when the
+    // stream is first queued, not `stream % threads`: streams 0, 2, 4 on
+    // two threads all landed on thread 0 under the modulo, leaving one
+    // highest-priority thread with a long queue while the other idled,
+    // and results must still come out in command order.
+    let assigned = if threads.is_empty() {
+        None
+    } else {
+        if state.assigned.len() != threads.len() {
+            state.assigned.resize(threads.len(), 0);
+        }
+        Some(match state.thread[stream] {
+            Some(thread) => thread,
+            None => {
+                let chosen = choose_thread(&state.assigned);
+                state.assigned[chosen] += 1;
+                state.thread[stream] = Some(chosen);
+                chosen
+            }
+        })
+    };
+    let left = match assigned.and_then(|t| threads.get(t)) {
         Some(thread) => thread.send(job).err().map(|e| e.0),
         None => Some(job),
     };
     drop(state);
     if let Some(job) = left {
-        finish(&job);
+        finish(&job, assigned);
     }
     S_OK
 }
 
 /// Runs one command on its stream; its result.
-fn execute(connection: &Connection, id: &CommandId, command: &Command) -> ApuResult {
+fn execute(
+    connection: &Connection,
+    id: &CommandId,
+    command: &Command,
+    thread: Option<usize>,
+) -> ApuResult {
     thread_local! {
         /// Room for a packet's frames, kept from one to the next.
         static PCM: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -507,6 +595,11 @@ fn execute(connection: &Connection, id: &CommandId, command: &Command) -> ApuRes
             COUNTS[0].fetch_add(1, Ordering::Relaxed);
             COUNTS[1].fetch_add(micros, Ordering::Relaxed);
             COUNTS[2].fetch_max(micros, Ordering::Relaxed);
+            if let Some(thread) = thread.filter(|&t| t < THREAD_COUNTS.len()) {
+                THREAD_COUNTS[thread][0].fetch_add(1, Ordering::Relaxed);
+                THREAD_COUNTS[thread][1].fetch_add(micros, Ordering::Relaxed);
+                THREAD_COUNTS[thread][2].fetch_max(micros, Ordering::Relaxed);
+            }
             #[cfg(feature = "diagnostics")]
             opus_log(connection, stream, Some(result.frames));
         }
@@ -641,16 +734,42 @@ impl Stream {
         let deinterleaved = connection.options & DEINTERLEAVED_OUTPUT != 0 && channels == 2;
         let ready = converter.output.len() / channels;
         let flush = command.id.options & FLUSH != 0;
-        let mut give = if ready >= chunk { chunk } else if flush { ready } else { 0 };
+        let mut give = if ready >= chunk {
+            chunk
+        } else if flush {
+            ready
+        } else {
+            0
+        };
         // Room: a deinterleaved output has its second channel at `chunk`.
         let room = output_length as usize / 4;
-        give = give.min(if deinterleaved { room.saturating_sub(chunk).min(chunk) } else { room / channels });
+        give = give.min(if deinterleaved {
+            room.saturating_sub(chunk).min(chunk)
+        } else {
+            room / channels
+        });
         // SAFETY: inside the title's output buffer of `output_length` bytes
         // (checked against `room` above), written as bytes: it need not be
         // aligned.
-        let write = |at: usize, v: f32| unsafe { output.add(at * 4).cast::<[u8; 4]>().write_unaligned(v.to_le_bytes()) };
-        for (i, v) in converter.output.drain(..give * channels).enumerate() {
-            write(if deinterleaved { i / 2 + (i % 2) * chunk } else { i }, v);
+        let write = |at: usize, v: f32| unsafe {
+            output
+                .add(at * 4)
+                .cast::<[u8; 4]>()
+                .write_unaligned(v.to_le_bytes())
+        };
+        if deinterleaved {
+            // Stereo frames split into two channel planes of `chunk`.
+            let mut frame = 0;
+            let mut samples = converter.output.drain(..give * channels);
+            while let (Some(left), Some(right)) = (samples.next(), samples.next()) {
+                write(frame, left);
+                write(frame + chunk, right);
+                frame += 1;
+            }
+        } else {
+            for (i, v) in converter.output.drain(..give * channels).enumerate() {
+                write(i, v);
+            }
         }
         let left = converter.output.len() / channels;
         result.frames = give as u32;
@@ -884,15 +1003,39 @@ mod tests {
     }
 
     #[test]
+    fn streams_go_to_the_least_loaded_decoder_thread() {
+        // Streams queued in order spread round-robin, as the modulo did.
+        let mut assigned = vec![0; 2];
+        let spread: Vec<usize> = (0..6)
+            .map(|_| {
+                let chosen = choose_thread(&assigned);
+                assigned[chosen] += 1;
+                chosen
+            })
+            .collect();
+        assert_eq!(spread, [0, 1, 0, 1, 0, 1]);
+        // Clustered stream numbers (0, 2, 4 -- all thread 0 under the
+        // modulo on two threads) balance instead.
+        assert_eq!(choose_thread(&[1, 0]), 1);
+        assert_eq!(choose_thread(&[2, 1]), 1);
+        assert_eq!(choose_thread(&[0, 0, 0, 0]), 0);
+        assert_eq!(choose_thread(&[3, 3, 2, 3]), 2);
+    }
+
+    #[test]
     fn the_converter_follows_its_pitch() {
         // Pitch 1: the input as it is (behind by the one frame it needs).
         let mut c = Converter::new(1, 1.0);
         c.input.extend((0..100).map(|i| i as f32));
         assert_eq!(c.run(1.0, 0.0), 99);
-        assert_eq!(c.output.iter().copied().collect::<Vec<_>>(), (0..99).map(|i| i as f32).collect::<Vec<_>>());
+        assert_eq!(
+            c.output.iter().copied().collect::<Vec<_>>(),
+            (0..99).map(|i| i as f32).collect::<Vec<_>>()
+        );
         // Pitch 2: every other frame; half as many.
         let mut c = Converter::new(2, 2.0);
-        c.input.extend((0..200).flat_map(|i| [i as f32, -(i as f32)]));
+        c.input
+            .extend((0..200).flat_map(|i| [i as f32, -(i as f32)]));
         c.run(2.0, 0.0);
         assert_eq!(c.output.len() / 2, 100);
         assert_eq!((c.output[2], c.output[3]), (2.0, -2.0));
@@ -935,18 +1078,49 @@ mod tests {
     /// can be taken, not with one that overtook others.
     #[test]
     fn results_wait_for_the_ones_before_them() {
-        let of = |n: u32| ApuResult { id: id(PROCESS, n), ..blank() };
-        let mut s = State { queued: vec![0; 3], results: VecDeque::new(), ready: 0, commands: 3, dequeued: 0 };
-        s.results.extend([false, false, true].map(|signal| Slot { result: None, signal }));
+        let of = |n: u32| ApuResult {
+            id: id(PROCESS, n),
+            ..blank()
+        };
+        let mut s = State {
+            queued: vec![0; 3],
+            thread: vec![None; 3],
+            assigned: Vec::new(),
+            results: VecDeque::new(),
+            ready: 0,
+            commands: 3,
+            dequeued: 0,
+        };
+        s.results.extend([false, false, true].map(|signal| Slot {
+            result: None,
+            signal,
+        }));
         assert!(!s.done(2, of(2)), "the last one first: nothing to take yet");
         assert_eq!(s.ready, 0);
-        assert!(!s.done(0, of(0)), "the event was not asked for with this one");
+        assert!(
+            !s.done(0, of(0)),
+            "the event was not asked for with this one"
+        );
         assert_eq!(s.ready, 1);
-        assert!(s.done(1, of(1)), "now the one it was asked for can be taken");
+        assert!(
+            s.done(1, of(1)),
+            "now the one it was asked for can be taken"
+        );
         assert_eq!(s.ready, 3);
         // Numbers go on past where they wrap.
-        let mut s = State { queued: vec![0; 1], results: VecDeque::new(), ready: 0, commands: 1, dequeued: u32::MAX };
-        s.results.extend([true, true].map(|signal| Slot { result: None, signal }));
+        let mut s = State {
+            queued: vec![0; 1],
+            thread: vec![None; 1],
+            assigned: Vec::new(),
+            results: VecDeque::new(),
+            ready: 0,
+            commands: 1,
+            dequeued: u32::MAX,
+        };
+        s.results.extend([true, true].map(|signal| Slot {
+            result: None,
+            signal,
+        }));
         assert!(!s.done(0, of(0)) && s.done(u32::MAX, of(0)) && s.ready == 2);
     }
 
@@ -977,7 +1151,16 @@ mod tests {
                 let mut encoder = OpusEncoder::new(48_000, 1, Application::Audio).unwrap();
                 (0..PACKETS)
                     .map(|p| {
-                        let tone: Vec<f32> = (0..960).map(|i| ((p * 960 + i) as f32 * (200.0 + 37.0 * s as f32) * std::f32::consts::TAU / 48_000.0).sin() * 0.4).collect();
+                        let tone: Vec<f32> = (0..960)
+                            .map(|i| {
+                                ((p * 960 + i) as f32
+                                    * (200.0 + 37.0 * s as f32)
+                                    * std::f32::consts::TAU
+                                    / 48_000.0)
+                                    .sin()
+                                    * 0.4
+                            })
+                            .collect();
                         let mut packet = vec![0u8; 1500];
                         let n = encoder.encode(&tone, 960, &mut packet).unwrap();
                         packet.truncate(n);
@@ -1163,10 +1346,22 @@ mod tests {
             assert_eq!((given, state & OUTPUT_READY), (256, OUTPUT_READY));
             assert_eq!(data & 0xffff, 143);
             // SAFETY: the output just written.
-            let pcm = unsafe { std::slice::from_raw_parts(base.wrapping_add(0x1_0000).cast::<f32>(), 512) };
-            let frame = |i: usize| if deinterleaved { (pcm[i], pcm[256 + i]) } else { (pcm[2 * i], pcm[2 * i + 1]) };
+            let pcm = unsafe {
+                std::slice::from_raw_parts(base.wrapping_add(0x1_0000).cast::<f32>(), 512)
+            };
+            let frame = |i: usize| {
+                if deinterleaved {
+                    (pcm[i], pcm[256 + i])
+                } else {
+                    (pcm[2 * i], pcm[2 * i + 1])
+                }
+            };
             for i in [0, 1, 199, 200, 255] {
-                assert_eq!(frame(i), ((i % 200) as f32, -((i % 200) as f32)), "frame {i}");
+                assert_eq!(
+                    frame(i),
+                    ((i % 200) as f32, -((i % 200) as f32)),
+                    "frame {i}"
+                );
             }
             // Flush: the 143 kept (and what this command adds) at once.
             command.id.options = FLUSH;
