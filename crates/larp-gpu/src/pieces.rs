@@ -674,6 +674,7 @@ fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
 static SAID_SLOTS: std::sync::Once = std::sync::Once::new();
 static SAID_BUFFER: std::sync::Once = std::sync::Once::new();
 static SAID_UPLOAD: std::sync::Once = std::sync::Once::new();
+static SAID_UNREADABLE: std::sync::Once = std::sync::Once::new();
 
 fn said_once(once: &'static std::sync::Once, text: &'static str) {
     once.call_once(|| tracing::warn!("{text}"));
@@ -839,6 +840,16 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     }
 }
 
+/// Fills `into` by `read`; zeros, all of it, if that does not take the whole:
+/// not what the upload memory held before. Whether it did.
+fn fill_upload(into: &mut [u8], read: impl FnOnce(&mut [u8]) -> bool) -> bool {
+    let whole = read(into);
+    if !whole {
+        into.fill(0);
+    }
+    whole
+}
+
 /// Queues `bytes`, counted by the caller already ([`State::bytes`]), for the
 /// next submission; given up if their piece is gone. False with no upload
 /// memory: no longer counted then.
@@ -850,8 +861,9 @@ fn send(bytes: &Owed) -> bool {
     };
     // SAFETY: the upload memory cut for these `len` bytes.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
-    if !crate::host::read_title(system as *const u8, into) {
+    if !fill_upload(into, |into| crate::host::read_title(system as *const u8, into)) {
         add(UNREADABLE, 1);
+        said_once(&SAID_UNREADABLE, "pieces: a system copy could not be read; zeros went up in its place (said once; counted)");
     }
     let mut g = state();
     let s = g.get_or_insert_with(State::default);
@@ -1650,7 +1662,22 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod owed_tests {
-    use super::{Owed, pay};
+    use super::{Owed, fill_upload, pay};
+
+    #[test]
+    fn what_cannot_be_read_goes_up_as_zeros() {
+        let mut into = [0xabu8; 8];
+        assert!(!fill_upload(&mut into, |into| {
+            into[..3].copy_from_slice(&[1, 2, 3]);
+            false
+        }));
+        assert_eq!(into, [0; 8]);
+        assert!(fill_upload(&mut into, |into| {
+            into.fill(7);
+            true
+        }));
+        assert_eq!(into, [7; 8]);
+    }
 
     fn owed(id: u64) -> Owed {
         Owed { address: id << 20, id, system: 0, len: 256, at: 0 }
