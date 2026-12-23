@@ -1416,7 +1416,14 @@ fn record(what: impl FnOnce() -> String) {
 /// Runs `f`, and gives what it emitted ([`RECORDED`]) with its result.
 #[cfg(test)]
 pub(crate) fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            RECORDED.with(|r| *r.borrow_mut() = None);
+        }
+    }
     RECORDED.with(|r| *r.borrow_mut() = Some(Vec::new()));
+    let _clear = Clear;
     let out = f();
     let all = RECORDED.with(|r| r.borrow_mut().take()).unwrap_or_default();
     (out, all)

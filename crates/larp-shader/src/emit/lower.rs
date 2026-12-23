@@ -127,6 +127,19 @@ impl Drop for UnseenOldKept {
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     UNSEEN_OLD.with_borrow_mut(HashMap::clear);
     let _kept = UnseenOldKept;
+    // `NEEDS`/`LIVE_QUADS` are taken by the caller after a return, so
+    // they are only cleared where this lowering unwinds: a worker that
+    // catches the panic must not hand the next program this one's needs.
+    struct ClearOnUnwind;
+    impl Drop for ClearOnUnwind {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let _ = take_needs();
+                let _ = take_live_quads();
+            }
+        }
+    }
+    let _clear = ClearOnUnwind;
     let _zone = larp_tracy::zone!("shader: lower");
     let mut bad = HashMap::new();
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
