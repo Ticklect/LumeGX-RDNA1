@@ -204,16 +204,28 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
     OFFERED[generator.index()].get().cloned().unwrap_or_else(|| Err(NO_UPSCALER.to_owned()))
 }
 
-/// The generator [`ask_generator`] named; unless it named one, DLSS where it
-/// can generate, else FSR where it can.
-fn chosen() -> Generator {
-    match ASKED_GENERATOR.load(Relaxed) {
+/// The generator the default asks for, given which can generate: DLSS,
+/// else FSR, else MVFG (the layer's own, the RDNA1 path), so a run where
+/// neither vendor generator can work still generates instead of silently
+/// not; DLSS last only to carry the error report when none can.
+fn default_generator(can: impl Fn(Generator) -> bool) -> Generator {
+    Generator::ALL.into_iter().find(|&g| can(g)).unwrap_or(Generator::Dlss)
+}
+
+/// Which generator answers for `asked` (1 DLSS, 2 FSR, 3 MVFG, else the
+/// default): one named explicitly is honoured even where it cannot
+/// generate ([`status`] says why; an explicit choice is never switched silently); the default falls DLSS -> FSR -> MVFG.
+fn pick_generator(asked: u32, can: impl Fn(Generator) -> bool) -> Generator {
+    match asked {
         1 => Generator::Dlss,
         2 => Generator::Fsr,
         3 => Generator::Mvfg,
-        _ if !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
-        _ => Generator::Dlss,
+        _ => default_generator(can),
     }
+}
+
+fn chosen() -> Generator {
+    pick_generator(ASKED_GENERATOR.load(Relaxed), can)
 }
 
 /// The generator that generates when frames are asked for, and the most
@@ -226,7 +238,8 @@ pub fn offered() -> Result<(Generator, u32), String> {
     offered_by(generator).map(|most| (generator, most)).map_err(|why| {
         if ASKED_GENERATOR.load(Relaxed) == 0 {
             let fsr = offered_by(Generator::Fsr).err().unwrap_or_default();
-            format!("DLSS: {why}; FSR: {fsr}")
+            let mvfg = offered_by(Generator::Mvfg).err().unwrap_or_default();
+            format!("DLSS: {why}; FSR: {fsr}; MVFG: {mvfg}")
         } else {
             format!("{}: {why}", generator.name())
         }
@@ -242,7 +255,7 @@ pub fn ask(count: u32) -> u32 {
 }
 
 /// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG; `None`: the default, DLSS where it
-/// can generate, else FSR), from any thread at any time; taken at the
+/// can generate, else FSR, else MVFG), from any thread at any time; taken at the
 /// title's next present.
 pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(

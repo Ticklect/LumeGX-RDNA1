@@ -151,6 +151,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - XeSS: a refusal of its settings is noticed and said, and a context that cannot be started is not tried again at every frame. (From Ticklect.)
 - - **Frame generation: a frame whose generated picture failed, or that starts after a cut or a new window size, no longer comes right behind the picture before it**, and the pictures that waited keep their times. The log now says why generated pictures were let go. (After ideas of Ticklect's.)
 
+#### Changed
+- - **Frame generation left on its default now also works where neither DLSS nor FSR can generate**: the layer's own (MVFG) takes over instead of nothing. A generator named in F10 is never switched. (From Ticklect.)
+
 ### Logs and reports
 
 #### Added

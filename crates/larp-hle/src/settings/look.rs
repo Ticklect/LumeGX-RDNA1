@@ -1377,7 +1377,8 @@ fn pick_text(opt: &super::Opt, pick: super::Pick) -> String {
     match pick.or_else(|| default_choice(opt)) {
         Some(i) => choice_text(opt, i),
         None => match opt.def.target {
-            Target::Upscaler | Target::FrameGenerator => t("look.value.dlss_or_fsr").to_owned(),
+            Target::Upscaler => t("look.value.dlss_or_fsr").to_owned(),
+            Target::FrameGenerator => t("look.value.generator").to_owned(),
             Target::Borderless => t("look.value.window").to_owned(),
             _ if opt.def.key == "taa" && larp_gpu::dlss::external_active() && !super::keep_game_taa() => {
                 format!("{} ({})", t("menu.choice.auto"), t("menu.choice.off"))

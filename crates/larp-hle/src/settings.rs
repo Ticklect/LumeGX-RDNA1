@@ -108,9 +108,8 @@ impl Opt {
             None if let Some(ours) = self.def.target.layer_default() => {
                 let default_word = larp_core::i18n::text("menu.value.default");
                 let ours_label = match self.def.target {
-                    Target::Upscaler | Target::FrameGenerator => {
-                        larp_core::i18n::text("menu.default.dlss_or_fsr").to_owned()
-                    }
+                    Target::Upscaler => larp_core::i18n::text("menu.default.dlss_or_fsr").to_owned(),
+                    Target::FrameGenerator => larp_core::i18n::text("menu.default.generator").to_owned(),
                     _ => display_choice(self.def.target, ours),
                 };
                 format!("{default_word} ({ours_label})")
