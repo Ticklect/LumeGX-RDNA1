@@ -348,6 +348,32 @@ pub fn missing_upscaler(s: &Settings, layer: Option<&Layer>) -> Option<&'static 
     }
 }
 
+/// Log the requested picture settings and the upscaler actually selected by
+/// the launcher's configuration. Runtime initialization can still fail;
+/// the game's own later log reports that outcome.
+fn disclosure(s: &Settings, layer: &Layer) -> String {
+    use std::fmt::Write;
+    let requested = s.get("upscaler");
+    let (file, _) = menu_choices(s, Some(layer));
+    let value = |key: &str| file.iter().rev().find(|(name, _)| *name == key).map(|(_, value)| value.as_str());
+    let kind = value("upscaler").unwrap_or("off");
+    let configured = if kind == "off" {
+        "game taa".to_owned()
+    } else if let Some(mode) = value("upscaler_mode") {
+        format!("{kind} {mode}")
+    } else {
+        kind.to_owned()
+    };
+    let mut line = format!(
+        "launcher plan: resolution={:?} upscaler={requested:?} texture_detail={:?} frame_rate={:?}",
+        s.get("resolution"), s.get("texture_detail"), s.get("frame_rate")
+    );
+    if configured != requested && !(requested == "off" && configured == "game taa") {
+        let _ = write!(line, " runs={configured:?} (configured; see runtime log)");
+    }
+    line
+}
+
 /// The menu's exposure steps; the slider's value goes to the nearest (the first of two as near).
 fn exposure(value: &str) -> String {
     const STEPS: [f64; 13] = [-2.0, -1.5, -1.0, -0.75, -0.5, -0.25, 0.0, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0];
@@ -1267,7 +1293,9 @@ pub fn start(s: &mut Settings, layer: &Layer) -> anyhow::Result<std::process::Ch
     let logs = layer.home.join("logs");
     // The last run's log stays if that run ended badly: its crash record names it.
     larp_core::runlog::keep_if_bad(&logs);
-    let err = std::fs::File::create(logs.join("play.log"))?;
+    let mut err = std::fs::File::create(logs.join("play.log"))?;
+    // What was chosen, at the head of the log; the game writes on behind it.
+    let _ = std::io::Write::write_fmt(&mut err, format_args!("{}\n", disclosure(s, layer)));
     let out = std::fs::File::create(logs.join("play-out.log"))?;
     let mut cmd = std::process::Command::new(&layer.exe);
     cmd.args(arguments(s)).current_dir(&layer.home).stdout(out).stderr(err).creation_flags(CREATE_NO_WINDOW);
@@ -1876,6 +1904,13 @@ mod tests {
         let mut s = Settings::default();
         s.set("upscaler", "fsr balanced");
         assert_eq!(missing_upscaler(&s, Some(&layer)), Some("FSR"));
+        // The log line says what was chosen and what runs in its place.
+        let line = disclosure(&s, &layer);
+        assert!(line.contains("upscaler=\"fsr balanced\""), "{line}");
+        assert!(line.contains("runs=\"game taa\""), "{line}");
+        write_dll(&layer.bin.join("fsr").join("amd_fidelityfx_upscaler_dx12.dll"));
+        let line = disclosure(&s, &layer);
+        assert!(!line.contains("runs="), "{line}");
         let _ = std::fs::remove_dir_all(d);
     }
 
