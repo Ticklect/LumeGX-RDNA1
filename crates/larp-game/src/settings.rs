@@ -753,3 +753,137 @@ mod tests {
         assert_eq!(when("rt_directional_shadows"), When::Now);
     }
 }
+
+#[cfg(test)]
+mod table_tests {
+    use super::*;
+
+    fn setting(key: &str) -> &'static Setting {
+        SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("no setting {key}"))
+    }
+
+    #[test]
+    fn keys_are_unique_and_well_formed() {
+        let mut seen = Vec::new();
+        for s in SETTINGS {
+            assert!(!seen.contains(&s.key), "{} twice", s.key);
+            seen.push(s.key);
+            assert!(
+                !s.key.is_empty()
+                    && s.key.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+                "{} is not an ini key",
+                s.key
+            );
+            assert!(!s.label.is_empty() && !s.about.is_empty(), "{} needs its words", s.key);
+            assert!(!s.choices.is_empty(), "{} offers nothing", s.key);
+            let mut texts = Vec::new();
+            for choice in s.choices {
+                assert!(!texts.contains(&choice.text), "{}: {} twice", s.key, choice.text);
+                texts.push(choice.text);
+                assert!(choice.value.is_finite(), "{}: {} is not a number", s.key, choice.text);
+                // `default` is the file's word for leaving the title's (or the layer's) value;
+                // no choice may also be called that, or the two could not be told apart.
+                assert_ne!(choice.text, "default", "{}", s.key);
+            }
+        }
+    }
+
+    #[test]
+    fn field_offsets_lie_in_the_block_and_do_not_overlap() {
+        let width = |kind: Kind| match kind {
+            Kind::Bool => 1,
+            Kind::U32 | Kind::I32 | Kind::F32 => 4,
+        };
+        let mut ranges: Vec<(usize, usize, &str)> = Vec::new();
+        for s in SETTINGS {
+            match s.target {
+                Target::Field { at, kind } => ranges.push((at, at + width(kind), s.key)),
+                Target::OutputSize { width_at, height_at } => {
+                    assert_ne!(width_at, height_at, "{}", s.key);
+                    ranges.push((width_at, width_at + 4, s.key));
+                    ranges.push((height_at, height_at + 4, s.key));
+                }
+                _ => {}
+            }
+        }
+        assert!(!ranges.is_empty());
+        for &(start, end, key) in &ranges {
+            assert!(end <= BLOCK_SIZE, "{key} at {start:#x}..{end:#x} is past the block");
+        }
+        ranges.sort_unstable();
+        for pair in ranges.windows(2) {
+            assert!(
+                pair[0].1 <= pair[1].0,
+                "{} ({:#x}..{:#x}) overlaps {} ({:#x}..{:#x})",
+                pair[0].2,
+                pair[0].0,
+                pair[0].1,
+                pair[1].2,
+                pair[1].0,
+                pair[1].1
+            );
+        }
+    }
+
+    #[test]
+    fn env_vars_are_unique_and_the_layer_defaults_are_named() {
+        let mut vars = Vec::new();
+        for s in SETTINGS {
+            if let Some(var) = s.env {
+                assert!(var.starts_with("LARP_"), "{}: {var}", s.key);
+                assert!(!vars.contains(&var), "{var} sets two options");
+                vars.push(var);
+            }
+            // A title field's default is the title's own value (nothing to name); every one of
+            // the layer's own options must say what its default does, for the file and the menu.
+            match s.target {
+                Target::Field { .. } | Target::OutputSize { .. } => {
+                    assert_eq!(s.target.layer_default(), None, "{}", s.key)
+                }
+                _ => assert!(
+                    s.target.layer_default().is_some_and(|d| !d.is_empty()),
+                    "{} does not name its layer default",
+                    s.key
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn a_size_survives_being_one_number() {
+        for (w, h) in [(3840, 2160), (2560, 1440), (1920, 1080), (1280, 720), (0, 0), (65535, 65535)] {
+            assert_eq!(size_of(size(w, h)), (w, h));
+        }
+        // The resolution choices' texts are the sizes their values hold.
+        for choice in setting("resolution").choices {
+            let (w, h) = size_of(choice.value);
+            assert_eq!(choice.text, format!("{w}x{h}"));
+        }
+    }
+
+    #[test]
+    fn the_scales_run_the_way_their_names_say() {
+        // Upscaler modes, sharpest first: each renders fewer pixels than the one before.
+        let modes = setting("upscaler_mode").choices;
+        let names: Vec<&str> = modes.iter().map(|c| c.text).collect();
+        assert_eq!(names, ["native", "quality", "balanced", "performance", "ultra performance"]);
+        assert!(modes.windows(2).all(|w| w[0].value > w[1].value));
+        assert_eq!(modes[0].value, 1.0);
+        assert!((modes[1].value - 2.0 / 3.0).abs() < 1e-12, "quality is the title's two thirds");
+
+        // Texture detail: full, then levels down, in order.
+        let textures = setting("texture_detail").choices;
+        assert_eq!(
+            textures.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(),
+            [("full", 0.0), ("1 level down", 1.0), ("2 levels down", 2.0)]
+        );
+
+        // The world-load scales rise step by step and pass through 100% = the title's own.
+        for key in ["draw_scale", "crowd_density", "traffic_density"] {
+            let choices = setting(key).choices;
+            assert!(choices.windows(2).all(|w| w[0].value < w[1].value), "{key}");
+            let full = choices.iter().find(|c| c.text == "100%").expect("100% is offered");
+            assert_eq!(full.value, 1.0, "{key}");
+        }
+    }
+}

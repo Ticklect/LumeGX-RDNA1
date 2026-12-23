@@ -244,4 +244,98 @@ mod tests {
         let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
         assert_eq!(entries, [("upscaler", "dlss"), ("reflex", "off"), ("sharpening", "0.2")]);
     }
+
+    #[test]
+    fn entries_keep_unknown_and_duplicate_keys_and_strays_are_named() {
+        // The file layer reports every `key = value` line in order, known or not, duplicates
+        // included: warning about an unknown key and letting the last duplicate win is the
+        // loader's work, and it needs the line numbers this keeps.
+        let text = "; a comment = with an equals\n\
+                    # another\n\
+                    [picture]\n\
+                    upscaler = fsr\n\
+                    not_a_setting = 1\n\
+                    upscaler = dlss ; changed my mind\n\
+                    a line with no equals\n\
+                    [unclosed\n\
+                    reflex=on#boost\n\
+                    extra = a=b\n\
+                    \n\
+                    = orphan\n";
+        let file = File::parse(text);
+        let entries: Vec<(usize, &str, &str)> =
+            file.entries().map(|e| (e.line, e.key, e.value)).collect();
+        assert_eq!(
+            entries,
+            [
+                (4, "upscaler", "fsr"),
+                (5, "not_a_setting", "1"),
+                (6, "upscaler", "dlss"),
+                (9, "reflex", "on"),
+                (10, "extra", "a=b"),
+                (12, "", "orphan"),
+            ]
+        );
+        // Neither an entry, a comment, a blank line nor a section header: the loader warns
+        // about these two lines by number.
+        assert_eq!(file.strays().collect::<Vec<_>>(), [7, 8]);
+    }
+
+    #[test]
+    fn an_entry_line_is_read_the_same_however_it_is_spaced() {
+        assert_eq!(entry("  upscaler   =   fsr quality  "), Some(("upscaler", "fsr quality")));
+        assert_eq!(entry("upscaler=fsr;fast"), Some(("upscaler", "fsr")));
+        assert_eq!(entry("upscaler = fsr # fast"), Some(("upscaler", "fsr")));
+        assert_eq!(entry("key ="), Some(("key", "")));
+        assert_eq!(entry("; key = value"), None);
+        assert_eq!(entry("# key = value"), None);
+        assert_eq!(entry("[picture]"), None);
+        assert_eq!(entry(""), None);
+        assert_eq!(entry("   "), None);
+        assert_eq!(entry("no equals here"), None);
+        assert_eq!(inline_comment("upscaler = fsr ; best  "), Some("; best"));
+        assert_eq!(inline_comment("upscaler = fsr"), None);
+        assert_eq!(inline_comment("no equals ; here"), None);
+    }
+
+    #[test]
+    fn setting_a_new_key_lands_in_its_section() {
+        let mut file = File::parse("[picture]\nupscaler = fsr\n\n[untested]\ngamma = 15\n");
+        file.set("reflex", "on", Page::Picture);
+        file.set("taa", "1", Page::Untested);
+        assert_eq!(
+            file.text(),
+            "[picture]\nupscaler = fsr\nreflex = on\n\n[untested]\ngamma = 15\ntaa = 1\n"
+        );
+
+        // A section the file does not have goes at the end, header and all.
+        let mut file = File::parse("[picture]\nupscaler = fsr\n");
+        file.set("gamma", "15", Page::Untested);
+        assert_eq!(file.text(), "[picture]\nupscaler = fsr\n\n[untested]\ngamma = 15\n");
+
+        // A duplicated key: the last line is the one the loader reads, so it is the one
+        // replaced; the earlier line is left as the player wrote it.
+        let mut file = File::parse("upscaler = fsr\nupscaler = dlss\n");
+        file.set("upscaler", "xess", Page::Picture);
+        assert_eq!(file.text(), "upscaler = fsr\nupscaler = xess\n");
+    }
+
+    #[test]
+    fn the_generated_file_names_every_setting_once_at_default() {
+        let text = default_text();
+        let file = File::parse(&text);
+        let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
+        let want: Vec<(&str, &str)> = SETTINGS.iter().map(|s| (s.key, "default")).collect();
+        assert_eq!(entries, want);
+        assert_eq!(file.strays().count(), 0, "the generated file has no stray lines");
+        for page in [Page::Picture, Page::Untested] {
+            assert!(text.contains(&format!("[{}]", section(page))), "{}", section(page));
+        }
+        // The values a comment lists: a run of numbers is a range, the rest are named.
+        let of = |key: &str| values(SETTINGS.iter().find(|s| s.key == key).unwrap());
+        assert_eq!(of("gamma"), "default, 0 to 30");
+        assert_eq!(of("motion_blur"), "default, off, on");
+        assert_eq!(of("texture_detail"), "default, full, 1 level down, 2 levels down");
+        assert_ne!(when(When::Now), when(When::Reset));
+    }
 }
