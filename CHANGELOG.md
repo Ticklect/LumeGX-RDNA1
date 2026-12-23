@@ -31,6 +31,9 @@ Six fixes on top of 1.0.12, for faults from players' logs that do not happen on 
 - **Restore built-in defaults in the `F10` menu gives the launcher's defaults** and is kept: the launcher no longer brings back its older console, streaming budget, window, button icons, input or performance panel at the next start. The menu says when a file could not be written.
 - **Reset all in a tab of the `F10` menu also resets the rows taken at the next start** (mouse, controller, memory, panels), which it left out. Mouse sensitivity put back there no longer returns with the next key or profile saved, and it and the streaming budget can be changed there when the launcher starts the game.
 
+### Performance
+- **Textures that LumeGX has to unpack come sooner on a busy processor.** In 1.0.12 the unpacking offered its processor to other threads after every 32 or 64 KB, and where every processor was busy each offer cost it their whole turns: in a test outside the game, with all of 12 processor threads busy, a burst of packed textures took 0.7 to 4.5 seconds and takes 0.2 to 0.3 without the offers. It concerns textures seen for the first time, whose unpacked data is not in the cache yet. How much of the late textures and models players report this explains is not known.
+
 ## [1.0.12] - 2026-12-23
 
 Played on an RX 5700 XT with a Core i5-10600K and run on a Radeon AI PRO R9700. Many of the fixes below are for faults from players' logs that do not happen on our PCs, or for cards we do not have: "not seen in its own case yet" says that the version runs with the fix, and that nobody has met the fault with it to confirm that it is gone.

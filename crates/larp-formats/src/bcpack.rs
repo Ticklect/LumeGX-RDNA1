@@ -289,29 +289,27 @@ pub fn old_bc7_reading() -> bool {
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
-    decode_chunked(bc, src, dst, tables, usize::MAX, &mut || {})
+    decode_chunked(bc, src, dst, tables, usize::MAX)
 }
 
-/// [`decode`] in chunks of `chunk_blocks` blocks (at least 1), calling
-/// `yield_now` between chunks. A large texture is otherwise one
-/// non-preemptive unit (BC7 roughly 50-67 ms per MiB at the scalar rate
-/// below); the caller (a storage worker) yields the processor there so a
-/// frame thread is not queued behind a whole texture. The records buffer
-/// is one chunk's, not the whole texture's (for BC7 the records are
-/// twice the destination: a 4K texture's were some 32 MB allocated and
-/// zeroed per decode), and the lane state and the block history carry
-/// over the boundary untouched, so the decoded bytes are identical to
+/// [`decode`] in chunks of `chunk_blocks` blocks (at least 1), so that the
+/// records buffer is one chunk's and not the whole texture's (for BC7 the
+/// records are twice the destination: a 4K texture's were some 32 MB
+/// allocated and zeroed per decode). The lane state and the block history
+/// carry over the boundary untouched, so the decoded bytes are identical to
 /// [`decode`]'s. On an error the chunks before it are already written,
 /// where [`decode`] (one chunk) writes nothing on a lane error; a
 /// caller that fails the request on an error, as the storage worker
 /// does, never shows the destination either way.
+///
+/// The processor is not offered to other threads between chunks: where every
+/// processor is busy each offer costs the decode the others' whole time slices.
 pub fn decode_chunked(
     bc: u8,
     src: &[u8],
     dst: &mut [u8],
     tables: &Tables,
     chunk_blocks: usize,
-    yield_now: &mut dyn FnMut(),
 ) -> Result<(), Error> {
     let chunk_blocks = chunk_blocks.max(1);
     let block = match bc {
@@ -358,9 +356,6 @@ pub fn decode_chunked(
             _ => bc7(records, out, t, bc7_history.get_or_insert_with(|| vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY]), start)?,
         }
         start += count;
-        if start < blocks {
-            yield_now();
-        }
     }
     Ok(())
 }
@@ -387,6 +382,7 @@ struct Lane {
 impl Lane {
     /// One step: take the latched byte (header, length or payload) and
     /// decode at most one symbol.
+    #[inline(always)]
     fn step(&mut self, t: &Tables) -> Result<(), Error> {
         if self.phase != 3 {
             let Some(b) = self.latch.take() else {
@@ -507,7 +503,9 @@ impl Lanes {
         mut fetch: impl FnMut(usize) -> Option<u8>,
         records: &mut [u8],
     ) -> Result<(), Error> {
-        let lanes = &mut self.lanes[..self.count];
+        // (A copy of this call's own: the lanes behind the reference cost a tenth of the speed.)
+        let mut own = self.lanes;
+        let lanes = &mut own[..self.count];
         let stride = self.count * per;
         let full = (1u32 << self.count) - 1;
         let (mut pos, mut done, mut idle) = (0, 0u32, 0);
@@ -554,6 +552,7 @@ impl Lanes {
                 return Err(Error("the stream ends early or is corrupt"));
             }
         }
+        self.lanes = own;
         Ok(())
     }
 }
@@ -1358,8 +1357,7 @@ mod tests {
         stream
     }
 
-    /// Chunked decode is byte-identical to plain decode, yield points
-    /// included: same result and, on success, same destination bytes,
+    /// Chunked decode is byte-identical to plain decode: same result and, on success, same destination bytes,
     /// for every format, chunk sizes that do and do not divide the
     /// block count, and a block count past the 256-block history (the
     /// lane state and history carry over each boundary). Every
@@ -1406,17 +1404,10 @@ mod tests {
                 }
                 for chunk in [1usize, 7, 64, 257, 100_000] {
                     let mut got = vec![0xa5u8; blocks * block];
-                    let mut yields = 0usize;
-                    let got_result = decode_chunked(bc, src, &mut got, &tables, chunk, &mut || {
-                        yields += 1;
-                    });
+                    let got_result = decode_chunked(bc, src, &mut got, &tables, chunk);
                     assert_eq!(got_result, want_result, "bc{bc} chunk {chunk}");
                     if want_result.is_ok() {
                         assert_eq!(got, want, "bc{bc} chunk {chunk}");
-                    }
-                    if chunk == 7 && want_result.is_ok() {
-                        // One yield at every interior chunk boundary.
-                        assert_eq!(yields, (blocks - 1) / chunk, "bc{bc} yields");
                     }
                 }
             }
