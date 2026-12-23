@@ -136,6 +136,15 @@ struct Configure {
     frame: u64,
 }
 
+/// `ffxConfigureDescFrameGenerationRegisterDistortionFieldResource`.
+#[repr(C)]
+struct RegisterDistortion {
+    header: Header,
+    resource: Resource,
+}
+
+const REGISTER_DISTORTION: u64 = 0x0002_0008;
+
 /// `ffxDispatchDescFrameGenerationPrepareV2`.
 #[repr(C)]
 struct Prepare {
@@ -194,6 +203,8 @@ const _: () = {
     assert!(std::mem::size_of::<Resource>() == 48);
     assert!(std::mem::size_of::<CreateDesc>() == 40);
     assert!(std::mem::size_of::<Configure>() == 144);
+    assert!(std::mem::size_of::<RegisterDistortion>() == 64);
+    assert!(std::mem::offset_of!(RegisterDistortion, resource) == 16);
     assert!(std::mem::size_of::<Prepare>() == 232);
     assert!(std::mem::size_of::<Generate>() == 312);
 };
@@ -275,6 +286,10 @@ pub(crate) fn wrap(
 ) -> Result<windows::Win32::Graphics::Dxgi::IDXGISwapChain3, Option<windows::Win32::Graphics::Dxgi::IDXGISwapChain3>> {
     use windows::Win32::Graphics::Dxgi::{IDXGISwapChain3, IDXGISwapChain4};
     if !proxy_asked() || proxy() {
+        return Err(Some(swap_chain));
+    }
+    // (The runtime takes the swap chain with it when its making fails half way.)
+    if crate::fgcommit::short() {
         return Err(Some(swap_chain));
     }
     let Some(api) = ffx::api() else {
@@ -507,6 +522,8 @@ pub(crate) struct Context {
     pub(crate) provider: String,
     /// The card memory it took, in bytes (0: not said).
     pub(crate) memory: u64,
+    /// Its passes that are ours ([`crate::fgcar`]).
+    pub(crate) patched: crate::fgcar::swap::Passes,
 }
 
 // SAFETY: the runtime's handle, used under [`crate::dlssfg`]'s lock.
@@ -514,9 +531,19 @@ unsafe impl Send for Context {}
 // SAFETY: as above.
 unsafe impl Sync for Context {}
 
+/// Err if the card was lost: AMD's code does not look, and would crash in its own
+/// DLL on objects that are gone.
+fn card_there() -> Result<(), String> {
+    crate::descriptor::host::device_removed().map_or(Ok(()), |why| Err(format!("the card was lost ({why})")))
+}
+
 impl Drop for Context {
     fn drop(&mut self) {
         let Some(api) = ffx::api() else { return };
+        if let Err(why) = card_there() {
+            tracing::warn!("FSR frame generation: the context is left as it is: {why}");
+            return;
+        }
         // Under AMD's swap chain: generation off first, and its presents
         // waited for, so it calls this context no more.
         let onto = self.configured_onto.load(Relaxed);
@@ -545,6 +572,10 @@ impl Drop for Context {
                 // SAFETY: the swap chain's context, kept for the run.
                 unsafe { (api.dispatch)(&mut swap, &wait.header) };
             }
+        }
+        if ffx::faulted() {
+            tracing::warn!("FSR frame generation: the context is left as it is: AMD's library faulted before");
+            return;
         }
         // Every list of ours that named the context has run (as for NGX's
         // feature, `crate::dlssfg`). The SDK's shutdown configures the
@@ -590,13 +621,34 @@ pub(crate) struct Frame<'a> {
     /// The colour without the interface (`crate::hudless`), read by the
     /// configuration; none: the input stays empty.
     pub hudless: Option<&'a ID3D12Resource>,
+    /// The car's marks ([`crate::fgcar`]), in the state of a shader's read
+    /// outside the pixel stage.
+    pub distortion: Option<&'a ID3D12Resource>,
 }
 
 impl Context {
     /// A context for pictures of `size` and `format`, from inputs of
     /// `render` at most, with creation `flags` ([`flags`]).
     pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2], flags: u32) -> Result<Context, String> {
+        let mut fixes = crate::fgcar::wanted();
+        if proxy() {
+            // AMD's swap chain runs the generation on a list of its own,
+            // while the next frame's mark may be written: no car mask there.
+            (fixes.car, fixes.low_fps) = (false, false);
+        }
+        Context::make_with(size, format, render, flags, fixes)
+    }
+
+    /// [`Context::make`] with the passes of the fixes in `fixes`.
+    pub(crate) fn make_with(
+        size: [u32; 2],
+        format: DXGI_FORMAT,
+        render: [u32; 2],
+        flags: u32,
+        fixes: crate::fgcar::swap::Wanted,
+    ) -> Result<Context, String> {
         let api = ffx::api().ok_or("no FidelityFX runtime")?;
+        card_there()?;
         // One creation, with the chain made anew for it: the version of the headers, the
         // pinned version if any (`LARP_FSR_FG_VERSION`), the backend.
         let create = |pin: Option<u64>| -> Result<(u32, ffx::Context), String> {
@@ -614,16 +666,26 @@ impl Context {
             let mut handle: ffx::Context = std::ptr::null_mut();
             // SAFETY: a chain of descriptions that live until the call returns;
             // no allocation callbacks.
-            let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
+            let result = unsafe { ffx::create_frame_generation(&mut handle, &mut desc.header) };
             Ok((result, handle))
         };
         let pinned = pinned_version();
-        let (mut result, mut handle) = create(pinned.as_ref().map(|(id, _)| *id))?;
-        if pinned.is_some() && (result != OK || handle.is_null()) {
-            // The pin refused: the runtime's own pick, as without the switch.
-            tracing::warn!(result, "FSR frame generation: the pinned version was refused; made with the newest instead");
-            (result, handle) = create(None)?;
-        }
+        let make = || {
+            let (mut result, mut handle) = create(pinned.as_ref().map(|(id, _)| *id))?;
+            if pinned.is_some() && (result != OK || handle.is_null()) {
+                // The pin refused: the runtime's own pick, as without the switch.
+                tracing::warn!(result, "FSR frame generation: the pinned version was refused; made with the newest instead");
+                (result, handle) = create(None)?;
+            }
+            Ok::<_, String>((result, handle))
+        };
+        // The runtime makes its pipelines in this call.
+        let host = crate::host::host().filter(|_| fixes.any());
+        let (made, swapped) = match host {
+            Some(host) => crate::fgcar::swap::creating(&host.device, flags & DEPTH_INVERTED != 0, fixes, make),
+            None => (make(), Default::default()),
+        };
+        let (result, mut handle) = made?;
         if result != OK || handle.is_null() {
             return Err(format!("the context could not be made (FidelityFX {result})"));
         }
@@ -632,13 +694,17 @@ impl Context {
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
         // SAFETY: a context the runtime made; it writes the usage.
         let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
-        Ok(Context { handle, configured_onto: AtomicUsize::new(0), next: AtomicU64::new(0), provider, memory })
+        if host.is_some() {
+            crate::fgcar::swap::say(&provider, fixes, swapped);
+        }
+        Ok(Context { handle, configured_onto: AtomicUsize::new(0), next: AtomicU64::new(0), provider, memory, patched: swapped })
     }
 
     /// Records the generation of the frame before `f`'s picture on `list`;
     /// Err: the call that failed and its code.
     pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
         let api = ffx::api().ok_or("no FidelityFX runtime")?;
+        card_there()?;
         let frame = self.next.fetch_add(1, Relaxed);
         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
         let mut handle = self.handle;
@@ -647,7 +713,12 @@ impl Context {
         // generation, and only the configuration and preparation are ours.
         let onto = proxy();
         let own_flags = if onto { 0 } else { NO_SWAP_CHAIN };
-        let configure = Configure {
+        // (The runtime forgets the field at each configuration that names none.)
+        let mut distortion = f.distortion.map(|field| RegisterDistortion {
+            header: Header::new(REGISTER_DISTORTION),
+            resource: ffx::resource(field, ffx::STATE_COMPUTE_READ),
+        });
+        let mut configure = Configure {
             header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
             swap_chain: f.swap_chain,
             // Under AMD's swap chain: the interface drawn over every
@@ -664,11 +735,14 @@ impl Context {
             rect,
             frame,
         };
+        if let Some(field) = &mut distortion {
+            configure.header.next = &mut field.header;
+        }
         if onto {
             self.configured_onto.store(f.swap_chain as usize, Relaxed);
         }
-        // SAFETY: a context the runtime made and a description that lives
-        // until the call returns.
+        // SAFETY: a context the runtime made and a chain of descriptions that
+        // live until the call returns.
         let result = unsafe { (api.configure)(&mut handle, &configure.header) };
         if result != OK {
             return Err(format!("configuring returned FidelityFX {result}"));

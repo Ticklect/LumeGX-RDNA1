@@ -277,6 +277,15 @@ pub(crate) fn submitted(id: u64) {
     }
 }
 
+/// Frame generation went off: our textures and the copies no present took are let go. A host list
+/// that recorded a copy keeps its texture until it has run.
+pub(crate) fn forget() {
+    let textures = lock(&HUD_TEXTURES).take();
+    let pending = std::mem::take(&mut *lock(&HUD_PENDING));
+    let submitted = std::mem::take(&mut *lock(&HUD_SUBMITTED));
+    drop((textures, pending, submitted));
+}
+
 /// At a present of host texture `shown`: it is one the title presents
 /// ([`SHOWN`]), and the first copy of it submitted since its last present,
 /// if any, is the frame's colour without the interface. Called for every

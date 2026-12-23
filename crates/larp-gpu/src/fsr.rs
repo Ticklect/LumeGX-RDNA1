@@ -353,10 +353,11 @@ fn once_failed(what: &str, result: u32) {
 /// host list and host resources in place of the title's (each described as
 /// the host texture is, the runtime's views being made of it), and the
 /// layer's sharpening ([`crate::sharpen`]; the title asks none).
-pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_list: This) -> u32 {
+pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, reset: bool, title_list: This) -> u32 {
     let _zone = larp_tracy::zone!("upscaler: FSR dispatch");
     // SAFETY: the title's description of this type.
-    let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
+    let mut title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
+    title.reset |= u8::from(reset);
     let Some(api) = ffx::api() else { return ffx::ERROR };
     let Some(runtime) = ctx.runtime.clone() else {
         SKIPPED.fetch_add(1, Relaxed);
@@ -392,6 +393,9 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
         let mut result = None;
         if missing.is_empty() {
+            if let (Some(color), Some(vectors)) = (host[0], host[2]) {
+                crate::upscalerinput::look(list, color, vectors, title.render);
+            }
             let mut d = title;
             d.header.next = std::ptr::null_mut();
             d.command_list = list.list().as_raw();
