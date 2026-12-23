@@ -178,6 +178,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **The launcher tells you when MFG Unlocker is on but its `winmm.dll` is missing**, and where to put it. Until now only the log said so, and it did nothing.
 - **The launcher names the options in your settings file that this version does not know**, once. They belong to an older or newer version and stay in the file; "Clean up" used to take them out.
 
+#### Fixed
+- **The list of upscalers shows its names again**, with the render size of each ("FSR Quality (67%)"), in all ten languages. It showed names of the launcher's own, such as `v_fsr_quality`. (Found and fixed by Ticklect.)
+
 ### License
 
 #### Added

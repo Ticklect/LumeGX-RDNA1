@@ -64,7 +64,7 @@ impl Lang {
     }
 }
 
-static ES: [(&str, &str); 314] = [
+static ES: [(&str, &str); 322] = [
     ("achievement_popup", "Aviso en el juego"),
     ("achievement_popup_note", "Muestra un aviso con sonido sobre el juego al desbloquear un logro. Se guardan igual con esto apagado."),
     ("agility_missing", "Falta este componente obligatorio"),
@@ -342,6 +342,14 @@ static ES: [(&str, &str); 314] = [
     ("v_borderless", "Sin bordes"),
     ("v_compact", "Compacto"),
     ("v_default", "Predeterminado"),
+    ("v_dlss_balanced", "DLSS Equilibrado (58%)"),
+    ("v_dlss_native", "DLSS Nativo (100%)"),
+    ("v_dlss_performance", "DLSS Rendimiento (50%)"),
+    ("v_dlss_quality", "DLSS Calidad (67%)"),
+    ("v_fsr_balanced", "FSR Equilibrado (58%)"),
+    ("v_fsr_native", "FSR Nativo (100%)"),
+    ("v_fsr_performance", "FSR Rendimiento (50%)"),
+    ("v_fsr_quality", "FSR Calidad (67%)"),
     ("v_full", "Completo"),
     ("v_fullscreen", "Pantalla completa"),
     ("v_game_taa", "Desactivado (TAA del juego)"),
@@ -381,7 +389,7 @@ static ES: [(&str, &str); 314] = [
     ("xess_missing", "Sin instalar o incompleto. Descarga 73 MB para usar Intel XeSS (reescalado y generación de fotogramas)."),
 ];
 
-static EN: [(&str, &str); 314] = [
+static EN: [(&str, &str); 322] = [
     ("achievement_popup", "Popup in the game"),
     ("achievement_popup_note", "Shows a popup with a chime over the game when an achievement unlocks. They are kept all the same with this off."),
     ("agility_missing", "missing (required)"),
@@ -659,6 +667,14 @@ static EN: [(&str, &str); 314] = [
     ("v_borderless", "Borderless"),
     ("v_compact", "Compact"),
     ("v_default", "Default"),
+    ("v_dlss_balanced", "DLSS Balanced (58%)"),
+    ("v_dlss_native", "DLSS Native (100%)"),
+    ("v_dlss_performance", "DLSS Performance (50%)"),
+    ("v_dlss_quality", "DLSS Quality (67%)"),
+    ("v_fsr_balanced", "FSR Balanced (58%)"),
+    ("v_fsr_native", "FSR Native (100%)"),
+    ("v_fsr_performance", "FSR Performance (50%)"),
+    ("v_fsr_quality", "FSR Quality (67%)"),
     ("v_full", "Full"),
     ("v_fullscreen", "Fullscreen"),
     ("v_game_taa", "Off (the game's own TAA)"),
@@ -698,7 +714,7 @@ static EN: [(&str, &str); 314] = [
     ("xess_missing", "not there or incomplete: Get it (73 MB) for the Intel XeSS upscaler and frame generation choices"),
 ];
 
-static PT: [(&str, &str); 314] = [
+static PT: [(&str, &str); 322] = [
     ("achievement_popup", "Aviso no jogo"),
     ("achievement_popup_note", "Mostra um aviso com som sobre o jogo quando uma conquista desbloqueia. Elas são guardadas mesmo com isto desligado."),
     ("agility_missing", "faltando (obrigatório)"),
@@ -976,6 +992,14 @@ static PT: [(&str, &str); 314] = [
     ("v_borderless", "Sem bordas"),
     ("v_compact", "Compacto"),
     ("v_default", "Padrão"),
+    ("v_dlss_balanced", "DLSS Balanceado (58%)"),
+    ("v_dlss_native", "DLSS Nativo (100%)"),
+    ("v_dlss_performance", "DLSS Desempenho (50%)"),
+    ("v_dlss_quality", "DLSS Qualidade (67%)"),
+    ("v_fsr_balanced", "FSR Balanceado (58%)"),
+    ("v_fsr_native", "FSR Nativo (100%)"),
+    ("v_fsr_performance", "FSR Desempenho (50%)"),
+    ("v_fsr_quality", "FSR Qualidade (67%)"),
     ("v_full", "Completo"),
     ("v_fullscreen", "Tela cheia"),
     ("v_game_taa", "Desligado (TAA do próprio jogo)"),
@@ -1015,6 +1039,22 @@ static PT: [(&str, &str); 314] = [
     ("xess_missing", "ausente ou incompleto: Baixar (73 MB) para o upscaler e a geração de quadros Intel XeSS"),
 ];
 
+/// A missing key, shown as itself so the gap is visible, interned once:
+/// lookups repeat per frame, so leaking a fresh copy each time would grow
+/// without bound. One leaked allocation per distinct missing key, ever.
+fn intern_missing(key: &str) -> &'static str {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static INTERNED: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let mut set = INTERNED.get_or_init(|| Mutex::new(HashSet::new())).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&known) = set.get(key) {
+        return known;
+    }
+    let leaked: &'static str = Box::leak(key.to_owned().into_boxed_str());
+    set.insert(leaked);
+    leaked
+}
+
 /// The text of `key` in `lang` (the key itself where it has none, so that a missing one shows).
 pub fn text(lang: Lang, key: &str) -> &'static str {
     let table: &[(&str, &str)] = match lang {
@@ -1031,7 +1071,7 @@ pub fn text(lang: Lang, key: &str) -> &'static str {
     };
     let find = |table: &[(&str, &'static str)]| table.binary_search_by(|e| e.0.cmp(key)).ok().map(|i| table[i].1);
     // A text a later language does not have yet shows in English.
-    find(table).or_else(|| find(&EN)).unwrap_or_else(|| Box::leak(key.to_owned().into_boxed_str()))
+    find(table).or_else(|| find(&EN)).unwrap_or_else(|| intern_missing(key))
 }
 
 /// A text written in the code in Spanish, Portuguese and English, in one of the later
@@ -1087,6 +1127,7 @@ mod tests {
 
     #[test]
     fn both_tables_have_every_key_in_order() {
+        assert_eq!(EN.len(), ES.len());
         assert_eq!(EN.len(), PT.len());
         for (en, es) in EN.iter().zip(ES.iter()) {assert_eq!(en.0,es.0);}
         for (e, p) in EN.iter().zip(PT.iter()) {
@@ -1112,6 +1153,74 @@ mod tests {
         for table in [&more::FR[..], &more::FR_INLINE, &more::PL, &more::PL_INLINE, &more::RU, &more::RU_INLINE, &more::DE, &more::DE_INLINE, &more::TR, &more::TR_INLINE, &more::ZH_CN, &more::ZH_CN_INLINE, &more::ZH_TW, &more::ZH_TW_INLINE] {
             assert!(table.windows(2).all(|w| w[0].0 < w[1].0));
         }
+    }
+
+    /// The upscaler picker's labels are built as `v_dlss_{mode}` /
+    /// `v_fsr_{mode}` (`ui::choices`): every one must resolve to a real
+    /// label, with its render scale, in every language -- never the raw key.
+    #[test]
+    fn the_upscaler_picker_labels_exist() {
+        for lang in Lang::ALL {
+            for brand in ["dlss", "fsr"] {
+                for (mode, scale) in [("native", "100%"), ("quality", "67%"), ("balanced", "58%"), ("performance", "50%")] {
+                    let key = format!("v_{brand}_{mode}");
+                    let label = text(lang, &key);
+                    assert_ne!(label, key, "{lang:?} {key}");
+                    assert!(label.contains(scale), "{lang:?} {key}: {label}");
+                }
+            }
+        }
+    }
+
+    /// Every table directly: `text()` falls back to English, so resolving
+    /// is not the same as being translated. The picker keys are built
+    /// dynamically (`v_{brand}_{mode}`, XeSS derived from FSR), so a table
+    /// missing them would silently show English.
+    #[test]
+    fn every_picker_key_is_in_every_table() {
+        let tables: [(Lang, &[(&str, &str)]); 10] = [
+            (Lang::En, &EN), (Lang::Es, &ES), (Lang::Pt, &PT),
+            (Lang::Fr, &more::FR), (Lang::Pl, &more::PL), (Lang::Ru, &more::RU),
+            (Lang::De, &more::DE), (Lang::Tr, &more::TR),
+            (Lang::ZhCn, &more::ZH_CN), (Lang::ZhTw, &more::ZH_TW),
+        ];
+        for (lang, table) in tables {
+            assert!(table.windows(2).all(|w| w[0].0 < w[1].0), "{lang:?} sorted for binary search");
+            for brand in ["dlss", "fsr"] {
+                for (mode, scale) in [("native", "100%"), ("quality", "67%"), ("balanced", "58%"), ("performance", "50%")] {
+                    let key = format!("v_{brand}_{mode}");
+                    let i = table.binary_search_by(|e| e.0.cmp(&key))
+                        .unwrap_or_else(|_| panic!("{lang:?} table has no {key} (English fallback would hide it)"));
+                    assert!(table[i].1.contains(scale), "{lang:?} {key}: {}", table[i].1);
+                    if lang != Lang::En {
+                        assert_ne!(table[i].1, text(Lang::En, &key), "{lang:?} {key} untranslated");
+                    }
+                }
+            }
+            // The other dynamically-built keys: interior's `{key}_note`
+            // tools rows and the profile name/tip keys looked up by value.
+            for key in ["t_saves_note", "t_logs_note", "t_zip_note", "t_cache_note",
+                        "t_export_note", "t_import_note", "t_chk_note", "t_page_note",
+                        "t_reset_note", "prof_optimized", "prof_optimized_tip",
+                        "prof_balanced", "prof_balanced_tip", "prof_high", "prof_high_tip"] {
+                assert!(table.binary_search_by(|e| e.0.cmp(key)).is_ok(),
+                        "{lang:?} table has no {key} (English fallback would hide it)");
+                assert_ne!(text(lang, key), key, "{lang:?} {key}");
+            }
+            // XeSS labels derive from the FSR ones (ui::choices).
+            for (mode, scale) in [("native", "100%"), ("quality", "67%"), ("balanced", "58%"), ("performance", "50%")] {
+                let label = text(lang, &format!("v_fsr_{mode}")).replace("FSR", "XeSS");
+                assert!(label.contains("XeSS") && label.contains(scale) && !label.contains("FSR"), "{lang:?} {mode}: {label}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_key_is_interned_once() {
+        let a = text(Lang::En, "no_such_key");
+        let b = text(Lang::En, "no_such_key");
+        assert_eq!(a, "no_such_key");
+        assert!(std::ptr::eq(a, b), "repeated missing lookups must not leak afresh");
     }
 
     #[test]
