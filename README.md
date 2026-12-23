@@ -189,6 +189,8 @@ If you hit an issue not covered above, generate a sanitized log archive (your **
 & "C:\path\to\Larp\bin\larp.exe" zip-logs
 ```
 
+[Sending logs that can actually be used](docs/log-submission.md) says what else a report needs.
+
 Attach the generated `Larp\logs\larp-logs-*.zip` to your report, along with your GPU, driver version, CPU, RAM, and launcher (`series-s` / `series-x` / `play-rx5700xt.cmd`).
 
 ---
@@ -248,6 +250,9 @@ Requirements: Windows 10/11 x64, Rust `1.98.1` (pinned by [`rust-toolchain.toml`
 ```powershell
 cargo build --release -p larp
 ```
+
+Or `.\build-windows.cmd`, which first checks that everything needed is there, says what is missing and asks before
+any download ([Building on Windows](docs/building-windows.md)).
 
 The build writes `target\release\larp.exe` and compiles the replacement shaders into
 `target\shader-replace`. To run it from the repository on an RDNA 1 card, add the Agility SDK and
