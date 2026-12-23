@@ -59,6 +59,104 @@ fn null_kind_buf_uav(view: &View) -> u8 {
     }
 }
 
+/// The free dynamic slots of a view heap as runs `[start, end)`, disjoint
+/// and not adjacent, with where the search for a run starts. A take is the
+/// first run of `n` free slots searching from there and then from the start
+/// (a run does not wrap past the end, and one lying across the search start
+/// is seen from the start onward), exactly as the scan of every slot this
+/// replaces chose; it is found among the runs instead, so the lock every
+/// taker needs is held for the runs' search, not for up to 131k slots.
+struct DynamicSlots {
+    dynamic: u32,
+    next: u32,
+    runs: std::collections::BTreeSet<(u32, u32)>,
+}
+
+impl DynamicSlots {
+    /// `dynamic` slots, the first `fixed` of them never handed out.
+    fn new(dynamic: u32, fixed: u32) -> Self {
+        let mut runs = std::collections::BTreeSet::new();
+        if fixed < dynamic {
+            runs.insert((fixed, dynamic));
+        }
+        DynamicSlots {
+            dynamic,
+            next: 0,
+            runs,
+        }
+    }
+
+    /// `n` consecutive free slots taken: the first's place, or none.
+    fn take(&mut self, n: u32) -> Option<u32> {
+        if n == 0 || n > self.dynamic {
+            return None;
+        }
+        // From the search start on: a run that meets it is taken from there.
+        // The first run that can meet it is the last beginning at or before
+        // it, if that run reaches past it, else the first beginning after.
+        let first = self
+            .runs
+            .range(..=(self.next, u32::MAX))
+            .next_back()
+            .filter(|&&(_, end)| end > self.next)
+            .map_or(self.next, |&(start, _)| start);
+        let mut found = None;
+        for &(start, end) in self.runs.range((first, 0)..) {
+            let at = start.max(self.next);
+            if at.checked_add(n).is_some_and(|to| to <= end) {
+                found = Some((start, end, at));
+                break;
+            }
+        }
+        // Then from the start, up to the search start.
+        if found.is_none() {
+            for &(start, end) in self.runs.range(..(self.next, 0)) {
+                if start.checked_add(n).is_some_and(|to| to <= end.min(self.next)) {
+                    found = Some((start, end, start));
+                    break;
+                }
+            }
+        }
+        let (start, end, at) = found?;
+        self.runs.remove(&(start, end));
+        if start < at {
+            self.runs.insert((start, at));
+        }
+        if at + n < end {
+            self.runs.insert((at + n, end));
+        }
+        self.next = (at + n) % self.dynamic;
+        Some(at)
+    }
+
+    /// Slots `[at, end)` given back: how many of them were taken.
+    fn give_back(&mut self, at: u32, end: u32) -> u32 {
+        let end = end.min(self.dynamic);
+        if at >= end {
+            return 0;
+        }
+        let mut given = end - at;
+        let (mut from, mut to) = (at, end);
+        // The runs meeting or beside `[at, end)`: from the last beginning
+        // at or before `end` backwards while they reach `at`.
+        let overlapping: Vec<(u32, u32)> = self
+            .runs
+            .range(..=(end, u32::MAX))
+            .rev()
+            .take_while(|&&(_, stop)| stop >= at)
+            .copied()
+            .collect();
+        for (start, stop) in overlapping {
+            self.runs.remove(&(start, stop));
+            given -= stop.min(end).saturating_sub(start.max(at));
+            from = from.min(start);
+            to = to.max(stop);
+        }
+        self.runs.insert((from, to));
+        given
+    }
+}
+
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
@@ -91,17 +189,15 @@ pub(crate) struct HostHeap {
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
     kept: Vec<Mutex<Option<ID3D12Resource>>>,
-    /// Where the search for free dynamic slots starts, and which are taken
-    /// (by lists not yet reset).
-    next: Mutex<(u32, Vec<bool>)>,
+    /// The free dynamic slots, as runs ([`DynamicSlots`]).
+    next: Mutex<DynamicSlots>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a taker needs, the search is not made.
     free: std::sync::atomic::AtomicU32,
     /// The shortest run that found no free slots since slots were last
     /// given back (changed under `next`'s lock; `u32::MAX`: none). Until
     /// something is given back the free runs only shrink, so a run of that
-    /// length or longer is refused without the search, which walks the
-    /// whole ring under the lock every taker needs. (A free run that lies
+    /// length or longer is refused without the search. (A free run that lies
     /// across the place the search starts from is seen by neither.)
     too_long: std::sync::atomic::AtomicU32,
     /// View heaps: the bytes per element of the buffer view at each title
@@ -594,7 +690,7 @@ impl HostHeap {
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
-            next: Mutex::new((0, (0..dynamic).map(|at| at < fixed).collect())),
+            next: Mutex::new(DynamicSlots::new(dynamic, fixed)),
             free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides_held: if strides.is_some() && crate::perf_flags::opt_view_mirror() {
@@ -1081,30 +1177,11 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let (next, taken) = &mut *guard;
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
-        let n = n as usize;
-        // Search from `next` on, then from the start.
-        let starts = (*next as usize..self.dynamic as usize).chain(0..*next as usize);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { self.dynamic as usize } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
-        }
-        let Some(first) = found else {
+        let Some(first) = enough.then(|| guard.take(n)).flatten() else {
             if enough {
-                self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
+                self.too_long.fetch_min(n, std::sync::atomic::Ordering::Relaxed);
             }
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(n, "dynamic descriptor slots: no free run, what asked for it is not made"));
@@ -1118,12 +1195,10 @@ impl HostHeap {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        taken[first..first + n].fill(true);
-        self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
+        self.free.fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         drawstat::free_left(self.free.load(std::sync::atomic::Ordering::Relaxed));
-        *next = ((first + n) % self.dynamic as usize) as u32;
-        Some(self.dynamic_base + first as u32)
+        Some(self.dynamic_base + first)
     }
 
     /// Where the `size` bytes at title address `address` (a table's
@@ -1582,19 +1657,18 @@ impl HostHeap {
             return;
         };
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
+        let end = at.saturating_add(n).min(self.dynamic);
+        if at <= self.dynamic {
+            let given = guard.give_back(at, end);
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
         }
         drop(guard);
         // A list's slots keep nothing (the list holds what they show): what
         // another user of the slots kept goes here, not when the slot is
         // next written.
         let from = (self.dynamic_base + at) as usize;
-        let to = from + end.saturating_sub(at as usize);
+        let to = from + end.saturating_sub(at) as usize;
         for slot in self.kept.get(from..to).into_iter().flatten() {
             let old = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(old) = old {
@@ -4253,6 +4327,83 @@ mod tests {
         assert_eq!(made(DXGI_FORMAT_R32G32B32A32_FLOAT, 64, 16, 1 << 16), 64);
         assert_eq!(typed_reach(DXGI_FORMAT_R32_UINT, 0), 0);
         assert_eq!(typed_reach(DXGI_FORMAT_R32_UINT, u32::MAX), u32::MAX);
+    }
+
+    /// The free-run search chooses exactly the slots the scan of every slot
+    /// chose, over takes and gives-back in any order, and counts a give-back
+    /// of what was taken.
+    #[test]
+    fn dynamic_slots_choose_what_the_scan_chose() {
+        // The scan this replaced: from `next` on, then from the start, a run
+        // not wrapping past the end.
+        fn scan(taken: &[bool], next: usize, n: usize) -> Option<usize> {
+            let mut run = 0;
+            let mut last = usize::MAX;
+            for at in (next..taken.len()).chain(0..next) {
+                if at != last.wrapping_add(1) {
+                    run = 0;
+                }
+                last = at;
+                run = if taken[at] { 0 } else { run + 1 };
+                if run == n {
+                    return Some(at + 1 - n);
+                }
+            }
+            None
+        }
+        const DYNAMIC: u32 = 64;
+        const FIXED: u32 = 1;
+        let mut slots = DynamicSlots::new(DYNAMIC, FIXED);
+        let mut taken: Vec<bool> = (0..DYNAMIC).map(|at| at < FIXED).collect();
+        let mut next = 0usize;
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rand = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for _ in 0..4000 {
+            if rand(5) < 3 {
+                let n = 1 + rand(9) as u32;
+                let expect = scan(&taken, next, n as usize);
+                assert_eq!(
+                    slots.take(n).map(|at| at as usize),
+                    expect,
+                    "take {n} from {next}"
+                );
+                if let Some(at) = expect {
+                    taken[at..at + n as usize].fill(true);
+                    next = (at + n as usize) % DYNAMIC as usize;
+                }
+            } else {
+                let at = rand(u64::from(DYNAMIC)) as u32;
+                let end = (at + rand(12) as u32).min(DYNAMIC);
+                let expect = taken[at as usize..end as usize]
+                    .iter()
+                    .filter(|t| **t)
+                    .count() as u32;
+                assert_eq!(slots.give_back(at, end), expect, "give back {at}..{end}");
+                taken[at as usize..end as usize].fill(false);
+            }
+            // The runs are the free slots, disjoint and not adjacent.
+            let mut free = vec![false; DYNAMIC as usize];
+            let mut last_end = None;
+            for &(start, end) in &slots.runs {
+                assert!(start < end && last_end.is_none_or(|last| last < start));
+                last_end = Some(end);
+                free[start as usize..end as usize].fill(true);
+            }
+            assert_eq!(free, taken.iter().map(|t| !t).collect::<Vec<_>>());
+        }
+        // A run across the search start is taken from the start onward, and
+        // what lies before it is not joined to it.
+        let mut slots = DynamicSlots::new(16, 0);
+        assert_eq!(slots.take(14), Some(0));
+        assert_eq!(slots.take(2), Some(14));
+        assert_eq!(slots.give_back(12, 16), 4);
+        assert_eq!(slots.take(5), None);
+        assert_eq!(slots.take(4), Some(12));
     }
 
     /// A sampler's record in a slot of a view heap makes no sampler there but a null view, and a view's record in a
