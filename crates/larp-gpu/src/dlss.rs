@@ -992,6 +992,22 @@ struct Context {
     xess: Option<crate::xess::Context>,
 }
 
+/// The contexts the title has made and not yet destroyed, by the pointer
+/// [`create_context`] wrote into its slot: a second destroy of one, or of
+/// something that is not ours, frees nothing.
+static LIVE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// Takes `id` out of `live`: whether it was there.
+fn taken_out(live: &mut Vec<usize>, id: usize) -> bool {
+    match live.iter().position(|&l| l == id) {
+        Some(at) => {
+            live.swap_remove(at);
+            true
+        }
+        None => false,
+    }
+}
+
 /// Since the start: features made and released, the detour's answers that
 /// were not the title's.
 static CREATED: AtomicU64 = AtomicU64::new(0);
@@ -1186,8 +1202,10 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         max_upscale = format_args!("{}x{}", ctx.max_upscale[0], ctx.max_upscale[1]),
         "upscaler: the title made its FidelityFX context"
     );
+    let made = Box::into_raw(Box::new(ctx));
+    LIVE.lock().unwrap_or_else(|e| e.into_inner()).push(made as usize);
     // SAFETY: the title's slot for the context.
-    unsafe { context.write(Box::into_raw(Box::new(ctx)).cast()) };
+    unsafe { context.write(made.cast()) };
     code
 }
 
@@ -1201,7 +1219,16 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     if ctx.is_null() {
         return FFX_PARAMETER;
     }
-    // SAFETY: made by `create_context`; the title destroys it once.
+    if !taken_out(&mut LIVE.lock().unwrap_or_else(|e| e.into_inner()), ctx as usize) {
+        tracing::warn!(
+            context = format_args!("{:#x}", ctx as usize),
+            "upscaler: a context destroyed that is not live (destroyed already, or not ours); nothing freed"
+        );
+        // SAFETY: the title's slot.
+        unsafe { context.write(std::ptr::null_mut()) };
+        return FFX_PARAMETER;
+    }
+    // SAFETY: made by `create_context` and live until taken out above.
     drop(unsafe { Box::from_raw(ctx.cast::<Context>()) });
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
@@ -1830,6 +1857,14 @@ mod reset_ask_tests {
         assert_eq!(sanitised_scale(2.0, 0.5), 1.0);
         assert_eq!(sanitised_scale(0.1, 0.5), (1.0 / 3.0) as f32);
         assert_eq!(sanitised_scale(0.58, 0.5), 0.58f32);
+    }
+
+    #[test]
+    fn a_context_is_destroyed_once() {
+        let mut live = vec![16, 32];
+        assert!(taken_out(&mut live, 16));
+        assert!(!taken_out(&mut live, 16));
+        assert_eq!(live, [32]);
     }
 
     #[test]
