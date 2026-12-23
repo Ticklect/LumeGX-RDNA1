@@ -73,8 +73,8 @@ refuse such cards at startup): **build this branch.**
    ```powershell
    .\play-rx5700xt.cmd "C:\path\to\game_scarlett_master.exe"
    ```
-   It runs as a Series S with a 3000 MB stream budget (`LARP_STREAM_BUDGET`; 2500 or 2000 if VRAM runs
-   out, 1500 starved the title), `LARP_PIPELINE_HOLD=drawn` and two background pipeline workers
+   It runs as a Series S with a stream budget sized to the card (`LARP_STREAM_BUDGET=auto`, 3000 MB on 8 GB;
+   leave it there: with less, models and characters load late or not at all, and VRAM falls by only part of it), `LARP_PIPELINE_HOLD=drawn` and two background pipeline workers
    (more took the four cores the game needs).
 
 The first start of a new build compiles the game's pipelines: some 60,000 at the title and about
@@ -165,12 +165,12 @@ Such a PC gets the message `LumeGX cannot use this PC's graphics` before the gam
 
 | Symptom / Error | Cause & Fix |
 |---|---|
-| **`exit -2005270523`** (`0x887A0005` after loading screen) | **GPU Device Removed.** On NVIDIA, run `& "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048` (or `1024`) from **Admin PowerShell**. On 8–12 GB cards, use `series-s.cmd` and set `stream_budget = 2500` in `options.ini`. |
+| **`exit -2005270523`** (`0x887A0005` after loading screen) | **GPU Device Removed.** On NVIDIA, run `& "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048` (or `1024`) from **Admin PowerShell**. On 8–12 GB cards, use `series-s.cmd`, a lighter upscaler mode or a lower resolution, no frame generation, and leave `stream_budget = auto`. |
 | **`DXGI_ERROR_DEVICE_HUNG`** (`0x887A0006`) on an **RX 5000 (RDNA 1)** | Use a build of this branch with `LARP_PS_NONUNIFORM_FIRST_LANE` on (the default there). If a hang comes back, `LARP_SKINNED_RECORDS=0` leaves peds and vehicles out; the next run turns `LARP_D3D12_DRED` on by itself, so send that run's log. |
 | **No mesh shaders / missing geometry on an RX 5000** | Builds without mesh records drop every mesh dispatch there. Build this branch; the log says `mesh programs: run as compute programs`. |
 | **Rooms too dark or blown out on a card without ray tracing** | The ambient fill stands in for ray-traced bounce light: `LARP_AMBIENT_FILL=<share>` (0.15 by default, `0` off), or `LARP_AMBIENT_FILL_SWEEP=1` to pick one by eye. |
 | **`exit -1073741819`** (`0xC0000005` on **AMD RX 9060 XT / 9070 / 9070 XT**) | **AMD `amdxc64` shader compiler crash.** Replace `Larp\bin\larp.exe` with [**v2+**](https://github.com/gamingwithhomie/larp/releases/latest) AND **delete the entire `Larp\cache` folder** before launching so broken cached DXIL is rebuilt. |
-| **`exit -1073740791`** (`WaterTarget: no host copy`) | **Wrong GPU or out of VRAM.** Force `Larp\bin\larp.exe` to **High Performance** in Windows Graphics Settings (fixes laptops/iGPUs), launch `series-s.cmd`, and set `stream_budget = 2000` in `options.ini`. |
+| **`exit -1073740791`** (`WaterTarget: no host copy`) | **Wrong GPU or out of VRAM.** Force `Larp\bin\larp.exe` to **High Performance** in Windows Graphics Settings (fixes laptops/iGPUs), launch `series-s.cmd`, use a lighter upscaler mode or a lower resolution, and leave `stream_budget = auto`. |
 | **`exit -2147483645`** (`+0x3e42541` in `crashes.log` after title screen) | **Missing texture DB file.** Verify `<game_dir>\data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes) exists — some repacks omit the `graphics\` subfolder. |
 | **`exit -2147483645`** (`+0x247af2d` at `System Init`, Frame 0) | **Custom output resolution assert.** **Fixed in [v4+](https://github.com/gamingwithhomie/larp/releases/latest)** (`2560x1440`, `1920x1080`, `1664x936`, `1280x720` now launch cleanly via legacy UI layout + 2 MiB-aligned UI pool sizing). On older builds, delete `resolution = ...` from `settings.ini`. |
 | **`exit -2147483645`** (`+0x2279daa` while loading a save on an 8 GB card) | **The title's deadlock check during a streaming pause.** Fixed here: the lowered stream budget is lent back while the title waits (`LARP_STREAM_LOAN`). |
@@ -278,8 +278,8 @@ build: it fetches 13 files of AMD's FidelityFX SDK. Without them the build warns
 - **[PengVIn](https://git.gtahub.st/joshdude/PengVIn)** (`GPL-3.0`), after Hufflez's Linux build, for where the game chooses its PS5 Pro preset.
 - **[VODKA](https://github.com/skuza-oss/vodka)** (`GPL-3.0`) for the far street lamps (PandaChanMan) and the reflections at the ultra quality (MarkPorohnja and others), and for where a moved texture is exchanged while the textures' heaps are compacted.
 - **[Whiskey](https://github.com/nerofrizzy/Whiskey)** (`GPL-3.0`) by frizzynero for the sun's shadow tiles.
-- **[ReVIctory](https://github.com/ReTerryDavis/ReVIctory)** (`GPL-3.0`) for the idea of decoding sound on threads of its own.
-- **[ravana](https://github.com/iamsandakelum/ravana)** (`GPL-3.0`) by Sandakelum Senevirathna for the finding that the game's heap of constants hands out memory outside itself when full.
+- **[ReVIctory](https://github.com/ReTerryDavis/ReVIctory)** (`GPL-3.0`) for the idea of decoding sound and computing reverb on threads of its own.
+- **[ravana](https://github.com/iamsandakelum/ravana)** (`GPL-3.0`) by Sandakelum Senevirathna for the finding that the game's heap of constants hands out memory outside itself when full, and for the idea of one set of threads for both kinds of sound work.
 - **[XCL](https://github.com/ivall/xcl)** by ivall and contributors (`GPL-2.0-only`) as behavioral reference.
 
 Licensed under **GPL-3.0-or-later**, with additional terms under sections 7(b) and 7(c) of the GPL for the material

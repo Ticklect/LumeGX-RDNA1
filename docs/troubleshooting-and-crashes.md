@@ -13,9 +13,9 @@ unix time 1797926089, process 12152, LumeGX 1.0.12 (commit 0123456789ab), run 20
 
 | Exit Code (Decimal) | Hex Code | Meaning | Primary Fix |
 |---|---|---|---|
-| **`-2005270523`** | `0x887A0005` | `DXGI_ERROR_DEVICE_REMOVED` (GPU hung / driver reset) | **NVIDIA:** Run `larp.exe nv-profile --mb 2048` (or `1024`) as Admin.<br>**AMD / Low VRAM:** Use `series-s.cmd`, lower `stream_budget`, delete `Larp\cache`. |
+| **`-2005270523`** | `0x887A0005` | `DXGI_ERROR_DEVICE_REMOVED` (GPU hung / driver reset) | **NVIDIA:** Run `larp.exe nv-profile --mb 2048` (or `1024`) as Admin.<br>**AMD / Low VRAM:** Use `series-s.cmd`, a lighter upscaler mode or a lower resolution, delete `Larp\cache`. |
 | **`-1073741819`** | `0xC0000005` | Access Violation (most common during shader compile on **AMD RX 9060 XT / 9070 / 9070 XT**) | Update to **Enhanced v2+** (`SHA-256: 19FC9199...`), **delete `Larp\cache`**, and relaunch. |
-| **`-1073740791`** | `0xC0000409` | Intentional abort (`WaterTarget: no host copy of the texture; stopping`) | **Laptops/Dual-GPU:** Force `Larp\bin\larp.exe` to **High Performance GPU** in Windows Graphics Settings.<br>**8 GB GPUs:** Use `series-s.cmd` and set `stream_budget = 2500` in `options.ini`. |
+| **`-1073740791`** | `0xC0000409` | Intentional abort (`WaterTarget: no host copy of the texture; stopping`) | **Laptops/Dual-GPU:** Force `Larp\bin\larp.exe` to **High Performance GPU** in Windows Graphics Settings.<br>**8 GB GPUs:** Use `series-s.cmd` and a lighter upscaler mode or a lower resolution, and leave `stream_budget = auto`. |
 | **`-2147483645`** | `0x80000003` | Engine breakpoint / assertion (`int3`) | Check the `+0x...` offset in `Larp\data\7952987A\crashes.log` against **Section 3** below! (Usually missing `ttdb_graphics.ttpf` or custom `resolution` in `settings.ini`). |
 
 ---
@@ -33,7 +33,7 @@ unix time 1797926089, process 12152, LumeGX 1.0.12 (commit 0123456789ab), run 20
 - **On AMD GPUs (e.g., RX 6700 XT / 6900 XT / 7000 / 9000):**
   - Launch with **`series-s.cmd`** first (Series X mode allocates significantly larger heaps and ray-tracing pools).
   - Delete `Larp\cache` after updating drivers or `larp.exe`.
-  - In `options.ini`, set `stream_budget = 2500` (for 8–12 GB cards) to prevent VRAM eviction hangs during world entry.
+  - In `options.ini`, use a lighter upscaler mode or a lower resolution (8–12 GB cards) to prevent VRAM eviction hangs during world entry. Leave `stream_budget = auto`.
   - **Removed a few seconds after entering the world, every run (`0x887A0006`):** from v1.1.8-amd the AMD build translates the pixel shaders that triggered this in another form by default (`LARP_NO_LIVE_QUADS`, #353). The log says so at start: `shader translation: killed pixels leave at the kill, not with their quad`. If that line is missing on an AMD card, the wrong build is running (the Stable `larp.exe` does not do this). The first start after updating translates the shaders and recompiles most pipelines once.
 - **On cards without mesh shaders (RX 5000 / RDNA 1), removed at the same place every time:** the run after a GPU failure records where the card stopped (device-removed data). If it stopped in a mesh program the layer runs as compute passes ("records"), that program is written to `cache\shaders\records-leave-out-learned.txt`, and from the next start its pipelines are left out: what they draw is missing there, but the place can be passed. The start log names them (`pipelines left out ... removed the device in an earlier run on this PC`). So a crash at the same spot twice (the second one with device-removed data) is usually followed by a start that goes through. `LARP_RECORDS_LEARNED=0` (launcher **Extra** field) draws them again; deleting a line of that file forgets the program. Example: entering a trailer in the first mission on an RX 5700 (`95a773fcf109943d`, an interior's stencil prepass).
 
@@ -55,7 +55,7 @@ unix time 1797926089, process 12152, LumeGX 1.0.12 (commit 0123456789ab), run 20
   - Go to **Windows Settings > System > Display > Graphics**, click **Add desktop app**, browse to `Larp\bin\larp.exe`, and set it to **High Performance**.
 - **Fix 2 (Tight VRAM on 6–8 GB GPUs):**
   - Use **`series-s.cmd`** (not `series-x.cmd`).
-  - Edit `Larp\options.ini` and set `stream_budget = 2000` (or `2500`).
+  - Edit `Larp\options.ini` and use a lighter upscaler mode or a lower resolution. Leave `stream_budget = auto`.
   - Close VRAM-heavy background apps (web browsers, Wallpaper Engine, hardware-accelerated overlays).
 
 ### D. `Error: no replacement shaders: none of these folders exists`

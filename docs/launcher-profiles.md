@@ -49,7 +49,8 @@ Two values follow the PC:
   under 7 GB.
 
 World detail stays at default because an explicit `lod_scale` wins over the draw distance. Simple lighting has an effect
-only on cards without ray queries (`LARP_SCREEN_PROBES_LIGHT`).
+only on cards without ray queries; it is written to the game's `settings.ini` (`lighting`), where the `F10` menu's
+**Lighting** row changes it too.
 
 Nothing else is touched: frame generation, resolution, window mode, language, folders and key bindings stay. An existing
 install keeps its values until a profile is chosen.
