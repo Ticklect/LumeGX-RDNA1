@@ -862,7 +862,7 @@ fn last_crash_was_gpu_failure(text: &str, now: u64, ended: Option<u64>) -> bool 
         .and_then(|rest| rest.split(',').next())
         .and_then(|n| n.trim().parse::<u64>().ok());
     let failure = lines.get(at + 1).is_some_and(|l| l.contains("host GPU failure"));
-    failure && when.is_some_and(|t| now.saturating_sub(t) <= 3 * 24 * 3600 && ended.is_none_or(|e| e <= t))
+    failure && when.is_some_and(|t| now.checked_sub(t).is_some_and(|age| age <= 3 * 24 * 3600) && ended.is_none_or(|e| e <= t))
 }
 
 #[cfg(test)]
@@ -889,6 +889,8 @@ larp: unhandled exception 0x80000003 at larp-image.dll+0x1330a44
         assert!(last_crash_was_gpu_failure(NAMED, now, None));
         // An exception of the title after it: the last entry is not a GPU failure.
         assert!(!last_crash_was_gpu_failure(&format!("{GPU}{TITLE}"), 1796690291 + 60, None));
+        // Of a time still to come: the clock was set back since.
+        assert!(!last_crash_was_gpu_failure(GPU, 1796682034, None));
         // Older than three days.
         assert!(!last_crash_was_gpu_failure(GPU, 1796682035 + 4 * 24 * 3600, None));
         assert!(!last_crash_was_gpu_failure("", now, None));
