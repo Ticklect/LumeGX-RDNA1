@@ -1657,7 +1657,10 @@ mod tests {
                 assert!(out.iter().all(|&k| size(groups[k]) > left), "{name}: {out:?} left out with {left} bytes free");
                 assert_eq!(u64::from(asked) << 8, groups.iter().map(|&g| u64::from(size(g))).sum::<u64>(), "{name}");
                 if groups.len() <= 64 {
-                    assert_eq!(batch_on(device, groups, rb, (start, end)).0, places, "{name}: another choice");
+                    // (where each lies may change: a card with several waves a group gives places in their order)
+                    let groups_of = |places: &[(u32, u32)]| places.iter().map(|p| p.1).collect::<Vec<u32>>();
+                    let again = batch_on(device, groups, rb, (start, end)).0;
+                    assert_eq!(groups_of(&again), groups_of(&places), "{name}: another choice");
                 }
             }
         }
