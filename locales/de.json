@@ -388,7 +388,7 @@
     "setting.tex_lod_scale_slod4.label": "Texturdistanz, fern 4",
     "setting.texture_detail.about": "Gestreamte Texturen 1–2 Stufen gröber anfordern: spart pro Stufe ca. 75% VRAM der nahen Texturen (siehe F9-Panel).",
     "setting.texture_detail.label": "Texturdetail",
-    "setting.texture_memory.about": "Eine Grenze für den Speicher gestreamter Texturen, für Karten mit knappem Speicher. Auto: keine Grenze, bis die Karte fast voll ist, dann so viel wie passt. Eine Zahl: nie mehr als das. Die entferntesten Texturen verlieren zuerst Details; Modelle und alles andere, was lädt, begrenzt sie nicht.",
+    "setting.texture_memory.about": "Eine Grenze für den Speicher gestreamter Texturen, für Karten mit knappem Speicher; standardmäßig aus. Auto: keine Grenze, bis die Karte fast voll ist, dann so viel wie passt; auf einer vollen Karte können Texturen sehr grob werden und Objekte spät kommen. Eine Zahl: nie mehr als das. Die entferntesten Texturen verlieren zuerst Details; Modelle und alles andere, was lädt, begrenzt sie nicht.",
     "setting.texture_memory.label": "Texturspeicher",
     "setting.texture_quality.about": "Texturqualität; kein Leser gefunden.",
     "setting.texture_quality.label": "Texturqualität",

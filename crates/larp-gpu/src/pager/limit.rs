@@ -1,5 +1,5 @@
 //! A limit of its own for the streamed textures' detail (`LARP_TEXTURE_LIMIT`,
-//! the `F10` menu's `texture_memory`; by itself, `auto`, unless something else is asked for).
+//! the `F10` menu's `texture_memory`); none unless one is asked for.
 //!
 //! The title has one budget for all it streams, and its ten category budgets
 //! limit nothing by themselves: they say which textures are thinned once the
@@ -42,11 +42,13 @@
 //! In the title's streaming pause the limit rests: the title is held until what is around a point
 //! is streamed, and it is not known to do without its textures there.
 //!
-//! **By itself** ([`Auto`], `auto`) there is no limit until the card is past its target for two
+//! **By the card's room** ([`Auto`], `auto`) there is no limit until the card is past its target for two
 //! seconds. Then it goes by the card's room, a step a second: down at once by what the card is
 //! over, up slowly, and gone again once it has held nothing back for a minute. Memory a texture
 //! gave back leaves the card only with its heap, some seconds later, so a cut is given time before
-//! another, and cuts that do not show on the card end.
+//! another, and cuts that do not show on the card end. On a card that stays past its target
+//! whatever the textures give back this ends at the least: textures are very coarse then, and the
+//! title reads a full pool where half of it is free. So it is a choice, not the default.
 
 use super::*;
 
@@ -67,9 +69,9 @@ enum Asked {
 fn parse(text: &str) -> Option<Asked> {
     let v = text.trim().to_ascii_lowercase();
     Some(match v.as_str() {
-        "" | "auto" => Asked::Auto,
+        "" | "off" => Asked::Off,
+        "auto" => Asked::Auto,
         "share" => Asked::Share,
-        "off" => Asked::Off,
         v => match v.strip_suffix("mb").unwrap_or(v).trim().parse::<u64>().ok()? {
             0 => Asked::Off,
             mb => Asked::Fixed(mb.clamp(LEAST_MB, 1 << 20) << 20),
@@ -95,7 +97,7 @@ pub fn value_of(text: &str) -> Option<f64> {
 }
 
 /// What is asked for, and whether it is still to be taken ([`take`]).
-static ASKED: Mutex<(Asked, bool)> = Mutex::new((Asked::Auto, true));
+static ASKED: Mutex<(Asked, bool)> = Mutex::new((Asked::Off, true));
 
 /// Asks for a limit, by the menu's value ([`value_of`]); at any time, taken within a second.
 pub fn ask(value: f64) {
@@ -608,7 +610,8 @@ pub(super) mod tests {
     #[test]
     fn the_switch_is_off_unless_asked_for() {
         for (v, to, value) in [
-            ("", Asked::Auto, AUTO_VALUE),
+            ("", Asked::Off, 0.0),
+            ("  ", Asked::Off, 0.0),
             ("0", Asked::Off, 0.0),
             ("off", Asked::Off, 0.0),
             ("800", Asked::Fixed(800 * MIB), 800.0),
@@ -639,10 +642,35 @@ pub(super) mod tests {
             assert_eq!(limited(800.0), (2080 * MIB, 0, 800 * MIB));
             limited(700.0);
             assert_eq!(limited(0.0), (without, 0, 0));
-            // By itself: none yet.
+            // By the card's room: none yet.
             assert_eq!(limited(AUTO_VALUE), (without, 0, 0));
             assert_eq!(limited(0.0), (without, 0, 0));
         }
+    }
+
+    /// With none asked for, a card far past its target for minutes changes nothing: the title reads
+    /// its lowered budget, its flags are its own, and a load that waited goes past the budget.
+    #[test]
+    fn with_none_asked_for_nothing_acts_on_a_full_card() {
+        let _serial = limited(0, 1300 * MIB, 2500 * MIB, 700 * MIB);
+        *ASKED.lock().unwrap() = (parse("").unwrap(), true);
+        take();
+        assert_eq!(now(), None);
+        Locked::take().set_budget(2500 * MIB);
+        T_RESERVE.store(77, Relaxed);
+        for _ in 0..180 {
+            second(Some((6000 * MIB, 5500 * MIB)));
+            assert!(!before());
+            after(false);
+            after_reserve();
+        }
+        assert_eq!((LIMIT.load(Relaxed), SET.load(Relaxed), T_FLAG.load(Relaxed)), (0, 0, 0));
+        assert_eq!((Locked::take().budget(), T_RESERVE.load(Relaxed)), (2500 * MIB, 77));
+        // A refused pool is told to the title, whether a load's or a texture's.
+        Locked::take().starve();
+        assert!(before());
+        after(true);
+        assert_eq!((T_FLAG.load(Relaxed), YIELD.load(Relaxed)), (0, 0));
     }
 
     /// Whatever the use, the detail and the limit: the budget the title reads is never under the

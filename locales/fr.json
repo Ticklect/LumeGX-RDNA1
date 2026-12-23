@@ -388,7 +388,7 @@
     "setting.tex_lod_scale_slod4.label": "Dist. tex., loin 4",
     "setting.texture_detail.about": "Textures streamées 1 ou 2 niveaux plus bas : réduit d'env. 75% la VRAM des textures proches par niveau (voir F9).",
     "setting.texture_detail.label": "Détail des textures",
-    "setting.texture_memory.about": "Une limite pour la mémoire des textures chargées en continu, pour les cartes à court de mémoire. Auto : aucune limite tant que la carte n'est pas presque pleine, puis autant que possible. Un nombre : jamais plus. Les textures les plus lointaines perdent d'abord en détail ; les modèles et le reste ne sont pas limités.",
+    "setting.texture_memory.about": "Une limite pour la mémoire des textures chargées en continu, pour les cartes à court de mémoire ; désactivée par défaut. Auto : aucune limite tant que la carte n'est pas presque pleine, puis autant que possible ; carte pleine, les textures peuvent devenir très grossières et les objets arriver en retard. Un nombre : jamais plus. Les textures les plus lointaines perdent d'abord en détail ; les modèles et le reste ne sont pas limités.",
     "setting.texture_memory.label": "Mémoire des textures",
     "setting.texture_quality.about": "Qualité des textures ; aucun lecteur trouvé.",
     "setting.texture_quality.label": "Qualité textures",

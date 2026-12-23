@@ -388,7 +388,7 @@
     "setting.tex_lod_scale_slod4.label": "Doku mes., uzak 4",
     "setting.texture_detail.about": "Akış dokularını 1–2 seviye daha düşük ister: her seviye yakın doku VRAM kullanımını yaklaşık %75 azaltır (F9 paneline bakın).",
     "setting.texture_detail.label": "Doku ayrıntısı",
-    "setting.texture_memory.about": "Belleği yetmeyen kartlar için, akışla yüklenen dokuların belleğine bir sınır. Oto: kart neredeyse dolana dek sınır yok, sonra sığdığı kadar. Bir sayı: hiçbir zaman daha fazlası değil. Önce en uzaktaki dokular ayrıntı kaybeder; modeller ve yüklenen diğer şeyler sınırlanmaz.",
+    "setting.texture_memory.about": "Belleği yetmeyen kartlar için, akışla yüklenen dokuların belleğine bir sınır; varsayılan olarak kapalı. Oto: kart neredeyse dolana dek sınır yok, sonra sığdığı kadar; dolu bir kartta dokular çok kaba olabilir ve nesneler geç gelebilir. Bir sayı: hiçbir zaman daha fazlası değil. Önce en uzaktaki dokular ayrıntı kaybeder; modeller ve yüklenen diğer şeyler sınırlanmaz.",
     "setting.texture_memory.label": "Doku belleği",
     "setting.texture_quality.about": "Doku kalitesi; okuyucu bulunamadı.",
     "setting.texture_quality.label": "Doku kalitesi",

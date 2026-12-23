@@ -388,7 +388,7 @@
     "setting.tex_lod_scale_slod4.label": "Distancia de texturas, lejos 4",
     "setting.texture_detail.about": "Texturas por streaming uno o dos niveles más bastas de lo que pide el juego, a cualquier distancia: cada nivel quita unas tres cuartas partes de la memoria de las texturas más cercanas. Para tarjetas cuya memoria se llena (la fila VRAM del panel, F9).",
     "setting.texture_detail.label": "Detalle de texturas",
-    "setting.texture_memory.about": "Un límite para la memoria de las texturas en streaming, para tarjetas con poca memoria. Auto: sin límite hasta que la tarjeta esté casi llena; después, lo que quepa. Un número: nunca más que eso. Las texturas más lejanas pierden detalle primero; no limita los modelos ni lo demás que se carga.",
+    "setting.texture_memory.about": "Un límite para la memoria de las texturas en streaming, para tarjetas con poca memoria; desactivado por defecto. Auto: sin límite hasta que la tarjeta esté casi llena; después, lo que quepa; con la tarjeta llena las texturas pueden verse muy borrosas y los objetos llegar tarde. Un número: nunca más que eso. Las texturas más lejanas pierden detalle primero; no limita los modelos ni lo demás que se carga.",
     "setting.texture_memory.label": "Memoria de texturas",
     "setting.texture_quality.about": "Calidad de texturas; no se encontró quién la lee.",
     "setting.texture_quality.label": "Calidad de texturas",

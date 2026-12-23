@@ -388,7 +388,7 @@
     "setting.tex_lod_scale_slod4.label": "Zasięg teks., dal. 4",
     "setting.texture_detail.about": "Tekstury strumieniowane 1 lub 2 poziomy niżej: oszczędza ok. 75% VRAM bliskich tekstur na poziom (zob. F9).",
     "setting.texture_detail.label": "Szczegóły tekstur",
-    "setting.texture_memory.about": "Limit pamięci strumieniowanych tekstur, dla kart z małą ilością pamięci. Auto: bez limitu, dopóki karta nie jest prawie pełna, potem tyle, ile się zmieści. Liczba: nigdy więcej. Najdalsze tekstury tracą szczegóły pierwsze; modeli i reszty wczytywanych danych to nie ogranicza.",
+    "setting.texture_memory.about": "Limit pamięci strumieniowanych tekstur, dla kart z małą ilością pamięci; domyślnie wyłączony. Auto: bez limitu, dopóki karta nie jest prawie pełna, potem tyle, ile się zmieści; na pełnej karcie tekstury mogą być bardzo rozmyte, a obiekty pojawiać się późno. Liczba: nigdy więcej. Najdalsze tekstury tracą szczegóły pierwsze; modeli i reszty wczytywanych danych to nie ogranicza.",
     "setting.texture_memory.label": "Pamięć tekstur",
     "setting.texture_quality.about": "Jakość tekstur; brak znalezionego czytelnika.",
     "setting.texture_quality.label": "Jakość tekstur",

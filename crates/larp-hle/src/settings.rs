@@ -503,7 +503,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Borderless => larp_gpu::ask_borderless(value.map(|v| v >= 0.5)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
-        Target::TextureMemory => larp_gpu::pager::limit::ask(value.unwrap_or(larp_gpu::pager::limit::AUTO_VALUE)),
+        Target::TextureMemory => larp_gpu::pager::limit::ask(value.unwrap_or(0.0)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::DarnerMouse => crate::modules::gameinput::mnk::set_enabled(value == Some(1.0)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
@@ -1927,7 +1927,7 @@ mod tests {
     #[test]
     fn the_texture_memorys_choice_comes_back_from_the_file() {
         let s = SETTINGS.iter().find(|s| s.key == "texture_memory").expect("the option");
-        assert_eq!((s.when, s.env, s.target.layer_default()), (When::Now, Some("LARP_TEXTURE_LIMIT"), Some("auto")));
+        assert_eq!((s.when, s.env, s.target.layer_default()), (When::Now, Some("LARP_TEXTURE_LIMIT"), Some("off")));
         for (i, c) in s.choices.iter().enumerate() {
             let mut file = file::File::parse(&file::default_text());
             file.set(s.key, c.text, s.page);

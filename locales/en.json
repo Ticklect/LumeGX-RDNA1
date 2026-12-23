@@ -490,7 +490,7 @@
     "setting.tex_lod_scale_slod4.label": "Texture distance, far 4",
     "setting.texture_detail.about": "Lowers the detail of streamed textures. For cards whose memory fills up (the VRAM row of the F9 panel): each step down saves about three quarters of the nearest textures’ memory.",
     "setting.texture_detail.label": "Texture detail",
-    "setting.texture_memory.about": "A limit for the memory of streamed textures, for cards whose memory runs short. Auto: no limit until the card is nearly full, then as much as fits. A number: never more than that. The farthest textures lose detail first; models and everything else that loads are not limited by it.",
+    "setting.texture_memory.about": "A limit for the memory of streamed textures, for cards whose memory runs short; off by default. Auto: no limit until the card is nearly full, then as much as fits; on a full card textures can get very coarse and objects come late. A number: never more than that. The farthest textures lose detail first; models and everything else that loads are not limited by it.",
     "setting.texture_memory.label": "Texture memory",
     "setting.texture_quality.about": "Texture quality; no reader of it was found.",
     "setting.texture_quality.label": "Texture quality",

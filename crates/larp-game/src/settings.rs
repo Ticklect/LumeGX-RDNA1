@@ -106,7 +106,7 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where it can generate, else FSR, else MVFG"),
             Target::TextureDetail => Some("full"),
-            Target::TextureMemory => Some("auto"),
+            Target::TextureMemory => Some("off"),
             Target::Language => Some("English"),
             Target::FirstPerson => Some("off"),
             Target::DarnerMouse => Some("off"),
@@ -486,7 +486,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "texture_memory",
         page: Page::Picture,
         label: "Texture memory",
-        about: "A limit for the memory of the streamed textures' finer levels. auto: none until the card's memory runs short, then as much as fits. A number: never more; the farthest textures lose detail first. Models and other things that load are not limited by it.",
+        about: "A limit for the memory of the streamed textures' finer levels; off by default. auto: none until the card's memory runs short, then as much as fits; on a full card textures can get very coarse and objects come late. A number: never more; the farthest textures lose detail first. Models and other things that load are not limited by it.",
         target: Target::TextureMemory,
         choices: &[
             c("off", 0.0),

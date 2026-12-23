@@ -248,6 +248,17 @@ fn budget_note(s: &mut Settings) -> Option<String> {
     })
 }
 
+/// What the game's log says, once, of a saved automatic texture limit that is off now.
+fn texture_note(s: &mut Settings) -> Option<String> {
+    let was = !s.get("texture_auto").is_empty();
+    s.set("texture_auto", "");
+    (was && s.get("texture_memory") == "off").then(|| {
+        "launcher       texture memory: the automatic limit, the default of 1.0.12, was saved and is off now; on a full card it made \
+         textures very coarse and objects come late (it can be chosen again)"
+            .to_owned()
+    })
+}
+
 /// Takes into `s` what another window of the launcher wrote to `path` since `base`, the file as
 /// this one last knew it ([`Settings::take_in`]).
 pub fn take_in_others(s: &mut Settings, base: &mut Settings, path: &Path) {
@@ -523,7 +534,7 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
     }
     file.push(("texture_detail", s.get("texture_detail").into()));
     // The default as no choice, so that nothing of the launcher's fixes the F10 row.
-    file.push(("texture_memory", match s.get("texture_memory") { "auto" => "default", v => v }.into()));
+    file.push(("texture_memory", match s.get("texture_memory") { "off" => "default", v => v }.into()));
     // The world's load, only where a choice was made (`keep`: the title's own, F10's).
     for &(key, _) in WORLD_LOAD {
         if s.get(key) != "keep" {
@@ -835,7 +846,7 @@ fn mouse_to_write(s: &Settings, layer: &Layer, id: &str) -> Values {
 
 /// Writes PLAY's choices into the files of the title `id`, and notes them in `s`.
 fn write_choices(s: &mut Settings, layer: &Layer, id: &str) -> std::io::Result<()> {
-    let (file, mut menu) = to_write(s, layer, id);
+    let (mut file, mut menu) = to_write(s, layer, id);
     let mouse = mouse_to_write(s, layer, id);
     let data = layer.home.join("data").join(id);
     // F10's own streaming budget, which goes before `auto` and the game's: too low, it is put back.
@@ -844,6 +855,14 @@ fn write_choices(s: &mut Settings, layer: &Layer, id: &str) -> std::io::Result<(
     {
         menu.push(("stream_budget", String::new()));
         s.set("budget_raised", old.trim());
+    }
+    // The automatic texture limit in the game's file from when that was the default: put back too.
+    if !s.get("texture_auto").is_empty()
+        && s.get("texture_memory") == "off"
+        && ini_values(&data.join("settings.ini")).get("texture_memory").is_some_and(|v| v.eq_ignore_ascii_case("auto"))
+    {
+        file.retain(|(k, _)| *k != "texture_memory");
+        file.push(("texture_memory", "default".into()));
     }
     set_ini_values(&data.join("settings.ini"), &file)?;
     set_ini_values(&data.join("menu_style.ini"), &menu)?;
@@ -1082,8 +1101,9 @@ pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static s
         put(s, "title_options", text);
     }
     match get(&file, "texture_memory") {
-        Some("default" | "auto") => put(s, "texture_memory", "auto".to_owned()),
-        Some("off") => put(s, "texture_memory", "off".to_owned()),
+        Some("default" | "off") => put(s, "texture_memory", "off".to_owned()),
+        // (Not one from before it was off by default: see `write_choices`.)
+        Some("auto") if s.get("texture_auto").is_empty() => put(s, "texture_memory", "auto".to_owned()),
         Some(v) if TEXTURE_MEMORY.contains(&v) => put(s, "texture_memory", v.to_owned()),
         _ => {}
     }
@@ -1529,6 +1549,9 @@ pub fn start(s: &mut Settings, layer: &Layer) -> anyhow::Result<std::process::Ch
     // What was chosen, at the head of the log; the game writes on behind it.
     let _ = std::io::Write::write_fmt(&mut err, format_args!("{}\n", disclosure(s, layer)));
     if let Some(note) = crate::recovery::build_note(&layer.exe) {
+        let _ = std::io::Write::write_fmt(&mut err, format_args!("{note}\n"));
+    }
+    if let Some(note) = texture_note(s) {
         let _ = std::io::Write::write_fmt(&mut err, format_args!("{note}\n"));
     }
     if let Some(note) = budget_note(s) {
@@ -2449,14 +2472,14 @@ mod tests {
         let ini = layer.home.join("data").join("7952987A").join("settings.ini");
         let value = || ini_values(&ini).get("texture_memory").cloned();
         assert_eq!(value().as_deref(), Some("default"));
-        for (f10, here) in [("off", "off"), ("800 MB", "800 MB"), ("auto", "auto"), ("default", "auto")] {
+        for (f10, here) in [("auto", "auto"), ("800 MB", "800 MB"), ("off", "off"), ("default", "off")] {
             set_ini_values(&ini, &vec![("texture_memory", f10.into())]).unwrap();
             s = reopened(&s, &layer);
             assert_eq!(s.get("texture_memory"), here);
             write_as_play(&mut s, &layer);
             assert_eq!(value().as_deref(), Some(f10), "not touched here");
         }
-        for (here, file) in [("off", "off"), ("1200 MB", "1200 MB"), ("auto", "default")] {
+        for (here, file) in [("auto", "auto"), ("1200 MB", "1200 MB"), ("off", "default")] {
             s.set("texture_memory", here);
             write_as_play(&mut s, &layer);
             assert_eq!(value().as_deref(), Some(file));
@@ -2600,7 +2623,7 @@ mod tests {
     const CHANGED: &[(&str, &str)] = &[
         ("console", "ps5-pro"), ("window_mode", "windowed"), ("resolution", "2560x1440"), ("frame_rate", "40"), ("exposure", "1"),
         ("upscaler", "fsr quality"), ("fsr_version", "newest"), ("dlss_model", "k"), ("sharpening", "0.6"), ("frame_generation", "fsr 2x"), ("fg_queue", "on"),
-        ("texture_detail", "2 levels down"), ("texture_memory", "800 MB"), ("stream_budget", "2500"), ("budget_raised", "2000"), ("input", "pad"), ("keyboard", "modern"),
+        ("texture_detail", "2 levels down"), ("texture_memory", "800 MB"), ("texture_auto", "was"), ("stream_budget", "2500"), ("budget_raised", "2000"), ("input", "pad"), ("keyboard", "modern"),
         ("darner_mouse", "on"), ("mouse_sens", "1.5"), ("invert_y", "on"), ("prompts", "xbox"), ("ds_triggers", "off"), ("first_person", "on"),
         ("perf_panel", "on"), ("shader_notice", "always"), ("audio_lock", "off"), ("pipelines_at_menu", "on"), ("pipeline_wait", "8"),
         ("cpu_reuse", "off"), ("mesh_defer", "off"), ("simple_light", "on"), ("recording_threads", "5"), ("async_compute", "on"),
@@ -2771,6 +2794,62 @@ mod tests {
             assert_eq!(other_dxgi(Some(&layer)), Some(dll));
         }
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The automatic texture limit that 1.0.12 saved as its default is off, in the launcher's file
+    /// and the game's, and the game's log says so once; an amount of MB stays, and `auto` chosen since.
+    #[test]
+    fn the_automatic_texture_limit_that_was_the_default_is_off_once() {
+        for in_game in ["default", "auto"] {
+            let (d, layer, _) = played("texture-auto", true, &[]);
+            let ini = d.join("launcher.ini");
+            let file = layer.home.join("data").join("7952987A").join("settings.ini");
+            let game = d.join("game").display().to_string();
+            let held = || ini_values(&file).get("texture_memory").cloned().unwrap();
+            let saved = |v: &str| std::fs::write(&ini, format!("game_dir = {game}\ntexture_memory = {v}\n")).unwrap();
+            let open = || {
+                let mut s = load_settings(&ini, Some(&layer));
+                let base = s.clone();
+                sync_from_game(&mut s, Some(&layer));
+                (s, base)
+            };
+
+            saved("auto");
+            set_ini_values(&file, &vec![("texture_memory", in_game.into())]).unwrap();
+            // Opened and closed before the start, and opened again.
+            let (mut s, mut base) = open();
+            assert_eq!(s.get("texture_memory"), "off");
+            keep(&mut s, &mut base, &ini).unwrap();
+            let (mut s, mut base) = open();
+            assert_eq!(s.get("texture_memory"), "off");
+            write_as_play(&mut s, &layer);
+            assert_eq!(held(), "default");
+            assert!(texture_note(&mut s).is_some_and(|n| n.contains("off now")));
+            keep(&mut s, &mut base, &ini).unwrap();
+            let (mut s, mut base) = open();
+            assert_eq!(texture_note(&mut s), None, "said once");
+            assert_eq!(s.get("texture_memory"), "off");
+
+            // Chosen since, here or in F10, it stays.
+            s.set("texture_memory", "auto");
+            write_as_play(&mut s, &layer);
+            keep(&mut s, &mut base, &ini).unwrap();
+            assert_eq!((held().as_str(), open().0.get("texture_memory")), ("auto", "auto"));
+            let (mut s, mut base) = open();
+            s.set("texture_memory", "off");
+            write_as_play(&mut s, &layer);
+            keep(&mut s, &mut base, &ini).unwrap();
+            set_ini_values(&file, &vec![("texture_memory", "auto".into())]).unwrap();
+            assert_eq!(open().0.get("texture_memory"), "auto");
+
+            // A number that was saved stays.
+            saved("800 MB");
+            set_ini_values(&file, &vec![("texture_memory", "800 MB".into())]).unwrap();
+            let (mut s, _) = open();
+            write_as_play(&mut s, &layer);
+            assert_eq!((s.get("texture_memory").to_owned(), held(), texture_note(&mut s)), ("800 MB".into(), "800 MB".into(), None));
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 
     /// Under 2500 MB no streaming budget is kept on a card of 5 GB or more, or one not known,

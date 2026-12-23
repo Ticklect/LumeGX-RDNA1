@@ -23,8 +23,11 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     // the card is lost with it on some PCs (no profile or suggestion sets it).
     ("fg_queue", "off"),
     ("texture_detail", "full"),
-    // The limit of the textures' memory: auto (the game's default), off or MB.
-    ("texture_memory", "auto"),
+    // The limit of the textures' memory: off (the game's default), auto or MB.
+    ("texture_memory", "off"),
+    // Hidden: `was` where 1.0.12 had saved `auto`, its default, until the game's log has said that
+    // it is off now. A file without this key is of an earlier launcher.
+    ("texture_auto", ""),
     ("stream_budget", "auto"),
     // Hidden: a saved streaming budget in MB that was too low for the card and is automatic now,
     // until the game's log has said so (see `play::budget_floor`).
@@ -176,7 +179,7 @@ impl Settings {
     /// The defaults with every line of `text` that names a known key (`key = value`).
     pub fn parse(text: &str) -> Settings {
         let mut s = Settings::default();
-        let mut seen = false;
+        let (mut seen, mut limit) = (false, false);
         let (mut keyboard, mut threads, mut async_compute) = (false, false, false);
         let mut old = None;
         for line in text.lines() {
@@ -188,6 +191,7 @@ impl Settings {
             }
             keyboard |= key == "keyboard";
             seen |= key == "game_seen";
+            limit |= key == "texture_auto";
             threads |= key == "recording_threads";
             async_compute |= key == "async_compute";
             if key == "cpu_workers" {
@@ -206,6 +210,12 @@ impl Settings {
         }
         if !threads && let Some(old) = old {
             s.set("recording_threads", old_threads(old, async_compute));
+        }
+        // 1.0.12 wrote its default of the textures' limit into every file, chosen or not. It made
+        // textures very coarse on full cards: off now, once; chosen from here on it stays.
+        if !limit && s.get("texture_memory") == "auto" {
+            s.set("texture_memory", "off");
+            s.set("texture_auto", "was");
         }
         // Older files hold "off", their default, whether it was chosen or not; "never" is chosen.
         if s.get("pipeline_wait") == "off" {
@@ -323,6 +333,26 @@ mod tests {
             s.set("recording_threads", value);
             assert_eq!(of(&Settings::parse(&s.text()).text()), value);
         }
+    }
+
+    #[test]
+    fn the_automatic_texture_limit_of_an_older_file_is_off_once() {
+        for (text, is, was) in [
+            ("", "off", ""),
+            ("console = series-s\n", "off", ""),
+            ("texture_memory = auto\n", "off", "was"),
+            ("texture_memory = off\n", "off", ""),
+            ("texture_memory = 800 MB\n", "800 MB", ""),
+            ("texture_memory = auto\ntexture_auto = \n", "auto", ""),
+        ] {
+            let s = Settings::parse(text);
+            assert_eq!((s.get("texture_memory"), s.get("texture_auto")), (is, was), "{text}");
+            assert_eq!(Settings::parse(&s.text()), s, "{text}");
+        }
+        // Chosen since, it stays.
+        let mut s = Settings::parse("texture_memory = auto\n");
+        s.set("texture_memory", "auto");
+        assert_eq!(Settings::parse(&s.text()).get("texture_memory"), "auto");
     }
 
     #[test]

@@ -490,7 +490,7 @@
     "setting.tex_lod_scale_slod4.label": "Dist. de textura, distante 4",
     "setting.texture_detail.about": "Texturas em streaming 1–2 níveis menos detalhadas; cada nível reduz cerca de 75% da VRAM das texturas próximas (veja F9).",
     "setting.texture_detail.label": "Detalhe de textura",
-    "setting.texture_memory.about": "Um limite para a memória das texturas em streaming, para placas com pouca memória. Auto: sem limite até a placa estar quase cheia; depois, o que couber. Um número: nunca mais que isso. As texturas mais distantes perdem detalhe primeiro; modelos e o resto do que carrega não são limitados.",
+    "setting.texture_memory.about": "Um limite para a memória das texturas em streaming, para placas com pouca memória; desligado por padrão. Auto: sem limite até a placa estar quase cheia; depois, o que couber; com a placa cheia as texturas podem ficar muito borradas e os objetos chegar tarde. Um número: nunca mais que isso. As texturas mais distantes perdem detalhe primeiro; modelos e o resto do que carrega não são limitados.",
     "setting.texture_memory.label": "Memória de texturas",
     "setting.texture_quality.about": "Qualidade de textura; não foi encontrado nenhum código que leia esse valor.",
     "setting.texture_quality.label": "Qualidade de textura",
