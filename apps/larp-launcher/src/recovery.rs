@@ -558,7 +558,10 @@ mod recovery_tests {
     struct Sandbox(PathBuf);
     impl Sandbox {
         fn new() -> Result<Self> {
-            let path = std::env::temp_dir().join(format!("vista-test-{}", stamp()?));
+            // (Two tests may start within one tick of the clock.)
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("vista-test-{}-{n}", stamp()?));
             fs::create_dir(&path)?;
             Ok(Self(path))
         }

@@ -64,7 +64,7 @@ impl Lang {
     }
 }
 
-static ES: [(&str, &str); 312] = [
+static ES: [(&str, &str); 314] = [
     ("achievement_popup", "Aviso en el juego"),
     ("achievement_popup_note", "Muestra un aviso con sonido sobre el juego al desbloquear un logro. Se guardan igual con esto apagado."),
     ("agility_missing", "Falta este componente obligatorio"),
@@ -120,9 +120,10 @@ static ES: [(&str, &str); 312] = [
     ("chk_leave", "Dejar como está"),
     ("chk_line", "{0}, línea {1}: no es un ajuste"),
     ("chk_more", "y {0} más"),
+    ("chk_note", "Tu archivo de ajustes tiene opciones que esta versión no conoce. Aquí no hacen nada y se quedan en el archivo para la versión a la que pertenecen:\n\n{0}"),
     ("chk_reset", "Restablecer valores"),
     ("chk_text", "{0}, línea {1}: caracteres ilegibles"),
-    ("chk_unknown", "{0}, línea {1}: \"{2}\" no es una opción de esta versión"),
+    ("chk_unknown", "Opciones que esta versión no conoce (se quedan en el archivo): {0}"),
     ("chk_value", "{0}, línea {1}: \"{3}\" no es un valor que admita {2}"),
     ("chk_variable", "Variable {2}: esta versión no la lee"),
     ("chk_vars", "Las variables desconocidas también se quitan de la lista del lanzador."),
@@ -207,6 +208,7 @@ static ES: [(&str, &str); 312] = [
     ("m_memory_disk", "liberar al menos {0:N0} GB en {1} o mover el archivo de paginación a una unidad con más espacio"),
     ("m_memory_fixed", "abrir la configuración avanzada del sistema y ajustar la memoria virtual a un máximo de al menos {0:N0} MB o activar la administración automática"),
     ("m_memory_now", ", ampliable a {0:N0} GB"),
+    ("m_mfg_missing", "MFG Unlocker está activado, pero falta su winmm.dll, así que no hace nada.\n\nCopia winmm.dll en esta carpeta o desactiva MFG Unlocker:\n{0}\n\n¿Iniciar igualmente?"),
     ("m_no_layer", "No se encontró larp.exe."),
     ("m_no_zip", "No se creó el ZIP. Comprueba si hay registros."),
     ("m_nv_heap", "La memoria para shaders de NVIDIA está en 512 MB. El juego podría cerrarse con el error Device Lost (0x887A0005).\n\nLumeGX puede ponerla en 2048 MB, solo para larp.exe. Windows te pedirá permiso.\n\n¿Hacerlo ahora? Si eliges No, se dejará de preguntar."),
@@ -379,7 +381,7 @@ static ES: [(&str, &str); 312] = [
     ("xess_missing", "Sin instalar o incompleto. Descarga 73 MB para usar Intel XeSS (reescalado y generación de fotogramas)."),
 ];
 
-static EN: [(&str, &str); 312] = [
+static EN: [(&str, &str); 314] = [
     ("achievement_popup", "Popup in the game"),
     ("achievement_popup_note", "Shows a popup with a chime over the game when an achievement unlocks. They are kept all the same with this off."),
     ("agility_missing", "missing (required)"),
@@ -435,9 +437,10 @@ static EN: [(&str, &str); 312] = [
     ("chk_leave", "Leave as is"),
     ("chk_line", "{0}, line {1}: not a setting"),
     ("chk_more", "and {0} more"),
+    ("chk_note", "Your settings file has options this version does not know. They do nothing here, and stay in the file for the version they belong to:\n\n{0}"),
     ("chk_reset", "Reset to defaults"),
     ("chk_text", "{0}, line {1}: unreadable characters"),
-    ("chk_unknown", "{0}, line {1}: \"{2}\" is not an option of this build"),
+    ("chk_unknown", "Options this version does not know (they stay in the file): {0}"),
     ("chk_value", "{0}, line {1}: \"{3}\" is not a value {2} takes"),
     ("chk_variable", "Variable {2}: this build does not read it"),
     ("chk_vars", "The unknown variables are also taken out of the launcher's own list."),
@@ -522,6 +525,7 @@ static EN: [(&str, &str); 312] = [
     ("m_memory_disk", "free at least {0:N0} GB on {1}, where Windows grows the page file, or move the page file to a drive with more space (Start, type \"View advanced system settings\", Performance: Settings, Advanced, Virtual memory: Change)"),
     ("m_memory_fixed", "Start, type \"View advanced system settings\", Performance: Settings, Advanced, Virtual memory: Change; set a page file with a maximum of at least {0:N0} MB (or tick \"Automatically manage\")"),
     ("m_memory_now", ", which can grow to {0:N0} GB"),
+    ("m_mfg_missing", "MFG Unlocker is on, but its winmm.dll is missing, so it does nothing.\n\nPut winmm.dll in this folder, or turn MFG Unlocker off:\n{0}\n\nStart anyway?"),
     ("m_no_layer", "larp.exe was not found."),
     ("m_no_zip", "No zip was made (no logs yet?)."),
     ("m_nv_heap", "Your NVIDIA card keeps compiled shaders in a heap of 512 MB by default, too small for this game: it can crash with \"Device Lost\" (0x887A0005) after a while.\n\nLumeGX can set it to 2048 MB, for larp.exe only. Windows will ask for your permission.\n\nSet it now? (No: not asked again.)"),
@@ -694,7 +698,7 @@ static EN: [(&str, &str); 312] = [
     ("xess_missing", "not there or incomplete: Get it (73 MB) for the Intel XeSS upscaler and frame generation choices"),
 ];
 
-static PT: [(&str, &str); 312] = [
+static PT: [(&str, &str); 314] = [
     ("achievement_popup", "Aviso no jogo"),
     ("achievement_popup_note", "Mostra um aviso com som sobre o jogo quando uma conquista desbloqueia. Elas são guardadas mesmo com isto desligado."),
     ("agility_missing", "faltando (obrigatório)"),
@@ -750,9 +754,10 @@ static PT: [(&str, &str); 312] = [
     ("chk_leave", "Deixar como está"),
     ("chk_line", "{0}, linha {1}: não é um ajuste"),
     ("chk_more", "e mais {0}"),
+    ("chk_note", "Seu arquivo de ajustes tem opções que esta versão não conhece. Aqui elas não fazem nada e ficam no arquivo para a versão a que pertencem:\n\n{0}"),
     ("chk_reset", "Restaurar padrões"),
     ("chk_text", "{0}, linha {1}: caracteres ilegíveis"),
-    ("chk_unknown", "{0}, linha {1}: \"{2}\" não é uma opção desta versão"),
+    ("chk_unknown", "Opções que esta versão não conhece (ficam no arquivo): {0}"),
     ("chk_value", "{0}, linha {1}: \"{3}\" não é um valor que {2} aceite"),
     ("chk_variable", "Variável {2}: esta versão não a lê"),
     ("chk_vars", "As variáveis desconhecidas também saem da lista do lançador."),
@@ -837,6 +842,7 @@ static PT: [(&str, &str); 312] = [
     ("m_memory_disk", "libere pelo menos {0:N0} GB em {1}, onde o Windows aumenta o arquivo de paginação, ou mude o arquivo de paginação para um disco com mais espaço (Iniciar, digite \"Exibir configurações avançadas do sistema\", Desempenho: Configurações, Avançado, Memória virtual: Alterar)"),
     ("m_memory_fixed", "Iniciar, digite \"Exibir configurações avançadas do sistema\", Desempenho: Configurações, Avançado, Memória virtual: Alterar; defina um arquivo de paginação com máximo de pelo menos {0:N0} MB (ou marque \"Gerenciar automaticamente\")"),
     ("m_memory_now", ", que pode crescer até {0:N0} GB"),
+    ("m_mfg_missing", "O MFG Unlocker está ligado, mas falta o winmm.dll dele, então ele não faz nada.\n\nColoque o winmm.dll nesta pasta ou desligue o MFG Unlocker:\n{0}\n\nAbrir mesmo assim?"),
     ("m_no_layer", "O larp.exe não foi encontrado."),
     ("m_no_zip", "Nenhum zip foi gerado (ainda não há logs?)."),
     ("m_nv_heap", "A sua placa NVIDIA guarda os shaders compilados num espaço de 512 MB por padrão, pequeno demais para este jogo: ele pode fechar com \"Device Lost\" (0x887A0005) depois de um tempo.\n\nO LumeGX pode ajustar para 2048 MB, só para o larp.exe. O Windows vai pedir sua permissão.\n\nAjustar agora? (Não: não pergunta de novo.)"),

@@ -126,9 +126,17 @@ fn upscales(s: &Settings, layer: &Layer) -> bool {
     menu_choices(s, Some(layer)).0.iter().any(|(k, v)| *k == "upscaler" && v != "off")
 }
 
+/// Whether `bin\D3D12` has the D3D12Core.dll that `larp.exe` asks for: with none there, with one of
+/// another version or with a file that is no DLL, D3D12 makes no device (`0x887E0003`).
 pub fn has_agility(layer: Option<&Layer>) -> bool {
-    layer.is_some_and(|l| l.bin.join("D3D12").join("D3D12Core.dll").is_file())
+    layer.is_some_and(|l| {
+        crate::paths::file_version(&l.bin.join("D3D12").join("D3D12Core.dll")).is_some_and(|v| v[0] == 1 && v[1] == AGILITY)
+    })
 }
+
+/// The Agility SDK's number as `larp.exe` exports it (`D3D12SDKVersion`), the second part of its
+/// DLLs' version.
+const AGILITY: u16 = 620;
 
 /// An ordered list of `key = value` choices.
 pub type Values = Vec<(&'static str, String)>;
@@ -998,6 +1006,24 @@ pub fn extra_variables(extra: &str) -> impl Iterator<Item = (String, &str)> {
     })
 }
 
+/// MFG Unlocker asked for (in the Environment variables field, else in the game's menu) and its
+/// `winmm.dll` in none of the places the game loads it from: the folder to put it in.
+pub fn mfg_missing(s: &Settings, layer: &Layer) -> Option<std::path::PathBuf> {
+    let extra = |name: &str| extra_variables(s.get("extra")).filter(|(n, _)| n == name).last().map(|(_, v)| v.to_owned());
+    let on = extra("LARP_MFG_UNLOCKER").or_else(|| {
+        let id = crate::paths::title_id(s.get("game_dir"))?;
+        ini_values(&layer.home.join("data").join(id).join("menu_style.ini")).remove("mfg_unlocker")
+    });
+    if on.as_deref() != Some("1") || extra("LARP_MFG_UNLOCKER_DLL").is_some_and(|p| !p.is_empty()) {
+        return None;
+    }
+    let bin = layer.exe.parent()?;
+    if larp_core::mfg::find(bin).is_some() {
+        return None;
+    }
+    Some(bin.parent().unwrap_or(bin).join("mfg"))
+}
+
 /// The file the game keeps its achievements in; none while the game folder is not known.
 pub fn achievements_file(s: &Settings, layer: Option<&Layer>) -> Option<std::path::PathBuf> {
     Some(layer?.home.join("data").join(crate::paths::title_id(s.get("game_dir"))?).join(larp_achievements::FILE))
@@ -1065,7 +1091,8 @@ pub fn share(layer: &Layer, game_dir: &str, file: &Path, export: bool, lang: &st
 
 /// Writes the game's files (where the title id is known) and starts `larp.exe` with the
 /// environment, its output into `logs\play.log` and `logs\play-out.log`, no console window.
-/// The game's process: `larp.exe` is the game itself (it starts no other), so it ends when the
+/// The log of the run before is kept beside it if that run ended badly
+/// (`larp_core::runlog`). The game's process: `larp.exe` is the game itself (it starts no other), so it ends when the
 /// game does. What the files hold is noted in `s` (`game_seen`), for the caller to save.
 pub fn start(s: &mut Settings, layer: &Layer) -> anyhow::Result<std::process::Child> {
     use std::os::windows::process::CommandExt;
@@ -1082,6 +1109,8 @@ pub fn start(s: &mut Settings, layer: &Layer) -> anyhow::Result<std::process::Ch
     }
     let env = environment(s, layer, id.is_some(), &crate::paths::stamp_now());
     let logs = layer.home.join("logs");
+    // The last run's log stays if that run ended badly: its crash record names it.
+    larp_core::runlog::keep_if_bad(&logs);
     let err = std::fs::File::create(logs.join("play.log"))?;
     let out = std::fs::File::create(logs.join("play-out.log"))?;
     let mut cmd = std::process::Command::new(&layer.exe);
@@ -1095,6 +1124,7 @@ pub fn start(s: &mut Settings, layer: &Layer) -> anyhow::Result<std::process::Ch
     for (k, v) in &env {
         cmd.env(k, v);
     }
+    cmd.env(larp_core::runlog::RUN, larp_core::runlog::new_name());
     let game = cmd.spawn()?;
     crate::paths::game_started(game.id());
     Ok(game)
@@ -1116,6 +1146,24 @@ mod tests {
             std::fs::write(bin.join("dlss").join("nvngx_dlss.dll"), b"x").unwrap();
         }
         Layer { exe: bin.join("larp.exe"), bin, replace: None, home: dir.to_path_buf() }
+    }
+
+    #[test]
+    fn only_the_agility_sdk_larp_asks_for_counts() {
+        let exe = include_str!("../../larp/src/agility.rs");
+        assert!(exe.contains(&format!("D3D12SDKVersion: u32 = {AGILITY};")), "larp.exe asks for another");
+        let d = scratch("agility");
+        let l = layer_in(&d, false, false);
+        assert!(!has_agility(Some(&l)), "none there");
+        let dir = l.bin.join("D3D12");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Half a download, and Windows' own runtime (10.0) copied there: D3D12 refuses both.
+        std::fs::write(dir.join("D3D12Core.dll"), b"x").unwrap();
+        assert!(!has_agility(Some(&l)));
+        let own = Path::new(&std::env::var_os("SystemRoot").unwrap()).join(r"System32\kernel32.dll");
+        std::fs::copy(own, dir.join("D3D12Core.dll")).unwrap();
+        assert!(!has_agility(Some(&l)));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     fn scratch(name: &str) -> PathBuf {
@@ -1256,6 +1304,29 @@ mod tests {
         set_ini_values(&p, &vec![("resolution", "2560x1440".into()), ("hdr", "1".into())]).unwrap();
         let t = std::fs::read_to_string(&p).unwrap();
         assert_eq!(t, "keep = 1\r\nResolution = a\r\nresolution = 2560x1440\r\nhdr = 1\r\n");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn mfg_unlocker_without_its_dll_is_found() {
+        let d = scratch("mfg");
+        let bin = d.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let layer = Layer { exe: bin.join("larp.exe"), bin, replace: None, home: d.clone() };
+        // (A PC with the DLL in its user folder: nothing is ever missing there.)
+        let absent = larp_core::mfg::find(&layer.bin).is_none();
+        let mut s = Settings::parse("");
+        assert_eq!(mfg_missing(&s, &layer), None);
+        s.set("extra", "LARP_MFG_UNLOCKER=1");
+        assert_eq!(mfg_missing(&s, &layer), absent.then(|| d.join("mfg")));
+        s.set("extra", "LARP_MFG_UNLOCKER=1;larp_mfg_unlocker=0");
+        assert_eq!(mfg_missing(&s, &layer), None);
+        s.set("extra", "LARP_MFG_UNLOCKER=1;LARP_MFG_UNLOCKER_DLL=D:\\x\\winmm.dll");
+        assert_eq!(mfg_missing(&s, &layer), None);
+        s.set("extra", "LARP_MFG_UNLOCKER=1");
+        std::fs::create_dir_all(d.join("mfg")).unwrap();
+        std::fs::write(d.join("mfg").join("winmm.dll"), "x").unwrap();
+        assert_eq!(mfg_missing(&s, &layer), None);
         let _ = std::fs::remove_dir_all(&d);
     }
 

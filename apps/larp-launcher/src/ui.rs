@@ -240,6 +240,8 @@ enum Then {
     /// The settings files cleaned (or reset), and the unknown variables out of the launcher's list.
     CheckFix(bool, Vec<String>),
     /// The findings left as they are: their hash is remembered.
+    /// The start with the archives found bad all the same ([`crate::gamefiles::mark`]).
+    FilesAnyway(String),
     CheckLeave(String),
     /// The new launcher opened, this one closed (after an update).
     Relaunch,
@@ -247,6 +249,12 @@ enum Then {
     Steam(SteamWork),
     /// The window closed though DLLs are being installed.
     CloseAnyway,
+}
+
+/// Whether a log of `when` that says the card was full is told of with the upscaler at `now`, after
+/// `told` (`time|choice`): not the same log again, nor the same choice.
+fn tells_full(told: &str, when: i64, now: &str) -> bool {
+    told.split_once('|').is_none_or(|(t, choice)| choice != now && t.parse::<i64>().unwrap_or(0) < when)
 }
 
 /// A question or a note, shown in the launcher's own window. Not Windows' message box:
@@ -665,6 +673,9 @@ impl App {
             Then::Play(n) => self.play(ctx, n),
             Then::EndGame(pids) => {
                 let left = paths::end_processes(&pids);
+                if let Some(logs) = self.root.layer.as_ref().map(|l| l.home.join("logs")) {
+                    pids.iter().filter(|p| !left.contains(p)).for_each(|&p| larp_core::runlog::ended_by_launcher(&logs, p));
+                }
                 if left.is_empty() {
                     self.play(ctx, 4);
                 } else {
@@ -686,6 +697,10 @@ impl App {
             Then::Update(rel) => self.begin_update(rel, false),
             Then::ClearCache => self.start_task(Work::ClearCache),
             Then::Profile16 => self.s.apply_16gb(play::dlss_runs(self.root.layer.as_ref())),
+            Then::FilesAnyway(mark) => {
+                self.s.set("files_seen", mark);
+                self.play(ctx, 1);
+            }
             Then::CheckLeave(hash) => self.s.set("check_seen", &hash),
             Then::CheckFix(reset, vars) => self.start_check_fix(reset, vars),
             Then::Reset => {
@@ -763,6 +778,7 @@ impl App {
         self.offer_deps();
         self.offer_saves();
         self.offer_crash();
+        self.offer_lighter();
         self.send_logs();
         if self.s.get("update_check") == "on" {
             self.start_check();
@@ -926,8 +942,51 @@ impl App {
             what = what.chars().take(300).collect::<String>() + "...";
         }
         let when = paths::local_time(crash.when);
-        let ask = fmt(self.t("m_crash_found"), &[&when, &what]);
+        let ask = match &crash.file {
+            Some(file) => fmt(
+                self.tr(
+                    "El juego se cerró con un error el {0}, y se encontró dañado un archivo del juego:\n\n{1}\n\nEs la causa más probable. Copia de nuevo este archivo desde una copia completa del juego; LumeGX no puede repararlo.\n\n¿Informar igualmente?",
+                    "O jogo fechou com um erro em {0}, e um arquivo do jogo foi encontrado danificado:\n\n{1}\n\nEssa é a causa mais provável. Copie esse arquivo de novo de uma cópia completa do jogo; o LumeGX não pode consertá-lo.\n\nRelatar mesmo assim?",
+                    "The game closed with an error on {0}, and a file of the game was found damaged:\n\n{1}\n\nThat is most likely the cause. Copy this file again from a complete copy of the game; LumeGX cannot repair it.\n\nReport it all the same?",
+                ),
+                &[&when, file],
+            ),
+            None => match &crash.foreign {
+                Some(file) => fmt(
+                    self.tr(
+                        "El juego se cerró con un error el {0}, en un archivo que no es de LumeGX ni del juego:\n\n{1}\n\nEs de un mod o de otro programa (un overlay, por ejemplo). Quítalo o cierra ese programa y prueba de nuevo.\n\n¿Informar igualmente?",
+                        "O jogo fechou com um erro em {0}, em um arquivo que não é do LumeGX nem do jogo:\n\n{1}\n\nEle é de um mod ou de outro programa (um overlay, por exemplo). Remova-o ou feche esse programa e tente de novo.\n\nRelatar mesmo assim?",
+                        "The game closed with an error on {0}, in a file that belongs to neither LumeGX nor the game:\n\n{1}\n\nIt comes from a mod or another program (an overlay, for example). Take it out or close that program, and try again.\n\nReport it all the same?",
+                    ),
+                    &[&when, file],
+                ),
+                None => fmt(self.t("m_crash_found"), &[&when, &what]),
+            },
+        };
         self.ask(ask, Kind::Warning, Then::Report(crash, when));
+    }
+
+    /// Where the card's memory was full in the last session, the upscaler's next lighter mode is
+    /// offered: once for each choice, and not where there is none lighter.
+    fn offer_lighter(&mut self) {
+        let Some(mode) = profiles::lighter_mode(self.s.get("upscaler")) else { return };
+        let Some((when, used, budget)) = self.root.layer.as_ref().and_then(services::card_was_full) else { return };
+        let now = self.s.get("upscaler").to_owned();
+        if !tells_full(self.s.get("full_told"), when, &now) {
+            return;
+        }
+        self.s.set("full_told", format!("{when}|{now}"));
+        let _ = self.keep();
+        let gb = |mb: u64| format!("{:.1}", mb as f64 / 1024.0);
+        let ask = fmt(
+            self.tr(
+                "La memoria de la tarjeta gráfica se llenó en la última sesión ({0} GB en uso de {1} GB disponibles). Eso causa tirones y texturas borrosas.\n\nUn modo de escalado más ligero ocupa menos. ¿Cambiar de «{2}» a «{3}»?",
+                "A memória da placa de vídeo ficou cheia na última sessão ({0} GB em uso de {1} GB disponíveis). Isso causa travadinhas e texturas borradas.\n\nUm modo de upscaling mais leve ocupa menos. Mudar de \"{2}\" para \"{3}\"?",
+                "The graphics card's memory was full in the last session ({0} GB in use of {1} GB available). That causes stutter and blurry textures.\n\nA lighter upscaler mode takes less of it. Change \"{2}\" to \"{3}\"?",
+            ),
+            &[&gb(used), &gb(budget), &now, &mode],
+        );
+        self.ask(ask, Kind::Question, Then::Reco(vec![("upscaler", mode)]));
     }
 
     /// A report on GitHub: the logs' zip made and shown in Explorer, and the project's bug
@@ -1282,6 +1341,45 @@ impl App {
                 }
             }
         }
+        if from == 0 && paths::graphics_textures_bad(self.s.get("game_dir")) {
+            self.page = 0;
+            let ask = fmt(
+                self.tr(
+                    "A la carpeta del juego le falta este archivo o está incompleto:\n\n{0}\n\nSin él, el juego se cierra tras la pantalla de título. Cópialo de nuevo desde una copia completa. ¿Iniciar igualmente?",
+                    "Este arquivo falta na pasta do jogo ou está incompleto:\n\n{0}\n\nSem ele, o jogo fecha depois da tela de título. Copie-o de novo de uma cópia completa. Abrir mesmo assim?",
+                    "This file is missing from the game folder, or incomplete:\n\n{0}\n\nWithout it the game closes after the title screen. Copy it again from a complete copy. Start anyway?",
+                ),
+                &[paths::GRAPHICS_TEXTURES],
+            );
+            self.ask(ask, Kind::Warning, Then::Play(1));
+            return;
+        }
+        if from == 0 {
+            let bad = crate::gamefiles::bad(self.s.get("game_dir"));
+            if crate::gamefiles::asks(&bad, self.s.get("files_seen")) {
+                self.page = 0;
+                let ask = fmt(
+                    self.tr(
+                        "Estos archivos del juego faltan o están incompletos:\n\n{0}\n\nEl juego puede cerrarse, congelarse o mostrar superficies sin imagen donde los necesita. Cópialos de nuevo desde una copia completa. ¿Iniciar igualmente?",
+                        "Estes arquivos do jogo faltam ou estão incompletos:\n\n{0}\n\nO jogo pode fechar, travar ou mostrar superfícies sem imagem onde precisa deles. Copie-os de novo de uma cópia completa. Abrir mesmo assim?",
+                        "These files of the game are missing or incomplete:\n\n{0}\n\nThe game can crash, freeze or show surfaces with no picture where it needs them. Copy them again from a complete copy. Start anyway?",
+                    ),
+                    &[&crate::gamefiles::list(&bad, self.tr("falta", "falta", "missing"))],
+                );
+                self.ask(ask, Kind::Warning, Then::FilesAnyway(crate::gamefiles::mark(&bad)));
+                return;
+            }
+        }
+        // Said once for as long as it stays so; Yes comes back here and goes on.
+        if from <= 1 {
+            let missing = play::mfg_missing(&self.s, &layer);
+            let told = self.s.on("mfg_seen");
+            self.s.set("mfg_seen", if missing.is_some() { "on" } else { "off" });
+            if let Some(folder) = missing.filter(|_| !told) {
+                self.ask(fmt(self.t("m_mfg_missing"), &[&folder.display().to_string()]), Kind::Warning, Then::Play(1));
+                return;
+            }
+        }
         if from <= 1
             && let Some(w) = system::memory_warning(self.lang)
         {
@@ -1290,7 +1388,13 @@ impl App {
         }
         if from <= 2 && !play::has_agility(Some(&layer)) {
             self.page = 0;
-            self.ask(self.t("m_agility"), Kind::Warning, Then::Play(3));
+            // Windows makes no device without it: the download, not a start that must fail. (Wine
+            // has a D3D12 of its own.)
+            if system::on_wine() {
+                self.ask(self.t("m_agility"), Kind::Warning, Then::Play(3));
+            } else {
+                self.offer_deps();
+            }
             return;
         }
         if from <= 3 {
@@ -1419,12 +1523,20 @@ impl App {
     /// rest counted, three answers (the recommended one first).
     fn ask_check(&mut self, r: &settings_check::Report) {
         use settings_check::{Kind as K, Verdict};
+        // Options of another build do no harm and stay: said once, with nothing to choose.
+        let (names, more) = settings_check::unknown_options(r);
+        let names = if more == 0 { names } else { format!("{names} {}", fmt(self.t("chk_more"), &[&more.to_string()])) };
+        if r.verdict == Verdict::Note {
+            self.say_then(fmt(self.t("chk_note"), &[&names]), Kind::Info, Then::CheckLeave(settings_check::fingerprint(r)));
+            return;
+        }
         let mut lines = vec![self.t("chk_intro").to_owned(), String::new()];
-        for f in r.faults.iter().take(6) {
+        let shown: Vec<_> = r.faults.iter().filter(|f| f.kind != K::Unknown).collect();
+        for f in shown.iter().take(6) {
             let line = f.line.to_string();
             let (key, args): (&str, [&str; 4]) = (
                 match f.kind {
-                    K::Unknown => "chk_unknown",
+                    K::Unknown => continue,
                     K::Value => "chk_value",
                     K::Line => "chk_line",
                     K::Text => "chk_text",
@@ -1435,8 +1547,11 @@ impl App {
             );
             lines.push(format!("\u{2022} {}", fmt(self.t(key), &args)));
         }
-        if r.faults.len() > 6 {
-            lines.push(fmt(self.t("chk_more"), &[&(r.faults.len() - 6).to_string()]));
+        if shown.len() > 6 {
+            lines.push(fmt(self.t("chk_more"), &[&(shown.len() - 6).to_string()]));
+        }
+        if !names.is_empty() {
+            lines.extend([String::new(), fmt(self.t("chk_unknown"), &[&names])]);
         }
         let vars = settings_check::unknown_variables(r);
         lines.push(String::new());
@@ -1533,8 +1648,15 @@ impl App {
     fn watch_game(&mut self, mut game: std::process::Child, ctx: &egui::Context) {
         let (tx, rx) = channel();
         let wake = ctx.clone();
+        let logs = self.root.layer.as_ref().map(|l| l.home.join("logs"));
+        let title = paths::title_id(self.s.get("game_dir"));
         std::thread::spawn(move || {
             let code = game.wait().ok().and_then(|e| e.code());
+            // One that F10 started again still writes the log.
+            if let Some(logs) = logs.filter(|_| !paths::game_running()) {
+                larp_core::runlog::process_ended(&logs, game.id(), code);
+                services::record_from_windows(&logs, title.as_deref(), game.id(), code);
+            }
             let _ = tx.send(code);
             wake.request_repaint();
         });
@@ -1567,6 +1689,7 @@ impl App {
             );
             self.say(text, Kind::Error);
         }
+        self.offer_lighter();
     }
 
     /// What the player's Discord profile shows for the launcher: LumeGX, unless the player has
@@ -1977,6 +2100,15 @@ mod enter_key {
         let mut out = None;
         ctx.run_ui(input, |_| out = Some(each())).textures_delta.clear();
         out.unwrap()
+    }
+
+    #[test]
+    fn a_full_card_is_told_of_once_for_each_upscaler_choice() {
+        assert!(tells_full("", 100, "fsr quality"));
+        assert!(!tells_full("100|fsr quality", 100, "fsr quality"), "the same log");
+        assert!(!tells_full("100|fsr quality", 200, "fsr quality"), "declined for this choice");
+        assert!(!tells_full("100|fsr quality", 100, "fsr balanced"), "the change, before a new session");
+        assert!(tells_full("100|fsr quality", 200, "fsr balanced"));
     }
 
     #[test]

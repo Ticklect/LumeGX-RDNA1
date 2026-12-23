@@ -20,6 +20,8 @@ pub enum Kind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
     Ok,
+    /// Only options this build does not know: told of, and left in the file.
+    Note,
     Clean,
     Reset,
 }
@@ -72,6 +74,7 @@ pub fn parse(out: &str) -> Option<Report> {
             ["verdict", v] => {
                 verdict = match *v {
                     "ok" => Some(Verdict::Ok),
+                    "note" => Some(Verdict::Note),
                     "clean" => Some(Verdict::Clean),
                     "reset" => Some(Verdict::Reset),
                     _ => None,
@@ -84,12 +87,16 @@ pub fn parse(out: &str) -> Option<Report> {
 }
 
 /// A hash of the findings (their kinds, files, lines, keys and values), the same for the same
-/// findings in any order: what "leave as is" remembers.
+/// findings in any order: what "leave as is" remembers. Of an unknown option only its name
+/// counts: it stays in the file, whose other lines come and go.
 pub fn fingerprint(r: &Report) -> String {
     let mut lines: Vec<String> = r
         .faults
         .iter()
-        .map(|f| format!("{:?}\t{}\t{}\t{}\t{}", f.kind, f.file, f.line, f.key, f.value))
+        .map(|f| match f.kind {
+            Kind::Unknown => format!("{:?}\t{}\t{}", f.kind, f.file, f.key),
+            _ => format!("{:?}\t{}\t{}\t{}\t{}", f.kind, f.file, f.line, f.key, f.value),
+        })
         .collect();
     lines.sort();
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -102,6 +109,20 @@ pub fn fingerprint(r: &Report) -> String {
 /// Whether to ask: something is found, and not these very findings were left as they are.
 pub fn should_ask(r: &Report, seen: &str) -> bool {
     r.verdict != Verdict::Ok && !r.faults.is_empty() && fingerprint(r) != seen
+}
+
+/// How many unknown options are named; the rest are counted.
+const NAMED: usize = 12;
+
+/// The unknown options' names, parted by commas, and how many more there are.
+pub fn unknown_options(r: &Report) -> (String, usize) {
+    let mut names: Vec<&str> = Vec::new();
+    for f in r.faults.iter().filter(|f| f.kind == Kind::Unknown) {
+        if !names.contains(&f.key.as_str()) {
+            names.push(&f.key);
+        }
+    }
+    (names[..names.len().min(NAMED)].join(", "), names.len().saturating_sub(NAMED))
 }
 
 /// The names of the unknown variables among the findings.
@@ -212,6 +233,15 @@ mod tests {
     }
 
     #[test]
+    fn unknown_options_are_named_and_the_rest_counted() {
+        let out: String = (0..14).map(|i| format!("fault\tunknown\tsettings.ini\t{i}\to{i}\t1\n")).collect();
+        let r = parse(&format!("{out}fault\tunknown\tsettings.ini\t20\to0\t2\nset\t0\nuntested\t0\nverdict\tnote\n")).expect("report");
+        assert_eq!(r.verdict, Verdict::Note);
+        assert_eq!(unknown_options(&r), ("o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11".to_owned(), 2));
+        assert!(should_ask(&r, "") && !should_ask(&r, &fingerprint(&r)));
+    }
+
+    #[test]
     fn no_verdict_means_silence() {
         assert_eq!(parse(""), None);
         assert_eq!(parse("fault\tunknown\tsettings.ini\t2\tturbo\ta\n"), None);
@@ -234,8 +264,12 @@ mod tests {
         more.faults.push(Finding { kind: Kind::Unknown, file: "settings.ini".into(), line: 9, key: "x".into(), value: "1".into() });
         assert!(should_ask(&more, &seen));
         let mut other = r.clone();
-        other.faults[0].value = "b".into();
+        other.faults[1].value = "b".into();
         assert!(should_ask(&other, &seen));
+        // (An unknown option stays in the file: it moves and is no news.)
+        let mut moved = r.clone();
+        (moved.faults[0].line, moved.faults[0].value) = (40, "b".into());
+        assert!(!should_ask(&moved, &seen));
         // Nothing found: never.
         let ok = parse("set\t1\nuntested\t0\nverdict\tok").expect("report");
         assert!(!should_ask(&ok, ""));

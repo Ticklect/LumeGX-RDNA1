@@ -72,7 +72,7 @@ pub const PROFILES: &[Profile] = &[
             ("upscaler", "@balanced"),
             ("fsr_version", "newest"),
             ("sharpening", "0.2"),
-            ("frame_rate", "40"),
+            ("frame_rate", "60"),
             ("texture_detail", "full"),
             ("stream_budget", "auto"),
             ("world_lod", "default"),
@@ -141,6 +141,15 @@ const MODES: [&str; 4] = ["native", "quality", "balanced", "performance"];
 
 fn family_of(upscaler: &str) -> Option<&'static str> {
     ["dlss", "fsr", "xess"].into_iter().find(|f| upscaler.strip_prefix(f).is_some_and(|r| r.starts_with(' ')))
+}
+
+/// The upscaler's next lighter mode (`fsr quality` -> `fsr balanced`); none below performance, and
+/// none for the game's own.
+pub fn lighter_mode(upscaler: &str) -> Option<String> {
+    let (family, mode) = upscaler.split_once(' ')?;
+    family_of(upscaler)?;
+    let next = MODES.get(MODES.iter().position(|m| *m == mode)? + 1)?;
+    Some(format!("{family} {next}"))
 }
 
 fn runs(host: &Host, family: &str) -> bool {
@@ -438,6 +447,15 @@ mod tests {
             "draw_scale" => crate::settings::DRAW_STEPS.contains(&value),
             "crowd_density" | "traffic_density" => crate::settings::DENSITY_STEPS.contains(&value),
             _ => false,
+        }
+    }
+
+    #[test]
+    fn the_next_lighter_mode_stays_with_its_upscaler() {
+        assert_eq!(lighter_mode("fsr native").as_deref(), Some("fsr quality"));
+        assert_eq!(lighter_mode("dlss balanced").as_deref(), Some("dlss performance"));
+        for none in ["xess performance", "game taa", "off", "", "taa quality"] {
+            assert_eq!(lighter_mode(none), None, "{none}");
         }
     }
 

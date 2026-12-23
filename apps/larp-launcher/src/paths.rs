@@ -134,6 +134,39 @@ pub fn game_exe(dir: &str) -> GameExe {
     GameExe::Ok
 }
 
+/// The game's textures for its own effects: some copies of the game lack the file, or hold a cut one,
+/// and the game stops at its title screen (`+0x3e42541`).
+pub const GRAPHICS_TEXTURES: &str = r"data\ttdb\graphics\ttdb_graphics.ttpf";
+const GRAPHICS_TEXTURES_SIZE: u64 = 34_411_776;
+
+/// Whether [`GRAPHICS_TEXTURES`] is missing or cut short in the game folder. A larger one is a mod's.
+pub fn graphics_textures_bad(dir: &str) -> bool {
+    std::fs::metadata(Path::new(dir.trim()).join(GRAPHICS_TEXTURES)).map_or(0, |m| m.len()) < GRAPHICS_TEXTURES_SIZE
+}
+
+/// The four parts of the version in `file`'s version resource; None where it has none.
+pub fn file_version(file: &Path) -> Option<[u16; 4]> {
+    use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW};
+    let name = wide_path(file);
+    // SAFETY: a terminated path; a buffer of the size asked for, aligned for the structure read
+    // from it; the pointer returned lies in it.
+    unsafe {
+        let size = GetFileVersionInfoSizeW(name.as_ptr(), std::ptr::null_mut());
+        let mut data = vec![0u64; (size as usize).div_ceil(8)];
+        if size == 0 || GetFileVersionInfoW(name.as_ptr(), 0, size, data.as_mut_ptr().cast()) == 0 {
+            return None;
+        }
+        let (mut at, mut len) = (std::ptr::null_mut(), 0u32);
+        if VerQueryValueW(data.as_ptr().cast(), wide("\\").as_ptr(), &mut at, &mut len) == 0 || (len as usize) < size_of::<VS_FIXEDFILEINFO>() {
+            return None;
+        }
+        let v = at.cast::<VS_FIXEDFILEINFO>().read_unaligned();
+        let part = |v: u32| [(v >> 16) as u16, v as u16];
+        let ([a, b], [c, d]) = (part(v.dwFileVersionMS), part(v.dwFileVersionLS));
+        Some([a, b, c, d])
+    }
+}
+
 /// `"N bytes"` under 1 KB, else `"N KB"` with thousands separators.
 pub fn format_bytes(n: u64) -> String {
     if n < 1024 { format!("{n} bytes") } else { format!("{} KB", thousands(n / 1024, ',')) }
@@ -793,6 +826,22 @@ mod tests {
         let _ = wait.kill();
         let _ = wait.wait();
         assert_eq!(first(&line.unwrap()).as_deref(), Some("/c"));
+    }
+
+    #[test]
+    fn a_missing_or_cut_texture_file_is_found() {
+        let dir = std::env::temp_dir().join(format!("larp-launcher-ttdb-{}", std::process::id()));
+        let file = dir.join(GRAPHICS_TEXTURES);
+        let at = dir.to_str().unwrap();
+        assert!(graphics_textures_bad(at));
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let f = std::fs::File::create(&file).unwrap();
+        f.set_len(GRAPHICS_TEXTURES_SIZE - 1).unwrap();
+        assert!(graphics_textures_bad(at));
+        f.set_len(GRAPHICS_TEXTURES_SIZE).unwrap();
+        assert!(!graphics_textures_bad(at));
+        drop(f);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

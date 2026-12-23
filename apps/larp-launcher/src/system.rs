@@ -264,7 +264,7 @@ pub fn developer_mode_hint(extra: &str) -> bool {
 }
 
 /// Under Wine, which has no Developer Mode and where the layer does not ask for that memory.
-fn on_wine() -> bool {
+pub fn on_wine() -> bool {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     // SAFETY: plain lookups in ntdll, always loaded.
     unsafe {

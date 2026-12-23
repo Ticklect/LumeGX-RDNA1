@@ -11,7 +11,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("language", "auto"),
     ("window_mode", "windowed"),
     ("resolution", "default"),
-    ("frame_rate", "40"),
+    ("frame_rate", "60"),
     ("exposure", "0"),
     ("upscaler", "fsr balanced"),
     ("fsr_version", "newest"),
@@ -49,6 +49,10 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("title_options", ""),
     // A hash of the settings-file findings the player chose to leave (see `settings_check`).
     ("check_seen", ""),
+    // The player was told that MFG Unlocker is on without its DLL (see `play::mfg_missing`).
+    ("mfg_seen", "off"),
+    // The game's archives found missing or short that the player chose to start with (see `gamefiles`).
+    ("files_seen", ""),
     ("extra", ""),
     ("close_on_play", "on"),
     // An achievement unlocked is shown over the game (`LARP_ACHIEVEMENT_POPUP`).
@@ -77,6 +81,9 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     // here (`play::sync_from_game`), so that only what F10 changed since is taken from them.
     ("game_seen", ""),
     ("crash_seen", "0"),
+    // Hidden: the last log (its time) that said the card's memory was full and was told of, and the
+    // upscaler choice it was told for: each choice is told of once (see `App::offer_lighter`).
+    ("full_told", ""),
     // Off until the player says yes (see `support::may_send`).
     ("share_logs", "off"),
     ("install_id", ""),
@@ -93,7 +100,7 @@ pub const DENSITY_STEPS: &[&str] = &["0%", "10%", "25%", "40%", "50%", "65%", "7
 /// The keys a Reset puts back to their defaults: every choice of the pages (the game folder is
 /// kept by the caller) but the language, as its question says; the hidden keys are not touched. Nor is the player's answer about
 /// automated logs, nor a Discord profile turned off: a Reset must not turn them back on.
-pub const RESET_KEEPS: &[&str] = &["music", "music_volume", "music_cap", "game_dir", "language", "nv_heap", "nv_heap_crash", "update_check", "auto_install", "update_skip", "update_done", "saves_import", "crash_seen", "share_logs", "install_id", "logs_sent", "logs_notice", "discord", "game_seen"];
+pub const RESET_KEEPS: &[&str] = &["music", "music_volume", "music_cap", "game_dir", "language", "nv_heap", "nv_heap_crash", "update_check", "auto_install", "update_skip", "update_done", "saves_import", "crash_seen", "full_told", "share_logs", "install_id", "logs_sent", "logs_notice", "discord", "game_seen"];
 
 /// Keys of earlier launchers that nothing reads any more: a file that has them loads as without
 /// them, and the next save leaves them out (they are not kept as another launcher's options).

@@ -13,6 +13,10 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub struct Crash {
     pub when: i64,
     pub what: String,
+    /// A file of the game that was found damaged in that run, as the record names it.
+    pub file: Option<String>,
+    /// A file of another program (a mod, an overlay) that it crashed in, as the record names it.
+    pub foreign: Option<String>,
 }
 
 pub fn last_crash(layer: Option<&Layer>) -> Option<Crash> {
@@ -50,15 +54,15 @@ pub fn full_crash(layer: &Layer) -> Option<Crash> {
         return None;
     }
     let tail = log_tail(&layer.home.join("logs").join("play.log"), 32 << 10)?;
-    (!ended(&tail)).then(|| Crash { when: log, what: FULL_CRASH.to_owned() })
+    (!ended(&tail)).then(|| Crash { when: log, what: FULL_CRASH.to_owned(), file: None, foreign: None })
 }
 
 /// Whether the end of a `play.log` shows the game closing by itself: the line larp writes when
-/// the title is told to end (`title: ending (...)`, after the window is closed or the game is
+/// the title is told to end (`title: ending (...)`, or the run's end mark, after the window is closed or the game is
 /// quit), or a failure of its own that ended it (`larp: ...`, which `crashes.log` has too).
 /// A log that just stops has neither.
 fn ended(tail: &str) -> bool {
-    tail.contains("title: ending (") || tail.lines().rev().take(3).any(|l| l.starts_with("larp: "))
+    tail.contains("title: ending (") || tail.lines().any(larp_core::runlog::is_end) || tail.lines().rev().take(3).any(|l| l.starts_with("larp: "))
 }
 
 /// The last `most` bytes of the file at `path`, as text (bytes that are not UTF-8 replaced).
@@ -103,6 +107,56 @@ fn last_clean_shutdown() -> Option<i64> {
     Some((u64::from_le_bytes(ft) / 10_000_000) as i64 - 11_644_473_600)
 }
 
+/// Whether a process that ended with `code` ended by an exception (an error of Windows' own,
+/// 0xCxxxxxxx, or a breakpoint): not one that was killed, nor one that ended itself for a lost
+/// card.
+fn by_exception(code: Option<i32>) -> bool {
+    code.is_some_and(|c| c as u32 >> 28 == 0xC || c as u32 == 0x8000_0003)
+}
+
+/// The game's process `id` ended by an exception with no record in `crashes.log`: what Windows wrote
+/// of it in its event log is kept there and in `play.log`. Such an end (`__fastfail`, an abort in a
+/// driver's or a mod's module, a stack with no room left) never reaches the game's own handlers.
+/// Windows may write it a moment after the end: a few seconds are given, on the thread that waited
+/// for the game.
+pub fn record_from_windows(logs: &Path, title: Option<&str>, id: u32, code: Option<i32>) {
+    use std::os::windows::process::CommandExt;
+    if !by_exception(code) || larp_core::runlog::recorded(logs) {
+        return;
+    }
+    let words = (0..5).find_map(|n| {
+        std::thread::sleep(std::time::Duration::from_secs(u64::from(n > 0) * 2));
+        let query = "*[System[Provider[@Name='Application Error'] and (EventID=1000) and TimeCreated[timediff(@SystemTime) <= 600000]]]";
+        let out = std::process::Command::new("wevtutil")
+            .args(["qe", "Application", &format!("/q:{query}"), "/rd:true", "/c:8", "/f:xml"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        windows_words(&String::from_utf8_lossy(&out.stdout), id)
+    });
+    let words = words.unwrap_or_else(|| format!("larp: ended by exception {:#010x}; Windows wrote nothing of it", code.unwrap_or(0) as u32));
+    larp_core::runlog::said_by_windows(logs, &words);
+    let Some(file) = title.and_then(|t| Some(logs.parent()?.join("data").join(t).join("crashes.log"))) else { return };
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
+        use std::io::Write;
+        let _ = f.write_all(format!("unix time {}, process {id}, from Windows' event log\n{words}\n\n", crate::paths::unix_now()).as_bytes());
+    }
+}
+
+/// What the events `xml` ("Application Error", 1000) say of process `id`'s end. The values of such
+/// an event are, in every language: the program, its version and time stamp, the module, its version
+/// and time stamp, the exception, the place in the module, the process.
+fn windows_words(xml: &str, id: u32) -> Option<String> {
+    let hex = |s: &str| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+    xml.split("<EventData>").skip(1).find_map(|event| {
+        let event = event.split("</EventData>").next()?;
+        let values: Vec<&str> = event.split("<Data").skip(1).filter_map(|d| d.split_once('>')?.1.split('<').next()).collect();
+        let &[program, _, _, module, _, _, code, at, process, ..] = values.as_slice() else { return None };
+        (program.eq_ignore_ascii_case("larp.exe") && hex(process) == Some(u64::from(id)))
+            .then(|| Some(format!("larp: ended by Windows: exception {:#010x} at {module}+{:#x}", hex(code)?, hex(at)?)))?
+    })
+}
+
 fn newest_in(text: &str) -> Option<Crash> {
     let lines: Vec<&str> = text.lines().collect();
     for i in (0..lines.len()).rev() {
@@ -110,7 +164,12 @@ fn newest_in(text: &str) -> Option<Crash> {
             && let Some((n, _)) = rest.split_once(',')
             && let Ok(when) = n.trim().parse::<i64>()
         {
-            return Some(Crash { when, what: lines.get(i + 1).map_or(String::new(), |l| l.trim().to_owned()) });
+            // (`larp_loader`'s words for it, up to the place in the file.)
+            let said = |start: &str| lines[i + 1..].iter().find_map(|l| l.strip_prefix(start));
+            let file = said("  damaged game file: ");
+            let foreign = said("  another program's file: ").map(str::to_owned);
+            let file = file.map(|f| f.rsplit_once(" (at ").map_or(f, |(name, _)| name).to_owned());
+            return Some(Crash { when, what: lines.get(i + 1).map_or(String::new(), |l| l.trim().to_owned()), file, foreign });
         }
     }
     None
@@ -187,6 +246,22 @@ pub fn make_log_zip(layer: &Layer) -> Option<PathBuf> {
     zip.is_file().then_some(zip)
 }
 
+/// The card's memory in use and its budget, in MB, where the last session's `play.log` says the
+/// card was full, and when that log was written.
+pub fn card_was_full(layer: &Layer) -> Option<(i64, u64, u64)> {
+    let when = crate::support::play_log_time(layer)?;
+    // Said some seconds into the world, and once; a log has some 100 KB a minute.
+    let text = log_tail(&layer.home.join("logs").join("play.log"), 64 << 20)?;
+    let (used, budget) = full_in(&text)?;
+    Some((when, used, budget))
+}
+
+fn full_in(log: &str) -> Option<(u64, u64)> {
+    let said = log.split_once("card memory: full, ")?.1;
+    let (used, rest) = said.split_once(" MB in use of a budget of ")?;
+    Some((used.parse().ok()?, rest.split_once(" MB")?.0.parse().ok()?))
+}
+
 /// The last thing the game said in `play.log`: its error where it gave one, without the
 /// terminal's colours, some 300 letters at most.
 pub fn last_words(layer: &Layer) -> Option<String> {
@@ -201,7 +276,8 @@ pub fn last_words(layer: &Layer) -> Option<String> {
         }
         out.trim().chars().take(300).collect::<String>()
     };
-    let lines: Vec<String> = text.lines().map(plain).filter(|l| !l.is_empty()).collect();
+    // The marks of the run's start and end are the layer's own, not what the game said.
+    let lines: Vec<String> = text.lines().map(plain).filter(|l| !l.is_empty() && !larp_core::runlog::is_mark(l)).collect();
     lines.iter().rfind(|l| l.starts_with("Error:")).or(lines.last()).cloned()
 }
 
@@ -366,6 +442,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_full_card_is_read_from_the_log() {
+        let log = "x card memory: budget 5000 MB\n2026 WARN card memory: full, 5335 MB in use of a budget of 4948 MB for 6 s: the system moves\n\
+                   card memory: full, 6000 MB in use of a budget of 4948 MB for 9 s\n";
+        assert_eq!(full_in(log), Some((5335, 4948)));
+        assert_eq!(full_in("card memory: the card's own 6272 MB in use of a budget of 6668 MB"), None);
+        assert_eq!(full_in("card memory: full, 53"), None, "cut off");
+    }
+
+    #[test]
     fn a_full_crash_is_windows_down_after_the_log_without_a_clean_shutdown() {
         // Played until 1000; the last clean shutdown at 500.
         assert!(went_down_after(1000, 2000, 500), "booted since, no clean shutdown since: down mid-game");
@@ -384,6 +469,8 @@ mod tests {
         let failed = format!("{running}larp: host GPU failure: host GPU device removed after 2 submissions\n");
         assert!(ended(&failed), "the game's own failure, which crashes.log tells");
         assert!(!ended(""), "an empty log shows nothing");
+        assert!(!ended(&format!("run: started 20261222-084348, LumeGX 1.0.12\n{running}")), "a start is no end");
+        assert!(ended(&format!("{running}run: ended\n")) && ended(&format!("{running}run: a crash record was written\n{running}")));
     }
 
     #[test]
@@ -442,15 +529,43 @@ mod tests {
     #[test]
     fn the_newest_crash_of_a_log() {
         let text = "unix time 100, process 1\nlarp: old\nunix time 200, process 2\nlarp: host GPU failure: device removed\n";
-        assert_eq!(newest_in(text), Some(Crash { when: 200, what: "larp: host GPU failure: device removed".into() }));
+        assert_eq!(newest_in(text), Some(Crash { when: 200, what: "larp: host GPU failure: device removed".into(), file: None, foreign: None }));
+        let text = "unix time 100, process 1\nlarp: unhandled exception 0x80000003 at x\n  #0  x\n  damaged game file: data\\ttdb\\x (1).ttpf (at 5)\n  damaged game file: b (at 9)\n";
+        assert_eq!(newest_in(text).unwrap().file.as_deref(), Some("data\\ttdb\\x (1).ttpf"));
+        let text = "unix time 100, process 1\nlarp: unhandled exception 0xc0000005 at x\n  #0  x\n  another program's file: a mod.dll\n";
+        assert_eq!(newest_in(text).unwrap().foreign.as_deref(), Some("a mod.dll"));
         assert!(is_gpu_crash("larp: host GPU failure: device removed after 1 submissions"));
         assert!(is_gpu_crash("A instância (0x887A0005)"));
         assert!(!is_gpu_crash("larp: unhandled exception 0xc0000005"));
     }
 
     #[test]
+    fn windows_own_report_names_an_end_that_left_no_record() {
+        let event = |data: &str| format!("<Event><System><EventID>1000</EventID></System><EventData>{data}</EventData></Event>");
+        // Windows 11 names the values, Windows 10 does not; the order is the same.
+        let eleven = event(
+            "<Data Name='AppName'>larp.exe</Data><Data Name='AppVersion'>0.0.0.0</Data><Data Name='AppTimeStamp'>6b294f34</Data>\
+             <Data Name='ModuleName'>ntdll.dll</Data><Data Name='ModuleVersion'>10.0.26100.1</Data><Data Name='ModuleTimeStamp'>6af783d4</Data>\
+             <Data Name='ExceptionCode'>c0000409</Data><Data Name='FaultingOffset'>00000000000a4d6f</Data><Data Name='ProcessId'>0x3448</Data>",
+        );
+        let ten = event(
+            "<Data>larp.exe</Data><Data>0.0.0.0</Data><Data>6b294f34</Data><Data>nvwgf2umx.dll</Data><Data>32.0</Data><Data>1</Data>\
+             <Data>c0000005</Data><Data>0000000000001234</Data><Data>5e10</Data><Data>01dd</Data>",
+        );
+        let both = format!("{ten}{eleven}");
+        assert_eq!(windows_words(&both, 0x3448).as_deref(), Some("larp: ended by Windows: exception 0xc0000409 at ntdll.dll+0xa4d6f"));
+        assert_eq!(windows_words(&both, 0x5e10).as_deref(), Some("larp: ended by Windows: exception 0xc0000005 at nvwgf2umx.dll+0x1234"));
+        assert_eq!(windows_words(&both, 77), None);
+        // Asked only for an end by an exception.
+        assert!(by_exception(Some(0xC000_0409_u32 as i32)) && by_exception(Some(0xC000_0374_u32 as i32)));
+        for code in [None, Some(0), Some(1), Some(3), Some(0x887A_0005_u32 as i32)] {
+            assert!(!by_exception(code), "{code:?}");
+        }
+    }
+
+    #[test]
     fn a_crash_report_fills_the_form() {
-        let c = Crash { when: 0, what: "larp: unhandled exception 0x80000003".into() };
+        let c = Crash { when: 0, what: "larp: unhandled exception 0x80000003".into(), file: None, foreign: None };
         let url = report_url(Some((&c, "08/12/2026 12:00")), "1.5.6", "AMD Radeon RX 7800 XT, 16 GB", "32 GB, Windows 11 24H2 (26100)", "");
         assert!(url.starts_with("https://github.com/gabztoo/LumeGX-RDNA1/issues/new?template=bug_report.yml&title=%5BBug%5D%20Crash%3A%20unhandled%20exception%200x80000003&what="));
         assert!(url.contains("%60%60%60%0Alarp%3A%20unhandled%20exception%200x80000003%0A%60%60%60"));

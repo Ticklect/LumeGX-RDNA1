@@ -3,7 +3,7 @@
 //! key, as `texts.rs`'s own; the second (`_INLINE`) by the English of a text written in the code.
 //! Machine translated, not yet read by a native speaker. A text missing here shows in English.
 #![allow(clippy::all)]
-pub static FR: [(&str, &str); 335] = [
+pub static FR: [(&str, &str); 337] = [
     ("achievement_popup", "Notification en jeu"),
     ("achievement_popup_note", "Affiche une notification sonore par-dessus le jeu quand un succès se déverrouille. Ils sont conservés même si ceci est désactivé."),
     ("agility_missing", "manquant (requis)"),
@@ -62,9 +62,10 @@ pub static FR: [(&str, &str); 335] = [
     ("chk_leave", "Laisser tel quel"),
     ("chk_line", "{0}, ligne {1} : pas un réglage"),
     ("chk_more", "et {0} de plus"),
+    ("chk_note", "Votre fichier de réglages contient des options que cette version ne connaît pas. Elles n'ont aucun effet ici et restent dans le fichier pour la version à laquelle elles appartiennent :\n\n{0}"),
     ("chk_reset", "Réinitialiser"),
     ("chk_text", "{0}, ligne {1} : caractères illisibles"),
-    ("chk_unknown", "{0}, ligne {1} : « {2} » n'est pas une option de cette version"),
+    ("chk_unknown", "Options que cette version ne connaît pas (elles restent dans le fichier) : {0}"),
     ("chk_value", "{0}, ligne {1} : « {3} » n'est pas une valeur de {2}"),
     ("chk_variable", "Variable {2} : cette version ne la lit pas"),
     ("chk_vars", "Les variables inconnues sont aussi retirées de la liste du lanceur."),
@@ -155,6 +156,7 @@ pub static FR: [(&str, &str); 335] = [
     ("m_memory_disk", "libérez au moins {0:N0} Go sur {1}, où Windows agrandit le fichier d'échange, ou déplacez le fichier d'échange sur un lecteur avec plus d'espace (Démarrer, tapez \"Afficher les paramètres système avancés\", Performances : Paramètres, Avancé, Mémoire virtuelle : Modifier)"),
     ("m_memory_fixed", "Démarrer, tapez \"Afficher les paramètres système avancés\", Performances : Paramètres, Avancé, Mémoire virtuelle : Modifier ; définissez un fichier d'échange d'une taille maximale d'au moins {0:N0} Mo (ou cochez \"Gestion automatique\")"),
     ("m_memory_now", ", qui peut atteindre {0:N0} Go"),
+    ("m_mfg_missing", "MFG Unlocker est activé, mais son winmm.dll est absent : il ne fait donc rien.\n\nPlacez winmm.dll dans ce dossier, ou désactivez MFG Unlocker :\n{0}\n\nLancer quand même ?"),
     ("m_no_layer", "larp.exe est introuvable."),
     ("m_no_zip", "Aucun zip créé (pas encore de journaux ?)."),
     ("m_nv_heap", "Votre carte NVIDIA garde les shaders compilés dans un tas de 512 Mo par défaut, trop petit pour ce jeu : il peut planter avec \"Device Lost\" (0x887A0005) au bout d'un moment.\n\nLumeGX peut le régler sur 2048 Mo, pour larp.exe uniquement. Windows demandera votre autorisation.\n\nLe faire maintenant ? (Non : la question ne sera plus posée.)"),
@@ -340,7 +342,7 @@ pub static FR: [(&str, &str); 335] = [
     ("world_traffic_note", "Règle la densité des véhicules en circulation et garés. Garder F10 laisse le choix fait en jeu."),
     ("xess_missing", "absent ou incomplet : Obtenir (73 Mo) pour les choix d'upscaler et de génération d'images Intel XeSS"),
 ];
-pub static FR_INLINE: [(&str, &str); 179] = [
+pub static FR_INLINE: [(&str, &str); 183] = [
     ("\n\nSome official data differs at the same or a higher revision. Only confirm if you prefer the SonicRaT progress.", "\n\nCertaines données officielles diffèrent à révision égale ou supérieure. Ne confirmez que si vous préférez la progression SonicRaT."),
     ("\n\nVista will back up the official saves in Vista-Lab\\Backups first. SonicRaT stays unchanged.", "\n\nVista copiera d'abord les sauvegardes officielles dans Vista-Lab\\Backups. SonicRaT reste inchangé."),
     ("  ·  What's new", "  ·  Nouveautés"),
@@ -480,10 +482,13 @@ pub static FR_INLINE: [(&str, &str); 179] = [
     ("The Lab no longer installs or starts SonicRaT's experimental build: it was a fixed build (2d0f590) for LumeGX 1.0.7 and 1.0.8 that is no longer maintained. Your Lab save is still in its folder, and you can bring it into the official game.", "Le Lab n'installe ni ne lance plus le build expérimental de SonicRaT : c'était un build figé (2d0f590) pour LumeGX 1.0.7 et 1.0.8, qui n'est plus maintenu. Votre sauvegarde Lab est toujours dans son dossier, et vous pouvez l'importer dans le jeu officiel."),
     ("The author reports 26–28 FPS in traffic and 30 indoors using HelixSR on the RX 5700 XT. This comment does not specify resolution or frame generation.", "L'auteur signale 26–28 FPS dans le trafic et 30 en intérieur avec HelixSR sur la RX 5700 XT. Ce commentaire ne précise ni la résolution ni la génération d'images."),
     ("The first update will create a local backup so you can return to the previous version.", "La première mise à jour créera une copie de secours locale pour pouvoir revenir à la version précédente."),
+    ("The game closed with an error on {0}, and a file of the game was found damaged:\n\n{1}\n\nThat is most likely the cause. Copy this file again from a complete copy of the game; LumeGX cannot repair it.\n\nReport it all the same?", "Le jeu s'est fermé avec une erreur le {0}, et un fichier du jeu a été trouvé endommagé :\n\n{1}\n\nC'est très probablement la cause. Copiez à nouveau ce fichier depuis une copie complète du jeu ; LumeGX ne peut pas le réparer.\n\nLe signaler quand même ?"),
+    ("The game closed with an error on {0}, in a file that belongs to neither LumeGX nor the game:\n\n{1}\n\nIt comes from a mod or another program (an overlay, for example). Take it out or close that program, and try again.\n\nReport it all the same?", "Le jeu s'est fermé avec une erreur le {0}, dans un fichier qui n'appartient ni à LumeGX ni au jeu :\n\n{1}\n\nIl vient d'un mod ou d'un autre programme (un overlay, par exemple). Retirez-le ou fermez ce programme, puis réessayez.\n\nLe signaler quand même ?"),
     ("The game is in your Steam library.\n\nOpen Steam now, with the achievements on its page?", "Le jeu est dans votre bibliothèque Steam.\n\nOuvrir Steam maintenant, avec les succès sur sa page ?"),
     ("The game is not in your library", "Le jeu n'est pas dans votre bibliothèque"),
     ("The previous version stays in Vista-backups. The launcher opens again by itself.", "La version précédente reste dans Vista-backups. Le lanceur se rouvre tout seul."),
     ("The update is installed, but the launcher did not open by itself. Close it and open it again.", "La mise à jour est installée, mais le lanceur ne s'est pas rouvert tout seul. Fermez-le et rouvrez-le."),
+    ("These files of the game are missing or incomplete:\n\n{0}\n\nThe game can crash, freeze or show surfaces with no picture where it needs them. Copy them again from a complete copy. Start anyway?", "Ces fichiers du jeu manquent ou sont incomplets :\n\n{0}\n\nLe jeu peut planter, se figer ou afficher des surfaces sans image là où il en a besoin. Copiez-les à nouveau depuis une copie complète. Démarrer quand même ?"),
     ("They unlock by themselves as you play. They are kept on this PC.", "Ils se déverrouillent tout seuls pendant que vous jouez. Ils sont conservés sur ce PC."),
     ("They unlock by themselves. Load your save once and the ones it has appear.", "Ils se déverrouillent tout seuls. Chargez votre sauvegarde une fois et ceux qu'elle contient apparaissent."),
     ("This beta reuses memory, skips redundant Direct3D 12 calls and brightens interiors. The team measured 17.73 median FPS on an RX 5700 XT without frame generation. A matched comparison with 1.0.7 is still pending.", "Cette bêta réutilise la mémoire, évite les appels Direct3D 12 redondants et éclaircit les intérieurs. L'équipe a mesuré 17,73 FPS médians sur une RX 5700 XT sans génération d'images. Une comparaison équivalente avec la 1.0.7 reste à faire."),
@@ -520,8 +525,9 @@ pub static FR_INLINE: [(&str, &str); 179] = [
     ("With confirmation and backup", "Avec confirmation et copie de secours"),
     ("You skipped this version. It can still be installed here.", "Vous avez ignoré cette version. Elle peut encore être installée ici."),
     ("Your version is newer and will be kept.", "Votre version est plus récente et sera conservée."),
+    ("missing", "manquant"),
 ];
-pub static PL: [(&str, &str); 335] = [
+pub static PL: [(&str, &str); 337] = [
     ("achievement_popup", "Powiadomienie w grze"),
     ("achievement_popup_note", "Pokazuje nad grą powiadomienie z dźwiękiem, gdy odblokujesz osiągnięcie. Są zapisywane także po wyłączeniu."),
     ("agility_missing", "brak (wymagane)"),
@@ -580,9 +586,10 @@ pub static PL: [(&str, &str); 335] = [
     ("chk_leave", "Zostaw jak jest"),
     ("chk_line", "{0}, wiersz {1}: to nie jest ustawienie"),
     ("chk_more", "i {0} więcej"),
+    ("chk_note", "Twój plik ustawień ma opcje, których ta wersja nie zna. Tutaj nic nie robią i zostają w pliku dla wersji, do której należą:\n\n{0}"),
     ("chk_reset", "Przywróć domyślne"),
     ("chk_text", "{0}, wiersz {1}: nieczytelne znaki"),
-    ("chk_unknown", "{0}, wiersz {1}: „{2}” nie jest opcją tej wersji"),
+    ("chk_unknown", "Opcje, których ta wersja nie zna (zostają w pliku): {0}"),
     ("chk_value", "{0}, wiersz {1}: „{3}” nie jest wartością dla {2}"),
     ("chk_variable", "Zmienna {2}: ta wersja jej nie czyta"),
     ("chk_vars", "Nieznane zmienne są też usuwane z listy launchera."),
@@ -673,6 +680,7 @@ pub static PL: [(&str, &str); 335] = [
     ("m_memory_disk", "zwolnij co najmniej {0:N0} GB na {1}, gdzie Windows powiększa plik stronicowania, albo przenieś plik stronicowania na dysk z większą ilością miejsca (Start, wpisz \"Wyświetl zaawansowane ustawienia systemu\", Wydajność: Ustawienia, Zaawansowane, Pamięć wirtualna: Zmień)"),
     ("m_memory_fixed", "Start, wpisz \"Wyświetl zaawansowane ustawienia systemu\", Wydajność: Ustawienia, Zaawansowane, Pamięć wirtualna: Zmień; ustaw plik stronicowania o rozmiarze maksymalnym co najmniej {0:N0} MB (lub zaznacz \"Automatycznie zarządzaj\")"),
     ("m_memory_now", ", który może urosnąć do {0:N0} GB"),
+    ("m_mfg_missing", "MFG Unlocker jest włączony, ale brakuje jego pliku winmm.dll, więc nic nie robi.\n\nUmieść winmm.dll w tym folderze albo wyłącz MFG Unlocker:\n{0}\n\nUruchomić mimo to?"),
     ("m_no_layer", "Nie znaleziono larp.exe."),
     ("m_no_zip", "Nie utworzono pliku zip (brak dzienników?)."),
     ("m_nv_heap", "Karta NVIDIA domyślnie trzyma skompilowane shadery w stercie 512 MB, zbyt małej dla tej gry: po pewnym czasie może dojść do awarii \"Device Lost\" (0x887A0005).\n\nLumeGX może ustawić 2048 MB, tylko dla larp.exe. Windows poprosi o zgodę.\n\nUstawić teraz? (Nie: pytanie się nie powtórzy.)"),
@@ -858,7 +866,7 @@ pub static PL: [(&str, &str); 335] = [
     ("world_traffic_note", "Skaluje gęstość pojazdów na drogach i zaparkowanych. Zachowaj F10 nie zmienia wyboru z gry."),
     ("xess_missing", "brak lub niekompletne: Pobierz (73 MB), aby mieć opcje skalowania i generowania klatek Intel XeSS"),
 ];
-pub static PL_INLINE: [(&str, &str); 179] = [
+pub static PL_INLINE: [(&str, &str); 183] = [
     ("\n\nSome official data differs at the same or a higher revision. Only confirm if you prefer the SonicRaT progress.", "\n\nCzęść oficjalnych danych różni się przy tej samej lub wyższej rewizji. Potwierdź tylko w przypadku preferowania postępu z SonicRaT."),
     ("\n\nVista will back up the official saves in Vista-Lab\\Backups first. SonicRaT stays unchanged.", "\n\nVista najpierw utworzy kopię oficjalnych zapisów w Vista-Lab\\Backups. SonicRaT pozostanie bez zmian."),
     ("  ·  What's new", "  ·  Co nowego"),
@@ -998,10 +1006,13 @@ pub static PL_INLINE: [(&str, &str); 179] = [
     ("The Lab no longer installs or starts SonicRaT's experimental build: it was a fixed build (2d0f590) for LumeGX 1.0.7 and 1.0.8 that is no longer maintained. Your Lab save is still in its folder, and you can bring it into the official game.", "Lab nie instaluje już ani nie uruchamia eksperymentalnej kompilacji SonicRaT: była to stała kompilacja (2d0f590) dla LumeGX 1.0.7 i 1.0.8, która nie jest już rozwijana. Zapis Lab nadal jest w swoim folderze i można go przenieść do oficjalnej gry."),
     ("The author reports 26–28 FPS in traffic and 30 indoors using HelixSR on the RX 5700 XT. This comment does not specify resolution or frame generation.", "Autor zgłasza 26–28 FPS w ruchu ulicznym i 30 we wnętrzach z HelixSR na RX 5700 XT. Komentarz nie podaje rozdzielczości ani generowania klatek."),
     ("The first update will create a local backup so you can return to the previous version.", "Pierwsza aktualizacja utworzy lokalną kopię zapasową, aby można było wrócić do poprzedniej wersji."),
+    ("The game closed with an error on {0}, and a file of the game was found damaged:\n\n{1}\n\nThat is most likely the cause. Copy this file again from a complete copy of the game; LumeGX cannot repair it.\n\nReport it all the same?", "Gra zamknęła się z błędem {0}, a jeden z plików gry okazał się uszkodzony:\n\n{1}\n\nTo najpewniej jest przyczyna. Skopiuj ten plik ponownie z pełnej kopii gry; LumeGX nie może go naprawić.\n\nZgłosić mimo to?"),
+    ("The game closed with an error on {0}, in a file that belongs to neither LumeGX nor the game:\n\n{1}\n\nIt comes from a mod or another program (an overlay, for example). Take it out or close that program, and try again.\n\nReport it all the same?", "Gra zamknęła się z błędem {0} w pliku, który nie należy ani do LumeGX, ani do gry:\n\n{1}\n\nPochodzi z moda lub innego programu (na przykład nakładki). Usuń go albo zamknij ten program i spróbuj ponownie.\n\nZgłosić mimo to?"),
     ("The game is in your Steam library.\n\nOpen Steam now, with the achievements on its page?", "Gra jest w Twojej bibliotece Steam.\n\nOtworzyć teraz Steam z osiągnięciami na stronie gry?"),
     ("The game is not in your library", "Gry nie ma w Twojej bibliotece"),
     ("The previous version stays in Vista-backups. The launcher opens again by itself.", "Poprzednia wersja zostaje w Vista-backups. Launcher otworzy się ponownie sam."),
     ("The update is installed, but the launcher did not open by itself. Close it and open it again.", "Aktualizacja jest zainstalowana, ale launcher nie otworzył się sam. Zamknij go i otwórz ponownie."),
+    ("These files of the game are missing or incomplete:\n\n{0}\n\nThe game can crash, freeze or show surfaces with no picture where it needs them. Copy them again from a complete copy. Start anyway?", "Brakuje tych plików gry lub są niekompletne:\n\n{0}\n\nGra może się zamykać, zawieszać lub pokazywać powierzchnie bez obrazu tam, gdzie ich potrzebuje. Skopiuj je ponownie z pełnej kopii. Uruchomić mimo to?"),
     ("They unlock by themselves as you play. They are kept on this PC.", "Odblokowują się same podczas gry. Są przechowywane na tym komputerze."),
     ("They unlock by themselves. Load your save once and the ones it has appear.", "Odblokowują się same. Wczytaj raz swój zapis, a pojawią się te, które już masz."),
     ("This beta reuses memory, skips redundant Direct3D 12 calls and brightens interiors. The team measured 17.73 median FPS on an RX 5700 XT without frame generation. A matched comparison with 1.0.7 is still pending.", "Ta beta ponownie używa pamięci, pomija zbędne wywołania Direct3D 12 i rozjaśnia wnętrza. Zespół zmierzył medianę 17,73 FPS na RX 5700 XT bez generowania klatek. Na dopasowane porównanie z 1.0.7 trzeba jeszcze poczekać."),
@@ -1038,8 +1049,9 @@ pub static PL_INLINE: [(&str, &str); 179] = [
     ("With confirmation and backup", "Z potwierdzeniem i kopią zapasową"),
     ("You skipped this version. It can still be installed here.", "Ta wersja została pominięta. Nadal można ją tu zainstalować."),
     ("Your version is newer and will be kept.", "Zainstalowana wersja jest nowsza i zostanie zachowana."),
+    ("missing", "brak"),
 ];
-pub static RU: [(&str, &str); 335] = [
+pub static RU: [(&str, &str); 337] = [
     ("achievement_popup", "Уведомление в игре"),
     ("achievement_popup_note", "Показывает поверх игры уведомление со звуком, когда открывается достижение. Они сохраняются и при выключенном уведомлении."),
     ("agility_missing", "нет (обязателен)"),
@@ -1098,9 +1110,10 @@ pub static RU: [(&str, &str); 335] = [
     ("chk_leave", "Оставить как есть"),
     ("chk_line", "{0}, строка {1}: это не настройка"),
     ("chk_more", "и ещё {0}"),
+    ("chk_note", "В вашем файле настроек есть параметры, которых эта версия не знает. Здесь они ничего не делают и остаются в файле для той версии, к которой относятся:\n\n{0}"),
     ("chk_reset", "Сбросить по умолчанию"),
     ("chk_text", "{0}, строка {1}: нечитаемые символы"),
-    ("chk_unknown", "{0}, строка {1}: «{2}» не является опцией этой сборки"),
+    ("chk_unknown", "Параметры, которых эта версия не знает (остаются в файле): {0}"),
     ("chk_value", "{0}, строка {1}: «{3}» не является значением для {2}"),
     ("chk_variable", "Переменная {2}: эта сборка её не читает"),
     ("chk_vars", "Неизвестные переменные также удаляются из списка лаунчера."),
@@ -1191,6 +1204,7 @@ pub static RU: [(&str, &str); 335] = [
     ("m_memory_disk", "освободите не менее {0:N0} ГБ на {1}, где Windows увеличивает файл подкачки, или перенесите файл подкачки на диск, где больше места (Пуск, введите \"Просмотр расширенных параметров системы\", Быстродействие: Параметры, Дополнительно, Виртуальная память: Изменить)"),
     ("m_memory_fixed", "Пуск, введите \"Просмотр расширенных параметров системы\", Быстродействие: Параметры, Дополнительно, Виртуальная память: Изменить; задайте файл подкачки с максимумом не менее {0:N0} МБ (или отметьте \"Автоматически выбирать объем файла подкачки\")"),
     ("m_memory_now", ", который может вырасти до {0:N0} ГБ"),
+    ("m_mfg_missing", "MFG Unlocker включён, но его файла winmm.dll нет, поэтому он ничего не делает.\n\nПоместите winmm.dll в эту папку или выключите MFG Unlocker:\n{0}\n\nВсё равно запустить?"),
     ("m_no_layer", "larp.exe не найден."),
     ("m_no_zip", "Zip не создан (журналов ещё нет?)."),
     ("m_nv_heap", "Ваша карта NVIDIA по умолчанию хранит скомпилированные шейдеры в куче размером 512 МБ, чего мало для этой игры: через некоторое время возможен сбой \"Device Lost\" (0x887A0005).\n\nLumeGX может задать 2048 МБ, только для larp.exe. Windows запросит разрешение.\n\nСделать это сейчас? («Нет»: больше не спрашивать.)"),
@@ -1376,7 +1390,7 @@ pub static RU: [(&str, &str); 335] = [
     ("world_traffic_note", "Масштабирует плотность движущихся и припаркованных машин. «Оставить F10» не трогает выбор из игры."),
     ("xess_missing", "нет или неполный: «Скачать» (73 МБ) для апскейлера и генерации кадров Intel XeSS"),
 ];
-pub static RU_INLINE: [(&str, &str); 179] = [
+pub static RU_INLINE: [(&str, &str); 183] = [
     ("\n\nSome official data differs at the same or a higher revision. Only confirm if you prefer the SonicRaT progress.", "\n\nЧасть официальных данных отличается при той же или более высокой ревизии. Подтверждайте, только если предпочитаете прогресс SonicRaT."),
     ("\n\nVista will back up the official saves in Vista-Lab\\Backups first. SonicRaT stays unchanged.", "\n\nСначала Vista сохранит резервную копию официальных сохранений в Vista-Lab\\Backups. SonicRaT не изменится."),
     ("  ·  What's new", "  ·  Что нового"),
@@ -1516,10 +1530,13 @@ pub static RU_INLINE: [(&str, &str); 179] = [
     ("The Lab no longer installs or starts SonicRaT's experimental build: it was a fixed build (2d0f590) for LumeGX 1.0.7 and 1.0.8 that is no longer maintained. Your Lab save is still in its folder, and you can bring it into the official game.", "Lab больше не устанавливает и не запускает экспериментальную сборку SonicRaT: это была фиксированная сборка (2d0f590) для LumeGX 1.0.7 и 1.0.8, которая больше не поддерживается. Ваше сохранение Lab по-прежнему лежит в его папке, и его можно перенести в официальную игру."),
     ("The author reports 26–28 FPS in traffic and 30 indoors using HelixSR on the RX 5700 XT. This comment does not specify resolution or frame generation.", "Автор сообщает о 26–28 FPS в трафике и 30 в помещениях с HelixSR на RX 5700 XT. В комментарии не указаны разрешение и генерация кадров."),
     ("The first update will create a local backup so you can return to the previous version.", "При первом обновлении будет создана локальная резервная копия, чтобы можно было вернуться к прежней версии."),
+    ("The game closed with an error on {0}, and a file of the game was found damaged:\n\n{1}\n\nThat is most likely the cause. Copy this file again from a complete copy of the game; LumeGX cannot repair it.\n\nReport it all the same?", "Игра закрылась с ошибкой {0}, и один из файлов игры оказался повреждён:\n\n{1}\n\nСкорее всего, причина в этом. Скопируйте этот файл заново из полной копии игры; LumeGX не может его исправить.\n\nВсё равно сообщить?"),
+    ("The game closed with an error on {0}, in a file that belongs to neither LumeGX nor the game:\n\n{1}\n\nIt comes from a mod or another program (an overlay, for example). Take it out or close that program, and try again.\n\nReport it all the same?", "Игра закрылась с ошибкой {0} в файле, который не относится ни к LumeGX, ни к игре:\n\n{1}\n\nОн принадлежит моду или другой программе (например, оверлею). Уберите его или закройте эту программу и попробуйте снова.\n\nВсё равно сообщить?"),
     ("The game is in your Steam library.\n\nOpen Steam now, with the achievements on its page?", "Игра есть в вашей библиотеке Steam.\n\nОткрыть Steam сейчас, с достижениями на странице игры?"),
     ("The game is not in your library", "Игры нет в вашей библиотеке"),
     ("The previous version stays in Vista-backups. The launcher opens again by itself.", "Прежняя версия остаётся в Vista-backups. Лаунчер откроется снова сам."),
     ("The update is installed, but the launcher did not open by itself. Close it and open it again.", "Обновление установлено, но лаунчер не открылся сам. Закройте его и откройте снова."),
+    ("These files of the game are missing or incomplete:\n\n{0}\n\nThe game can crash, freeze or show surfaces with no picture where it needs them. Copy them again from a complete copy. Start anyway?", "Этих файлов игры нет, или они неполные:\n\n{0}\n\nИгра может вылетать, зависать или показывать поверхности без изображения там, где они нужны. Скопируйте их заново из полной копии. Всё равно запустить?"),
     ("They unlock by themselves as you play. They are kept on this PC.", "Они открываются сами по ходу игры. Хранятся на этом ПК."),
     ("They unlock by themselves. Load your save once and the ones it has appear.", "Они открываются сами. Загрузите своё сохранение один раз, и уже полученные появятся."),
     ("This beta reuses memory, skips redundant Direct3D 12 calls and brightens interiors. The team measured 17.73 median FPS on an RX 5700 XT without frame generation. A matched comparison with 1.0.7 is still pending.", "Эта бета переиспользует память, пропускает лишние вызовы Direct3D 12 и осветляет интерьеры. Команда измерила медиану 17,73 FPS на RX 5700 XT без генерации кадров. Равное сравнение с 1.0.7 ещё не проведено."),
@@ -1556,8 +1573,9 @@ pub static RU_INLINE: [(&str, &str); 179] = [
     ("With confirmation and backup", "С подтверждением и резервной копией"),
     ("You skipped this version. It can still be installed here.", "Вы пропустили эту версию. Её всё ещё можно установить здесь."),
     ("Your version is newer and will be kept.", "Ваша версия новее и будет сохранена."),
+    ("missing", "нет"),
 ];
-pub static DE: [(&str, &str); 335] = [
+pub static DE: [(&str, &str); 337] = [
     ("achievement_popup", "Hinweis im Spiel"),
     ("achievement_popup_note", "Zeigt über dem Spiel einen Hinweis mit Ton, wenn ein Erfolg freigeschaltet wird. Gespeichert werden sie auch, wenn dies aus ist."),
     ("agility_missing", "fehlt (erforderlich)"),
@@ -1616,9 +1634,10 @@ pub static DE: [(&str, &str); 335] = [
     ("chk_leave", "So lassen"),
     ("chk_line", "{0}, Zeile {1}: keine Einstellung"),
     ("chk_more", "und {0} weitere"),
+    ("chk_note", "Deine Einstellungsdatei enthält Optionen, die diese Version nicht kennt. Sie bewirken hier nichts und bleiben in der Datei für die Version, zu der sie gehören:\n\n{0}"),
     ("chk_reset", "Auf Standard zurücksetzen"),
     ("chk_text", "{0}, Zeile {1}: unlesbare Zeichen"),
-    ("chk_unknown", "{0}, Zeile {1}: „{2}“ ist keine Option dieser Version"),
+    ("chk_unknown", "Optionen, die diese Version nicht kennt (sie bleiben in der Datei): {0}"),
     ("chk_value", "{0}, Zeile {1}: „{3}“ ist kein Wert für {2}"),
     ("chk_variable", "Variable {2}: diese Version liest sie nicht"),
     ("chk_vars", "Die unbekannten Variablen werden auch aus der Liste des Launchers entfernt."),
@@ -1709,6 +1728,7 @@ pub static DE: [(&str, &str); 335] = [
     ("m_memory_disk", "mindestens {0:N0} GB auf {1} freigeben, wo Windows die Auslagerungsdatei vergrößert, oder die Auslagerungsdatei auf ein Laufwerk mit mehr Platz verschieben (Start, \"Erweiterte Systemeinstellungen anzeigen\" eingeben, Leistung: Einstellungen, Erweitert, Virtueller Arbeitsspeicher: Ändern)"),
     ("m_memory_fixed", "Start, \"Erweiterte Systemeinstellungen anzeigen\" eingeben, Leistung: Einstellungen, Erweitert, Virtueller Arbeitsspeicher: Ändern; eine Auslagerungsdatei mit einem Maximum von mindestens {0:N0} MB festlegen (oder \"Automatisch verwalten\" ankreuzen)"),
     ("m_memory_now", ", die auf {0:N0} GB wachsen kann"),
+    ("m_mfg_missing", "MFG Unlocker ist eingeschaltet, aber seine winmm.dll fehlt. Er bewirkt also nichts.\n\nLege winmm.dll in diesen Ordner oder schalte MFG Unlocker aus:\n{0}\n\nTrotzdem starten?"),
     ("m_no_layer", "larp.exe wurde nicht gefunden."),
     ("m_no_zip", "Es wurde kein Zip erstellt (noch keine Protokolle?)."),
     ("m_nv_heap", "Die NVIDIA-Karte hält kompilierte Shader standardmäßig in einem Heap von 512 MB, zu klein für dieses Spiel: Es kann nach einer Weile mit \"Device Lost\" (0x887A0005) abstürzen.\n\nLumeGX kann ihn auf 2048 MB setzen, nur für larp.exe. Windows fragt dabei um Erlaubnis.\n\nJetzt setzen? (Nein: wird nicht erneut gefragt.)"),
@@ -1894,7 +1914,7 @@ pub static DE: [(&str, &str); 335] = [
     ("world_traffic_note", "Skaliert die Dichte fahrender und parkender Fahrzeuge. F10 beibehalten lässt die Wahl im Spiel unberührt."),
     ("xess_missing", "fehlt oder unvollständig: Holen (73 MB) für Intel-XeSS-Upscaler und Frame-Generierung"),
 ];
-pub static DE_INLINE: [(&str, &str); 179] = [
+pub static DE_INLINE: [(&str, &str); 183] = [
     ("\n\nSome official data differs at the same or a higher revision. Only confirm if you prefer the SonicRaT progress.", "\n\nEinige offizielle Daten weichen bei gleicher oder höherer Revision ab. Nur bestätigen, wenn der SonicRaT-Fortschritt bevorzugt wird."),
     ("\n\nVista will back up the official saves in Vista-Lab\\Backups first. SonicRaT stays unchanged.", "\n\nVista sichert zuerst die offiziellen Spielstände in Vista-Lab\\Backups. SonicRaT bleibt unverändert."),
     ("  ·  What's new", "  ·  Neuigkeiten"),
@@ -2034,10 +2054,13 @@ pub static DE_INLINE: [(&str, &str); 179] = [
     ("The Lab no longer installs or starts SonicRaT's experimental build: it was a fixed build (2d0f590) for LumeGX 1.0.7 and 1.0.8 that is no longer maintained. Your Lab save is still in its folder, and you can bring it into the official game.", "Das Lab installiert und startet SonicRaTs experimentellen Build nicht mehr: Es war ein fester Build (2d0f590) für LumeGX 1.0.7 und 1.0.8, der nicht mehr gepflegt wird. Der Lab-Spielstand liegt weiter in seinem Ordner und lässt sich ins offizielle Spiel übernehmen."),
     ("The author reports 26–28 FPS in traffic and 30 indoors using HelixSR on the RX 5700 XT. This comment does not specify resolution or frame generation.", "Der Autor meldet 26–28 FPS im Verkehr und 30 in Innenräumen mit HelixSR auf der RX 5700 XT. Auflösung und Frame-Generierung nennt der Kommentar nicht."),
     ("The first update will create a local backup so you can return to the previous version.", "Das erste Update legt eine lokale Sicherung an, damit die Rückkehr zur vorherigen Version möglich ist."),
+    ("The game closed with an error on {0}, and a file of the game was found damaged:\n\n{1}\n\nThat is most likely the cause. Copy this file again from a complete copy of the game; LumeGX cannot repair it.\n\nReport it all the same?", "Das Spiel wurde am {0} mit einem Fehler beendet, und eine Datei des Spiels war beschädigt:\n\n{1}\n\nDas ist sehr wahrscheinlich die Ursache. Kopiere diese Datei noch einmal aus einer vollständigen Kopie des Spiels; LumeGX kann sie nicht reparieren.\n\nTrotzdem melden?"),
+    ("The game closed with an error on {0}, in a file that belongs to neither LumeGX nor the game:\n\n{1}\n\nIt comes from a mod or another program (an overlay, for example). Take it out or close that program, and try again.\n\nReport it all the same?", "Das Spiel wurde am {0} mit einem Fehler in einer Datei beendet, die weder zu LumeGX noch zum Spiel gehört:\n\n{1}\n\nSie stammt von einer Mod oder einem anderen Programm (etwa einem Overlay). Entferne sie oder beende das Programm und versuche es noch einmal.\n\nTrotzdem melden?"),
     ("The game is in your Steam library.\n\nOpen Steam now, with the achievements on its page?", "Das Spiel ist in deiner Steam-Bibliothek.\n\nSteam jetzt öffnen, mit den Erfolgen auf der Seite des Spiels?"),
     ("The game is not in your library", "Das Spiel ist nicht in deiner Bibliothek"),
     ("The previous version stays in Vista-backups. The launcher opens again by itself.", "Die vorherige Version bleibt in Vista-backups. Der Launcher öffnet sich von selbst wieder."),
     ("The update is installed, but the launcher did not open by itself. Close it and open it again.", "Das Update ist installiert, aber der Launcher hat sich nicht von selbst geöffnet. Schließen und erneut öffnen."),
+    ("These files of the game are missing or incomplete:\n\n{0}\n\nThe game can crash, freeze or show surfaces with no picture where it needs them. Copy them again from a complete copy. Start anyway?", "Diese Dateien des Spiels fehlen oder sind unvollständig:\n\n{0}\n\nDas Spiel kann abstürzen, einfrieren oder Flächen ohne Bild zeigen, wo es sie braucht. Kopiere sie noch einmal aus einer vollständigen Kopie. Trotzdem starten?"),
     ("They unlock by themselves as you play. They are kept on this PC.", "Sie werden beim Spielen von selbst freigeschaltet. Sie bleiben auf diesem PC."),
     ("They unlock by themselves. Load your save once and the ones it has appear.", "Sie werden von selbst freigeschaltet. Lade deinen Spielstand einmal, dann erscheinen die bereits erreichten."),
     ("This beta reuses memory, skips redundant Direct3D 12 calls and brightens interiors. The team measured 17.73 median FPS on an RX 5700 XT without frame generation. A matched comparison with 1.0.7 is still pending.", "Diese Beta verwendet Speicher wieder, überspringt redundante Direct3D 12-Aufrufe und hellt Innenräume auf. Das Team maß im Median 17,73 FPS auf einer RX 5700 XT ohne Frame-Generierung. Ein direkter Vergleich mit 1.0.7 steht noch aus."),
@@ -2074,8 +2097,9 @@ pub static DE_INLINE: [(&str, &str); 179] = [
     ("With confirmation and backup", "Mit Bestätigung und Sicherung"),
     ("You skipped this version. It can still be installed here.", "Diese Version wurde übersprungen. Sie kann hier weiterhin installiert werden."),
     ("Your version is newer and will be kept.", "Die eigene Version ist neuer und bleibt erhalten."),
+    ("missing", "fehlt"),
 ];
-pub static TR: [(&str, &str); 335] = [
+pub static TR: [(&str, &str); 337] = [
     ("achievement_popup", "Oyun içi bildirim"),
     ("achievement_popup_note", "Bir başarım açıldığında oyunun üzerinde sesli bir bildirim gösterir. Bu kapalıyken de kaydedilirler."),
     ("agility_missing", "eksik (gerekli)"),
@@ -2134,9 +2158,10 @@ pub static TR: [(&str, &str); 335] = [
     ("chk_leave", "Olduğu gibi bırak"),
     ("chk_line", "{0}, satır {1}: bir ayar değil"),
     ("chk_more", "ve {0} tane daha"),
+    ("chk_note", "Ayar dosyanızda bu sürümün tanımadığı seçenekler var. Burada hiçbir işe yaramazlar ve ait oldukları sürüm için dosyada kalırlar:\n\n{0}"),
     ("chk_reset", "Varsayılanlara sıfırla"),
     ("chk_text", "{0}, satır {1}: okunamayan karakterler"),
-    ("chk_unknown", "{0}, satır {1}: \"{2}\" bu sürümün bir seçeneği değil"),
+    ("chk_unknown", "Bu sürümün tanımadığı seçenekler (dosyada kalır): {0}"),
     ("chk_value", "{0}, satır {1}: \"{3}\", {2} için geçerli bir değer değil"),
     ("chk_variable", "Değişken {2}: bu sürüm onu okumuyor"),
     ("chk_vars", "Bilinmeyen değişkenler başlatıcının kendi listesinden de çıkarılır."),
@@ -2227,6 +2252,7 @@ pub static TR: [(&str, &str); 335] = [
     ("m_memory_disk", "Windows'un disk belleği dosyasını büyüttüğü {1} sürücüsünde en az {0:N0} GB yer açın veya disk belleği dosyasını daha fazla alanı olan bir sürücüye taşıyın (Başlat, \"Gelişmiş sistem ayarlarını görüntüle\" yazın, Performans: Ayarlar, Gelişmiş, Sanal bellek: Değiştir)"),
     ("m_memory_fixed", "Başlat, \"Gelişmiş sistem ayarlarını görüntüle\" yazın, Performans: Ayarlar, Gelişmiş, Sanal bellek: Değiştir; en büyük boyutu en az {0:N0} MB olan bir disk belleği dosyası ayarlayın (veya \"Otomatik olarak yönet\" seçeneğini işaretleyin)"),
     ("m_memory_now", ", {0:N0} GB'a kadar büyüyebilir"),
+    ("m_mfg_missing", "MFG Unlocker açık, ancak winmm.dll dosyası yok; bu yüzden hiçbir şey yapmıyor.\n\nwinmm.dll dosyasını bu klasöre koyun veya MFG Unlocker'ı kapatın:\n{0}\n\nYine de başlatılsın mı?"),
     ("m_no_layer", "larp.exe bulunamadı."),
     ("m_no_zip", "Zip oluşturulmadı (henüz günlük yok mu?)."),
     ("m_nv_heap", "NVIDIA kartınız derlenmiş gölgelendiricileri varsayılan olarak 512 MB'lık bir yığında tutar; bu oyun için çok küçük: bir süre sonra \"Device Lost\" (0x887A0005) ile çökebilir.\n\nLumeGX bunu yalnızca larp.exe için 2048 MB yapabilir. Windows izninizi isteyecek.\n\nŞimdi yapılsın mı? (Hayır: bir daha sorulmaz.)"),
@@ -2412,7 +2438,7 @@ pub static TR: [(&str, &str); 335] = [
     ("world_traffic_note", "Yoldaki ve park halindeki araç yoğunluğunu ölçekler. F10'u koru, oyundaki seçime dokunmaz."),
     ("xess_missing", "yok veya eksik: Intel XeSS ölçekleyici ve kare üretimi seçenekleri için İndir (73 MB)"),
 ];
-pub static TR_INLINE: [(&str, &str); 179] = [
+pub static TR_INLINE: [(&str, &str); 183] = [
     ("\n\nSome official data differs at the same or a higher revision. Only confirm if you prefer the SonicRaT progress.", "\n\nBazı resmî veriler aynı veya daha yüksek bir revizyonda farklı. Yalnızca SonicRaT ilerlemesini tercih ediyorsanız onaylayın."),
     ("\n\nVista will back up the official saves in Vista-Lab\\Backups first. SonicRaT stays unchanged.", "\n\nVista önce resmî kayıtları Vista-Lab\\Backups içine yedekler. SonicRaT değişmeden kalır."),
     ("  ·  What's new", "  ·  Yenilikler"),
@@ -2552,10 +2578,13 @@ pub static TR_INLINE: [(&str, &str); 179] = [
     ("The Lab no longer installs or starts SonicRaT's experimental build: it was a fixed build (2d0f590) for LumeGX 1.0.7 and 1.0.8 that is no longer maintained. Your Lab save is still in its folder, and you can bring it into the official game.", "Lab artık SonicRaT'in deneysel derlemesini kurmuyor veya başlatmıyor: LumeGX 1.0.7 ve 1.0.8 için sabit bir derlemeydi (2d0f590) ve artık bakımı yapılmıyor. Lab kaydınız hâlâ klasöründe ve onu resmî oyuna aktarabilirsiniz."),
     ("The author reports 26–28 FPS in traffic and 30 indoors using HelixSR on the RX 5700 XT. This comment does not specify resolution or frame generation.", "Yazar, RX 5700 XT'de HelixSR ile trafikte 26–28, iç mekânda 30 FPS bildiriyor. Bu yorumda çözünürlük veya kare üretimi belirtilmiyor."),
     ("The first update will create a local backup so you can return to the previous version.", "İlk güncelleme, önceki sürüme dönebilmeniz için yerel bir yedek oluşturur."),
+    ("The game closed with an error on {0}, and a file of the game was found damaged:\n\n{1}\n\nThat is most likely the cause. Copy this file again from a complete copy of the game; LumeGX cannot repair it.\n\nReport it all the same?", "Oyun {0} tarihinde bir hatayla kapandı ve oyunun bir dosyası bozuk bulundu:\n\n{1}\n\nBüyük olasılıkla nedeni bu. Bu dosyayı oyunun tam bir kopyasından yeniden kopyalayın; LumeGX onu onaramaz.\n\nYine de bildirilsin mi?"),
+    ("The game closed with an error on {0}, in a file that belongs to neither LumeGX nor the game:\n\n{1}\n\nIt comes from a mod or another program (an overlay, for example). Take it out or close that program, and try again.\n\nReport it all the same?", "Oyun {0} tarihinde, ne LumeGX'e ne de oyuna ait olan bir dosyada hatayla kapandı:\n\n{1}\n\nBu dosya bir moddan ya da başka bir programdan (örneğin bir arayüz katmanından) geliyor. Dosyayı kaldırın veya o programı kapatın ve yeniden deneyin.\n\nYine de bildirilsin mi?"),
     ("The game is in your Steam library.\n\nOpen Steam now, with the achievements on its page?", "Oyun Steam kütüphanende.\n\nSteam şimdi, oyunun sayfasında başarımlarla açılsın mı?"),
     ("The game is not in your library", "Oyun kütüphanende değil"),
     ("The previous version stays in Vista-backups. The launcher opens again by itself.", "Önceki sürüm Vista-backups içinde kalır. Başlatıcı kendiliğinden yeniden açılır."),
     ("The update is installed, but the launcher did not open by itself. Close it and open it again.", "Güncelleme kuruldu, ancak başlatıcı kendiliğinden açılmadı. Kapatıp yeniden açın."),
+    ("These files of the game are missing or incomplete:\n\n{0}\n\nThe game can crash, freeze or show surfaces with no picture where it needs them. Copy them again from a complete copy. Start anyway?", "Oyunun şu dosyaları eksik ya da yarım:\n\n{0}\n\nOyun bunlara ihtiyaç duyduğu yerde çökebilir, donabilir ya da görüntüsüz yüzeyler gösterebilir. Bunları tam bir kopyadan yeniden kopyalayın. Yine de başlatılsın mı?"),
     ("They unlock by themselves as you play. They are kept on this PC.", "Oynadıkça kendiliğinden açılırlar. Bu bilgisayarda saklanırlar."),
     ("They unlock by themselves. Load your save once and the ones it has appear.", "Kendiliğinden açılırlar. Kaydını bir kez yükle, sahip oldukların görünür."),
     ("This beta reuses memory, skips redundant Direct3D 12 calls and brightens interiors. The team measured 17.73 median FPS on an RX 5700 XT without frame generation. A matched comparison with 1.0.7 is still pending.", "Bu beta belleği yeniden kullanır, gereksiz Direct3D 12 çağrılarını atlar ve iç mekânları aydınlatır. Ekip, RX 5700 XT'de kare üretimi olmadan 17,73 medyan FPS ölçtü. 1.0.7 ile eşleştirilmiş karşılaştırma henüz yapılmadı."),
@@ -2592,8 +2621,9 @@ pub static TR_INLINE: [(&str, &str); 179] = [
     ("With confirmation and backup", "Onay ve yedekle"),
     ("You skipped this version. It can still be installed here.", "Bu sürümü atladınız. Yine de buradan kurulabilir."),
     ("Your version is newer and will be kept.", "Sürümünüz daha yeni ve korunacak."),
+    ("missing", "eksik"),
 ];
-pub static ZH_CN: [(&str, &str); 335] = [
+pub static ZH_CN: [(&str, &str); 337] = [
     ("achievement_popup", "游戏内提示"),
     ("achievement_popup_note", "解锁成就时，在游戏画面上显示带音效的提示。关闭此项后成就仍会保存。"),
     ("agility_missing", "缺失（必需）"),
@@ -2652,9 +2682,10 @@ pub static ZH_CN: [(&str, &str); 335] = [
     ("chk_leave", "保持原样"),
     ("chk_line", "{0}，第 {1} 行：不是设置"),
     ("chk_more", "另有 {0} 项"),
+    ("chk_note", "你的设置文件中有此版本不认识的选项。它们在这里不起作用，并会留在文件中，供所属的版本使用：\n\n{0}"),
     ("chk_reset", "重置为默认值"),
     ("chk_text", "{0}，第 {1} 行：无法读取的字符"),
-    ("chk_unknown", "{0}，第 {1} 行：“{2}”不是此版本的选项"),
+    ("chk_unknown", "此版本不认识的选项（会留在文件中）：{0}"),
     ("chk_value", "{0}，第 {1} 行：“{3}”不是 {2} 的有效值"),
     ("chk_variable", "变量 {2}：此版本不读取它"),
     ("chk_vars", "未知变量也会从启动器自己的列表中移除。"),
@@ -2745,6 +2776,7 @@ pub static ZH_CN: [(&str, &str); 335] = [
     ("m_memory_disk", "在 {1}（Windows 扩展分页文件的位置）上至少腾出 {0:N0} GB，或将分页文件移到空间更大的驱动器（开始菜单，输入“查看高级系统设置”，性能：设置，高级，虚拟内存：更改）"),
     ("m_memory_fixed", "开始菜单，输入“查看高级系统设置”，性能：设置，高级，虚拟内存：更改；将分页文件的最大值设为至少 {0:N0} MB（或勾选“自动管理”）"),
     ("m_memory_now", "，可增长到 {0:N0} GB"),
+    ("m_mfg_missing", "MFG Unlocker 已开启，但缺少它的 winmm.dll，因此不起作用。\n\n请将 winmm.dll 放入此文件夹，或关闭 MFG Unlocker：\n{0}\n\n仍要启动吗？"),
     ("m_no_layer", "未找到 larp.exe。"),
     ("m_no_zip", "未生成 zip（还没有日志？）。"),
     ("m_nv_heap", "你的 NVIDIA 显卡默认把已编译的着色器保存在 512 MB 的堆中，对这款游戏来说太小：运行一段时间后可能因“Device Lost”(0x887A0005) 而崩溃。\n\nLumeGX 可以将其设为 2048 MB（仅针对 larp.exe）。Windows 会请求你的许可。\n\n现在设置吗？（否：不再询问。）"),
@@ -2930,7 +2962,7 @@ pub static ZH_CN: [(&str, &str); 335] = [
     ("world_traffic_note", "缩放道路上行驶和停放车辆的密度。保留 F10 不改动游戏内的选择。"),
     ("xess_missing", "缺失或不完整：获取（73 MB）以使用 Intel XeSS 超分与帧生成选项"),
 ];
-pub static ZH_CN_INLINE: [(&str, &str); 179] = [
+pub static ZH_CN_INLINE: [(&str, &str); 183] = [
     ("\n\nSome official data differs at the same or a higher revision. Only confirm if you prefer the SonicRaT progress.", "\n\n部分官方数据的修订版本相同或更高。仅当你更想保留 SonicRaT 的进度时才确认。"),
     ("\n\nVista will back up the official saves in Vista-Lab\\Backups first. SonicRaT stays unchanged.", "\n\nVista 会先将官方存档备份到 Vista-Lab\\Backups。SonicRaT 保持不变。"),
     ("  ·  What's new", "  ·  更新内容"),
@@ -3070,10 +3102,13 @@ pub static ZH_CN_INLINE: [(&str, &str); 179] = [
     ("The Lab no longer installs or starts SonicRaT's experimental build: it was a fixed build (2d0f590) for LumeGX 1.0.7 and 1.0.8 that is no longer maintained. Your Lab save is still in its folder, and you can bring it into the official game.", "Lab 不再安装或启动 SonicRaT 的实验版本：它是针对 LumeGX 1.0.7 和 1.0.8 的固定版本 (2d0f590)，已不再维护。你的 Lab 存档仍在其文件夹中，你可以将其导入官方版游戏。"),
     ("The author reports 26–28 FPS in traffic and 30 indoors using HelixSR on the RX 5700 XT. This comment does not specify resolution or frame generation.", "作者报告在 RX 5700 XT 上使用 HelixSR 时，车流中为 26–28 FPS，室内为 30 FPS。该评论未说明分辨率或是否使用帧生成。"),
     ("The first update will create a local backup so you can return to the previous version.", "首次更新会创建本地备份，以便你回到之前的版本。"),
+    ("The game closed with an error on {0}, and a file of the game was found damaged:\n\n{1}\n\nThat is most likely the cause. Copy this file again from a complete copy of the game; LumeGX cannot repair it.\n\nReport it all the same?", "游戏于 {0} 因错误关闭，并发现一个游戏文件已损坏：\n\n{1}\n\n这很可能就是原因。请从完整的游戏副本重新复制此文件；LumeGX 无法修复它。\n\n仍要报告吗？"),
+    ("The game closed with an error on {0}, in a file that belongs to neither LumeGX nor the game:\n\n{1}\n\nIt comes from a mod or another program (an overlay, for example). Take it out or close that program, and try again.\n\nReport it all the same?", "游戏于 {0} 因错误关闭，出错的文件既不属于 LumeGX，也不属于游戏：\n\n{1}\n\n它来自某个模组或其他程序（例如悬浮窗）。请移除它或关闭该程序，然后重试。\n\n仍要报告吗？"),
     ("The game is in your Steam library.\n\nOpen Steam now, with the achievements on its page?", "游戏已在你的 Steam 库中。\n\n现在打开 Steam，并在游戏页面显示成就吗？"),
     ("The game is not in your library", "游戏不在你的库中"),
     ("The previous version stays in Vista-backups. The launcher opens again by itself.", "旧版本保留在 Vista-backups 中。启动器会自动重新打开。"),
     ("The update is installed, but the launcher did not open by itself. Close it and open it again.", "更新已安装，但启动器没有自动打开。请关闭后重新打开。"),
+    ("These files of the game are missing or incomplete:\n\n{0}\n\nThe game can crash, freeze or show surfaces with no picture where it needs them. Copy them again from a complete copy. Start anyway?", "以下游戏文件缺失或不完整：\n\n{0}\n\n游戏在需要它们的地方可能会崩溃、卡死或显示没有图像的表面。请从完整的副本重新复制这些文件。仍要启动吗？"),
     ("They unlock by themselves as you play. They are kept on this PC.", "成就会在游戏过程中自动解锁，并保存在这台电脑上。"),
     ("They unlock by themselves. Load your save once and the ones it has appear.", "成就会自动解锁。载入一次你的存档，已获得的成就就会显示。"),
     ("This beta reuses memory, skips redundant Direct3D 12 calls and brightens interiors. The team measured 17.73 median FPS on an RX 5700 XT without frame generation. A matched comparison with 1.0.7 is still pending.", "此测试版复用内存、跳过多余的 Direct3D 12 调用并提亮室内。团队在 RX 5700 XT 上不开帧生成测得中位数 17.73 FPS。与 1.0.7 的对等比较仍待进行。"),
@@ -3110,8 +3145,9 @@ pub static ZH_CN_INLINE: [(&str, &str); 179] = [
     ("With confirmation and backup", "需确认并备份"),
     ("You skipped this version. It can still be installed here.", "你已跳过此版本，仍可在此安装。"),
     ("Your version is newer and will be kept.", "你的版本更新，将予以保留。"),
+    ("missing", "缺失"),
 ];
-pub static ZH_TW: [(&str, &str); 335] = [
+pub static ZH_TW: [(&str, &str); 337] = [
     ("achievement_popup", "遊戲內提示"),
     ("achievement_popup_note", "解鎖成就時，在遊戲畫面上顯示帶音效的提示。關閉此項後成就仍會保存。"),
     ("agility_missing", "缺少（必要）"),
@@ -3170,9 +3206,10 @@ pub static ZH_TW: [(&str, &str); 335] = [
     ("chk_leave", "保持原樣"),
     ("chk_line", "{0}，第 {1} 行：不是設定"),
     ("chk_more", "另有 {0} 項"),
+    ("chk_note", "你的設定檔中有此版本不認識的選項。它們在這裡不起作用，並會留在檔案中，供所屬的版本使用：\n\n{0}"),
     ("chk_reset", "重設為預設值"),
     ("chk_text", "{0}，第 {1} 行：無法讀取的字元"),
-    ("chk_unknown", "{0}，第 {1} 行：「{2}」不是此版本的選項"),
+    ("chk_unknown", "此版本不認識的選項（會留在檔案中）：{0}"),
     ("chk_value", "{0}，第 {1} 行：「{3}」不是 {2} 的有效值"),
     ("chk_variable", "變數 {2}：此版本不讀取它"),
     ("chk_vars", "未知變數也會從啟動器自己的清單中移除。"),
@@ -3263,6 +3300,7 @@ pub static ZH_TW: [(&str, &str); 335] = [
     ("m_memory_disk", "在 {1}（Windows 擴充分頁檔的位置）上至少騰出 {0:N0} GB，或將分頁檔移到空間較大的磁碟機（開始功能表，輸入「檢視進階系統設定」，效能：設定，進階，虛擬記憶體：變更）"),
     ("m_memory_fixed", "開始功能表，輸入「檢視進階系統設定」，效能：設定，進階，虛擬記憶體：變更；將分頁檔的最大值設為至少 {0:N0} MB（或勾選「自動管理」）"),
     ("m_memory_now", "，可成長到 {0:N0} GB"),
+    ("m_mfg_missing", "MFG Unlocker 已開啟，但缺少它的 winmm.dll，因此不起作用。\n\n請將 winmm.dll 放入此資料夾，或關閉 MFG Unlocker：\n{0}\n\n仍要啟動嗎？"),
     ("m_no_layer", "找不到 larp.exe。"),
     ("m_no_zip", "未產生 zip（還沒有記錄？）。"),
     ("m_nv_heap", "你的 NVIDIA 顯示卡預設將已編譯的著色器存放在 512 MB 的堆積中，對這款遊戲來說太小：執行一段時間後可能因「Device Lost」(0x887A0005) 而當機。\n\nLumeGX 可以將其設為 2048 MB（僅針對 larp.exe）。Windows 會請求你的許可。\n\n現在設定嗎？（否：不再詢問。）"),
@@ -3448,7 +3486,7 @@ pub static ZH_TW: [(&str, &str); 335] = [
     ("world_traffic_note", "縮放道路上行駛和停放車輛的密度。保留 F10 不更動遊戲內的選擇。"),
     ("xess_missing", "缺少或不完整：取得（73 MB）以使用 Intel XeSS 超解析度與影格生成選項"),
 ];
-pub static ZH_TW_INLINE: [(&str, &str); 179] = [
+pub static ZH_TW_INLINE: [(&str, &str); 183] = [
     ("\n\nSome official data differs at the same or a higher revision. Only confirm if you prefer the SonicRaT progress.", "\n\n部分官方資料的修訂版本相同或更高。僅在你較想保留 SonicRaT 的進度時才確認。"),
     ("\n\nVista will back up the official saves in Vista-Lab\\Backups first. SonicRaT stays unchanged.", "\n\nVista 會先將官方存檔備份到 Vista-Lab\\Backups。SonicRaT 維持不變。"),
     ("  ·  What's new", "  ·  更新內容"),
@@ -3588,10 +3626,13 @@ pub static ZH_TW_INLINE: [(&str, &str); 179] = [
     ("The Lab no longer installs or starts SonicRaT's experimental build: it was a fixed build (2d0f590) for LumeGX 1.0.7 and 1.0.8 that is no longer maintained. Your Lab save is still in its folder, and you can bring it into the official game.", "Lab 不再安裝或啟動 SonicRaT 的實驗版本：它是針對 LumeGX 1.0.7 與 1.0.8 的固定版本 (2d0f590)，已不再維護。你的 Lab 存檔仍在其資料夾中，你可以將其匯入官方版遊戲。"),
     ("The author reports 26–28 FPS in traffic and 30 indoors using HelixSR on the RX 5700 XT. This comment does not specify resolution or frame generation.", "作者回報在 RX 5700 XT 上使用 HelixSR 時，車流中為 26–28 FPS，室內為 30 FPS。此留言未說明解析度或是否使用影格生成。"),
     ("The first update will create a local backup so you can return to the previous version.", "首次更新會建立本機備份，讓你能回到先前的版本。"),
+    ("The game closed with an error on {0}, and a file of the game was found damaged:\n\n{1}\n\nThat is most likely the cause. Copy this file again from a complete copy of the game; LumeGX cannot repair it.\n\nReport it all the same?", "遊戲於 {0} 因錯誤關閉，並發現一個遊戲檔案已損壞：\n\n{1}\n\n這很可能就是原因。請從完整的遊戲副本重新複製此檔案；LumeGX 無法修復它。\n\n仍要回報嗎？"),
+    ("The game closed with an error on {0}, in a file that belongs to neither LumeGX nor the game:\n\n{1}\n\nIt comes from a mod or another program (an overlay, for example). Take it out or close that program, and try again.\n\nReport it all the same?", "遊戲於 {0} 因錯誤關閉，出錯的檔案既不屬於 LumeGX，也不屬於遊戲：\n\n{1}\n\n它來自某個模組或其他程式（例如懸浮視窗）。請移除它或關閉該程式，然後重試。\n\n仍要回報嗎？"),
     ("The game is in your Steam library.\n\nOpen Steam now, with the achievements on its page?", "遊戲已在你的 Steam 收藏庫中。\n\n要現在開啟 Steam，並在遊戲頁面顯示成就嗎？"),
     ("The game is not in your library", "遊戲不在你的收藏庫中"),
     ("The previous version stays in Vista-backups. The launcher opens again by itself.", "舊版本會保留在 Vista-backups 中。啟動器會自動重新開啟。"),
     ("The update is installed, but the launcher did not open by itself. Close it and open it again.", "更新已安裝，但啟動器沒有自動開啟。請關閉後重新開啟。"),
+    ("These files of the game are missing or incomplete:\n\n{0}\n\nThe game can crash, freeze or show surfaces with no picture where it needs them. Copy them again from a complete copy. Start anyway?", "以下遊戲檔案遺失或不完整：\n\n{0}\n\n遊戲在需要它們的地方可能會當機、卡住或顯示沒有影像的表面。請從完整的副本重新複製這些檔案。仍要啟動嗎？"),
     ("They unlock by themselves as you play. They are kept on this PC.", "成就會在遊戲過程中自動解鎖，並保存在這台電腦上。"),
     ("They unlock by themselves. Load your save once and the ones it has appear.", "成就會自動解鎖。載入一次你的存檔，已獲得的成就就會顯示。"),
     ("This beta reuses memory, skips redundant Direct3D 12 calls and brightens interiors. The team measured 17.73 median FPS on an RX 5700 XT without frame generation. A matched comparison with 1.0.7 is still pending.", "此測試版重複使用記憶體、略過多餘的 Direct3D 12 呼叫並提亮室內。團隊在 RX 5700 XT 上不開影格生成測得中位數 17.73 FPS。與 1.0.7 的對等比較仍待進行。"),
@@ -3628,4 +3669,5 @@ pub static ZH_TW_INLINE: [(&str, &str); 179] = [
     ("With confirmation and backup", "需確認並備份"),
     ("You skipped this version. It can still be installed here.", "你已略過此版本，仍可在此安裝。"),
     ("Your version is newer and will be kept.", "你的版本較新，將會保留。"),
+    ("missing", "遺失"),
 ];
