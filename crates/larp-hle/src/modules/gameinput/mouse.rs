@@ -1949,7 +1949,8 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
 
 /// The keys mouse & keyboard binds to each gamepad control (`controls.ini`,
 /// or the defaults), first choice first: what the key-cap prompts show
-/// (`larp_game::prompts::use_bound_keys`). The right stick's directions are
+/// (`larp_game::prompts::use_bound_keys`). A key the player chose, one neither
+/// built-in profile binds to that control, comes before the profiles' own. The right stick's directions are
 /// the mouse and are left out, so their prompts keep the stick's picture.
 pub fn bound_keys() -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     let cfg = load_config();
@@ -1965,7 +1966,14 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     const VK_XBUTTON1: u8 = 0x05;
     const VK_XBUTTON2: u8 = 0x06;
 
-    // In the order `load_config` binds them, which puts a control's named
+    // Several actions press one control (`interact` and `dpad_right` are both
+    // D-pad Right): the prompt shows one key, so the one rebound goes first.
+    static PRESETS: std::sync::LazyLock<[Bindings; 2]> = std::sync::LazyLock::new(|| {
+        [Profile::Classic, Profile::Modern].map(|p| build_bindings(&preset_entries(p)))
+    });
+    let chosen = |vk: u8, bit: u32| !PRESETS.iter().any(|p| p.buttons.contains(&(vk, bit)));
+
+    // Else in the order `build_bindings` has them, which puts a control's named
     // action (sprint, enter_vehicle, interact, ...) before its extra keys.
     let keys = |bit: u32| -> Vec<u8> {
         let mut found: Vec<u8> = Vec::new();
@@ -1974,6 +1982,7 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
                 found.push(vk);
             }
         }
+        found.sort_by_key(|&vk| !chosen(vk, bit));
         found
     };
     let then = |mut first: Vec<u8>, more: &[u8]| -> Vec<u8> {
@@ -1987,6 +1996,8 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     let mouse_claimed = |vk: u8| {
         cfg.buttons.iter().any(|&(k, _)| k == vk)
             || cfg.focus_vks.contains(&vk)
+            || cfg.left_trigger_vk == vk
+            || cfg.right_trigger_vk == vk
             || cfg.walk_vks.contains(&vk)
             || cfg.left_drag_vks.contains(&vk)
             || cfg.right_drag_vks.contains(&vk)
@@ -1996,6 +2007,18 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
             first
         } else {
             then(first, &[vk])
+        }
+    };
+    // As `trigger_for_seat` reads them: a trigger bound to a mouse button is that
+    // button alone; else its own mouse button works too, and is shown first
+    // unless the player chose another key.
+    let trigger = |vk: u8, hard: u8, preset: fn(&Bindings) -> u8| -> Vec<u8> {
+        if is_mouse_vk(vk) {
+            vec![vk]
+        } else if vk != 0 && !PRESETS.iter().any(|p| preset(p) == vk) {
+            vec![vk, hard]
+        } else {
+            then(vec![hard], &[vk])
         }
     };
     vec![
@@ -2013,9 +2036,8 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         (C::RightShoulder, then_mouse(keys(RIGHT_SHOULDER), VK_XBUTTON2)),
         (C::LeftStick, keys(LEFT_STICK)),
         (C::RightStick, then_mouse(keys(RIGHT_STICK), VK_MBUTTON)),
-        // The mouse buttons are the triggers first (`mnk_pad`): aim and shoot.
-        (C::LeftTrigger, then(vec![VK_RBUTTON], &[cfg.left_trigger_vk])),
-        (C::RightTrigger, then(vec![VK_LBUTTON], &[cfg.right_trigger_vk])),
+        (C::LeftTrigger, trigger(cfg.left_trigger_vk, VK_RBUTTON, |p| p.left_trigger_vk)),
+        (C::RightTrigger, trigger(cfg.right_trigger_vk, VK_LBUTTON, |p| p.right_trigger_vk)),
         (C::LeftStickUp, cfg.move_up.clone()),
         (C::LeftStickDown, cfg.move_down.clone()),
         (C::LeftStickLeft, cfg.move_left.clone()),
@@ -4052,6 +4074,28 @@ mod tests {
         assert_eq!(keys_of(&bound, C::LeftStickUp), vec![b'W']);
         // The mouse is the right stick: no keys, so its prompts stay a stick.
         assert!(keys_of(&bound, C::RightStickUp).is_empty());
+    }
+
+    #[test]
+    fn prompts_name_a_rebound_key_before_the_built_in_ones() {
+        use larp_core::pad::PadControl as C;
+        let bound = |text: &str| bound_keys_of(&build_bindings(&parse_ini_text(text)));
+        // D-pad Right is `interact` (E) too: the changed key is the one shown.
+        assert_eq!(keys_of(&bound("dpad_right = K\n"), C::Right)[0], b'K');
+        // The mouse buttons still aim and shoot, after the key chosen.
+        let keys = bound("aim_key = J\nshoot_key = F5\n");
+        assert_eq!(keys_of(&keys, C::LeftTrigger), vec![b'J', 0x02]);
+        assert_eq!(keys_of(&keys, C::RightTrigger), vec![0x74, 0x01]);
+        // A trigger on a mouse button is that button alone, and not LB too.
+        let keys = bound("aim_key = Mouse4\nshoot_key = none\n");
+        assert_eq!(keys_of(&keys, C::LeftTrigger), vec![0x05]);
+        assert_eq!(keys_of(&keys, C::RightTrigger), vec![0x01]);
+        assert_eq!(keys_of(&keys, C::LeftShoulder), vec![0x09]);
+        // The Classic PC layout keeps its own order.
+        let classic = bound_keys_of(&build_bindings(&preset_entries(Profile::Classic)));
+        assert_eq!(keys_of(&classic, C::A), vec![0x20, 0x0D]);
+        assert_eq!(keys_of(&classic, C::Y), vec![b'F', b'E']);
+        assert_eq!(keys_of(&classic, C::RightTrigger), vec![0x01, b'X']);
     }
 
     #[test]

@@ -148,6 +148,9 @@ const LABEL_MARGIN_TWIPS: i32 = 250;
 /// The tallest a row of a label is drawn: half the cell, so that a letter
 /// and a sign of one key are drawn the same height.
 const TALLEST_ROW_TWIPS: f64 = 640.0;
+/// The largest an em is drawn, so that a low sign (a comma, a minus) stays a
+/// sign and does not fill the cap.
+const LARGEST_EM_TWIPS: f64 = 1280.0;
 /// The distance between a label's two rows, in ems.
 const ROW_EMS: f64 = 1.05;
 
@@ -168,8 +171,9 @@ pub(crate) struct Glyph {
 
 /// What a key cap shows for a virtual key; `None` for a key without one.
 /// Mouse buttons (virtual keys 1, 2, 4, 5 and 6) and the modifiers are there
-/// for the mouse and keyboard bindings ([`use_bound_keys`]); the stand-in
-/// pad binds none of them.
+/// for the mouse and keyboard bindings ([`use_bound_keys`]), and so is every
+/// other key those can name; the stand-in pad binds none of them. Punctuation
+/// is named as the US layout prints it, as the bindings name it.
 fn key_label(virtual_key: u8) -> Option<&'static str> {
     const LETTERS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     const DIGITS: &str = "0123456789";
@@ -191,6 +195,51 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
         VK_UP => "\u{2191}",
         VK_RIGHT => "\u{2192}",
         VK_DOWN => "\u{2193}",
+        0x14 => "Caps",
+        0x21 => "PgUp",
+        0x22 => "PgDn",
+        0x23 => "End",
+        0x24 => "Home",
+        0x2D => "Ins",
+        0x2E => "Del",
+        0x60 => "Num0",
+        0x61 => "Num1",
+        0x62 => "Num2",
+        0x63 => "Num3",
+        0x64 => "Num4",
+        0x65 => "Num5",
+        0x66 => "Num6",
+        0x67 => "Num7",
+        0x68 => "Num8",
+        0x69 => "Num9",
+        0x6A => "Num*",
+        0x6B => "Num+",
+        0x6D => "Num-",
+        0x6E => "Num.",
+        0x6F => "Num/",
+        0x70 => "F1",
+        0x71 => "F2",
+        0x72 => "F3",
+        0x73 => "F4",
+        0x74 => "F5",
+        0x75 => "F6",
+        0x76 => "F7",
+        0x77 => "F8",
+        0x78 => "F9",
+        0x79 => "F10",
+        0x7A => "F11",
+        0x7B => "F12",
+        0xBA => ";",
+        0xBB => "=",
+        0xBC => ",",
+        0xBD => "-",
+        0xBE => ".",
+        0xBF => "/",
+        0xC0 => "`",
+        0xDB => "[",
+        0xDC => "\\",
+        0xDD => "]",
+        0xDE => "'",
         b'0'..=b'9' => {
             let at = usize::from(virtual_key - b'0');
             DIGITS.get(at..=at)?
@@ -336,7 +385,8 @@ fn label(keys: &[&str], glyphs: &HashMap<char, Glyph>) -> Option<Vec<Contour>> {
     let room = f64::from(CELL_TWIPS - 2 * LABEL_MARGIN_TWIPS);
     let scale = (room / widest)
         .min(room / (bottom - top))
-        .min(TALLEST_ROW_TWIPS / tallest_row);
+        .min(TALLEST_ROW_TWIPS / tallest_row)
+        .min(LARGEST_EM_TWIPS);
     let middle = f64::from(CELL_TWIPS) / 2.0;
     let mut contours = Vec::new();
     for (row, (low, high)) in placed.iter().zip(&widths) {
@@ -681,7 +731,7 @@ mod tests {
         DEFINE_SHAPE_3, PLACE_OBJECT_3, SHOW_FRAME, icon_movie, known_icons, mask, parts, picture,
         place, tag,
     };
-    use super::{Glyph, ICONS, Refusal, controls, icon_number, input_labels, key_caps, key_label, label};
+    use super::{Glyph, ICONS, Refusal, controls, icon_number, input_labels, key_caps, key_label, label, labels_for};
 
     #[test]
     fn look_prompts_match_the_stock_controls() {
@@ -1034,12 +1084,12 @@ mod tests {
         }
         assert_eq!(key_label(0x1B), Some("Esc"));
         assert_eq!(key_label(b'Q'), Some("Q"));
-        assert_eq!(key_label(0x70), None);
+        assert_eq!(key_label(0x70), Some("F1"));
+        assert_eq!(key_label(0x07), None);
     }
 
     #[test]
     fn bound_keys_name_each_control_by_its_first_key_with_a_label() {
-        use super::labels_for;
         let bound = vec![
             (PadControl::A, vec![0x0E, 0x10, 0x0D]),
             (PadControl::RightTrigger, vec![0x01]),
@@ -1053,6 +1103,21 @@ mod tests {
         assert_eq!(labels_for(Some(&bound), &[PadControl::RightStickUp]), None);
         // Without bindings, the stand-in pad's keys.
         assert_eq!(labels_for(None, &[PadControl::A]), Some(vec!["\u{21B5}"]));
+    }
+
+    #[test]
+    fn a_low_sign_does_not_fill_the_cap() {
+        // A dot a tenth of an em high.
+        let dot = Glyph {
+            contours: vec![Contour {
+                start: [0.0, 0.0],
+                edges: [[0.0, 0.1], [0.1, 0.1], [0.1, 0.0], [0.0, 0.0]].map(Edge::Line).to_vec(),
+            }],
+            advance_ems: 0.2,
+        };
+        let drawn = label(&["."], &HashMap::from([('.', dot)])).unwrap();
+        let xs: Vec<i32> = drawn[0].points().map(|point| point.x).collect();
+        assert_eq!(xs.iter().max().unwrap() - xs.iter().min().unwrap(), 128);
     }
 
     fn line(x: i32, y: i32) -> Edge {
