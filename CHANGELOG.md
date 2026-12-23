@@ -3,6 +3,13 @@
 Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Launcher and `F10` menu
+
+#### Fixed
+- **Key caps in the game name the right key.** Keys without a cap of their own (`F1` to `F12`, the numpad, `CapsLock`, `Home`, punctuation) left the Xbox icon or showed another key of the same button; they have one now. A changed aim, shoot or D-pad key is shown before the built-in one, and a trigger bound to a mouse button no longer shows the button it replaced. A key changed in `F10` > Controls still shows from the next start, as the game loads its button icons only once.
+
 ## [1.0.13] - 2026-12-23
 
 Fixes on top of 1.0.12, most of them for faults from players' logs: textures cut to mush on full graphics cards, closing with frame generation, loads that wait for a full memory on cards with less of it, resets that left options behind, and reading the game's data. Many of these faults do not happen on our PCs: "not seen in its own case yet" says that nobody has met the fault with the fix to confirm that it is gone. Shaders are not made again for this version.
