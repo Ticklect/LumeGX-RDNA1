@@ -4,55 +4,49 @@
 //! without running: the list holds the slot's lease (`HostList::hold`) and
 //! gives it back when it lets go of what it holds.
 //!
-//! Slots are handed out as a ring: slot after slot in one heap of
-//! [`CHUNK`], round and round, whatever a list still names; a slot still
-//! leased when the ring comes round to it is counted. The most slots
-//! leased at once is kept too, for the report.
+//! Slots are handed out from a free list and are never reissued while
+//! leased: a slot a list still names keeps its view until that list is
+//! done with it. When every slot made so far is leased, the next slot is
+//! a new one past them, in a further heap of [`CHUNK`] the caller makes
+//! (`super::PlanePass::lease`); slot `s` is in heap `s / CHUNK` at place
+//! `s % CHUNK` in it. The heaps are kept for the run, so their number is
+//! the most slots ever leased at once, rounded up to a heap: a heap is
+//! [`CHUNK`] descriptors, and the pass takes a handful of slots a frame.
+//! (This was a ring of one heap, handed out round and round whatever a
+//! list still named: past [`CHUNK`] leases out, a view was rewritten
+//! under a list that had not run yet, and that list then read another
+//! twin's view.) The most slots leased at once is kept for the report.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-/// Views in the pass's heap: the ring.
+/// Views in each of the pass's heaps.
 pub(super) const CHUNK: u32 = 256;
 
 /// The pass's slots.
 #[derive(Default)]
 pub(super) struct Slots {
-    of: Arc<Counts>,
+    of: Arc<Mutex<Inner>>,
 }
 
-struct Counts {
-    /// The ring: views written, so the next slot.
-    turned: AtomicU32,
-    /// Leases out per slot of the ring.
-    ring: [AtomicU32; CHUNK as usize],
+#[derive(Default)]
+struct Inner {
+    /// Slots given back, to hand out again.
+    free: Vec<u32>,
+    /// Slots made so far: the next new slot.
+    made: u32,
     /// Leases out now, and the most at once.
-    out: AtomicU32,
-    most: AtomicU32,
-    /// The ring: views written into a slot still leased.
-    rewritten: AtomicU64,
-}
-
-impl Default for Counts {
-    fn default() -> Self {
-        Self {
-            turned: AtomicU32::new(0),
-            ring: [const { AtomicU32::new(0) }; CHUNK as usize],
-            out: AtomicU32::new(0),
-            most: AtomicU32::new(0),
-            rewritten: AtomicU64::new(0),
-        }
-    }
+    out: u32,
+    most: u32,
 }
 
 /// A slot, the pass's until this is dropped.
 pub(super) struct Lease {
     slot: u32,
-    of: Arc<Counts>,
+    of: Arc<Mutex<Inner>>,
 }
 
 impl Lease {
-    /// Its slot: its place in the heap.
+    /// Its slot: heap `slot / CHUNK`, place `slot % CHUNK` in it.
     pub(super) fn slot(&self) -> u32 {
         self.slot
     }
@@ -60,35 +54,45 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        self.of.out.fetch_sub(1, Relaxed);
-        self.of.ring[self.slot as usize].fetch_sub(1, Relaxed);
+        let mut inner = self.of.lock().unwrap_or_else(|e| e.into_inner());
+        inner.out -= 1;
+        inner.free.push(self.slot);
     }
 }
 
 impl Slots {
-    /// A slot for one view: the ring's next.
+    /// A slot for one view: one given back, or a new one past those made
+    /// so far. Never a slot still leased.
     pub(super) fn take(&self) -> Lease {
-        let c = &self.of;
-        let out = c.out.fetch_add(1, Relaxed) + 1;
-        c.most.fetch_max(out, Relaxed);
-        let slot = c.turned.fetch_add(1, Relaxed) % CHUNK;
-        if c.ring[slot as usize].fetch_add(1, Relaxed) > 0 {
-            c.rewritten.fetch_add(1, Relaxed);
+        let mut inner = self.of.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = match inner.free.pop() {
+            Some(slot) => slot,
+            None => {
+                let slot = inner.made;
+                inner.made += 1;
+                slot
+            }
+        };
+        inner.out += 1;
+        inner.most = inner.most.max(inner.out);
+        Lease {
+            slot,
+            of: self.of.clone(),
         }
-        Lease { slot, of: c.clone() }
     }
 
-    /// The most slots leased at once, and the ring's views written into a
-    /// slot still leased, since the start.
-    pub(super) fn counts(&self) -> (u32, u64) {
-        (self.of.most.load(Relaxed), self.of.rewritten.load(Relaxed))
+    /// The most slots leased at once, and the heaps of [`CHUNK`] they
+    /// took, since the start.
+    pub(super) fn counts(&self) -> (u32, u32) {
+        let inner = self.of.lock().unwrap_or_else(|e| e.into_inner());
+        (inner.most, inner.made.div_ceil(CHUNK))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
+    use std::collections::HashSet;
 
     /// Lists as the leases they hold; every slot leased now, by owner.
     struct World {
@@ -101,22 +105,27 @@ mod tests {
 
     impl World {
         fn new(lists: usize) -> Self {
-            Self { slots: Slots::default(), lists: (0..lists).map(|_| Vec::new()).collect(), clashes: 0, views: 0 }
+            Self {
+                slots: Slots::default(),
+                lists: (0..lists).map(|_| Vec::new()).collect(),
+                clashes: 0,
+                views: 0,
+            }
         }
 
-        fn out(&self) -> HashMap<u32, usize> {
-            let mut out = HashMap::new();
-            for lease in self.lists.iter().flatten() {
-                *out.entry(lease.slot()).or_insert(0) += 1;
-            }
-            out
+        fn out(&self) -> HashSet<u32> {
+            self.lists
+                .iter()
+                .flatten()
+                .map(|lease| lease.slot())
+                .collect()
         }
 
         /// List `list` records a pass over `views` subresources.
         fn pass(&mut self, list: usize, views: usize) {
             for _ in 0..views {
                 let lease = self.slots.take();
-                if self.out().contains_key(&lease.slot()) {
+                if self.out().contains(&lease.slot()) {
                     self.clashes += 1;
                 }
                 self.views += 1;
@@ -129,8 +138,8 @@ mod tests {
             self.lists[list].clear();
         }
 
-        /// Hold one list out, cross the ring on another, reset a list
-        /// never submitted, retire the rest newest first.
+        /// Hold one list out, cross a heap's worth on another, reset a
+        /// list never submitted, retire the rest newest first.
         fn script(&mut self) {
             self.pass(0, 6);
             for _ in 0..50 {
@@ -146,17 +155,46 @@ mod tests {
     }
 
     #[test]
-    fn the_ring_counts_the_views_it_writes_into_a_slot_still_leased() {
-        // List 0's views are rewritten once list 1 goes round.
-        let mut ring = World::new(4);
-        ring.script();
-        assert_eq!(ring.views, 6 + 300 + 12 + 48);
-        assert!(ring.clashes > 0, "the ring must come round onto a slot still leased");
-        let (most, rewritten) = ring.slots.counts();
+    fn a_slot_still_leased_is_never_handed_out_again() {
+        // List 0 is held out while list 1 takes more than a heap's worth:
+        // its views are not rewritten, the slots grow into a second heap.
+        let mut world = World::new(4);
+        world.script();
+        assert_eq!(world.views, 6 + 300 + 12 + 48);
+        assert_eq!(world.clashes, 0, "a slot still leased was handed out again");
+        let (most, heaps) = world.slots.counts();
         assert_eq!(most, 6 + 300 + 48);
-        assert_eq!(rewritten as usize, ring.clashes);
-        // Every lease given back: none out, and the ring's next slot is free again.
-        assert_eq!(ring.slots.of.out.load(Relaxed), 0);
-        assert!(ring.slots.of.ring.iter().all(|n| n.load(Relaxed) == 0));
+        assert_eq!(heaps, 2, "354 slots at once take two heaps of {CHUNK}");
+        // Every lease given back: none out, and the next slot reuses one
+        // of them rather than making a new one.
+        assert_eq!(world.slots.of.lock().unwrap().out, 0);
+        let lease = world.slots.take();
+        assert!(lease.slot() < most, "a given-back slot is reused");
+        assert_eq!(world.slots.counts(), (most, heaps));
+    }
+
+    #[test]
+    fn held_slots_stay_distinct_past_a_heap_and_freed_ones_are_reused() {
+        let slots = Slots::default();
+        let mut held: Vec<Lease> = (0..1000).map(|_| slots.take()).collect();
+        let distinct: HashSet<u32> = held.iter().map(|lease| lease.slot()).collect();
+        assert_eq!(distinct.len(), 1000);
+        assert_eq!(slots.counts(), (1000, 4));
+        // Give every other one back and take as many again: the new ones
+        // are the given-back slots, never one still held.
+        let still_held: HashSet<u32> = held
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .map(|lease| lease.slot())
+            .collect();
+        held.retain(|lease| still_held.contains(&lease.slot()));
+        let retaken: Vec<Lease> = (0..500).map(|_| slots.take()).collect();
+        assert!(
+            retaken
+                .iter()
+                .all(|lease| !still_held.contains(&lease.slot()))
+        );
+        assert_eq!(slots.counts(), (1000, 4), "no new slot was made");
     }
 }

@@ -3405,25 +3405,33 @@ float plane(float4 p : SV_Position) : SV_Depth {
 }
 "#;
 
-/// Views of twins the pass reads, in a heap of ours used as a ring.
-/// shortcut: a view must last until its list has run; with a pass for
-/// each command that writes a twin of a depth plane (a handful a frame)
-/// the ring is far from coming round.
+/// Views of twins the pass reads, in heaps of ours of this many views
+/// each, made as the slots leased at once need them (`plane_views`): a
+/// view must last until its list has run, so a slot still leased is
+/// never handed out again.
 const PLANE_VIEWS: u32 = plane_views::CHUNK;
 
 mod plane_views;
 
-/// What the pass draws with: the heap of its views of twins, and per kind
+/// What the pass draws with: the heaps of its views of twins, and per kind
 /// of twin (16-bit steps or floats) and depth format the root signature
 /// and pipeline, made when first needed (`None`: the host refused).
 struct PlanePass {
-    views: ID3D12DescriptorHeap,
-    cpu: usize,
-    gpu: u64,
+    /// The heaps, in slot order: heap `s / PLANE_VIEWS` holds slot `s`.
+    /// Made as slots are first leased in them and kept for the run, so a
+    /// heap a list still names is never freed or rewritten under it.
+    heaps: Mutex<Vec<PlaneHeap>>,
     step: u32,
     /// Who has which view's slot (`plane_views`).
     slots: plane_views::Slots,
     made: Mutex<Vec<(bool, i32, Option<PlanePipeline>)>>,
+}
+
+/// One heap of the pass's views of twins.
+struct PlaneHeap {
+    views: ID3D12DescriptorHeap,
+    cpu: usize,
+    gpu: u64,
 }
 
 /// The pass's root signature and pipeline for one kind of twin and one
@@ -3439,27 +3447,19 @@ fn plane_pass() -> Option<&'static PlanePass> {
     static PASS: OnceLock<Option<PlanePass>> = OnceLock::new();
     PASS.get_or_init(|| {
         let host = host()?;
-        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        // SAFETY: plain heap creation and queries.
-        unsafe {
-            let views: ID3D12DescriptorHeap = host
-                .device
-                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                    Type: kind,
-                    NumDescriptors: PLANE_VIEWS,
-                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                    NodeMask: 0,
-                })
-                .ok()?;
-            Some(PlanePass {
-                cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
-                gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
-                step: host.device.GetDescriptorHandleIncrementSize(kind),
-                views,
-                slots: plane_views::Slots::default(),
-                made: Mutex::default(),
-            })
-        }
+        let pass = PlanePass {
+            heaps: Mutex::default(),
+            // SAFETY: a plain query of the live device.
+            step: unsafe {
+                host.device
+                    .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+            },
+            slots: plane_views::Slots::default(),
+            made: Mutex::default(),
+        };
+        // The first heap now, as before: without it there is no pass.
+        pass.heap(0)?;
+        Some(pass)
     })
     .as_ref()
 }
@@ -3523,10 +3523,44 @@ fn compile_now(
 }
 
 impl PlanePass {
-    /// The CPU and GPU handles of slot `slot` in the heap of views.
-    fn place(&self, slot: u32) -> (usize, u64) {
-        let place = (slot * self.step) as usize;
-        (self.cpu + place, self.gpu + place as u64)
+    /// Heap `which` of the views, made if this is the first slot leased
+    /// in it; its heap and the CPU and GPU handles of its start. `None`
+    /// if the host refused it.
+    fn heap(&self, which: u32) -> Option<(ID3D12DescriptorHeap, usize, u64)> {
+        let mut heaps = self.heaps.lock().unwrap_or_else(|e| e.into_inner());
+        while heaps.len() <= which as usize {
+            let host = host()?;
+            let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            // SAFETY: plain heap creation and queries.
+            let heap = unsafe {
+                let views: ID3D12DescriptorHeap = host
+                    .device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: kind,
+                        NumDescriptors: PLANE_VIEWS,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+                    .ok()?;
+                PlaneHeap {
+                    cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
+                    gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
+                    views,
+                }
+            };
+            heaps.push(heap);
+        }
+        let heap = &heaps[which as usize];
+        Some((heap.views.clone(), heap.cpu, heap.gpu))
+    }
+
+    /// A slot for one view, with its heap and the CPU and GPU handles of
+    /// the slot in it. The lease is the caller's to hold with the list.
+    fn lease(&self) -> Option<(plane_views::Lease, ID3D12DescriptorHeap, usize, u64)> {
+        let lease = self.slots.take();
+        let (views, cpu, gpu) = self.heap(lease.slot() / PLANE_VIEWS)?;
+        let place = ((lease.slot() % PLANE_VIEWS) * self.step) as usize;
+        Some((lease, views, cpu + place, gpu + place as u64))
     }
 
     /// The root signature and pipeline for a twin of 16-bit steps (`steps`)
@@ -3649,8 +3683,14 @@ fn record_plane_pass(
     let mut leases = Vec::new();
     for slice in 0..u32::from(of.DepthOrArraySize) {
         for mip in 0..u32::from(of.MipLevels) {
-            let lease = pass.slots.take();
-            let (cpu, gpu) = pass.place(lease.slot());
+            let Some((lease, views, cpu, gpu)) = pass.lease() else {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!("depth planes: no room for the views of a pass, the planes keep what they had (said once)");
+                });
+                holder.hold(Box::new(leases));
+                return;
+            };
             leases.push(lease);
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
@@ -3688,7 +3728,7 @@ fn record_plane_pass(
                 host.device
                     .CreateShaderResourceView(plane, Some(&view), cpu);
                 crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
-                list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+                list.SetDescriptorHeaps(&[Some(views)]);
                 list.SetGraphicsRootSignature(&root);
                 list.SetPipelineState(&pipeline);
                 list.SetGraphicsRootDescriptorTable(0, gpu);
@@ -3719,23 +3759,23 @@ fn record_plane_pass(
 }
 
 /// The most of the depth planes' pass's view slots leased at once since the
-/// start, and the views its ring wrote into a slot a list still named:
-/// for the 5-second lines, once there are any.
+/// start, and the heaps they took: for the 5-second lines, once there are any.
 fn plane_views_line() {
     let Some(pass) = plane_pass() else { return };
-    let (most, rewritten) = pass.slots.counts();
+    let (most, heaps) = pass.slots.counts();
     if most > 0 {
-        // A write into a slot still leased is the ring's overrun itself: said
-        // at info, so an ordinary log shows whether it happens.
-        if rewritten > 0 {
+        // More than one heap means more slots were leased at once than
+        // the one heap this pass used to ring through: said at info, so
+        // an ordinary log shows whether it happens.
+        if heaps > 1 {
             tracing::info!(
-                "depth planes' pass view slots since the start: the most leased at once {most} of {PLANE_VIEWS} in a heap; \
-                 views written into a slot still leased {rewritten}"
+                "depth planes' pass view slots since the start: the most leased at once {most}, \
+                 in {heaps} heaps of {PLANE_VIEWS}"
             );
         } else {
             tracing::debug!(
-                "depth planes' pass view slots since the start: the most leased at once {most} of {PLANE_VIEWS} in a heap; \
-                 views written into a slot still leased {rewritten}"
+                "depth planes' pass view slots since the start: the most leased at once {most}, \
+                 in {heaps} heaps of {PLANE_VIEWS}"
             );
         }
     }
