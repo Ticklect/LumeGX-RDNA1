@@ -48,20 +48,8 @@ fn find_mfg_dll() -> Option<PathBuf> {
     if !enabled {
         return None;
     }
-    let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(bin_dir) = exe.parent() {
-            candidates.push(bin_dir.join("mfg").join("winmm.dll"));
-            if let Some(root) = bin_dir.parent() {
-                candidates.push(root.join("mfg").join("winmm.dll"));
-            }
-        }
-    }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-        candidates.push(local.join("larp").join("mfg").join("winmm.dll"));
-        candidates.push(local.join("darner").join("mfg").join("winmm.dll"));
-    }
-    candidates.into_iter().find(|p| p.is_file())
+    let exe = std::env::current_exe().ok()?;
+    larp_core::mfg::find(exe.parent()?)
 }
 
 /// Loads MFG Unlocker before D3D12 / Streamline initialization when requested.

@@ -170,19 +170,64 @@ pub fn constant_uploads(blake3_hex: &str, base: usize) {
 /// [`audio_output_mode`] saw it.
 static AUDIO_NO_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The address of the title's flag that lets it leave that mode
+/// (`larp_game::hooks::AudioMixUnlock::recovery_flag`); 0 if not known.
+static AUDIO_RECOVERY_FLAG: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Entered at `aud_engine_set_no_output_q(engine, on)`: says when the title
-/// gives up on an audio output, and when it has one again after that.
+/// gives up on an audio output, and when it has one again after that. Also
+/// lets the title leave the mode once it has set a device up again, however
+/// it came into it (see `larp_game::hooks::AudioMixUnlock`).
 unsafe extern "C" fn audio_output_mode(regs: *mut larp_loader::callhook::Regs) {
     // SAFETY: the thunk passes its saved registers.
-    let on = unsafe { (*regs).rdx } & 0xFF != 0;
+    let (engine, on) = unsafe { ((*regs).rcx, (*regs).rdx & 0xFF != 0) };
+    let flag = AUDIO_RECOVERY_FLAG.load(Ordering::Relaxed);
+    if on && flag != 0 {
+        // SAFETY: a byte of the title's own data, which its threads read and write the same way.
+        unsafe { (*(flag as *const std::sync::atomic::AtomicU8)).store(1, Ordering::Release) };
+    }
     let was = AUDIO_NO_OUTPUT.swap(on, Ordering::Relaxed);
     if on && !was {
-        tracing::warn!(
-            "audio: the title found no audio output it could use and runs without sound (it may stay silent until the playback device changes or the game restarts)"
-        );
+        let count = engine as usize + larp_game::hooks::AudioMixUnlock::DEVICES;
+        // SAFETY: the engine is the call's first argument; its count of devices is a u32 in it.
+        let devices = unsafe { (count as *const u32).read() };
+        let back = if flag != 0 { "sound comes back with a device" } else { "sound may stay away until the game restarts" };
+        if devices == 0 {
+            tracing::warn!("audio: Windows has no active playback device; the title runs without sound ({back})");
+        } else {
+            tracing::warn!(
+                devices,
+                "audio: the title could not set up the default playback device and runs without sound ({back})"
+            );
+        }
     } else if !on && was {
         tracing::info!("audio: the title has an output again");
     }
+}
+
+/// Before the title takes down an output stream it could not set up, with the refused call's
+/// result still in `eax`: says once which call that was (`larp_game::hooks::AudioSetup`). It only
+/// reads.
+unsafe extern "C" fn audio_setup_refused(regs: *mut larp_loader::callhook::Regs) {
+    use larp_game::hooks::AudioSetup;
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if SAID.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: the thunk passes its saved registers; `rcx` is the title's stream manager, and the
+    // return address lies in the set-up's frame, at a fixed distance from its locals.
+    let setup = unsafe {
+        let manager = (*regs).rcx as usize;
+        let frame = &raw const (*regs).ret as usize;
+        AudioSetup {
+            client: *((manager + AudioSetup::CLIENT) as *const u64),
+            formats: *((frame + AudioSetup::FORMATS) as *const u64),
+            format: *((frame + AudioSetup::FORMAT) as *const u64),
+            streams: *((manager + AudioSetup::STREAMS) as *const u32),
+            hresult: (*regs).rax as i32,
+        }
+    };
+    tracing::warn!("audio: the title's set-up of its output was refused by {}: {:#010x}", setup.call(), setup.hresult);
 }
 
 /// Points the early return of the title's audio mix, taken when it has no
@@ -207,6 +252,18 @@ pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
     if let Err(e) = unsafe { larp_loader::callhook::hook_entry(base + f.rva, f.entry, audio_output_mode) } {
         tracing::warn!("hook: audio output mode not watched: {e}");
     }
+    // SAFETY: the table is for this exact image, and no title code runs yet; `redirect_call`
+    // checks that the bytes are that call.
+    if let Err(e) = unsafe { larp_loader::callhook::redirect_call(base + p.refused, base + p.teardown, audio_setup_refused) } {
+        tracing::warn!("hook: a refused audio set-up is not named: {e}");
+    }
+    // SAFETY: as below, a read of the image's code.
+    let check = unsafe { std::slice::from_raw_parts((base + p.recovery_check) as *const u8, p.recovery_bytes.len()) };
+    if check == p.recovery_bytes {
+        AUDIO_RECOVERY_FLAG.store(base + p.recovery_flag(), Ordering::Relaxed);
+    } else {
+        tracing::warn!("hook: the audio recovery at title+{:#x} is {check:02x?}; sound may stay away once it is lost", p.recovery_check);
+    }
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`; a read of its code.
     let tail = unsafe { std::slice::from_raw_parts((base + p.tail) as *const u8, p.tail_bytes.len()) };
@@ -227,6 +284,24 @@ pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
     match unsafe { larp_loader::patch(base + p.rva, &p.bytes, &new) } {
         Ok(()) => tracing::debug!("hook: the audio mix gives the stream lock back when it has no output stream"),
         Err(e) => tracing::warn!("hook: audio mix lock at title+{:#x} not patched: {e}", p.rva),
+    }
+}
+
+/// Lets the title's lookup of a tint end where the object is not in its table
+/// (`larp_game::hooks::TintLookup`), if it is a build we have it for; the object is then drawn
+/// without its tint. Call before the title runs.
+pub fn tint_lookup(blake3_hex: &str, base: usize) {
+    let Some(t) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.tint_lookup.as_ref()) else { return };
+    let check = t.check();
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title code
+    // runs yet; both places are compared before they are written, the check before the jump to it.
+    let placed = unsafe {
+        larp_loader::patch(base + t.room, &[0xCC; 39], &check)
+            .and_then(|()| larp_loader::patch(base + t.step, &larp_game::hooks::TintLookup::STEP, &t.jump()))
+    };
+    match placed {
+        Ok(()) => tracing::debug!("hook: the title's tint lookup ends where the object is not in its table"),
+        Err(e) => tracing::warn!("hook: tint lookup at title+{:#x} not patched: {e}", t.step),
     }
 }
 
@@ -462,9 +537,18 @@ mod ui_pool_tests {
 /// console's: the most its allocator's u32 offsets hold, on the heap's
 /// 2 MiB pages.
 const WC_HEAP: u64 = 0xF000_0000;
-/// The alias pool's pages given to the title in place of the console's
-/// (2 GiB): the title turns the count into bytes in 32 bits.
-const ALIAS_PAGES: u32 = 0x8000;
+/// The alias pool's pages given to the title in place of the console's: the most its count
+/// holds (4 GiB less a page), as its page allocation turns the count into bytes in 32 bits.
+///
+/// The count is a limit and no memory. The placer (title+0x247_3E20) works out the bytes alive
+/// at once in each group and breaks at title+0x247_3E88 where that passes the count; it walks,
+/// maps and lets the layer lay out (`larp_gpu::poolheap`) only the pages it needs. The section
+/// behind the pages is reserved and never committed. So a run that needs little costs a small
+/// card what it did, and one that needs more has a larger heap instead of ending. With 2 GiB
+/// the title ended where a player's settings needed 0x8644_0000 bytes, and at 3840x2160 on a
+/// Series X with everything at ultra it needs 0x975D_0000 (larp #4585).
+const ALIAS_PAGES: u32 = 0xFFFF;
+const _: () = assert!(ALIAS_PAGES << 16 >> 16 == ALIAS_PAGES && (ALIAS_PAGES as u64) << 16 >= 0x975D_0000);
 
 /// `xmem_extheap_alloc_vfn` and `xmem_extheap_free_vfn` as they were.
 static WC_HEAP_ALLOC: AtomicUsize = AtomicUsize::new(0);
@@ -1079,6 +1163,19 @@ extern "system" fn readback_dest(item: *mut u8) -> u64 {
     }
 }
 
+/// The title's once-a-frame check of a starved pool, as it was.
+static PRESSURE_CHECK: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `xmem_stream_pressure_frame_update_q(streaming)`: the pool's
+/// budget is raised first where the title holds its streaming pause.
+extern "system" fn pressure_check(streaming: usize) -> u64 {
+    larp_hle::pager::before_pressure_check();
+    // SAFETY: the address the detour stored, of the function's moved start.
+    let original: extern "system" fn(usize) -> u64 =
+        unsafe { std::mem::transmute(PRESSURE_CHECK.load(Ordering::Acquire)) };
+    original(streaming)
+}
+
 /// Replaces the streaming pager's entry points in the image at `base` with
 /// the layer's allocator (`larp_gpu::pager`). All or none: every entry
 /// is compared before the first is written. The layer serves streamed
@@ -1146,6 +1243,18 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
             Err(e) => panic!("{name} at title+{:#x} not replaced after its entry was compared: {e}; the pager would be \
                               half replaced", f.rva),
         }
+    }
+    let f = p.pressure_check;
+    // SAFETY: as above; `detour` compares the entry's bytes itself.
+    match unsafe {
+        larp_loader::detour(base + f.rva, f.entry, f.rip_relative, pressure_check as *const () as usize, &PRESSURE_CHECK)
+    } {
+        Ok(()) => tracing::debug!("hook: xmem_stream_pressure_frame_update_q at title+{:#x} (stream pager)", f.rva),
+        Err(e) => tracing::warn!(
+            "hook: xmem_stream_pressure_frame_update_q at title+{:#x} not placed: {e}; a streaming pause that begins \
+             with a full pool can end the title",
+            f.rva
+        ),
     }
     Ok(())
 }
@@ -1219,6 +1328,16 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Has the reports of a stall say which of the title's threads stands still, as
+/// its own watchdog knows it, where this is a build we know the place for.
+pub fn watchdog(blake3_hex: &str, base: usize) {
+    if let Some(w) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.watchdog.as_ref()) {
+        // SAFETY: the table is for this exact image (its hash), mapped at `base` for the
+        // whole run; both are aligned words of its data.
+        unsafe { larp_hle::modules::d3d12x::title_watchdog(base + w.fed, base + w.told, base + w.for_render) };
+    }
+}
+
 /// `frame_render_phases_create` as it was.
 static PHASES_CREATE: AtomicUsize = AtomicUsize::new(0);
 
@@ -1231,6 +1350,7 @@ extern "system" fn phases_created() -> u64 {
     let original: extern "system" fn() -> u64 = unsafe { std::mem::transmute(PHASES_CREATE.load(Ordering::Acquire)) };
     let result = original();
     larp_hle::modules::d3d12x::wait_until_all_made();
+    larp_hle::dlss::title_started();
     result
 }
 
@@ -1247,7 +1367,10 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, phases_created as *const () as usize, &PHASES_CREATE) } {
-        Ok(()) => tracing::debug!("hook: frame_render_phases_create at title+{:#x} (held until every pipeline is made)", f.rva),
+        Ok(()) => {
+            larp_hle::dlss::title_starts();
+            tracing::debug!("hook: frame_render_phases_create at title+{:#x} (held until every pipeline is made)", f.rva);
+        }
         Err(e) => tracing::warn!("hook: frame_render_phases_create at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
     }
 }
@@ -1291,6 +1414,7 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     larp_gpu::threadpol::tag(larp_gpu::threadpol::Role::Render);
     larp_hle::reflex::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
+    crate::stuck::test_endless();
     original(token)
 }
 
@@ -1963,6 +2087,42 @@ extern "system" fn reset_sizes() {
     // function as it was, which takes nothing and returns nothing.
     let original: extern "system" fn() = unsafe { std::mem::transmute(RESET_SIZES.load(Ordering::Acquire)) };
     original()
+}
+
+/// In place of `frame_reset_ask(reset)`: the request is raised as the
+/// render thread begins its next frame, not on this thread
+/// (`larp_gpu::dlss` `reset_asked`).
+extern "system" fn frame_reset_asked(_reset: usize) {
+    larp_hle::dlss::reset_asked();
+}
+
+/// Replaces the title's setting of its request for the frame reset in the
+/// image at `base`, if it is a build we have it for and the render thread's
+/// frame begin is hooked ([`reflex`], before this). The title tests the
+/// request at a frame's end once before it lets the update thread go on and
+/// once after; one raised between the two has the reset free what the next
+/// frame's draws are being built with. Call before the title runs.
+pub fn frame_reset_ask(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "a change of a graphics setting can meet the next frame's building";
+    let Some(mode) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.upscaler_mode.as_ref()) else {
+        tracing::warn!("hook: none for this build (frame_reset_ask): {WITHOUT}");
+        return;
+    };
+    if !larp_hle::dlss::render_thread_told() {
+        tracing::warn!("hook: frame_reset_ask not replaced, the render thread's frame begin is not hooked: {WITHOUT}");
+        return;
+    }
+    let f = &mode.reset_ask;
+    larp_hle::dlss::reset_asks_hooked(base + mode.reset_request);
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, its entry compared by
+    // the call; the function sets the byte and returns, and no title code runs yet.
+    match unsafe { larp_loader::replace(base + f.rva, f.entry, frame_reset_asked as *const () as usize) } {
+        Ok(()) => tracing::debug!("hook: frame_reset_ask at title+{:#x} replaced (raised at the render thread's frame begin)", f.rva),
+        Err(e) => {
+            larp_hle::dlss::reset_asks_hooked(0);
+            tracing::warn!("hook: frame_reset_ask at title+{:#x} not replaced: {e}; {WITHOUT}", f.rva);
+        }
+    }
 }
 
 /// In place of `frame_upscaler_fsr_render_size`: the function itself, then
@@ -3160,5 +3320,62 @@ mod tests {
             assert!(FENCE_WAIT_TIMEOUT_MS >= 16);
             assert!(FENCE_WAIT_TIMEOUT_MS <= 100);
         }
+    }
+}
+
+#[cfg(test)]
+mod tint_lookup_tests {
+    use larp_game::hooks::TintLookup;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+
+    /// The title's lookup with the step of ours in it, run on tables made here: it ends where the
+    /// object is not in the table (without it, never) and still finds what is.
+    #[test]
+    fn a_lookup_ends_at_a_free_slot_and_not_at_one_taken_out() {
+        let at = TintLookup { step: 0x1C2, head: 0, exit: 0x101, room: 0x200 };
+        let mut code = [0xCCu8; 0x400];
+        let mut put = |to: usize, bytes: &[u8]| code[to..to + bytes.len()].copy_from_slice(bytes);
+        put(0, &[
+            0x44, 0x21, 0xD0, 0x48, 0x8D, 0x1C, 0xC0, 0x48, 0xC1, 0xE3, 0x04, 0xC5, 0xF9, 0x74, 0x0C, 0x1A, 0xC5, 0x79, 0xD7,
+            0xD9, 0x45, 0x85, 0xDB, 0x0F, 0x84, 0xA5, 0x01, 0x00, 0x00, 0x48, 0x01, 0xD3, 0x45, 0x0F, 0xB7, 0xF3, 0xF3, 0x45,
+            0x0F, 0xBC, 0xDE, 0x42, 0x39, 0x4C, 0xDB, 0x10, 0x0F, 0x85, 0x83, 0x01, 0x00, 0x00,
+        ]);
+        put(0x34, &[0xB8, 1, 0, 0, 0, 0xC3]); // found: mov eax, 1; ret
+        put(0x101, &[0x31, 0xC0, 0xC3]); // the exit: xor eax, eax; ret
+        put(0x1B7, &[0xC4, 0xC2, 0x08, 0xF3, 0xCE, 0x0F, 0x85, 0x62, 0xFE, 0xFF, 0xFF]);
+        put(at.step, &at.jump());
+        put(at.room, &at.check());
+        // fn(key, table, mask, tag): push rbx, r14; r10 = mask, eax = 0, xmm0 = the tag 16 times; call; pop; ret.
+        put(0x300, &[
+            0x53, 0x41, 0x56, 0x45, 0x89, 0xC2, 0x31, 0xC0, 0xC4, 0xC1, 0x79, 0x6E, 0xC1, 0xC4, 0xE2, 0x79, 0x78, 0xC0, 0xE8,
+            0xE9, 0xFC, 0xFF, 0xFF, 0x41, 0x5E, 0x5B, 0xC3,
+        ]);
+        // SAFETY: fresh memory for the code above, which keeps the caller's registers and returns.
+        let run = unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE).cast::<u8>();
+            assert!(!page.is_null());
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
+            std::mem::transmute::<*mut u8, extern "system" fn(u32, *const u8, u32, u32) -> u32>(page.add(0x300))
+        };
+        #[repr(align(16))]
+        struct Table([[u8; 144]; 2]);
+        let mut table = Table([[0; 144]; 2]);
+        for group in &mut table.0 {
+            group[..16].fill(0x80);
+        }
+        let mut find = |tags: [&[u8]; 2], key: u32| {
+            for (group, tags) in table.0.iter_mut().zip(tags) {
+                group[..tags.len()].copy_from_slice(tags);
+            }
+            // Slot 0 of the second group is object 7's.
+            table.0[1][16..20].copy_from_slice(&7u32.to_le_bytes());
+            run(key, table.0.as_ptr().cast(), 1, 5)
+        };
+        assert_eq!(find([&[1; 16], &[5]], 7), 1, "in the group after a full one");
+        assert_eq!(find([&[1; 16], &[5]], 8), 0, "not there: ends at the second group's free slots");
+        let mut out = [1; 16];
+        out[3] = 0xFE;
+        assert_eq!(find([&out, &[5]], 7), 1, "a slot taken out does not end the search");
+        assert_eq!(find([&[0x80; 16], &[5]], 7), 0, "a free slot does");
     }
 }

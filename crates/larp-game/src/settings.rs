@@ -257,6 +257,23 @@ const fn untested(
     Setting { key, page: Page::Untested, label, about, target: field(at, kind), choices, when, env: None }
 }
 
+/// The see-through and particle shadows of the sun share a texture that the
+/// title makes only where one of the two is on as it builds its shadow
+/// targets (title+0xCC38A0). A change of either reaches the render state at
+/// once (+0x5AD09F0's copy, `frame_build_render_state`), which then reads the
+/// texture's size with no check: turned on in play, it crashed at +0x7B5799.
+/// Its frame reset would build the targets too.
+const SHADOW_TEXTURE: When = When::Start("its shadow texture is made only as the title starts");
+
+/// The scene the local lights' rays are traced in is made once (title+0x5B28160,
+/// kept in title+0x84CEA58 and never made again): with 33 instance lists where
+/// this setting is above low, with one at low. The setting itself is read again
+/// at every frame reset (title+0x5B28110), and a pass that then takes it as on
+/// reads past the one list (title+0x4EAB820). The value of the file is in the
+/// title's first settings apply, before it has a graphics device. (Found by
+/// vodka, f00685be.)
+const LOCAL_SHADOW_SCENE: When = When::Start("the scene its rays are traced in is made once, as the title starts");
+
 /// Every option, in the order of the file and the menu. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
 /// presentation decides on this host (adapter and output, the other
@@ -676,14 +693,14 @@ pub const SETTINGS: &[Setting] = &[
     untested("ped_prop_max_texture_quality", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
     untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
     untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun.", 0x588, Kind::I32, QUALITY, When::Now),
-    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Now),
+    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, LOCAL_SHADOW_SCENE),
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
     untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.", 0x59c, Kind::I32, QUALITY, When::Now),
-    untested("shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Tinted shadows of see-through surfaces.", 0x5a0, Kind::Bool, SWITCH, When::Now),
+    untested("shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Tinted shadows of see-through surfaces.", 0x5a0, Kind::Bool, SWITCH, SHADOW_TEXTURE),
     untested("shadow_grass_shadows", "Grass shadows", "Quality of grass shadows.", 0x5a4, Kind::I32, QUALITY, When::Now),
     untested("shadow_long_shadows", "Long shadows", "Long shadows.", 0x5a8, Kind::Bool, SWITCH, When::Now),
-    untested("shadow_particle_shadows", "Particle shadows", "Shadows of particles.", 0x5a9, Kind::Bool, SWITCH, When::Now),
+    untested("shadow_particle_shadows", "Particle shadows", "Shadows of particles.", 0x5a9, Kind::Bool, SWITCH, SHADOW_TEXTURE),
     untested("shadow_soft_shadows", "Soft shadows", "Soft shadows.", 0x5ac, Kind::I32, QUALITY, When::Reset),
     untested("sharpen_intensity", "Sharpening strength (adv.)", "A second sharpening strength, of the advanced part; no reader of it was found.", 0x5b4, Kind::F32, &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("2", 2.0)], When::Now),
     untested("ssro_sample_count", "Screen-space samples", "Samples of the screen-space reflection and occlusion.", 0x5b8, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("4", 4.0), c("8", 8.0)], When::Now),
@@ -710,3 +727,29 @@ pub const SETTINGS: &[Setting] = &[
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
     untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The two whose texture the title makes only with one of them on wait for the
+    /// next start; the shadow settings it takes in play stay so.
+    #[test]
+    fn shadows_with_a_texture_of_their_own_wait_for_the_next_start() {
+        let when = |key: &str| SETTINGS.iter().find(|s| s.key == key).expect(key).when;
+        for key in ["shadow_particle_shadows", "shadow_alpha_tinted_shadows"] {
+            assert!(matches!(when(key), When::Start(_)), "{key}");
+        }
+        for key in ["shadow_grass_shadows", "shadow_long_shadows", "directional_screen_space_shadow_quality"] {
+            assert_eq!(when(key), When::Now, "{key}");
+        }
+    }
+
+    /// Up or down: the scene has the instance lists of the value the title started with.
+    #[test]
+    fn ray_traced_local_shadows_wait_for_the_next_start() {
+        let when = |key: &str| SETTINGS.iter().find(|s| s.key == key).expect(key).when;
+        assert_eq!(when("rt_local_shadows"), LOCAL_SHADOW_SCENE);
+        assert_eq!(when("rt_directional_shadows"), When::Now);
+    }
+}

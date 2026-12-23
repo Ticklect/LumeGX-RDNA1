@@ -34,8 +34,10 @@ pub enum PolicyError {
 ///
 /// `path` does not have to exist yet. Two checks are made:
 /// 1. it is not below the source tree this binary was built from;
-/// 2. none of its ancestors contains the [`ROOT_MARKER`] file (catches
-///    other clones/copies of the repository).
+/// 2. none of its ancestors is the root of another clone: the
+///    [`ROOT_MARKER`] file and git's own data side by side. The marker alone
+///    is the source's archive unpacked over the program's folder, where
+///    nothing can be committed: a player who did that could not start.
 pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
     let resolved = resolve(path)?;
 
@@ -50,7 +52,8 @@ pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
     }
 
     for ancestor in resolved.ancestors() {
-        if ancestor.join(ROOT_MARKER).is_file() {
+        // (`.git` is a file in a worktree.)
+        if ancestor.join(ROOT_MARKER).is_file() && ancestor.join(".git").exists() {
             return Err(PolicyError::InsideRepo {
                 path: path.to_path_buf(),
                 root: ancestor.to_path_buf(),
@@ -134,6 +137,20 @@ mod tests {
             ensure_outside_repo(&path).is_ok(),
             "expected non-existing outside path with `..` to be allowed: {path:?}"
         );
+    }
+
+    #[test]
+    fn the_sources_archive_is_no_clone() {
+        let root = std::env::temp_dir().join(format!("larp-policy-archive-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(ROOT_MARKER), "").unwrap();
+        let cache = root.join("cache").join("images");
+        let archive = ensure_outside_repo(&cache).is_ok();
+        std::fs::write(root.join(".git"), "").unwrap();
+        let clone = ensure_outside_repo(&cache);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(archive);
+        assert!(matches!(clone, Err(PolicyError::InsideRepo { .. })));
     }
 
     #[test]

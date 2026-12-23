@@ -35,8 +35,37 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
+        // Loaded by `main`, once it has what must be done before them: a
+        // mod's file of one of these names runs as it loads.
+        for dll in ["dxgi.dll", "d3d12.dll", "winmm.dll", "dbghelp.dll"] {
+            println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}");
+        }
+        println!("cargo:rustc-link-arg-bins=delayimp.lib");
     }
+    version();
     replacements();
+}
+
+/// `LUMEGX_BUILD`: the version (`VERSION`) and the commit this is built from,
+/// for the log and the crash records. "commit unknown" where there is no git
+/// or no checkout. Changes not committed do not show.
+fn version() {
+    println!("cargo:rerun-if-changed=../../VERSION");
+    let version = std::fs::read_to_string("../../VERSION").unwrap_or_default();
+    let version = version.lines().next().map(str::trim).filter(|v| !v.is_empty()).unwrap_or("unknown");
+    let git = |args: &[&str]| {
+        let out = Command::new("git").args(args).output().ok().filter(|o| o.status.success())?;
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_owned()).filter(|t| !t.is_empty())
+    };
+    let commit = git(&["rev-parse", "--short=12", "HEAD"]);
+    // Written at every commit, checkout and reset (`HEAD` itself only names the branch).
+    if commit.is_some()
+        && let Some(log) = git(&["rev-parse", "--git-path", "logs/HEAD"]).filter(|p| Path::new(p).is_file())
+    {
+        println!("cargo:rerun-if-changed={log}");
+    }
+    let commit = commit.as_deref().unwrap_or("unknown");
+    println!("cargo:rustc-env=LUMEGX_BUILD=LumeGX {version} (commit {commit})");
 }
 
 /// A replacement's stage names and dxc's target profiles.

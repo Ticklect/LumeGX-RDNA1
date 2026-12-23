@@ -84,6 +84,8 @@ const DETACH_DEADLINE: Duration = Duration::from_secs(5);
 /// `DLL_PROCESS_DETACH`, DLLs in reverse initialisation order, then the
 /// exe's TLS callbacks; then the CRT ends the process.
 extern "C" fn detach_all() {
+    // The title ended the run itself. Here, before other threads end with locks held.
+    larp_core::runlog::ended();
     let attached: Vec<_> = images()
         .iter_mut()
         .filter(|m| m.attached)
@@ -255,6 +257,9 @@ unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void)
     }
     if EXITING.load(Ordering::SeqCst) {
         return; // our exit watchdog, or threads ending with the process
+    }
+    if reason == DLL_THREAD_ATTACH {
+        crate::crash::keep_overflow_room();
     }
     // A snapshot: title code may map and attach another DLL from here.
     let notify: Vec<_> = images()

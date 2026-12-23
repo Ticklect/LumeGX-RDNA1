@@ -397,6 +397,113 @@ pub struct RangeAllocator {
     pub unlock_fn: usize,
 }
 
+/// The title's heap of constant blocks (`apps/larp` `constant_heap.rs`): 16-byte
+/// units in the first graphics arena, a bit for each in a bitmap (set while
+/// free), taken and freed with no lock by threads of all kinds. All are offsets
+/// in the image.
+#[derive(Debug, Clone, Copy)]
+pub struct ConstantHeap {
+    /// The heap's address and bytes (both u64).
+    pub start: usize,
+    pub bytes: usize,
+    /// The bitmap's address, its 32-bit words and the heap's units (u32 each).
+    pub bitmap: usize,
+    pub bitmap_words: usize,
+    pub units: usize,
+    /// Once a frame, on the render thread: frees the blocks given back three
+    /// flips ago.
+    pub release: Function,
+    /// `free(block, bytes, unit)`: sets the bits of a block, wherever it lies.
+    pub free: Function,
+    /// In the allocator (`+0xF9F00`, `alloc(&block, bytes)`): where it found
+    /// every unit taken (`mov r14d, -1; jmp`), which then reads far past the
+    /// bitmap; and where it found no run long enough (`mov r8d, -1; mov r14d,
+    /// r15d`), which then takes the whole heap and gives the 16 bytes before
+    /// it. No branch enters either but at its start. `edx` holds the units
+    /// asked for, `rcx` where the block goes, seven registers are pushed.
+    pub all_taken: usize,
+    pub all_taken_code: [u8; 8],
+    pub no_run: usize,
+    pub no_run_code: [u8; 9],
+    /// The allocator's end: `mov [rcx], rax; mov qword [rcx+8], 0`, the seven
+    /// pops, `ret`.
+    pub end: usize,
+    pub end_code: [u8; 22],
+}
+
+/// The title's own watchdog (title+0x2215A60, a thread of its own): it ends the
+/// game about 30 s after its update thread last fed it. Offsets in the image, all
+/// only read.
+#[derive(Debug, Clone, Copy)]
+pub struct Watchdog {
+    /// When it was fed last, in the performance counter's ticks.
+    pub fed: usize,
+    /// What it calls first before it ends the game, or null: the update thread sets
+    /// it for some of its waits. Without it the game ends at +0x2215C35.
+    pub told: usize,
+    /// The one set for the wait for the render thread; it ends the game at +0x23CF683.
+    pub for_render: usize,
+}
+
+/// The title's two pools of job workers, one after the other (0x40 bytes each), and the function
+/// that wakes a pool's workers until so many are busy (`job_wake(pool, busy)`). Its workers mark
+/// themselves asleep, look at their queues once more and wait for an event each.
+#[derive(Debug, Clone, Copy)]
+pub struct JobPools {
+    pub pools: usize,
+    pub wake: Function,
+}
+
+/// The title's lookup of an object's tint (title+0x50EB750) in a table of 16-slot groups. It
+/// looks at group after group until it finds the object and does not stop at a free slot, so an
+/// object still drawn after its entry went turns its render worker for ever and no frame begins
+/// again (seen by others as the house repairs task ends). Found by dot-mike (gamingwithhomie/larp
+/// #553).
+#[derive(Debug, Clone, Copy)]
+pub struct TintLookup {
+    /// The step to the next group (`inc eax; jmp head`), taken with no match in this one.
+    pub step: usize,
+    pub head: usize,
+    /// The function's exit that draws nothing of a tint.
+    pub exit: usize,
+    /// Padding (`int3`) near it with room for [`Self::check`].
+    pub room: usize,
+}
+
+impl TintLookup {
+    pub const STEP: [u8; 7] = [0xFF, 0xC0, 0xE9, 0x37, 0xFE, 0xFF, 0xFF];
+
+    fn rel(from_end: usize, to: usize) -> [u8; 4] {
+        ((to as i64 - from_end as i64) as i32).to_le_bytes()
+    }
+
+    /// The jump to [`Self::room`] in place of [`Self::STEP`].
+    pub fn jump(&self) -> [u8; 7] {
+        let [a, b, c, d] = Self::rel(self.step + 5, self.room);
+        [0xE9, a, b, c, d, 0x90, 0x90]
+    }
+
+    /// What stands at [`Self::room`]: the exit where the group has a free slot (the object is not
+    /// in the table), else the step as it was. A free slot is one of tag 0x80, told as the title's
+    /// other lookups of this table do (title+0x56C63E1): the sign of a tag times its sign, which
+    /// only 0x80 keeps negative. A slot whose entry was taken out (another negative tag) does not
+    /// end a search: the object may stand in a later group.
+    pub fn check(&self) -> [u8; 39] {
+        let mut code = [0; 39];
+        // lea r11, [rax+rax*8]; shl r11, 4; vmovdqu xmm1, [rdx+r11]; vpsignb xmm1, xmm1, xmm1;
+        // vpmovmskb r11d, xmm1; test r11d, r11d; jne exit.
+        code[..28].copy_from_slice(&[
+            0x4C, 0x8D, 0x1C, 0xC0, 0x49, 0xC1, 0xE3, 0x04, 0xC4, 0xA1, 0x7A, 0x6F, 0x0C, 0x1A, 0xC4, 0xE2, 0x71, 0x08, 0xC9,
+            0xC5, 0x79, 0xD7, 0xD9, 0x45, 0x85, 0xDB, 0x0F, 0x85,
+        ]);
+        code[28..32].copy_from_slice(&Self::rel(self.room + 32, self.exit));
+        // inc eax; jmp head.
+        code[32..35].copy_from_slice(&[0xFF, 0xC0, 0xE9]);
+        code[35..].copy_from_slice(&Self::rel(self.room + 39, self.head));
+        code
+    }
+}
+
 /// The title's pick of its upscaler (`LARP_UPSCALER`, `larp_gpu::dlss`).
 #[derive(Debug, Clone, Copy)]
 pub struct UpscalerMode {
@@ -419,6 +526,11 @@ pub struct UpscalerMode {
     /// Offset in the image of `g_frame_reset_request`, the byte the
     /// title's settings set to 1 to have the frame reset run.
     pub reset_request: usize,
+    /// `frame_reset_ask(reset)`, the reset's vt+0x98: sets that byte and
+    /// nothing else. The one caller is the settings manager's set
+    /// (`SettingsManager::set_slot`), for a change of the restart list, on
+    /// whichever thread made the change.
+    pub reset_ask: Function,
 }
 
 /// The textures the card writes and the title's CPU reads by address
@@ -773,6 +885,11 @@ pub struct StreamPager {
     /// a copy is wanted, `xmem_new16`, the size of a plain texture.
     pub readback_dest: Function,
     pub readback_calls: ReadbackCalls,
+    /// `xmem_stream_pressure_frame_update_q(streaming)`: once a frame, takes
+    /// `g_mem_stream_starved` and breaks into the debugger where the pool was
+    /// refused too often in a streaming pause (`larp_gpu::pager`
+    /// `before_pressure_check`). Detoured, not replaced.
+    pub pressure_check: Function,
     /// Offsets in the image of `g_xmem_pager_lock` and the functions that
     /// take and give it.
     pub lock: usize,
@@ -990,6 +1107,7 @@ pub struct HeapEvents {
     pub transient: TransientPages,
     pub materials: MaterialInstances,
     pub record_pool: RecordPool,
+    pub record_frees: RecordFrees,
     /// Offset in the drawpacket item of the 92-byte record's address, and
     /// the record's size.
     pub draw_record_at: usize,
@@ -1188,6 +1306,64 @@ pub struct RecordPool {
     pub records_at: usize,
     pub stride_at: usize,
     pub record: usize,
+    /// In Q: the address of a byte for each record, its low bit set while
+    /// the record is taken, and the count of records (u32).
+    pub taken_at: usize,
+    pub count_at: usize,
+    pub room: RecordRoom,
+}
+
+/// How graphics records and the parts they name go back to their pools
+/// (`larp_gpu::recfree`). A set names its parts by pointers; a part holds
+/// its constants, its pool and its index there.
+#[derive(Debug, Clone, Copy)]
+pub struct RecordFrees {
+    /// `sub_1400B4480(index)`: adds a 48-byte record to the current of two
+    /// lists of records given back.
+    pub record: Function,
+    /// `sub_1400B44B0(pool: u8, index)`: the same for a part.
+    pub part: Function,
+    /// `sub_145244D50()`: makes the other two lists current and frees what is
+    /// on them; once an update, before the update's rebuilds.
+    pub swap: Function,
+    /// Offset in the image of the parts' pools' descriptors, 24 pointers;
+    /// each is laid out as the record pool's.
+    pub part_pools: usize,
+    /// In a pool's descriptor: the word of its free list (u64), and the
+    /// lowest of the 17 bits of it that count the records taken.
+    pub head_at: usize,
+    pub taken_shift: u32,
+    /// In the set: the count of its parts (u32), and the address of their
+    /// pointers.
+    pub parts_count_at: usize,
+    pub parts_at: usize,
+    /// In a part: its pool (u32), its index there (i32, negative: none), and
+    /// the byte whose bit `part_changed` asks for the part to be written
+    /// again.
+    pub part_pool_at: usize,
+    pub part_index_at: usize,
+    pub part_flags_at: usize,
+    pub part_changed: u8,
+}
+
+/// Where the title lays out the record pool's memory, before it makes the
+/// pool there: the last of what it lays out in its first graphics arena.
+#[derive(Debug, Clone, Copy)]
+pub struct RecordRoom {
+    /// The call of the function that lays the arena out; the pool is made
+    /// by the call after it, from the two globals below.
+    pub laid_out: CallSite,
+    /// Offsets in the image of the records' address (a pointer) and bytes
+    /// (u32), and of the arena's address and bytes (both u64).
+    pub records: usize,
+    pub bytes: usize,
+    pub arena: usize,
+    pub arena_bytes: usize,
+    /// The records the title asks for.
+    pub stock: usize,
+    /// The most to make it: as many as the title's list of the records given
+    /// back in a frame has places, which it fills with no check.
+    pub most: usize,
 }
 
 /// TEMPORARY (phone audio): the title's speech functions, detoured in a
@@ -1232,11 +1408,15 @@ pub struct Speech {
 /// exit, which ends the same way otherwise: the title then runs, without
 /// sound, and the layer says so when it enters that mode. Whether sound
 /// comes back is up to the title: its recovery thread (title+0x1DA_8740)
-/// sets the outputs up again on a device change and leaves the mode when
-/// the setup had failed at init; entered from the audio loop (no render
-/// endpoint), nothing seen leaves it until the title restarts. The mode is
-/// also the engine's vtable +0x10, so a virtual call elsewhere would reach
-/// the hook too; none was found.
+/// sets the outputs up again on a device change, every 100 ms until that
+/// succeeds, and leaves the mode then only if a flag says that the setup
+/// had failed at init (`recovery_flag`). Entered from the audio loop, as it
+/// is when Windows has no active playback device for a moment (`engine+
+/// 0x3DD80`, the count of them, is 0), the flag is not set: the devices are
+/// set up again and the mix stays silent until the title restarts. The hook
+/// sets the flag whenever the mode is entered, so both ways end alike. The
+/// mode is also the engine's vtable +0x10, so a virtual call elsewhere would
+/// reach the hook too; none was found.
 ///
 /// Seen on one PC on its first runs, with the default playback device's
 /// spatial sound never set; after it was set once (Windows Sonic for
@@ -1259,9 +1439,68 @@ pub struct AudioMixUnlock {
     /// title gives up on an output, 0 when it has one again; hooked to say
     /// so, every register kept.
     pub no_output: Function,
+    /// Offset in the image of the recovery thread's `cmp byte [flag], 1`,
+    /// with its bytes: they are how the flag is known to be the one meant.
+    pub recovery_check: usize,
+    pub recovery_bytes: [u8; 7],
+    /// Offsets in the image of the call that the set-up of the output stream (title+0x1E7_F580)
+    /// makes where a call of `ISpatialAudioClient`'s was refused, and of the teardown it calls.
+    /// Every refusal jumps there with the call's HRESULT still in `eax` ([`AudioSetup`]).
+    pub refused: usize,
+    pub teardown: usize,
+}
+
+/// What the title's set-up of the output stream had got when a call was refused, read at
+/// [`AudioMixUnlock::refused`]: `client` and `streams` from the stream manager (`rcx`), the
+/// others from the set-up's frame. Each is cleared before the call that fills it.
+///
+/// Calls before it (the list of devices, the default one, its activation as a whole) end in
+/// other places and are not seen here.
+#[derive(Debug, Clone, Copy)]
+pub struct AudioSetup {
+    /// The `ISpatialAudioClient`.
+    pub client: u64,
+    /// Its enumerator of object formats, and the first format.
+    pub formats: u64,
+    pub format: u64,
+    /// Streams asked for.
+    pub streams: u32,
+    pub hresult: i32,
+}
+
+impl AudioSetup {
+    /// Offsets in the stream manager.
+    pub const CLIENT: usize = 0x4F0;
+    pub const STREAMS: usize = 0x4FC;
+    /// Offsets from the return address of the call at [`AudioMixUnlock::refused`]. The frame's
+    /// `rbp` is 0xA8 above it (`lea rbp, [rsp+80h]`, `sub rsp, 20h`, the address itself).
+    pub const FORMATS: usize = 0xA8 - 0x38;
+    pub const FORMAT: usize = 0xA8 - 0x28;
+
+    /// The call that was refused.
+    pub fn call(&self) -> &'static str {
+        match self {
+            Self { client: 0, .. } => "IMMDevice::Activate(ISpatialAudioClient)",
+            Self { formats: 0, .. } => "ISpatialAudioClient::GetSupportedAudioObjectFormatEnumerator",
+            Self { format: 0, hresult: 0.., .. } => "IAudioFormatEnumerator::GetCount (no format)",
+            Self { format: 0, .. } => "IAudioFormatEnumerator::GetCount or GetFormat",
+            Self { streams: 0, .. } => "ISpatialAudioClient::IsAudioObjectFormatSupported",
+            _ => "ISpatialAudioClient::ActivateSpatialAudioStream",
+        }
+    }
 }
 
 impl AudioMixUnlock {
+    /// Where in the engine the count of active playback devices is (u32).
+    pub const DEVICES: usize = 0x3_DD80;
+
+    /// Offset in the image of the flag that lets the recovery thread leave the mode without
+    /// an output: the operand of [`Self::recovery_check`].
+    pub fn recovery_flag(&self) -> usize {
+        let [_, _, rel @ .., _] = self.recovery_bytes;
+        (self.recovery_check + self.recovery_bytes.len()).wrapping_add_signed(i32::from_le_bytes(rel) as isize)
+    }
+
     /// The `je rel32` that goes to [`Self::tail`] in place of
     /// [`Self::bytes`]; `None` if the distance does not fit.
     pub fn patched(&self) -> Option<[u8; 6]> {
@@ -1293,6 +1532,9 @@ pub struct Hooks {
     /// create the title's second batch of pipelines, and it ends by
     /// waiting for all its pipeline jobs (`shd_pso_jobs_wait_all`).
     pub render_phases_create: Option<Function>,
+    pub watchdog: Option<Watchdog>,
+    pub job_pools: Option<JobPools>,
+    pub tint_lookup: Option<TintLookup>,
     /// `frame_game_state_ingame_tick_q(state)`: one frame of the game in
     /// play, on the title's update thread, called by its state machine
     /// with the state object alone. It runs the tick's job graph (the pads
@@ -1314,6 +1556,7 @@ pub struct Hooks {
     pub upscaler_mode: Option<UpscalerMode>,
     pub capacities: Option<Capacities>,
     pub range_allocator: Option<RangeAllocator>,
+    pub constant_heap: Option<ConstantHeap>,
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
     pub viewports: Option<Viewports>,
@@ -1549,6 +1792,13 @@ const HOOKS: &[Hooks] = &[Hooks {
             new16: 0x4F9_7130,
             plain_size: 0x97_9820,
         },
+        // `push rsi`, `push rdi`, `push rbx`, `mov eax, 10B0h`; the call of the
+        // stack probe follows.
+        pressure_check: Function {
+            rva: 0x227_9A30,
+            entry: &[0x56, 0x57, 0x53, 0xB8, 0xB0, 0x10, 0x00, 0x00],
+            rip_relative: &[],
+        },
         lock: 0x71B_FAD8,
         lock_fn: 0x4B40,
         unlock_fn: 0x4D9_DAB0,
@@ -1569,6 +1819,13 @@ const HOOKS: &[Hooks] = &[Hooks {
     // `push r15`, `push r14`, `push rsi`, `push rdi`; `push rbx` and
     // `sub rsp, 40h` follow.
     render_phases_create: Some(Function { rva: 0x1D8_7EF0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57], rip_relative: &[] }),
+    watchdog: Some(Watchdog { fed: 0x71B_6338, told: 0x71B_6348, for_render: 0x23C_F620 }),
+    job_pools: Some(JobPools {
+        pools: 0x71B_FD00,
+        // push r14, rsi, rdi, rbp, rbx; sub rsp, 20h; mov esi, [rcx+14h].
+        wake: Function { rva: 0x4DA_4240, entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x71, 0x14], rip_relative: &[] },
+    }),
+    tint_lookup: Some(TintLookup { step: 0x50E_B9D1, head: 0x50E_B80F, exit: 0x50E_B910, room: 0x55E_824D }),
     // `push rsi`, `sub rsp, 30h`; `mov rsi, rcx` and a call follow.
     ingame_tick: Some(Function { rva: 0x81_2620, entry: &[0x56, 0x48, 0x83, 0xEC, 0x30], rip_relative: &[] }),
     // `sub rsp, 58h`, `mov rax, cs:g_frame_index`.
@@ -1773,6 +2030,26 @@ const HOOKS: &[Hooks] = &[Hooks {
         lock_fn: 0x4B40,
         unlock_fn: 0x4D9_DAB0,
     }),
+    constant_heap: Some(ConstantHeap {
+        start: 0x760_E158,
+        bytes: 0x760_E160,
+        bitmap: 0x760_E170,
+        bitmap_words: 0x760_E178,
+        units: 0x760_E17C,
+        // push r14, rsi, rdi, rbx; sub rsp, 28h.
+        release: Function { rva: 0x1F7_7EC0, entry: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28], rip_relative: &[] },
+        // lea rax, [rdx+r8-1].
+        free: Function { rva: 0x4FB_0330, entry: &[0x4A, 0x8D, 0x44, 0x02, 0xFF], rip_relative: &[] },
+        all_taken: 0xF_9FE9,
+        all_taken_code: [0x41, 0xBE, 0xFF, 0xFF, 0xFF, 0xFF, 0xEB, 0x14],
+        no_run: 0xF_A018,
+        no_run_code: [0x41, 0xB8, 0xFF, 0xFF, 0xFF, 0xFF, 0x45, 0x89, 0xFE],
+        end: 0xF_A09A,
+        end_code: [
+            0x48, 0x89, 0x01, 0x48, 0xC7, 0x41, 0x08, 0x00, 0x00, 0x00, 0x00, 0x5B, 0x5D, 0x5F, 0x5E, 0x41, 0x5C, 0x41, 0x5E,
+            0x41, 0x5F, 0xC3,
+        ],
+    }),
     upscaler_mode: Some(UpscalerMode {
         pick: Function {
             rva: 0x7E_93F0,
@@ -1795,6 +2072,8 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[],
         },
         reset_request: 0x75D_E420,
+        // The whole of it but the return: mov byte [rip+...], 1.
+        reset_ask: Function { rva: 0x247_3670, entry: &[0xC6, 0x05, 0xA9, 0xAD, 0x16, 0x05, 0x01], rip_relative: &[2] },
     }),
     // sub rsp, 28h; mov dl, 1.
     bvh_alloc: Some(Function { rva: 0x56A_BF90, entry: &[0x48, 0x83, 0xEC, 0x28, 0xB2, 0x01], rip_relative: &[] }),
@@ -2070,6 +2349,33 @@ const HOOKS: &[Hooks] = &[Hooks {
             records_at: 16,
             stride_at: 32,
             record: 48,
+            taken_at: 0,
+            count_at: 0x24,
+            room: RecordRoom {
+                laid_out: CallSite { rva: 0xCB_A720, bytes: [0xE8, 0x4B, 0xDA, 0x00, 0x00] },
+                records: 0x77A_E2F8,
+                bytes: 0x77A_E300,
+                arena: 0x77A_EB08,
+                arena_bytes: 0x77A_EB18,
+                stock: 20_000,
+                most: 40_000,
+            },
+        },
+        record_frees: RecordFrees {
+            // mov eax, 1.
+            record: Function { rva: 0xB_4480, entry: &[0xB8, 0x01, 0x00, 0x00, 0x00], rip_relative: &[] },
+            part: Function { rva: 0xB_44B0, entry: &[0xB8, 0x01, 0x00, 0x00, 0x00], rip_relative: &[] },
+            // push r15, r14, r12.
+            swap: Function { rva: 0x524_4D50, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54], rip_relative: &[] },
+            part_pools: 0x8F2_3608,
+            head_at: 24,
+            taken_shift: 17,
+            parts_count_at: 4,
+            parts_at: 8,
+            part_pool_at: 16,
+            part_index_at: 20,
+            part_flags_at: 24,
+            part_changed: 2,
         },
         draw_record_at: 0x60,
         draw_record: 92,
@@ -2102,6 +2408,11 @@ const HOOKS: &[Hooks] = &[Hooks {
         ],
         // push rsi, rdi, rbx; sub rsp, 20h.
         no_output: Function { rva: 0x5A6_5430, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+        // cmp byte [title+0x9AE_A330], 1.
+        recovery_check: 0x1DA_87CC,
+        recovery_bytes: [0x80, 0x3D, 0x5D, 0x1B, 0xD4, 0x07, 0x01],
+        refused: 0x1E7_FC8E,
+        teardown: 0x5BB_64A0,
     }),
     first_person: Some(FirstPerson {
         // push r15, r14, rsi, rdi, rbx.
@@ -2334,5 +2645,30 @@ mod tests {
             .and_then(|h| h.audio_mix_unlock)
             .expect("the build's entry");
         assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
+        // The flag is the one the thread clears next: mov byte [flag], 0 at title+0x1DA_87E6.
+        assert_eq!(p.recovery_flag(), 0x1DA_87E6 + 7 + 0x7D4_1B43);
+        assert_eq!(p.recovery_flag(), 0x9AE_A330);
+        // Against the executable `LARP_TITLE_EXE` names, if it names one.
+        if let Ok(image) = std::env::var("LARP_TITLE_EXE").map_err(drop).and_then(|p| std::fs::read(p).map_err(drop)) {
+            let bytes = |rva, len| image_bytes(&image, rva, len).unwrap();
+            assert_eq!(bytes(p.recovery_check, 7), p.recovery_bytes);
+            // sub rsp, 20h; mov rcx, rsi; call teardown.
+            assert_eq!(bytes(p.refused - 7, 8), [0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xF1, 0xE8]);
+            let rel = i32::from_le_bytes(bytes(p.refused + 1, 4).try_into().unwrap());
+            assert_eq!((p.refused + 5).wrapping_add_signed(rel as isize), p.teardown);
+        }
+    }
+
+    /// Each call of the title's set-up of its output stream, by what it had when it was refused.
+    #[test]
+    fn the_refused_audio_call_is_named() {
+        let at = |client, formats, format, streams, hresult| AudioSetup { client, formats, format, streams, hresult }.call();
+        // (What the frame holds before a call is not cleared yet: any value.)
+        assert!(at(0, 7, 7, 0, -1).ends_with("Activate(ISpatialAudioClient)"));
+        assert!(at(1, 0, 7, 0, -1).ends_with("GetSupportedAudioObjectFormatEnumerator"));
+        assert!(at(1, 1, 0, 0, 0).ends_with("(no format)"));
+        assert!(at(1, 1, 0, 0, -1).ends_with("GetFormat"));
+        assert!(at(1, 1, 1, 0, -1).ends_with("IsAudioObjectFormatSupported"));
+        assert!(at(1, 1, 1, 1, -1).ends_with("ActivateSpatialAudioStream"));
     }
 }
