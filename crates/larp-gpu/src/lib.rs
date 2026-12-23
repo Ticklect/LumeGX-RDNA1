@@ -23,6 +23,7 @@ mod submitgap;
 mod submitwork;
 mod feedscatter;
 mod thin;
+mod objectqueue;
 mod bindhead;
 mod heappass;
 mod recordshortcuts;
@@ -45,17 +46,21 @@ mod texheap;
 mod barriers;
 mod byteviews;
 mod caps;
-pub use caps::card_vendor;
+pub use caps::{card_vendor, on_card};
 mod pix;
 mod made;
 mod heaps;
 mod sparse;
 pub mod cardmem;
 mod commitmem;
+mod shortmem;
+mod budgets;
 mod hostmem;
 mod poolheap;
 mod ownedslab;
 mod uppack;
+mod upscalerinput;
+pub mod awake;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -67,6 +72,9 @@ pub mod mips;
 mod bufobj;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;
+/// The title's graphics records given back, held until no list in flight
+/// can read them.
+pub mod recfree;
 /// Diagnostics: the title's choice of the local lights given a shadow slot, and its cap.
 pub mod shadowslots;
 /// Diagnostics: what each host descriptor shows, and those that show a destroyed object.
@@ -79,8 +87,18 @@ pub mod scenepass;
 pub mod dlss;
 pub mod dlssfg;
 pub mod ffx;
+mod thrown;
 pub mod fsr;
 mod fsrfg;
+mod fgcar;
+mod fgclock;
+mod fgcommit;
+mod fgdrain;
+mod fgpace;
+mod hairtables;
+#[cfg(test)]
+#[path = "../build/patch.rs"]
+mod ffx_patch;
 mod mvfg;
 mod xefg;
 pub mod xess;
@@ -100,6 +118,10 @@ mod copystat;
 /// own in.
 #[cfg(feature = "diagnostics")]
 pub use copystat::Counting;
+mod insist;
+mod aheadlist;
+mod lostlist;
+pub use insist::Insisting;
 pub mod descriptor;
 pub mod device;
 mod draw;
@@ -112,7 +134,9 @@ mod finals;
 pub mod cardzones;
 pub mod phases;
 mod fillclose;
+mod fillorder;
 mod formatviews;
+mod freedtex;
 mod halves;
 pub mod hdr;
 pub(crate) mod hudless;
@@ -126,6 +150,7 @@ mod loopreport;
 pub mod object;
 pub mod overlay;
 pub mod pipeline;
+mod presentqueue;
 mod primitive;
 pub mod query;
 pub mod queue;
@@ -138,6 +163,7 @@ pub mod root;
 pub mod rootsize;
 mod rt;
 mod sampler;
+mod scopes;
 pub mod shader_cache;
 #[cfg(test)]
 mod shader_manifest;
@@ -171,12 +197,14 @@ mod texture;
 mod titleviews;
 pub mod planes;
 mod stall;
+mod stressmap;
 mod stutter;
 pub mod streamed;
 pub mod tablefill;
 #[allow(dead_code)] // (Storage first: its users follow in the same change.)
 mod tablespans;
 mod tabledirect;
+mod nodevice;
 mod vmcalls;
 mod watch;
 pub mod wcheap;
@@ -190,6 +218,7 @@ pub use host::{
     on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report, window_name,
 };
 pub use hostmem::title_wc_heap;
+pub use nodevice::no_device;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
@@ -251,8 +280,16 @@ pub fn mapping_change(origin: MappingOrigin, map: bool, pages: u64) {
     #[cfg(not(feature = "diagnostics"))]
     let _ = (origin, map, pages);
 }
+pub use stall::title_file_read;
 pub use watch::{
     ViewShort, kernel_write_begins, kernel_wrote, title_memory_reading, title_memory_remapped,
     title_memory_remapping,
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
+
+/// The system refused the title `size` bytes for its commit limit, and it is
+/// asked again: the layer's reserve goes and the page file is grown for it
+/// (`crate::shortmem`).
+pub fn commit_refused(size: usize) {
+    shortmem::title_refused(size as u64);
+}

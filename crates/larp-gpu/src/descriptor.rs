@@ -70,6 +70,19 @@ pub(crate) struct Heap {
     pending: std::sync::Mutex<Vec<u32>>,
 }
 
+/// The view heap whose buffers shaders pick by an index ([`Heap::host`]): the
+/// first of [`PICKED_LEAST`] descriptors or more that got its host heap. It
+/// has a reference of ours, so it stays.
+static PICKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const PICKED_LEAST: u32 = 4096;
+
+/// The heap a pass ahead of the draws looks at (`crate::draw::heap_ahead`).
+#[cfg(not(feature = "diagnostics"))]
+pub(crate) fn picked_heap() -> Option<&'static Heap> {
+    let this = PICKED.load(std::sync::atomic::Ordering::Acquire) as This;
+    (!this.is_null()).then(|| heap(this))
+}
+
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {
     // SAFETY: called from descriptor heap methods only.
     unsafe { &*this.cast::<Heap>() }
@@ -101,6 +114,15 @@ impl Heap {
                 let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
                 for i in pending.drain(..) {
                     h.mirror(i, self.start + u64::from(i) * step, false);
+                }
+                if !self.samplers() && self.desc.count >= PICKED_LEAST {
+                    let this = std::ptr::from_ref(self) as usize;
+                    use std::sync::atomic::Ordering::{AcqRel, Acquire};
+                    // The reference first: the pass may take it at once.
+                    crate::object::add_ref(this as This);
+                    if PICKED.compare_exchange(0, this, AcqRel, Acquire).is_err() {
+                        crate::object::release(this as This);
+                    }
                 }
                 Some(h)
             })
@@ -229,9 +251,17 @@ pub(crate) fn mirror_now(handle: u64) {
 /// of single views (`desc_view_pool_free`), which has not run yet: what the
 /// slot showed of the texture registry is over (`crate::texevents`
 /// `slot_freed`), told before the free because the pool gives the slot to
-/// the next view made on any thread.
+/// the next view made on any thread. A slot that holds a buffer view keeps
+/// it until the slot goes back (`host::HostHeap::buffer_slot_freeing`),
+/// where `crate::slotfree` keeps frees back at all.
 pub fn view_slot_freeing(handle: u64) {
     crate::texevents::slot_freed(handle);
+    if crate::slotfree::active()
+        && let Some((heap, index)) = shader_slot(handle)
+        && let Some(Some(host)) = heap.host.get()
+    {
+        host.buffer_slot_freeing(index);
+    }
 }
 
 /// The title gave the view slot at `handle` back to its pool of single
@@ -242,7 +272,8 @@ pub fn view_slot_freeing(handle: u64) {
 /// names no view from there on ([`view`]), and this is the only word of
 /// it: what keeps, from pass to pass, what a slot
 /// holding a buffer view reads (`crate::draw`'s pass over the buffer views
-/// shaders pick by index) is told the slot changed.
+/// shaders pick by index) is told the slot changed, at once or, for a slot
+/// that waits to go back ([`view_slot_freeing`]), when it does.
 pub fn view_slot_freed(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
@@ -262,13 +293,16 @@ pub fn view_slot_freed(handle: u64) {
 /// it a slot that showed a texture object held it until the pool handed the
 /// slot out again. The title releases every render-size target at a change
 /// of its settings and makes the new ones while the old slots still wait
-/// here, so in other slots, and the old targets' memory stayed.
+/// here, so in other slots, and the old targets' memory stayed. The wait of
+/// a buffer view's slot (`host::HostHeap::buffer_slot_freeing`) ends first.
 pub(crate) fn view_slot_returning(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
-        && host.keeps(index)
     {
-        mirror_now(handle);
+        host.buffer_slot_returning(index);
+        if host.keeps(index) {
+            mirror_now(handle);
+        }
     }
 }
 
@@ -1200,7 +1234,7 @@ pub(crate) fn make_waiting() {
     }
 }
 
-fn record(handle: u64, view: View) {
+pub(crate) fn record(handle: u64, view: View) {
     if write_record(handle, view) {
         mirror(handle, host::By::Write);
     }
@@ -1487,7 +1521,7 @@ static ENDED: std::sync::Mutex<std::collections::VecDeque<(u64, u32)>> =
 static ENDED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Entries [`ENDED`] keeps: after more releases than this between two asks,
 /// the asker is told that it does not have them all.
-const ENDED_LOG: usize = 1 << 14;
+const ENDED_LOG: usize = 1 << 16;
 
 /// How many table entries releases have ended so far. A record read after
 /// this count names a view a later release ends only with a later count.

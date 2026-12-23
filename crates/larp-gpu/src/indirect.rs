@@ -70,7 +70,7 @@ cbuffer Record : register(b0) {
     // from `alloc[0]` (rb bytes a group, from ring_lo/ring_hi on, at most
     // ring_bytes), its address written before the dispatch's and the
     // draw's words, BATCH_WORDS words a record. Bit 7: the batch's start,
-    // `alloc[0]` back to rb (0, or the middle for the second half). In a
+    // `alloc[0]` back to rb's bytes (0, or the middle for the second half). In a
     // batched record `spare` is its index k; its place is also written to
     // alloc[PLACES + k] for the place view.
     uint rb;
@@ -93,8 +93,9 @@ static const uint GROUPS = 1u << 20;
 static const uint SPLIT = 2;
 static const uint RECORD_WORDS = 8;
 static const uint BATCH_WORDS = 12;
-// Word 0: the batch's place in the ring. From PLACES on: each record's
-// place (word PLACES - 1 stays 0).
+// Word 0: the batch's place in the ring, word 1: all its records asked for,
+// both in ROOM bytes. From PLACES on: each record's place in bytes (word
+// PLACES - 1 stays 0).
 RWStructuredBuffer<uint> alloc : register(u2);
 static const uint PLACES = 16;
 // Bit 9 of has_count: a whole batch in one dispatch, one record a thread.
@@ -116,13 +117,21 @@ groupshared uint costs[64];
 groupshared uint fits[64];
 groupshared uint largest_asked;
 groupshared uint all_asked;
+// Batched records: what each asks of the ring, in ROOM bytes; the group's
+// place and whether all of it fitted; else each record's own place.
+static const uint ROOM = 256u;
+static const uint NO_ROOM = 0xffffffffu;
+groupshared uint rooms[64];
+groupshared uint room_sums[8];
+groupshared uint room_at;
+groupshared uint room_whole;
+groupshared uint spots[64];
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if ((has_count & 128u) != 0) {
         if (id.x == 0) {
-            alloc[0] = rb;
-            // (where this batch started, for its high-water mark in budget word 11)
-            alloc[1] = rb;
+            alloc[0] = rb / ROOM;
+            alloc[1] = 0u;
         }
         return;
     }
@@ -319,6 +328,88 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     // Bit 5: the records are drawn indexed, one instance of `corners` indices a group.
     bool indexed = (has_count & 32u) != 0;
     uint record_parts = records_mode ? parts : 0u;
+    // A batched record's groups that run, and its place in the ring. The
+    // group takes room for all its records at once; where that does not fit,
+    // one thread gives it out in lane order, and only what does not fit runs
+    // empty (budget word 10): room is never taken for a record that is left
+    // out, and the same records are left out each time. Budget word 11: the
+    // most a batch asked for, fitted or not (`crate::meshrecords::asked`).
+    uint room_n = 0u;
+    uint room_spot = 0u;
+    if (batched) {
+        bool fitted = fits[gi] != 0;
+#ifdef FAST_FOLDED
+        if (folded && rkind == 10u && need_fits == 0u) fitted = true;
+#endif
+        if (active && fitted && groups.y * groups.z != 0u) {
+            room_n = min(groups.x, pp);
+        }
+        rooms[gi] = (room_n * rbb + (ROOM - 1u)) / ROOM;
+        GroupMemoryBarrierWithGroupSync();
+        if (gi < 8u) {
+            uint sum = 0;
+            [unroll] for (uint j = 0; j < 8; ++j) sum += rooms[gi + 8u * j];
+            room_sums[gi] = sum;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (gi == 0) {
+            uint total = 0;
+            [unroll] for (uint j = 0; j < 8; ++j) total += room_sums[j];
+            uint end = ring_bytes / ROOM;
+            uint at = 0;
+            room_whole = total == 0u ? 1u : 0u;
+            if (total != 0u) {
+                uint was;
+                InterlockedAdd(alloc[1], total, was);
+                InterlockedMax(budget[11], was + total, was);
+                InterlockedOr(alloc[0], 0, at);
+                while (at <= end && end - at >= total) {
+                    uint old;
+                    InterlockedCompareExchange(alloc[0], at, at + total, old);
+                    if (old == at) {
+                        room_whole = 1u;
+                        break;
+                    }
+                    at = old;
+                }
+            }
+            room_at = at;
+            if (room_whole == 0u) {
+                // (the last pass of the loop below leaves the places it took)
+                uint lost = 0;
+                [loop] while (true) {
+                    uint next = at;
+                    lost = 0;
+                    for (uint k = 0; k < n; ++k) {
+                        uint room = rooms[k];
+                        bool in_ring = room != 0u && next <= end && end - next >= room;
+                        spots[k] = in_ring ? next : NO_ROOM;
+                        if (in_ring) next += room;
+                        else if (room != 0u) lost += 1u;
+                    }
+                    if (next == at) break;
+                    uint old;
+                    InterlockedCompareExchange(alloc[0], at, next, old);
+                    if (old == at) break;
+                    at = old;
+                }
+                uint was;
+                InterlockedAdd(budget[10], lost, was);
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (room_n > 0u) {
+            if (room_whole != 0u) {
+                InterlockedAdd(room_at, rooms[gi], room_spot);
+            } else {
+                room_spot = spots[gi];
+            }
+            if (room_spot == NO_ROOM) {
+                room_n = 0u;
+                room_spot = 0u;
+            }
+        }
+    }
     if (!active) {
         // Records past the count still run (the CPU executes every part of
         // every record): as nothing.
@@ -377,26 +468,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             groups = uint3(0, 0, 0);
         }
         if (batched) {
-            // One part: its groups' place in the ring, taken here; a record
-            // the ring has no room left for runs empty (budget word 10).
-            uint n = min(groups.y * groups.z == 0u ? 0u : groups.x, pp);
-            uint size = (n * rbb + 255u) & ~255u;
-            uint lo = ring_lo;
-            uint hi = ring_hi;
-            if (n > 0u) {
-                uint off;
-                InterlockedAdd(alloc[0], size, off);
-                if (off > ring_bytes || ring_bytes - off < size) {
-                    n = 0u;
-                    uint was;
-                    InterlockedAdd(budget[10], 1u, was);
-                } else {
-                    uint was;
-                    InterlockedMax(budget[11], off + size - alloc[1], was);
-                    lo = ring_lo + off;
-                    hi = ring_hi + (lo < ring_lo ? 1u : 0u);
-                }
-            }
+            // One part, at the place taken above.
+            uint n = room_n;
+            uint lo = ring_lo + room_spot * ROOM;
+            uint hi = ring_hi + (lo < ring_lo ? 1u : 0u);
             alloc[PLACES + sp] = lo - ring_lo;
             uint b = id.x * BATCH_WORDS;
             dst_args[b] = lo; dst_args[b + 1u] = hi; dst_args[b + 2u] = n; dst_args[b + 3u] = 1u; dst_args[b + 4u] = 1u;
@@ -690,8 +765,8 @@ pub(crate) fn mesh_place(k: Option<usize>) -> Option<u64> {
     alloc_gpu().map(|a| a + 4 * word)
 }
 
-/// The batched records' allocation words (word 0: the bytes of the ring a
-/// batch has taken), made on first use: 64 KiB, zeroed by D3D12.
+/// The batched records' allocation words (words 0 and 1: what of the ring a
+/// batch has taken and asked for, in 256 bytes), made on first use: 64 KiB, zeroed by D3D12.
 fn alloc_gpu() -> Option<u64> {
     static MADE: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
     MADE.get_or_init(|| {
@@ -969,23 +1044,50 @@ pub(crate) enum Bound {
 
 /// The programs whose indirect dispatches are executed in parts
 /// ([`bound_split`]): by their writer's arithmetic the record can pass
-/// [`PART`] groups in x at a render size the layer gives.
+/// [`PART`] groups in x at a render size the layer gives. Every program made
+/// of the same source, for the player's settings pick between them: the
+/// lamps' shadow masks are cleaned up by other programs with traced lamp
+/// shadows set on, and by programs of one tile a group instead of two.
 /// By hash, in order.
 const OVER: &[&str] = &[
+    "04e36794ef6fdf63", // DenoiseShadowMask: as 0ea6fac38d096770
     "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
     "0f303afc7d91c03a", // TrailMapBlitBlurCombineFade_indirect: 65,536 at any size
+    "0ffd3b911e35e7d0", // TemporalResolve1_Opaque_FrameStatistics: as 34992f2b65a789a5
+    "1963cfb471a3cf19", // DenoiseShadowMaskPacked: as 0ea6fac38d096770
+    "1990de5f0da40d2e", // FinalGather_1_1_0_0: as 940c2635dc1312f4
     "1a90e86251be0059", // IndirectApplyDiffusionInScattering: 58,320 at 2160p Quality, ~130,000 native
     "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
+    "20b29129b7ef19a1", // FinalGather_1_1_1_1: as 940c2635dc1312f4
+    "280ca1bc1c661b09", // FinalGather_0_0_0_0: as 940c2635dc1312f4
     "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 1440p
     "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
+    "4e816e1ef600ddcf", // TraceShadowRays_Fullres: as 559d9f0184e15fe3
+    "4ffbe3ba14ce55f2", // FinalGather_0_0_0_1: as 940c2635dc1312f4
+    "50d8d611c254e5ed", // FinalGather_0_1_0_0: as 940c2635dc1312f4
     "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
+    "6547aeeef562cc81", // TemporalResolve1_Opaque: as 34992f2b65a789a5
+    "6a6ba6d64dfab671", // FinalGather_0_0_1_1: as 940c2635dc1312f4
+    "6f2179fb967ad15a", // FinalGather_0_0_1_0: as 940c2635dc1312f4
+    "6f6258015564a908", // FinalGather_1_0_1_0: as 940c2635dc1312f4
     "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
     "731a39171b568298", // IndirectApplyDiffusionInScattering_HeatHaze: as 1a90e86251be0059
+    "743d27046a4314fb", // FinalGather_1_0_1_1: as 940c2635dc1312f4
     "940c2635dc1312f4", // FinalGather_1_1_1_0: 115,200 at 1440p
+    "9a33a94e28209a2f", // TemporalResolve2_Water: as 71883e40620a567a
+    "a7ea75e2653e54d1", // DenoiseShadowMaskLDS: as 0ea6fac38d096770
+    "b1eb5db361c10621", // DenoiseShadowMaskPoissonDisc: as 0ea6fac38d096770
     "b96880482a17f632", // ProjDecalReduceClassification_Vectorized
+    "c07823591d4c66c0", // DenoiseShadowMaskPoissonDiscPacked: as 0ea6fac38d096770
     "c4183d3cbee28e8e", // ProjDecalResolve_Vectorized
+    "c940b98b5601d7a8", // FinalGather_1_1_0_1: as 940c2635dc1312f4
     "cad2edef5ecea3ba", // Transmission: 129,600 at 2160p
+    "cdaa46da629ca631", // TemporalResolve1_Water: as 34992f2b65a789a5
+    "d0e2a82c01b3fdf1", // FinalGather_0_1_0_1: as 940c2635dc1312f4
+    "d19c3febe49c9d35", // FinalGather_0_1_1_1: as 940c2635dc1312f4
+    "dcfecfae48dceed5", // FinalGather_1_0_0_1: as 940c2635dc1312f4
     "e4a9f58e3acfcf7b", // ProjDecalResolve_Scalarized
+    "fbfcd5cf080a1ed0", // FinalGather_1_0_0_0: as 940c2635dc1312f4
 ];
 
 /// The programs whose record's bound is read ([`Bound`]), by hash, in
@@ -1304,6 +1406,19 @@ mod tests {
         }
     }
 
+    /// What cleans up and traces the shadow masks is one of several
+    /// programs, by the player's settings, over the same records.
+    #[test]
+    fn each_settings_programs_run_in_parts() {
+        let masks = [
+            "0ea6fac38d096770", "a7ea75e2653e54d1", "1963cfb471a3cf19", "04e36794ef6fdf63", "b1eb5db361c10621",
+            "c07823591d4c66c0", "559d9f0184e15fe3", "4e816e1ef600ddcf",
+        ];
+        for hash in masks {
+            assert_eq!(bounded(hash), None, "{hash}");
+        }
+    }
+
     /// The trail map asks for 65,536 groups in x at any size, the two
     /// in-scattering diffusion passes for more than [`PART`] at a native
     /// 2160p render size: run in parts.
@@ -1333,5 +1448,143 @@ mod tests {
             panic!("the clamp does not compile: {text:?}");
         }
         assert!(code.is_some());
+    }
+
+    /// A batch's clamp run on `device`: records asking for `groups` groups of
+    /// `rb` bytes, in the ring from `start` to `end`. Each record's place and
+    /// groups, then budget words 10 (left out) and 11 (asked for).
+    fn batch_on(device: &ID3D12Device, groups: &[u32], rb: u32, (start, end): (u32, u32)) -> (Vec<(u32, u32)>, u32, u32) {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        use windows::core::Interface;
+        let n = groups.len();
+        let buffer = |kind: D3D12_HEAP_TYPE, bytes: usize| -> ID3D12Resource {
+            let (flags, state) = match kind {
+                D3D12_HEAP_TYPE_DEFAULT => (D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
+                D3D12_HEAP_TYPE_UPLOAD => (D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ),
+                _ => (D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST),
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: bytes as u64,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: flags,
+                ..Default::default()
+            };
+            let mut made = None;
+            let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+            // SAFETY: plain creation of a buffer.
+            unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made) }.expect("a buffer");
+            made.expect("a buffer")
+        };
+        // The records' arguments, then the folded table.
+        let mut words: Vec<u32> = groups.iter().flat_map(|&g| [g, 1, 1]).collect();
+        let table_at = words.len() * 4;
+        for k in 0..n as u32 {
+            words.extend([k * 12, 0, 0, k, 4096, 3, rb, 0]);
+        }
+        let (dst_bytes, alloc_bytes) = (n * BATCH_RECORD_BYTES as usize, 8192);
+        let given = buffer(D3D12_HEAP_TYPE_UPLOAD, words.len() * 4);
+        let [dst, budget, alloc] = [dst_bytes, 256, alloc_bytes].map(|b| buffer(D3D12_HEAP_TYPE_DEFAULT, b));
+        let back = buffer(D3D12_HEAP_TYPE_READBACK, dst_bytes + 256);
+        // SAFETY: plain D3D12 calls on objects made here, which live until the queue is done.
+        unsafe {
+            let mut to = std::ptr::null_mut();
+            given.Map(0, None, Some(&mut to)).expect("mapped");
+            std::ptr::copy_nonoverlapping(words.as_ptr(), to.cast(), words.len());
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).expect("a queue");
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("an allocator");
+            let l: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).expect("a list");
+            let c = make_for(device).expect("the clamp");
+            let at = given.GetGPUVirtualAddress();
+            l.SetComputeRootSignature(&c.root);
+            l.SetPipelineState(&c.pso);
+            for (param, gpu) in [(1, at), (2, at), (6, at + table_at as u64)] {
+                l.SetComputeRootShaderResourceView(param, gpu);
+            }
+            for (param, buffer) in [(3, &dst), (4, &budget), (5, &alloc)] {
+                l.SetComputeRootUnorderedAccessView(param, buffer.GetGPUVirtualAddress());
+            }
+            let mut first = [0u32; CONSTANTS];
+            (first[4], first[9]) = (BATCH_START, start);
+            l.SetComputeRoot32BitConstants(0, CONSTANTS as u32, first.as_ptr().cast(), 0);
+            l.Dispatch(1, 1, 1);
+            let uav = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
+            l.ResourceBarrier(std::slice::from_ref(&uav));
+            let how = RECORDS | RECORDS_BATCHED | RECORDS_FOLDED;
+            let all = [10, 12, n as u32, 0, how, 0, 4096, 3, 1, rb, 0, 0, end, 0];
+            l.SetComputeRoot32BitConstants(0, CONSTANTS as u32, all.as_ptr().cast(), 0);
+            l.Dispatch(n.div_ceil(64) as u32, 1, 1);
+            for (from, at, bytes) in [(&dst, 0, dst_bytes), (&budget, dst_bytes, 256)] {
+                l.ResourceBarrier(&[crate::host::transition(from, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                l.CopyBufferRegion(&back, at as u64, from, 0, bytes as u64);
+            }
+            l.Close().expect("closed");
+            queue.ExecuteCommandLists(&[Some(l.cast().expect("a list"))]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("a fence");
+            queue.Signal(&fence, 1).expect("signalled");
+            fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).expect("done");
+            let mut from = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut from)).expect("mapped");
+            let read = std::slice::from_raw_parts(from.cast::<u32>(), (dst_bytes + 256) / 4);
+            let places = (0..n).map(|k| (read[k * 12], read[k * 12 + 2])).collect();
+            for k in 0..n {
+                let w = &read[k * 12..k * 12 + 12];
+                assert_eq!((w[0], w[2]), (w[5], w[8]), "record {k}: its draw is not its dispatch's");
+            }
+            let budget = &read[dst_bytes / 4..];
+            (places, budget[10], budget[11])
+        }
+    }
+
+    /// Records given room do not overlap and lie in the ring; one that is
+    /// left out would not have fitted in what is left; which ones they are
+    /// does not change from run to run; what was asked for is told whole.
+    fn batches_on(device: &ID3D12Device) {
+        let (rb, mib) = (1000u32, 1u32 << 20);
+        let size = |g: u32| (g * rb).next_multiple_of(256);
+        let small: Vec<u32> = (0..60).map(|k| k % 12).collect();
+        // One record in the way that asks for more than is left, among small ones.
+        let mut one_large = small.clone();
+        one_large[2] = 1000;
+        one_large[9] = 900;
+        // Two groups of threads, past the room.
+        let many: Vec<u32> = (0..128).map(|k| 1 + k * 7 % 40).collect();
+        for (name, groups, whole) in [("small", &small, true), ("one large", &one_large, false), ("many", &many, false)] {
+            for start in [0, mib] {
+                let end = start + mib;
+                let (places, lost, asked) = batch_on(device, groups, rb, (start, end));
+                let mut taken: Vec<(u32, u32)> =
+                    places.iter().filter(|p| p.1 > 0).map(|&(at, g)| (at, at + size(g))).collect();
+                taken.sort_unstable();
+                assert!(taken.iter().all(|t| t.0 >= start && t.1 <= end), "{name}: out of the ring");
+                assert!(taken.windows(2).all(|w| w[0].1 <= w[1].0), "{name}: records overlap");
+                let left = mib - taken.iter().map(|t| t.1 - t.0).sum::<u32>();
+                let out: Vec<usize> = (0..groups.len()).filter(|&k| groups[k] > 0 && places[k].1 == 0).collect();
+                assert!(places.iter().zip(groups).all(|(p, &g)| p.1 == g || p.1 == 0), "{name}: cut");
+                assert_eq!(lost as usize, out.len(), "{name}");
+                assert_eq!(out.is_empty(), whole, "{name}");
+                assert!(out.iter().all(|&k| size(groups[k]) > left), "{name}: {out:?} left out with {left} bytes free");
+                assert_eq!(u64::from(asked) << 8, groups.iter().map(|&g| u64::from(size(g))).sum::<u64>(), "{name}");
+                if groups.len() <= 64 {
+                    assert_eq!(batch_on(device, groups, rb, (start, end)).0, places, "{name}: another choice");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "makes a device"]
+    fn a_batch_leaves_out_only_what_does_not_fit() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter. (The software
+        // adapter faults on the clamp, as on the one before this test.)
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("a device");
+        batches_on(&device.expect("a device"));
     }
 }

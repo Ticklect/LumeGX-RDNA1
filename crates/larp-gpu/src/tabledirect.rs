@@ -83,9 +83,13 @@ pub(crate) fn on() -> bool {
     }
 }
 
-/// Words in a page, pages in the buffer: 8 KiB pages, 64 MiB.
+/// Words in a page, pages in the buffer: 8 KiB pages, 16 MiB. The most in use
+/// at once in any recorded session were 1,277 (it was 8,192 pages). A bind that finds no
+/// page free loses nothing but its published list: it builds the list in its
+/// command list's scratch memory, and pages come back as lists are reset
+/// (`Spans::room`, `crate::draw`'s `place`). Said once.
 const PAGE_WORDS: u32 = 2048;
-const PAGES: u32 = 8192;
+const PAGES: u32 = 2048;
 
 struct Arena {
     spans: Spans,
@@ -912,10 +916,12 @@ pub(crate) trait Work {
     fn hold(&mut self, span: &Span) -> bool;
     /// The fed heap's copy asked for `len` bytes at `at` (bytes or constants).
     fn fed(&mut self, at: u64, len: u32, bytes: bool);
-    /// Whether entry `entry`'s slot is `word` still, looked at once the list is live. `record`:
+    /// Whether entry `entry`'s slot is `word` still, looked at once the list is live: none if
+    /// not, else whether its view needs a list's work at a use (`crate::descriptor::stage`'s
+    /// `settled` ones need none while the list names them). `record`:
     /// the record the list was made from, where it kept it ([`Pub::record`]; else read in
     /// place, a transient table's).
-    fn verify(&mut self, entry: u32, word: u32, record: Option<&[u64; 4]>) -> bool;
+    fn verify(&mut self, entry: u32, word: u32, record: Option<&[u64; 4]>) -> Option<bool>;
     /// Entry `entry` resolved for the list (`list_entry`, read now or not): its word, whether
     /// its work is owed, how long the work done stands ([`UNTIL_COUNTS`]...).
     fn resolve(&mut self, entry: u32, read: bool, record: Option<&[u64; 4]>) -> Option<(u32, bool, u8)>;
@@ -1136,11 +1142,14 @@ fn begin<W: Work>(
     let exceptions = own.len();
     for &(e, word) in &p.parts.verify {
         add(C::Verified, 1);
-        if w.verify(e, word, p.record(e & tablefill::INDEX)) {
-            d.add(e, word, true, UNTIL_COUNTS);
-        } else {
-            add(C::VerifyMoved, 1);
-            own.push(e);
+        match w.verify(e, word, p.record(e & tablefill::INDEX)) {
+            // (A shared group has every entry looked at again as its member: marked once.)
+            Some(false) if p.group.is_none() => add(C::Settled, 1),
+            Some(_) => d.add(e, word, true, UNTIL_COUNTS),
+            None => {
+                add(C::VerifyMoved, 1);
+                own.push(e);
+            }
         }
     }
     if own.is_empty() {
@@ -1181,6 +1190,8 @@ pub(crate) enum C {
     /// Entries looked at again once live, and those found moved (resolved as exceptions).
     Verified,
     VerifyMoved,
+    /// Of them those whose view needs no list's work: no member, asked about at no bind.
+    Settled,
     /// Lists published, published again (a transient one found moved at a later bind, a
     /// persistent one written or moved).
     Published,
@@ -1268,6 +1279,7 @@ pub(crate) fn report(frames: f64) {
         copies,
         verified,
         verify_moved,
+        settled,
         published,
         republished,
         torn,
@@ -1287,7 +1299,7 @@ pub(crate) fn report(frames: f64) {
     tracing::info!(
         "descriptor tables bound by offset (LARP_TABLE_DIRECT), per frame: {direct:.0} binds ({worked:.0} entries' list \
          work done), built as before {}; exceptions resolved {exceptions:.0} ({copies:.0} copies of a list); looked at \
-         again {verified:.0} ({verify_moved:.1} moved); lists published {published:.0}, again {republished:.0} ({torn:.1} read while written); \
+         again {verified:.0} ({verify_moved:.1} moved, {settled:.0} with nothing for a list to do); lists published {published:.0}, again {republished:.0} ({torn:.1} read while written); \
          access groups asked {idle:.0} with nothing to do, {asks:.0} with work ({members:.0} members worked, {every:.0} \
          of them left to every bind); access groups made (shared) {made:.0}, transient groups found in the list \
          {local_hit:.0}, made in the list {local_miss:.0}, lists published with no group {no_group:.0}; spans completed \
@@ -1297,6 +1309,13 @@ pub(crate) fn report(frames: f64) {
         words as f64 / frames.max(1.0),
         refused as f64 / frames.max(1.0),
     );
+    if let Some([compared, different]) = crate::descriptor::stage::settled_checked() {
+        tracing::info!(
+            "descriptor tables, uses with nothing for a list to do (LARP_TABLE_SETTLED=check), per frame: {:.0} compared; \
+             {different} found an object with no change told (must be 0)",
+            compared as f64 / frames.max(1.0),
+        );
+    }
 }
 
 #[cfg(test)]

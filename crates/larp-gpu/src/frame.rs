@@ -11,7 +11,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
@@ -28,11 +28,15 @@ const SIXTIETH: Duration = Duration::from_micros(16_667);
 struct Clock {
     start: Instant,
     interval: Duration,
+    /// The interval the title asked for, before its frame-rate cap ([`floor`]).
+    asked: Duration,
     /// The tick number at `start` (ticks go on across interval changes).
     first: u64,
 }
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
+/// The title's frame-rate cap (its settings' `video.frameRateLimit`), 0 while not known or none.
+static RATE: AtomicU32 = AtomicU32::new(0);
 static FRAME: AtomicU64 = AtomicU64::new(0);
 /// When the last frame began, for even pacing ([`even_pacing`]).
 static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
@@ -54,6 +58,42 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The interval for one the title asked for under a cap of `rate` frames a second: never shorter
+/// than the cap's own frame. The title counts in whole refreshes of the display, so on the 60 Hz
+/// one it is given a cap of 40 comes out as one refresh, 16.7 ms (it takes three of a 120 Hz
+/// one's). The least step of its game clock is still 1/40 s, so its frames must not come faster.
+fn floor(asked: Duration, rate: u32) -> Duration {
+    match rate {
+        0 | 1000.. => asked,
+        r => asked.max(Duration::from_micros(1_000_000 / u64::from(r))),
+    }
+}
+
+/// The title's frame-rate cap, as its settings are applied; a clock that runs takes it at once.
+pub fn set_rate(rate: u32) {
+    if RATE.swap(rate, Ordering::Relaxed) == rate {
+        return;
+    }
+    let asked = clock().as_ref().map(|c| c.asked);
+    if let Some(asked) = asked {
+        restart(asked);
+    }
+}
+
+/// The cap in frames a second, for the log (0: not told yet).
+pub(crate) fn cap() -> u32 {
+    RATE.load(Ordering::Relaxed)
+}
+
+/// Starts the clock anew at the interval for `asked`, after the last tick handed out.
+fn restart(asked: Duration) {
+    let rate = RATE.load(Ordering::Relaxed);
+    let interval = floor(asked, rate);
+    tracing::info!(?interval, ?asked, cap = rate, "frame interval: asked by the title");
+    let first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
+    *clock() = Some(Clock { start: Instant::now(), interval, asked, first });
+}
+
 /// Device method: a frame every `length` microseconds. The period is how
 /// many intervals a frame may take to reach the display (pipeline depth),
 /// not part of the rate.
@@ -64,21 +104,9 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = match length {
+    restart(match length {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
-    };
-    tracing::info!(?interval, "frame interval: asked by the title");
-    // A new interval starts from now, after the last tick handed out.
-    let first = LAST
-        .iter()
-        .map(|t| t.load(Ordering::Relaxed))
-        .max()
-        .unwrap_or(0);
-    *clock() = Some(Clock {
-        start: Instant::now(),
-        interval,
-        first,
     });
     S_OK
 }
@@ -119,7 +147,8 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
-        interval: SIXTIETH,
+        interval: floor(SIXTIETH, RATE.load(Ordering::Relaxed)),
+        asked: SIXTIETH,
         first: 0,
     });
     let elapsed = c.start.elapsed().as_nanos();
@@ -208,6 +237,8 @@ pub(crate) extern "system" fn wait(
         // The title's frame as it begins one: the origin event's new token.
         larp_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
+        #[cfg(not(feature = "diagnostics"))]
+        crate::draw::heap_ahead();
         crate::stall::start();
         crate::reflex::submit_begin();
         if !token.is_null() {
@@ -242,4 +273,22 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cap_the_display_cannot_divide_is_kept() {
+        let sixtieth = Duration::from_micros(16_667);
+        let two = Duration::from_micros(33_333);
+        assert_eq!(floor(sixtieth, 40), Duration::from_micros(25_000));
+        // What the title gets right itself stays as it asked.
+        assert_eq!(floor(sixtieth, 60), sixtieth);
+        assert_eq!(floor(two, 30), two);
+        // No cap known, or none.
+        assert_eq!(floor(sixtieth, 0), sixtieth);
+        assert_eq!(floor(sixtieth, 1000), sixtieth);
+    }
 }

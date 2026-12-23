@@ -95,6 +95,8 @@ struct State {
     leases: u32,
     /// One of those lists is recording.
     recording: bool,
+    /// A list recorded from it had no memory: no more lists until its reset.
+    spoiled: bool,
     /// In a thread's allocators for the frame ([`Taken`]): lists may still
     /// be opened on it.
     taken: bool,
@@ -105,6 +107,7 @@ struct State {
 impl Drop for Pooled {
     fn drop(&mut self) {
         COUNTS[ALIVE].fetch_sub(1, Relaxed);
+        COPIES.fetch_sub(u64::from(self.kind == COPY), Relaxed);
         crate::listguard::gone(&self.allocator);
     }
 }
@@ -124,13 +127,22 @@ impl Lease {
             lock(&self.pooled).recording = false;
         }
     }
+
+    /// The list did not close for want of memory: the allocator takes no
+    /// other list before its reset.
+    pub(crate) fn spoiled(&self) {
+        lock(&self.pooled).spoiled = true;
+        self.closed();
+    }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
         let mut state = lock(&self.pooled);
         if *self.recording.get_mut() {
+            // (Not closed: its list may have had no memory.)
             state.recording = false;
+            state.spoiled = true;
         }
         state.leases -= 1;
         if state.leases == 0 && !state.taken {
@@ -154,8 +166,13 @@ fn free(pooled: Arc<Pooled>) {
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
     if let Err(e) = unsafe { crate::listguard::reset(&pooled.allocator) } {
+        // Short of memory it is let go instead; another is made when needed.
+        if crate::shortmem::for_want_of_memory(&e) {
+            return;
+        }
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
+    lock(&pooled).spoiled = false;
     COUNTS[RESET].fetch_add(1, Relaxed);
     let kind = pooled.kind;
     home.push(kind, pooled, &FREE_COUNT);
@@ -271,7 +288,15 @@ thread_local! {
 /// gave.
 fn open_with<T>(
     kind: usize,
-    with: impl FnOnce(&ID3D12CommandAllocator) -> windows::core::Result<T>,
+    mut with: impl FnMut(&ID3D12CommandAllocator) -> windows::core::Result<T>,
+) -> windows::core::Result<(Lease, T)> {
+    // (No list, no frame: asked again where there was no memory for it.)
+    crate::shortmem::repeated("a command list to record into", || open_once(kind, &mut with))
+}
+
+fn open_once<T>(
+    kind: usize,
+    with: &mut impl FnMut(&ID3D12CommandAllocator) -> windows::core::Result<T>,
 ) -> windows::core::Result<(Lease, T)> {
     let frame = crate::queue::presented();
     let pooled = TAKEN
@@ -308,7 +333,7 @@ fn open_with<T>(
 /// Claims `pooled` for a list to record on, if none is recording on it.
 fn claim(pooled: &Pooled, frame: u64) -> bool {
     let mut state = lock(pooled);
-    if state.recording {
+    if state.recording || state.spoiled {
         return false;
     }
     state.recording = true;
@@ -334,6 +359,7 @@ fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> wind
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);
+            COPIES.fetch_add(u64::from(kind == COPY), Relaxed);
             Arc::new(Pooled {
                 allocator,
                 kind,
@@ -374,8 +400,11 @@ pub(crate) fn create(kind: usize, device: &ID3D12Device) -> windows::core::Resul
 /// A new list of `kind`, closed, on no allocator ([`open`] opens it).
 pub(crate) fn closed_list(kind: usize, device: &ID3D12Device) -> windows::core::Result<ID3D12GraphicsCommandList> {
     use windows::core::Interface;
+    let device = device.cast::<ID3D12Device4>()?;
     // SAFETY: plain object creation.
-    unsafe { device.cast::<ID3D12Device4>()?.CreateCommandList1(0, KINDS[kind], D3D12_COMMAND_LIST_FLAG_NONE) }
+    crate::shortmem::repeated("a command list", || unsafe {
+        device.CreateCommandList1(0, KINDS[kind], D3D12_COMMAND_LIST_FLAG_NONE)
+    })
 }
 
 const USED: usize = 0;
@@ -388,6 +417,16 @@ const ALIVE: usize = 4;
 /// host lists a submission did not send as they held nothing
 /// ([`skipped`]); and allocators alive.
 static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Of [`ALIVE`], the copy queue's.
+static COPIES: AtomicU64 = AtomicU64::new(0);
+
+/// Allocators alive, the copy queue's of them, and those reset and free: for
+/// the card's memory line (`crate::hostmem`). What each holds the host does
+/// not say.
+pub(crate) fn alive() -> [u64; 3] {
+    [COUNTS[ALIVE].load(Relaxed), COPIES.load(Relaxed), FREE_COUNT.load(Relaxed) as u64]
+}
 
 /// A submission did not send a host list: it was given back with nothing
 /// recorded since (a title list submitted again with no reset).

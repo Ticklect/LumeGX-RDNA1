@@ -37,8 +37,11 @@ impl Counts {
 
     /// Adds the counts to the totals and starts again from none: at the
     /// list's close, so a presented frame's lists are all in the totals.
-    pub(crate) fn settle(&self) {
+    /// Whether it drew or dispatched.
+    pub(crate) fn settle(&self) -> bool {
+        let works = self.0[0].load(Relaxed) + self.0[1].load(Relaxed) != 0;
         self.settle_in([&DRAWN, &DISPATCHED, &DROPPED]);
+        works
     }
 
     fn settle_in(&self, totals: [&AtomicU64; 3]) {

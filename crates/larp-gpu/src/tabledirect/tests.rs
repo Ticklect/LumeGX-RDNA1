@@ -372,6 +372,8 @@ struct Mock {
     /// its slot; the count of locks opened the list's work stands under.
     resolved: (bool, u8),
     verify_ok: bool,
+    /// Whether the entry looked at again needs no work of a list.
+    settled: bool,
     opened: u64,
 }
 
@@ -392,6 +394,7 @@ impl Mock {
             read_of: Vec::new(),
             resolved: (true, UNTIL_COUNTS),
             verify_ok: true,
+            settled: false,
             opened: 0,
         }
     }
@@ -406,10 +409,10 @@ impl Work for Mock {
         self.spans.hold(span)
     }
     fn fed(&mut self, _: u64, _: u32, _: bool) {}
-    fn verify(&mut self, entry: u32, _: u32, record: Option<&[u64; 4]>) -> bool {
+    fn verify(&mut self, entry: u32, _: u32, record: Option<&[u64; 4]>) -> Option<bool> {
         self.looks += 1;
         self.records.push((entry & tablefill::INDEX, record.copied()));
-        self.verify_ok
+        self.verify_ok.then_some(!self.settled)
     }
     fn resolve(&mut self, entry: u32, _: bool, record: Option<&[u64; 4]>) -> Option<(u32, bool, u8)> {
         self.resolves += 1;
@@ -673,6 +676,58 @@ fn a_second_bind_of_a_published_list_with_its_group_done_calls_no_resolver() {
     m.list.id = 2;
     bind(&mut m, &p, &mut d, key(&p, 2), (0, 0, 0), reading, &mut scratch).unwrap();
     assert_eq!((m.looks, m.resolves), (2, 2));
+}
+
+#[test]
+fn a_transient_table_s_settled_entry_is_no_member_and_is_asked_about_at_no_bind() {
+    let spans = test_spans(16, 16);
+    let mut m = Mock::new(spans, true);
+    // (As a use with no lasting answer was: read at every bind.)
+    m.answer = None;
+    let reading = Reading { bits: &ALL, writes: &[0], picks: &[] };
+    let p = transient(spans);
+    let (mut d, mut scratch) = (Duties::default(), Scratch::default());
+    m.settled = true;
+    for _ in 0..3 {
+        bind(&mut m, &p, &mut d, key(&p, 1), (0, 0, 0), reading, &mut scratch).unwrap();
+    }
+    assert_eq!((m.looks, reads_of(&m, 2, 0)), (1, 0));
+    assert!(d.entry(2).is_none());
+    // The table bound again after a view there moved: published again, another list, whose
+    // entry is looked at once more and now asks something of the list.
+    let mut q = transient(spans);
+    q.parts.verify[0].1 = 55;
+    m.settled = false;
+    let mut d = Duties::default();
+    for _ in 0..3 {
+        bind(&mut m, &q, &mut d, key(&q, 1), (0, 0, 0), reading, &mut scratch).unwrap();
+    }
+    assert_eq!((m.looks, reads_of(&m, 2, 0)), (2, 3));
+    // A slot found moved at the look is resolved by the list, settled before or not.
+    (m.verify_ok, m.settled) = (false, true);
+    let p = transient(spans);
+    let (mut d, resolves) = (Duties::default(), m.resolves);
+    let at = bind(&mut m, &p, &mut d, key(&p, 1), (0, 0, 0), reading, &mut scratch).unwrap();
+    assert_eq!(m.resolves - resolves, 2);
+    assert_eq!(spans.words_from(at, 4)[2], 900);
+    assert!(d.entry(2).is_some());
+}
+
+#[test]
+fn a_shared_group_marks_its_settled_entry_once_for_the_list() {
+    let spans = test_spans(16, 16);
+    let p = mixed(spans);
+    let mut m = Mock::new(spans, true);
+    m.settled = true;
+    let reading = Reading { bits: &ALL, writes: &[0], picks: &[] };
+    let (mut d, mut scratch) = (Duties::default(), Scratch::default());
+    let idle = local(C::AsksIdle);
+    for _ in 0..3 {
+        bind(&mut m, &p, &mut d, key(&p, 1), (0, 0, 0), reading, &mut scratch).unwrap();
+    }
+    // (Its member stays in the group: with no entry of the list's it would be named by every ask.)
+    assert_eq!(reads_of(&m, 2, 0), 1);
+    assert_eq!(local(C::AsksIdle) - idle, 2);
 }
 
 #[test]
@@ -959,4 +1014,118 @@ fn a_list_s_own_exception_is_read_again_when_what_it_stood_under_moves() {
         assert_eq!(again(persistent, FOR_THE_LIST, &|m| m.live = 2), 1);
         assert_eq!(again(persistent, FOR_THE_LIST, &|m| m.list.id = 3), 1);
     }
+}
+
+/// A [`Mock`] whose looks and reads are the staged views' own, for the benchmark below: a look
+/// is `published`'s, a read `read_entry`'s way to a view whose use has no lasting answer.
+/// `settles`: whether what the slot's word says of its view's uses is taken.
+struct Staged<'a> {
+    m: Mock,
+    live: &'a crate::descriptor::stage::Live,
+    records: &'a [crate::descriptor::Record],
+    settles: bool,
+}
+
+impl Work for Staged<'_> {
+    fn hold(&mut self, _: &Span) -> bool {
+        true
+    }
+    fn fed(&mut self, _: u64, _: u32, _: bool) {}
+    fn verify(&mut self, entry: u32, word: u32, _: Option<&[u64; 4]>) -> Option<bool> {
+        let r = &self.records[(entry & tablefill::INDEX) as usize];
+        crate::descriptor::stage::published(r, self.live, 1).filter(|s| s.index == word).map(|s| !(self.settles && s.settled))
+    }
+    fn resolve(&mut self, entry: u32, read: bool, record: Option<&[u64; 4]>) -> Option<(u32, bool, u8)> {
+        self.m.resolve(entry, read, record)
+    }
+    fn copy(&mut self, words: &[u32]) -> Option<u32> {
+        self.m.copy(words)
+    }
+    fn read(&mut self, entry: u32, word: u32, _: Option<&[u64; 4]>) -> Option<u8> {
+        use crate::descriptor::stage;
+        let r = &self.records[(entry & tablefill::INDEX) as usize];
+        let q = stage::quick(r).filter(|q| q.index == word)?;
+        std::hint::black_box(q.texture);
+        let taken = stage::find(r, self.live).filter(|t| t.index() == word)?;
+        std::hint::black_box(taken.texture().is_some());
+        std::hint::black_box(crate::descriptor::stage::of_nothing(taken.view()));
+        None
+    }
+    fn groups(&self) -> bool {
+        true
+    }
+    fn ask(&mut self, group: &crate::access::AccessGroup, reads: &[u64], writes: &[u64], picks: &[u32], todo: &mut Vec<u64>) -> u32 {
+        self.m.ask(group, reads, writes, picks, todo)
+    }
+    fn mark(&mut self, group: &crate::access::AccessGroup, k: u32, used: crate::access::Use, stands: crate::access::Stands) {
+        self.m.mark(group, k, used, stands);
+    }
+    fn local(&mut self, members: &[crate::access::LocalMember], scope: [u64; 2]) -> (crate::access::Local, bool) {
+        self.m.local(members, scope)
+    }
+    fn ask_local(&mut self, group: crate::access::Local, reads: &[u64], writes: &[u64], picks: &[u32], todo: &mut Vec<u64>) -> Option<u32> {
+        self.m.ask_local(group, reads, writes, picks, todo)
+    }
+    fn mark_local(&mut self, group: crate::access::Local, k: u32, used: crate::access::Use, stands: crate::access::Stands) {
+        self.m.mark_local(group, k, used, stands);
+    }
+    fn seed(&mut self, group: &crate::access::AccessGroup, k: u32, stands: crate::access::Stands) {
+        self.m.seed(group, k, stands);
+    }
+    fn seed_local(&mut self, group: crate::access::Local, k: u32, stands: crate::access::Stands) {
+        self.m.seed_local(group, k, stands);
+    }
+}
+
+/// What a use of a settled view costs at a bind, asked about as before and not: transient
+/// tables of three such views (each table's its own), each bound five times in its list. A lower
+/// bound for the old way: `readable`'s own steps are left out.
+#[test]
+#[ignore = "manual release benchmark, with nothing else running"]
+fn benchmark_settled_uses() {
+    use crate::descriptor::stage::{self, tests as staged};
+    const TABLES: usize = 2000;
+    const BINDS: usize = 5;
+    let place = 0x7a90_0000_0000;
+    let records: Vec<_> = (0..TABLES as u32 * 3)
+        .map(|k| {
+            let at = place + u64::from(k) * 0x1_0000;
+            let r = staged::placed_record(0x9_0000 + k, at);
+            staged::stage_placed(&r, at, 1000 + k);
+            r
+        })
+        .collect();
+    let spans = test_spans(4096, 2048);
+    let mut w = Writer::default();
+    let tables: Vec<Pub> = (0..TABLES as u32)
+        .map(|t| {
+            let words = [1000 + t * 3, 1001 + t * 3, 1002 + t * 3];
+            let verify = (0..3).map(|k| (e(k, SRV), words[k as usize])).collect();
+            let mut p = test_pub(spans, &mut w, &words, Parts { verify, bytes: vec![0], ..Parts::default() }).unwrap();
+            p.layout = 1;
+            p
+        })
+        .collect();
+    let mut live = stage::Live::default();
+    live.begin();
+    let reading = Reading { bits: &[0b111], writes: &[0], picks: &[] };
+    let mut best = [f64::MAX; 2];
+    for round in 0..40 {
+        for settles in [false, true] {
+            let mut work = Staged { m: Mock::new(spans, true), live: &live, records: &[], settles };
+            work.m.list.id = 1000 + round;
+            let (mut d, mut scratch) = (Duties::default(), Scratch::default());
+            let at = std::time::Instant::now();
+            for (t, p) in tables.iter().enumerate() {
+                work.records = &records[t * 3..t * 3 + 3];
+                for _ in 0..BINDS {
+                    bind(&mut work, p, &mut d, key(p, 1000 + round), (0, 0, 0), reading, &mut scratch).unwrap();
+                }
+            }
+            let ns = at.elapsed().as_nanos() as f64 / (TABLES * BINDS * 3) as f64;
+            best[usize::from(settles)] = best[usize::from(settles)].min(ns);
+        }
+    }
+    println!("a settled view's use, ns: asked about at every bind {:.1}, told by its slot's word {:.1}", best[0], best[1]);
+    assert!(best[1] < best[0]);
 }

@@ -179,9 +179,15 @@ fn the_scatter_on_the_card_gives_the_copies_bytes() {
         let plan = plan(&copies).unwrap();
         assert!(plan.batches > 1 && plan.table.len() > 300, "{} batches, {} runs", plan.batches, plan.table.len());
         let source_refs: Vec<&ID3D12Resource> = srcs.iter().collect();
-        let recorded = std::cell::Cell::new(false);
-        run(&|l| recorded.set(super::record(l, crate::host::started() + 1, &by_scatter, &source_refs, &plan)));
-        assert!(recorded.get(), "the scatter's pipeline or table memory could not be had");
+        let scatter = super::prepared(crate::host::started() + 1, &by_scatter, &source_refs, plan)
+            .expect("the scatter's pipeline or table memory could not be had");
+        // As the sends ahead record it (`crate::aheadlist`): into a list
+        // that is lost, and from what was kept into another.
+        let lost = host.new_list().unwrap();
+        let ahead = crate::aheadlist::AheadList::new(lost.list().clone());
+        ahead.scatter(scatter);
+        lost.close();
+        run(&|l| ahead.again(l));
         let read = |buffer: &ID3D12Resource| -> Vec<u8> {
             let back = host.read_back_buffer(Pool::Bind, size).unwrap();
             run(&|l| l.CopyBufferRegion(&back, 0, buffer, 0, size));

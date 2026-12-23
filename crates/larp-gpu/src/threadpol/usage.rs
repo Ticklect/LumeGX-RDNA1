@@ -82,6 +82,7 @@ pub(super) fn window(frames: u64) {
         let name = match r.role {
             Some(Role::TitleAudio) => "mixer",
             Some(Role::Audio) => "xma",
+            Some(Role::Opus) => "opus",
             Some(role) => role.name().strip_prefix("title ").unwrap_or(role.name()),
             None => "process",
         };
@@ -142,6 +143,7 @@ mod tests {
             base: 0,
             role: Role::Record,
             room: true,
+            seat: true,
         };
         assert!(read(Some(&entry)).is_some());
         assert!(read(None).is_some());

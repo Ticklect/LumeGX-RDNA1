@@ -298,54 +298,62 @@ fn table_memory(plan: &Plan, number: u64) -> Option<(ID3D12Resource, u64)> {
     }
 }
 
-/// Records `plan` into `list` (open, a direct list): the table goes into
-/// upload memory taken by submission `number`, `sources[i]` is source `i`,
-/// `dst` the card buffer (unordered access allowed). False, with nothing
-/// recorded, where the pipeline or the table's memory cannot be had.
-pub(crate) fn record(
-    list: &ID3D12GraphicsCommandList,
+/// What records `plan` into an open direct list, each time it is called: the
+/// table goes into upload memory taken by submission `number`, `sources[i]`
+/// is source `i`, `dst` the card buffer (unordered access allowed). `None`
+/// where the pipeline or the table's memory cannot be had.
+pub(crate) fn prepared(
     number: u64,
     dst: &ID3D12Resource,
     sources: &[&ID3D12Resource],
-    plan: &Plan,
-) -> bool {
+    plan: Plan,
+) -> Option<crate::aheadlist::Scatter> {
     if plan.dispatches.is_empty() {
-        return true;
+        return Some(Box::new(|_| ()));
     }
-    let Some(pipe) = pipe() else { return false };
-    let Some((table, offset)) = table_memory(plan, number) else { return false };
-    // SAFETY: an open list; live buffers the caller keeps until submission
-    // `number` has finished (the table: its arena, or retired above).
-    unsafe {
-        let table_at = table.GetGPUVirtualAddress() + offset;
-        list.SetComputeRootSignature(&pipe.root);
-        list.SetPipelineState(&pipe.pso);
-        list.SetComputeRootShaderResourceView(1, table_at);
-        list.SetComputeRootUnorderedAccessView(3, dst.GetGPUVirtualAddress());
-        let uav = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
-        let mut source = usize::MAX;
-        for d in &plan.dispatches {
-            if d.barrier {
-                list.ResourceBarrier(&[uav.clone()]);
-            }
-            if d.source != source {
-                source = d.source;
-                list.SetComputeRootShaderResourceView(2, sources[source].GetGPUVirtualAddress());
-            }
-            list.SetComputeRoot32BitConstants(0, 1, (&d.first as *const u32).cast(), 0);
-            list.Dispatch(d.groups, 1, 1);
-        }
-        list.ResourceBarrier(&[uav]);
-    }
+    let pipe = pipe()?;
+    let (table, offset) = table_memory(&plan, number)?;
     crate::submitwork::add(crate::submitwork::SCATTER_SENDS, 1);
     crate::submitwork::add(crate::submitwork::SCATTER_RUNS, plan.table.len() as u64);
     crate::submitwork::add(crate::submitwork::SCATTER_BYTES, plan.bytes);
     crate::submitwork::add(crate::submitwork::SCATTER_DISPATCHES, plan.dispatches.len() as u64);
-    true
+    // SAFETY: live buffers the caller keeps until submission `number` has
+    // finished (the table: its arena, or retired above).
+    let (table_at, dst_at, sources) = unsafe {
+        (
+            table.GetGPUVirtualAddress() + offset,
+            dst.GetGPUVirtualAddress(),
+            sources.iter().map(|s| s.GetGPUVirtualAddress()).collect::<Vec<u64>>(),
+        )
+    };
+    let dispatches = plan.dispatches;
+    Some(Box::new(move |list| {
+        // SAFETY: an open list; the buffers as above.
+        unsafe {
+            list.SetComputeRootSignature(&pipe.root);
+            list.SetPipelineState(&pipe.pso);
+            list.SetComputeRootShaderResourceView(1, table_at);
+            list.SetComputeRootUnorderedAccessView(3, dst_at);
+            let uav = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
+            let mut source = usize::MAX;
+            for d in &dispatches {
+                if d.barrier {
+                    list.ResourceBarrier(&[uav.clone()]);
+                }
+                if d.source != source {
+                    source = d.source;
+                    list.SetComputeRootShaderResourceView(2, sources[source]);
+                }
+                list.SetComputeRoot32BitConstants(0, 1, (&d.first as *const u32).cast(), 0);
+                list.Dispatch(d.groups, 1, 1);
+            }
+            list.ResourceBarrier(&[uav]);
+        }
+    }))
 }
 
 /// `LARP_FEED_SCATTER`, on unless `0`: the fed heap's copies of a send as one pass on
-/// the card ([`record`]); off unless `1`.
+/// the card ([`prepared`]); off unless `1`.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::perf_flags::speed_on("LARP_FEED_SCATTER"))
