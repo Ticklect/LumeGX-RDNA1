@@ -67,7 +67,7 @@ fn bytes() -> u64 {
     if halves_on() { 2 * half_bytes() } else { half_bytes() }
 }
 
-/// Split the records buffer in two halves that batches take in turn, so a batch doesn't have to
+/// Twice the records buffer, which batches share in pairs, so the second of a pair doesn't have to
 /// wait for the previous batch's draws. `LARP_MESH_HALVES=0` turns it off.
 pub(crate) fn halves_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -398,8 +398,8 @@ pub(crate) fn after_compute(list: &crate::host::HostList, r: &Records, other: Op
 /// (`crate::draw::State::flush_mesh`). Each record's groups take a place in
 /// the records' buffer the clamp gives (`crate::indirect`
 /// `mesh_records_batch_args`); a record the buffer has no room left for in
-/// its batch runs empty, which the frame report says. [`batch_now`] keeps
-/// the batches below that.
+/// its batch runs after it ([`again_now`]) or empty, which the frame report
+/// says. [`batch_now`] keeps the batches below that.
 ///
 /// 128 by default: with 32, two thirds of the batches in the city ended only because they were
 /// full. At 128 the largest batch took about 62 MB of a 128 MB half; 256 overflowed now and then.
@@ -419,12 +419,12 @@ pub(crate) fn batch_size() -> usize {
 /// [`batch_size`] for `set` asked for and halves of `half` bytes: 128, and in halves smaller than
 /// [`HALF`] half of what their size would give, so that each record has twice the room it has in a
 /// full half. The batches would shrink by themselves ([`Sizer`]), but only after one has asked for too
-/// much, and what does not fit until then is not drawn.
+/// much, and what does not fit until then is drawn late ([`again_now`]) or not at all.
 fn batch_for(set: Option<usize>, half: u64) -> usize {
     match set {
         Some(n) => n.min(1024),
         None if half >= HALF => 128,
-        None => ((half >> 21) as usize).clamp(BATCH_LEAST, 128),
+        None => ((half >> 21) as usize).clamp(BATCH_EASY, 128),
     }
 }
 
@@ -437,7 +437,8 @@ pub(crate) fn groups_asked(groups: u32) {
 }
 
 /// Whether an indirect record with groups of `record_bytes` may go into a batch: its groups past
-/// what a batch's room holds are not drawn. Alone, a record has the whole buffer, in parts.
+/// what a batch has for sure ([`batch_room`]) are not drawn, in the batch or after it
+/// ([`again_now`]). Alone, a record has the whole buffer, in parts.
 pub(crate) fn batch_holds(records: &Records, record_bytes: u32) -> bool {
     let largest = LARGEST.load(std::sync::atomic::Ordering::Relaxed);
     holds(batch_room(records), record_bytes, largest)
@@ -451,14 +452,18 @@ fn holds(room: u64, record_bytes: u32, largest: u32) -> bool {
     room >= HALF || groups * u64::from(record_bytes) <= room
 }
 
-/// The bytes of the records' buffer one batch has: a half with [`halves_on`].
+/// The bytes of the records' buffer one batch has for sure: a half with [`halves_on`]. Two batches
+/// in a row share the buffer, the second from where the first ended (`crate::draw`
+/// `State::flush_mesh`), so one may ask for more where the other leaves it.
 pub(crate) fn batch_room(records: &Records) -> u64 {
     if halves_on() { records.bytes / 2 } else { records.bytes }
 }
 
-/// The least a batch is made: past it, few records each asking for much
-/// share the room anyway.
-const BATCH_LEAST: usize = 8;
+/// The least a batch is made ahead of need. Smaller ones cost more barriers a frame, so they are
+/// made only where a batch of this many is about to ask for more than its room ([`full`]): in
+/// players' logs eight records asked for up to 187 MB of 128 (RX 5700 XT), and what did not fit was
+/// not drawn. A record alone always fits (`crate::draw` `defer_mesh`, its groups a part).
+const BATCH_EASY: usize = 8;
 /// Frames after a change before what the card says is of batches made since.
 const BATCH_SETTLES: u64 = 6;
 /// Frames in which no batch asked for much before batches grow again.
@@ -466,14 +471,33 @@ const BATCH_CALM: u64 = 90;
 
 /// The size of the batches as their room allows. How much a record asks for
 /// is known to the card alone, so the batches follow what the last ones
-/// asked for ([`asked`]): past five eighths of the room they are made
-/// smaller by halves, before one of them asks for more than there is;
-/// after [`BATCH_CALM`] frames under a quarter, larger again up to
-/// [`batch_size`]. A quarter: twice as large, they stay below the half.
+/// asked for ([`asked`]): past three eighths of the room (seven, from
+/// [`BATCH_EASY`] down) they are made smaller by halves, before one of them
+/// asks for more than there is; after [`BATCH_CALM`] frames under three
+/// sixteenths (three eighths, below [`BATCH_EASY`]), larger again up to
+/// [`batch_size`]. Twice as large, they stay below what makes them smaller.
+///
+/// Three eighths, not five as before: the card says what a batch asked for some frames late, and a
+/// scene that asks for much more at once must fit until then.
 struct Sizer {
     now: usize,
     changed: u64,
     busy: u64,
+    /// Until this frame, what a batch has no room for runs after it ([`again_now`]).
+    again: u64,
+}
+
+/// Frames for which what a batch has no room for runs after it, from the last that asked for much.
+const BATCH_AGAIN: u64 = 30;
+
+/// Whether batches of `now` records that ask for `asked` of `room` bytes are to be smaller.
+fn full(asked: u64, room: u64, now: usize) -> bool {
+    now > 1 && asked * 8 > room * if now > BATCH_EASY { 3 } else { 7 }
+}
+
+/// Whether batches of `now` records that ask for `asked` of `room` bytes are not to grow.
+fn busy(asked: u64, room: u64, now: usize) -> bool {
+    asked * 16 >= room * if now < BATCH_EASY { 6 } else { 3 }
 }
 
 impl Sizer {
@@ -481,13 +505,18 @@ impl Sizer {
     fn asked(&mut self, asked: u64, room: u64, frame: u64, most: usize) {
         self.now = self.now.min(most);
         let settled = frame >= self.changed + BATCH_SETTLES;
-        if asked * 4 >= room {
+        if busy(asked, room, self.now) {
             self.busy = frame;
         }
+        if full(asked, room, self.now) || asked > room {
+            self.again = frame + BATCH_AGAIN;
+        }
         let mut asked = asked;
-        if settled && asked * 8 > room * 5 {
-            while asked * 8 > room * 5 && self.now > BATCH_LEAST.min(most) {
-                self.now = (self.now / 2).max(BATCH_LEAST.min(most));
+        if settled && full(asked, room, self.now) {
+            while full(asked, room, self.now) {
+                // (stops at [`BATCH_EASY`] on its way down, for the other measure from there on)
+                let half = self.now / 2;
+                self.now = if self.now > BATCH_EASY { half.max(BATCH_EASY) } else { half };
                 asked /= 2;
                 self.changed = frame;
             }
@@ -498,14 +527,43 @@ impl Sizer {
     }
 }
 
-static SIZER: std::sync::Mutex<Sizer> = std::sync::Mutex::new(Sizer { now: usize::MAX, changed: 0, busy: 0 });
-/// [`Sizer::now`], for the recording threads.
+static SIZER: std::sync::Mutex<Sizer> = std::sync::Mutex::new(Sizer { now: usize::MAX, changed: 0, busy: 0, again: 0 });
+/// [`Sizer::now`] and [`Sizer::again`], for the recording threads.
 static BATCH_NOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+static AGAIN_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether what a batch has no room for in the records' buffer runs after it, an execution at a
+/// time, each with the whole buffer (`LARP_MESH_RECORDS_AGAIN`: `1`, the default, while batches
+/// ask for much of their room; `2`, always; `0`, never: it is not drawn).
+///
+/// Not always, for which ones are left out is known to the card alone: every execution of the
+/// batch is recorded twice, with two barriers between, and those cost the card the same with
+/// nothing to do (1.15 us an execution on an RX 5700 XT, some 3,500 of them a frame in the street;
+/// predication skips no barrier, and made the empty executions no cheaper).
+pub(crate) fn again_now() -> bool {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    let mode = *MODE.get_or_init(|| {
+        let mode = std::env::var("LARP_MESH_RECORDS_AGAIN").ok().and_then(|v| v.trim().parse::<u8>().ok()).map_or(1, |m| m.min(2));
+        tracing::info!(mode, "mesh records: what a batch has no room for runs after it (LARP_MESH_RECORDS_AGAIN; 1: while batches ask for much)");
+        mode
+    });
+    match mode {
+        0 => false,
+        1 => crate::frame::current() < AGAIN_UNTIL.load(std::sync::atomic::Ordering::Relaxed),
+        _ => true,
+    }
+}
 
 /// The most executions gathered into a batch now: [`batch_size`], or fewer
 /// while batches ask for much of their room.
 pub(crate) fn batch_now() -> usize {
     batch_size().min(BATCH_NOW.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// [`again_now`] on or off, until a batch's figures are read again.
+#[cfg(test)]
+pub(crate) fn set_again_for_test(on: bool) {
+    AGAIN_UNTIL.store(if on { u64::MAX } else { 0 }, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The most a batch of a list's last run asked for, in bytes (0: it had none).
@@ -517,6 +575,7 @@ pub(crate) fn asked(bytes: u64) {
     let mut sizer = SIZER.lock().unwrap_or_else(|e| e.into_inner());
     sizer.asked(bytes, batch_room(records), crate::frame::current(), batch_size());
     BATCH_NOW.store(sizer.now, std::sync::atomic::Ordering::Relaxed);
+    AGAIN_UNTIL.store(sizer.again, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The command signature of a batched record's compute pass (`draw` false:
@@ -704,31 +763,92 @@ mod tests {
 
     #[test]
     fn batches_shrink_before_their_room_ends_and_grow_back() {
-        let mut sizer = Sizer { now: usize::MAX, changed: 0, busy: 0 };
-        // The city's usual 62 MB: as they are.
-        assert_eq!(run(&mut sizer, 10..200, 62 << 20), 128);
-        // 100 MB still fits, and is made smaller already.
-        assert_eq!(run(&mut sizer, 200..210, 100 << 20), 64);
-        // It stays so, without going back and forth.
-        assert_eq!(run(&mut sizer, 210..1000, 100 << 20), 64);
+        let mut sizer = Sizer { now: usize::MAX, changed: 0, busy: 0, again: 0 };
+        // A third of the room: as they are, and nothing runs twice.
+        assert_eq!(run(&mut sizer, 10..200, 42 << 20), 128);
+        assert_eq!(sizer.again, 0);
+        // The city's usual 62 MB: smaller already, long before the room ends.
+        assert_eq!(run(&mut sizer, 200..210, 62 << 20), 64);
+        // It stays so, without going back and forth, and nothing runs twice for long.
+        assert_eq!(run(&mut sizer, 210..1000, 62 << 20), 64);
+        assert_eq!(sizer.again, 200 + BATCH_AGAIN);
         // Four times the room: small enough at once.
-        assert_eq!(run(&mut sizer, 1000..1001, 512 << 20), 16);
-        assert_eq!(run(&mut sizer, 1001..2000, 512 << 20), 16);
+        assert_eq!(run(&mut sizer, 1000..1001, 512 << 20), 8);
+        assert_eq!(run(&mut sizer, 1001..2000, 512 << 20), 8);
+        assert_eq!(sizer.again, 1000 + BATCH_AGAIN);
         // Calm again.
         assert_eq!(run(&mut sizer, 2000..2400, 40 << 20), 128);
     }
 
     #[test]
     fn what_older_batches_asked_for_does_not_shrink_them_twice() {
-        let mut sizer = Sizer { now: 128, changed: 0, busy: 0 };
+        let mut sizer = Sizer { now: 128, changed: 0, busy: 0, again: 0 };
         for frame in 100..100 + BATCH_SETTLES {
             sizer.asked(100 << 20, ROOM, frame, 128);
         }
-        assert_eq!(sizer.now, 64);
+        assert_eq!(sizer.now, 32);
         sizer.asked(u64::from(u32::MAX) << 8, ROOM, 200, 128);
-        assert_eq!(sizer.now, BATCH_LEAST);
+        assert_eq!(sizer.now, 1);
         // A smaller choice of the player's is kept.
-        sizer.asked(1, ROOM, 10_000, 4);
+        for frame in 10_000..11_000 {
+            sizer.asked(1, ROOM, frame, 4);
+        }
         assert_eq!(sizer.now, 4);
+    }
+
+    /// Eight records that ask for more than the room (187 MB of 128, a player's log): fewer a
+    /// batch, until what they ask for fits; no fewer than that takes, and more again after.
+    #[test]
+    fn eight_records_too_large_for_the_room_are_split_further() {
+        let mut sizer = Sizer { now: 8, changed: 0, busy: 0, again: 0 };
+        let mut lost_until = 0;
+        for frame in 100..2000 {
+            let asked = (187 << 20) / 8 * sizer.now as u64;
+            if asked > ROOM {
+                lost_until = frame;
+            }
+            sizer.asked(asked, ROOM, frame, 128);
+        }
+        assert_eq!((sizer.now, lost_until), (4, 100));
+        assert_eq!(run(&mut sizer, 2000..4000, 40 << 20), 128);
+    }
+
+    /// In the halves of a 4 GB card: the usual load leaves its batches of 32 as they are and runs
+    /// nothing twice; too much for a half makes them as small as it takes, and never more than 32
+    /// after.
+    #[test]
+    fn small_halves_keep_their_batches_and_shrink_as_far() {
+        let most = batch_for(None, HALF_4GB);
+        let mut sizer = Sizer { now: usize::MAX, changed: 0, busy: 0, again: 0 };
+        // (62 MB in 128 records)
+        for frame in 10..1000 {
+            sizer.asked((62 << 20) / 128 * sizer.now.min(most) as u64, HALF_4GB, frame, most);
+        }
+        assert_eq!((sizer.now, sizer.again), (32, 0));
+        // (records of 23 MB: two fit)
+        for frame in 1000..2000 {
+            sizer.asked((23 << 20) * sizer.now as u64, HALF_4GB, frame, most);
+        }
+        assert_eq!(sizer.now, 2);
+        assert!(sizer.again < 2000);
+        for frame in 2000..4000 {
+            sizer.asked(1 << 20, HALF_4GB, frame, most);
+        }
+        assert_eq!(sizer.now, most);
+    }
+
+    /// A few large records that fit in the room do not cost all others their batches.
+    #[test]
+    fn large_records_that_fit_keep_batches_of_eight() {
+        let mut sizer = Sizer { now: 8, changed: 0, busy: 0, again: 0 };
+        for frame in 100..2000 {
+            sizer.asked(100 << 20, ROOM, frame, 128);
+        }
+        assert_eq!((sizer.now, sizer.again), (8, 0));
+        // Two of 70 MB side by side: apart, and no further once each has the room alone.
+        for frame in 2000..4000 {
+            sizer.asked(if sizer.now > 1 { 140 << 20 } else { 70 << 20 }, ROOM, frame, 128);
+        }
+        assert_eq!(sizer.now, 1);
     }
 }

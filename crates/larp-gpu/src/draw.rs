@@ -881,8 +881,9 @@ pub(crate) struct State {
     /// own, so no barrier stands between a part's draw and the next part's compute pass
     /// ([`State::records_place`], `crate::meshrecords::ring_on`).
     records_ring: (u64, u64),
-    /// Records buffer halves: the list, the half its last batch used, and whether that batch
-    /// waited (then the next one can skip its wait).
+    /// Pairs of batches in the records' buffer: the list, which of the pair its last batch was,
+    /// and whether that batch waited (then the next one can skip its wait, and writes from where
+    /// that one ended).
     records_halves: (u64, u8, bool),
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
@@ -7510,12 +7511,12 @@ impl State {
     /// compute pass and its draw orders it, and the draw before needs no wait. With the ring off
     /// (`LARP_MESH_RECORDS_RING=0`) every part writes at the start after a barrier, as before.
     fn records_place(&mut self, list: &HostList, buffer: &crate::meshrecords::Records, bytes: u64) -> (u64, bool) {
+        // Not a batch: the next batch has to wait.
+        self.records_halves.2 = false;
         if !crate::meshrecords::ring_on() {
             return (0, true);
         }
         let id = list.id();
-        // Not a batch: the next batch has to wait.
-        self.records_halves.2 = false;
         let (ring_list, next) = &mut self.records_ring;
         let mut wait = false;
         if *ring_list != id {
@@ -7706,8 +7707,10 @@ impl State {
         let l = &list.list();
         crate::cardzones::own(list, "layer: mesh records batch, clamps");
         lap(Step::F_PRE);
-        // Batches alternate the two halves. The previous batch's wait already covers this
-        // half, so a batch only waits every other time.
+        // Batches come in pairs. The first waits for all before it and has the buffer from its
+        // start; the second takes what the first left of it and need not wait, so a batch only
+        // waits every other time, and one that asks for more than a half fits where the other
+        // leaves it.
         let halves = crate::meshrecords::halves_on();
         let (half, wait) = if halves {
             let id = list.id();
@@ -7723,13 +7726,15 @@ impl State {
         } else {
             (0, true)
         };
-        let half_bytes = crate::meshrecords::batch_room(buffer);
-        let (start, limit) = if half == 1 { (half_bytes, buffer.bytes) } else { (0, half_bytes) };
         let places_from = usize::from(half) * crate::indirect::MOST_PLACES;
-        // Wait for earlier users of the records, then reset the place to the half's start.
+        // What finds no room runs after the batch, while that may happen. (One execution alone
+        // has the room it asks for.)
+        let again = (items.len() > 1 || !wait) && crate::meshrecords::again_now();
+        // Wait for earlier users of the records, then the place back to the buffer's start.
         crate::meshrecords::before_compute(list, buffer, wait, None);
         lap(Step::F_BARRIER0);
-        if !crate::indirect::mesh_records_batch_start(list, start) {
+        if !crate::indirect::mesh_records_batch_start(list, !wait) {
+            self.records_halves.2 = false;
             once!("mesh records: a batch could not start (no clamp), its executions dropped");
             return;
         }
@@ -7750,7 +7755,7 @@ impl State {
                 }
             })
             .collect();
-        let args = crate::indirect::mesh_batch_clamps(list, &fold, (buffer.gpu, limit));
+        let args = crate::indirect::mesh_batch_clamps(list, &fold, (buffer.gpu, buffer.bytes), again);
         drop(fold);
         lap(Step::F_A_TAIL);
         crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
@@ -7771,7 +7776,7 @@ impl State {
             let mut sigs = crate::recordshortcuts::Reuse::new(shortcuts);
             skip();
             for (k, (it, a)) in items.iter().zip(&args).enumerate() {
-                let Some((res, at)) = a else { continue };
+                let Some((res, at, _)) = a else { continue };
                 // No root argument: the place comes through the place view.
                 if let (Some(place), Some(signature), Some(gpu)) =
                     (it.place_cs, plain.0.as_ref(), crate::indirect::mesh_place(Some(places_from + k)))
@@ -7842,7 +7847,7 @@ impl State {
             let mut prev_sig = 0usize;
             let mut sigs = crate::recordshortcuts::Reuse::new(shortcuts);
             for (k, (it, a)) in items.iter().zip(&args).enumerate() {
-                let (Some((res, at)), Some((pso, rs)), Some(param)) = (a, &it.draw, it.records_vs) else {
+                let (Some((res, at, _)), Some((pso, rs)), Some(param)) = (a, &it.draw, it.records_vs) else {
                     continue;
                 };
                 if let Some(reference) = it.stencil
@@ -7905,6 +7910,16 @@ impl State {
                 prev = Some(it);
             }
         }
+        if again {
+            crate::cardzones::own(list, "layer: mesh records batch, what had no room");
+            for (k, (it, a)) in items.iter().zip(&args).enumerate() {
+                let Some((res, _, at)) = a else { continue };
+                self.run_again(list, buffer, it, (res, *at), crate::indirect::mesh_place(Some(places_from + k)), &plain);
+            }
+            // (their records are at the buffer's start: the next batch waits)
+            self.records_halves.2 = false;
+            skip();
+        }
         let dropped = args.iter().filter(|a| a.is_none()).count();
         add(Ctr::NO_CLAMP, dropped as u64);
         skip();
@@ -7934,6 +7949,76 @@ impl State {
         laps.lap(crate::census::STEP_R_FLUSH);
         if let Some(started) = timed {
             crate::list::recorded(crate::list::SITE_FLUSH, started);
+        }
+    }
+
+    /// Runs one execution of a batch after it, for the case that the records' buffer had no room
+    /// for it there (`crate::meshrecords::again_now`): its compute pass at the buffer's start,
+    /// once all before it is done with the buffer, then its draw. `args`: the clamp's second set
+    /// for it, empty if it ran in the batch; `place`: its place word, `plain`: as in the batch.
+    /// The order within the batch is lost: a blended surface among those left out is drawn over
+    /// the batch's others.
+    fn run_again(
+        &mut self,
+        list: &HostList,
+        buffer: &crate::meshrecords::Records,
+        it: &DeferredMesh,
+        (res, at): (&ID3D12Resource, u64),
+        place: Option<u64>,
+        plain: &(Option<ID3D12CommandSignature>, Option<ID3D12CommandSignature>),
+    ) {
+        use crate::indirect::{BATCH_DISPATCH_WORDS_AT, BATCH_DRAW_AT, BATCH_DRAW_WORDS_AT};
+        use crate::meshrecords::batch_signature;
+        let l = &list.list();
+        // The signature, where its words are, and the place's root parameter and address where
+        // the signature does not set the records' itself. As the batch's own.
+        let compute = match (it.place_cs, &plain.0, place) {
+            (Some(param), Some(s), Some(gpu)) => Some((s.clone(), at + BATCH_DISPATCH_WORDS_AT, Some((param, gpu)))),
+            _ => batch_signature(&it.cs.1, it.records_cs, false).map(|s| (s, at, None)),
+        };
+        let Some((signature, words, view)) = compute else { return };
+        crate::meshrecords::before_compute(list, buffer, true, None);
+        // SAFETY: an open list; the pipelines and root signatures are held by the item (and the
+        // list keeps them), the arguments are the list's scratch, and the root arguments are
+        // set under the root signature they were sent under.
+        unsafe {
+            l.SetComputeRootSignature(&it.cs.1);
+            replay_args(l, true, &it.compute_args, Some(it.records_cs), None);
+            if let Some((param, gpu)) = view {
+                l.SetComputeRootUnorderedAccessView(it.records_cs, buffer.gpu);
+                l.SetComputeRootUnorderedAccessView(param, gpu);
+            }
+            if let Some((param, dword)) = it.base {
+                l.SetComputeRoot32BitConstant(param, 0, dword);
+            }
+            l.SetPipelineState(&it.cs.0);
+            note_batched(list, it, "compute, again");
+            l.ExecuteIndirect(&signature, 1, res, words, None, 0);
+        }
+        let (Some((pso, rs)), Some(records_vs)) = (&it.draw, it.records_vs) else { return };
+        let draw = match (it.place_cs.and(it.place_vs), &plain.1, place) {
+            (Some(param), Some(s), Some(gpu)) => Some((s.clone(), at + BATCH_DRAW_WORDS_AT, Some((param, gpu)))),
+            _ => batch_signature(rs, records_vs, true).map(|s| (s, at + BATCH_DRAW_AT, None)),
+        };
+        let Some((signature, words, view)) = draw else { return };
+        crate::meshrecords::after_compute(list, buffer, None);
+        if let Some(reference) = it.stencil
+            && self.stencil_batched != Some(reference)
+        {
+            crate::draw::stencil_ref(list, reference);
+            self.stencil_batched = Some(reference);
+        }
+        // SAFETY: as above.
+        unsafe {
+            l.SetGraphicsRootSignature(rs);
+            replay_args(l, false, &it.graphics_args, Some(records_vs), None);
+            if let Some((param, gpu)) = view {
+                l.SetGraphicsRootUnorderedAccessView(records_vs, buffer.gpu);
+                l.SetGraphicsRootUnorderedAccessView(param, gpu);
+            }
+            l.SetPipelineState(pso);
+            note_batched(list, it, "draw, again");
+            l.ExecuteIndirect(&signature, 1, res, words, None, 0);
         }
     }
 
@@ -10897,6 +10982,8 @@ fn entry_kind(entry: u32) -> ResourceType {
 
 pub(crate) mod published;
 mod direct;
+#[cfg(test)]
+mod again_tests;
 
 /// The word of the table entry at `handle` if its record carries bytes of
 /// the fed heap (`crate::descriptor::stage::carried_bytes`): their place in

@@ -45,6 +45,12 @@ Fixes on top of 1.0.12, most of them for faults from players' logs: textures cut
 #### Fixed
 - **Blotches of light in shade no longer flicker with *Global illumination quality* at low** on cards without ray tracing. Low gave the light two sample points in each 32 x 32 pixels where medium and high have four, so surfaces beside one another took turns being without one. It now has the medium's; its other savings stay (`LARP_GI_LOW_TITLE=1`: as before). Seen in play on an RX 5700 XT: the flicker is gone at low.
 
+### Game
+
+#### Fixed
+- **Objects no longer stay missing in crowded scenes on cards without mesh shaders** (RX 5000 and older). What the game's mesh programs write goes into a buffer in batches, and the batches got smaller as the buffer filled, but never fewer than 8 objects. In four players' logs (RX 5700 XT) eight large ones asked for up to 187 MB of the 128 there are, and what did not fit was not drawn, for as long as the view stayed. The batches now get as small as it takes, and only where they would not fit. Not seen in its own case yet.
+- **Nor for the first frames of a sudden jump in detail**, before the batches have got smaller, in three ways. Batches share the buffer in pairs, so one can take up to all of it where the other leaves it, at no cost. They get smaller from three eighths of their half, not five. And while they ask for much, what still finds no room is drawn right after its batch, one object at a time, in the same frame (`LARP_MESH_RECORDS_AGAIN`); that costs an RX 5700 XT about 1.15 us an object in those frames, and nothing in others. A see-through surface drawn so can come out over others of its batch. A jump past the whole buffer (256 MB for two batches) with nothing before it can still leave objects out for a few frames. Tested on an RX 5700 XT with batches of up to 500 MB made for it, not in the game yet.
+
 ## [1.0.12] - 2026-12-23
 
 Played on an RX 5700 XT with a Core i5-10600K and run on a Radeon AI PRO R9700. Many of the fixes below are for faults from players' logs that do not happen on our PCs, or for cards we do not have: "not seen in its own case yet" says that the version runs with the fix, and that nobody has met the fault with it to confirm that it is gone.
