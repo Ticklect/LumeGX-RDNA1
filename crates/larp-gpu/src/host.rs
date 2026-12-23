@@ -2706,7 +2706,7 @@ unsafe fn pick_host_device() -> windows::core::Result<(ID3D12Device, Option<Host
                             error = %e,
                             "host device: skipping adapter without enhanced barriers"
                         );
-                        crate::nodevice::refused(&name, &e);
+                        crate::nodevice::refused(&name, vendor, desc.as_ref().map_or(0, |d| d.DeviceId), &e);
                         last_err = Some(e);
                     }
                 },
@@ -2718,7 +2718,7 @@ unsafe fn pick_host_device() -> windows::core::Result<(ID3D12Device, Option<Host
                         error = %e,
                         "host device: skipping adapter (D3D12CreateDevice failed)"
                     );
-                    crate::nodevice::refused(&name, &e);
+                    crate::nodevice::refused(&name, vendor, desc.as_ref().map_or(0, |d| d.DeviceId), &e);
                     last_err = Some(e);
                 }
             }

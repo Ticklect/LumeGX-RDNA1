@@ -5,6 +5,7 @@
 
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET};
 
@@ -13,11 +14,16 @@ const OURS: &str = r"bin\D3D12\D3D12Core.dll";
 
 /// The cards the choice of a host device refused, and why ([`refused`]).
 static REFUSED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+/// Whether one of them is an AMD card that can run it: its driver is what lacks.
+static CAN: AtomicBool = AtomicBool::new(false);
 /// What ended the making of the host device ([`failed`]).
 static FAILED: Mutex<Option<String>> = Mutex::new(None);
 
-/// Notes that the card `name` is not the host device, for `error`.
-pub(crate) fn refused(name: &str, error: &windows::core::Error) {
+/// Notes that the card `name` (PCI ids `vendor`, `device`) is not the host device, for `error`.
+pub(crate) fn refused(name: &str, vendor: u32, device: u32, error: &windows::core::Error) {
+    if vendor == 0x1002 && crate::amdgen::generation(device).is_some() {
+        CAN.store(true, Ordering::Relaxed);
+    }
     REFUSED.lock().unwrap_or_else(|e| e.into_inner()).push((name.trim().to_owned(), reason(error)));
 }
 
@@ -48,10 +54,10 @@ pub fn no_device() -> Option<String> {
     }
     let refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let failed = FAILED.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    Some(words(&refused, failed.as_deref(), &runtime()))
+    Some(words(&refused, failed.as_deref(), &runtime(), CAN.load(Ordering::Relaxed)))
 }
 
-fn words(refused: &[(String, String)], failed: Option<&str>, runtime: &str) -> String {
+fn words(refused: &[(String, String)], failed: Option<&str>, runtime: &str, can: bool) -> String {
     let mut cards: Vec<String> = Vec::new();
     for (name, why) in refused {
         let card = format!("{name}: {why}");
@@ -66,7 +72,11 @@ fn words(refused: &[(String, String)], failed: Option<&str>, runtime: &str) -> S
     }
     // With the packaged runtime in use the lack is the card's or its driver's.
     let old = runtime.ends_with(OURS) && cards.iter().any(|c| c.ends_with("enhanced barriers"));
-    let old = if old { ". Older cards (Radeon RX 400/500) cannot run it; for a newer one, update its driver" } else { "" };
+    let old = match (old, can) {
+        (true, true) => ". This card can run it: update its driver (AMD Software: Adrenalin Edition)",
+        (true, false) => ". Radeon RX 5000 and newer can run it, RX 400/500 cannot; for a newer card, update its driver",
+        _ => "",
+    };
     format!("LumeGX cannot use this PC's graphics. {}. {runtime}{old}", cards.join("; "))
 }
 
@@ -157,7 +167,7 @@ mod tests {
         let cards = [("AMD Radeon(TM) RX 5600M Series".to_owned(), why.clone()), ("AMD Radeon(TM) Graphics".to_owned(), why.clone())];
         let system = Path::new(r"C:\WINDOWS\SYSTEM32\D3D12Core.dll");
         let runtime = runtime_words(Some((system, "10.0.19041.1".into())), Path::new(PACKAGED), None);
-        let line = words(&cards, Some(&why), &runtime);
+        let line = words(&cards, Some(&why), &runtime, true);
         assert_eq!(
             line,
             "LumeGX cannot use this PC's graphics. AMD Radeon(TM) RX 5600M Series: no D3D12 enhanced barriers; AMD \
@@ -179,7 +189,7 @@ mod tests {
         let ours = Some((Path::new(r"c:\users\SOMEONE\LumeGX\bin\d3d12\D3D12Core.dll"), "1.620.2.0".to_owned()));
         let runtime = runtime_words(ours, Path::new(PACKAGED), Some("1.620.2.0".into()));
         assert_eq!(runtime, r"D3D12 runtime: 1.620.2.0, bin\D3D12\D3D12Core.dll");
-        assert!(words(&[], Some(&made), &runtime).contains("no graphics card with D3D12 was found: no D3D12 device"));
+        assert!(words(&[], Some(&made), &runtime, false).contains("no graphics card with D3D12 was found: no D3D12 device"));
         let unused = runtime_words(None, Path::new(PACKAGED), Some("1.620.2.0".into()));
         assert!(unused.contains("none loaded") && unused.contains("not used"));
         assert!(!unused.contains("someone"));
@@ -189,8 +199,12 @@ mod tests {
     fn an_old_card_with_the_packaged_runtime_is_told_so() {
         let ours = Some((Path::new(PACKAGED), "1.620.2.0".to_owned()));
         let runtime = runtime_words(ours, Path::new(PACKAGED), Some("1.620.2.0".into()));
-        let line = words(&[("Radeon RX 590 Series".into(), "no D3D12 enhanced barriers".into())], None, &runtime);
-        assert!(line.ends_with("Older cards (Radeon RX 400/500) cannot run it; for a newer one, update its driver"), "{line}");
+        let line = words(&[("Radeon RX 590 Series".into(), "no D3D12 enhanced barriers".into())], None, &runtime, false);
+        assert!(line.ends_with("Radeon RX 5000 and newer can run it, RX 400/500 cannot; for a newer card, update its driver"), "{line}");
+        assert!(line.len() + 7 <= 300, "{}", line.len());
+        // One of a generation that has them: its driver is too old.
+        let line = words(&[("AMD Radeon RX 5700 XT".into(), "no D3D12 enhanced barriers".into())], None, &runtime, true);
+        assert!(line.ends_with("This card can run it: update its driver (AMD Software: Adrenalin Edition)"), "{line}");
         assert!(line.len() + 7 <= 300, "{}", line.len());
     }
 
