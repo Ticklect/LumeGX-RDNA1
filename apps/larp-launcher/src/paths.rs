@@ -776,39 +776,81 @@ mod tests {
 
     #[test]
     fn the_launchers_own_larp_helpers_are_not_the_game() {
-        if game_running() {
-            return; // A real game runs on this PC: nothing here can be told apart.
+        use std::sync::atomic::Ordering::SeqCst;
+        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+        const FIXTURE: &str = "LUMEGX_TEST_HELPER_BARRIER";
+        const TEST: &str = "paths::tests::the_launchers_own_larp_helpers_are_not_the_game";
+        if let Some(dir) = std::env::var_os(FIXTURE) {
+            // Child mode: signal our exact PID, then remain alive until the parent releases us.
+            // A failed/panicking parent cannot leave this fixture running indefinitely.
+            let dir = Path::new(&dir);
+            std::fs::write(dir.join("ready"), std::process::id().to_string()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !dir.join("release").exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            return;
         }
-        let dir = std::env::temp_dir().join(format!("larp-helper-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        // A stand-in named larp.exe that waits about two seconds.
+        if game_running() {
+            return; // This assertion is global; leave a real game untouched.
+        }
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-helper-{}-{unique}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
         let exe = dir.join("larp.exe");
-        std::fs::copy(r"C:\Windows\System32\cmd.exe", &exe).unwrap();
-        let wait = ["/c", "ping -n 3 127.0.0.1 >nul"];
-        let helper = {
-            let exe = exe.clone();
-            std::thread::spawn(move || helper_output(std::process::Command::new(&exe).args(wait)).unwrap())
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        let command = || {
+            let mut c = std::process::Command::new(&exe);
+            c.args(["--exact", TEST]).env(FIXTURE, &dir);
+            c
         };
-        std::thread::sleep(std::time::Duration::from_millis(700));
-        // Seen in the process list as a larp.exe (what the old check went by), yet not the game.
-        // A larp.exe started otherwise is not tried here: it would be the game for the other
-        // tests running at the same time.
-        let seen = HELPERS.lock().unwrap().clone();
-        assert!(seen.iter().any(|id| larp_processes().iter().any(|(p, _)| p == id)));
-        assert!(!game_running(), "a helper counted as the game");
-        assert!(helper.join().unwrap().status.success());
-        assert!(!HELPERS.lock().unwrap().iter().any(|id| seen.contains(id)));
-        // The gap between a helper's start and its id listed: a larp.exe of the launcher's own is
-        // that helper. Ended before the gap closes, so no other test meets it as a game.
-        STARTING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let mut early = std::process::Command::new(&exe).args(wait).spawn().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        let mut cmd = command();
+        let helper = std::thread::spawn(move || helper_output(&mut cmd));
+        // Do not guess that a two-second ping is still alive after a fixed sleep.
+        // Require this exact PID in both the launcher's registry and the real ToolHelp snapshot.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let listed = loop {
+            let id = std::fs::read_to_string(dir.join("ready")).ok().and_then(|s| s.parse::<u32>().ok());
+            if let Some(id) = id
+                && HELPERS.lock().unwrap().contains(&id)
+                && larp_processes().contains(&(id, std::process::id()))
+            {
+                break Some(id);
+            }
+            if helper.is_finished() || Instant::now() >= deadline { break None; }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let counted_as_game = game_running();
+        std::fs::write(dir.join("release"), b"").unwrap();
+        let output = helper.join().unwrap().unwrap();
+        assert!(output.status.success(), "helper failed: {}", String::from_utf8_lossy(&output.stderr));
+        let id = listed.expect("live fixture PID not present in both HELPERS and ToolHelp");
+        assert!(!counted_as_game, "a registered helper counted as the game");
+        assert!(!HELPERS.lock().unwrap().contains(&id), "completed helper remained registered");
+
+        // Check the startup gap while an independently spawned, unregistered fixture is live.
+        std::fs::remove_file(dir.join("ready")).unwrap();
+        std::fs::remove_file(dir.join("release")).unwrap();
+        struct Starting;
+        impl Drop for Starting {
+            fn drop(&mut self) { STARTING.fetch_sub(1, SeqCst); }
+        }
+        STARTING.fetch_add(1, SeqCst);
+        let guard = Starting;
+        let mut early = command().spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let found = loop {
+            if larp_processes().contains(&(early.id(), std::process::id())) { break true; }
+            if early.try_wait().unwrap().is_some() || Instant::now() >= deadline { break false; }
+            std::thread::sleep(Duration::from_millis(20));
+        };
         let in_gap = game_running();
-        let _ = early.kill();
-        let _ = early.wait();
-        STARTING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        assert!(!in_gap, "a helper not yet listed counted as the game");
+        std::fs::write(dir.join("release"), b"").unwrap();
+        let status = early.wait().unwrap();
+        drop(guard);
         let _ = std::fs::remove_dir_all(&dir);
+        assert!(found && status.success(), "startup-gap fixture not observed alive");
+        assert!(!in_gap, "a helper not yet registered counted as the game");
     }
 
     #[test]
