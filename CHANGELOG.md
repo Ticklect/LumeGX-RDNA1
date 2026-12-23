@@ -17,6 +17,13 @@ Six fixes on top of 1.0.12, for faults from players' logs that do not happen on 
 - **The automatic streaming budget of 6 GB cards is 2500 MB, not 2000.** At 2000 the game's loads waited for more than two seconds on five of six PCs whose logs we have. The card has to hold up to 500 MB more for it: if it stutters, a lighter upscaler mode or a lower texture detail takes load off it. Less than 2500 is not advised (`LARP_STREAM_BUDGET`). A budget you chose stays as it is. Not seen in its own case yet.
 - **A high *Texture memory* no longer keeps the game's objects waiting.** With a value set by hand over what the streaming budget has for textures, textures went on taking levels while models, clothes and maps waited for a full memory: over two minutes in a player's log. While something waits, the value now counts as the textures' share of the budget, or less where the wait is longer than a second, and it comes back once nothing has waited for some seconds (`LARP_TEXTURE_LIMIT`). Not seen in its own case yet.
 
+### Launcher and `F10` menu
+
+#### Fixed
+- **A reset now puts every option back.** The launcher's **Default options** left what was set only in the `F10` menu as it was (lighting, shadows, reflections), and draw distance, people and traffic. It now sets the game's `settings.ini` and `menu_style.ini` aside (they stay beside the new ones as `.oldN.ini`), and its question says what goes back and what stays: the game folder, the language, saves and keys. It asks to close a running game first, and says so when a file cannot be reset.
+- **Restore built-in defaults in the `F10` menu gives the launcher's defaults** (FSR Balanced, sharpening 0.2, 60 FPS) and is kept: the launcher no longer brings back its older console, streaming budget, window, button icons, input or performance panel at the next start. The menu says when a file could not be written.
+- **Reset all in a tab of the `F10` menu also resets the rows taken at the next start** (mouse, controller, memory, panels), which it left out. Mouse sensitivity put back there no longer returns with the next key or profile saved, and it and the streaming budget can be changed there when the launcher starts the game.
+
 ## [1.0.12] - 2026-12-23
 
 Played on an RX 5700 XT with a Core i5-10600K and run on a Radeon AI PRO R9700. Many of the fixes below are for faults from players' logs that do not happen on our PCs, or for cards we do not have: "not seen in its own case yet" says that the version runs with the fix, and that nobody has met the fault with it to confirm that it is gone.

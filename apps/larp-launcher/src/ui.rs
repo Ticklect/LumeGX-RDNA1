@@ -712,11 +712,16 @@ impl App {
             Then::CheckLeave(hash) => self.s.set("check_seen", &hash),
             Then::CheckFix(reset, vars) => self.start_check_fix(reset, vars),
             Then::Reset => {
-                let dir = self.s.get("game_dir").to_owned();
-                // What the PS5 Pro console set in the title goes back too.
-                let gone: Vec<String> = profiles::decode(self.s.get("title_options")).into_iter().map(|(k, _)| k).collect();
-                self.s.reset(&dir);
-                self.write_title_options(&gone);
+                // (Started since the question.)
+                if paths::game_running() {
+                    self.say(self.t("m_close_game"), Kind::Warning);
+                    return;
+                }
+                match play::reset(&mut self.s, self.root.layer.as_ref()) {
+                    Ok(0) => {}
+                    Ok(_) => self.say(self.t("chk_done"), Kind::Info),
+                    Err(e) => self.say(fmt(self.t("m_share_failed"), &[&e]), Kind::Warning),
+                }
             }
             Then::Relaunch => {
                 // The new one reads them.

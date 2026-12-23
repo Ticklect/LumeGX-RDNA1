@@ -6,11 +6,11 @@
 //! shader heap (read at the start, set by `larp nv-profile` as
 //! Administrator).
 
-use std::path::PathBuf;
 use std::sync::Mutex;
 
 use super::State;
 use super::menu;
+use crate::modules::gameinput::mouse;
 
 /// Where a start option is kept.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -101,30 +101,8 @@ pub(super) fn name(text: &'static str) -> &'static str {
     larp_core::i18n::lookup(text).unwrap_or(text)
 }
 
-/// The `controls.ini` the layer reads: the first of its places that is
-/// there (as `crate::modules::gameinput` looks), else one beside larp.exe.
-fn controls_path() -> PathBuf {
-    let mut places = Vec::new();
-    if let Ok(p) = std::env::var("LARP_CONTROLS_INI")
-        && !p.trim().is_empty()
-    {
-        places.push(PathBuf::from(p.trim()));
-    }
-    let exe = std::env::current_exe().ok();
-    if let Some(root) = exe.as_deref().and_then(|e| e.parent()).and_then(|p| p.parent()) {
-        places.push(root.join("controls.ini"));
-        places.push(root.join("data").join("7952987A").join("controls.ini"));
-    }
-    let beside = exe.as_deref().and_then(|e| e.parent()).map(|b| b.join("controls.ini"));
-    places.extend(beside.clone());
-    if let Ok(cwd) = std::env::current_dir() {
-        places.push(cwd.join("controls.ini"));
-    }
-    places.into_iter().find(|p| p.is_file()).or(beside).unwrap_or_else(|| PathBuf::from("controls.ini"))
-}
-
 fn controls_value(key: &str) -> Option<String> {
-    controls_value_at(&controls_path(), key)
+    controls_value_at(&mouse::controls_path(), key)
 }
 
 /// `key`'s value in the `controls.ini` at `path`, decoded as the game reads
@@ -142,7 +120,9 @@ fn controls_value_in(text: &str, key: &str) -> Option<String> {
 
 /// `key = to` in `controls.ini`, its other lines kept.
 fn set_controls_value(key: &str, to: &str) -> std::io::Result<()> {
-    set_controls_value_at(&controls_path(), key, to)
+    set_controls_value_at(&mouse::controls_path(), key, to)?;
+    mouse::line_written(key, to);
+    Ok(())
 }
 
 /// `key = to` in the `controls.ini` at `path`, decoded as the game reads it
@@ -178,23 +158,36 @@ fn set_controls_value_at(path: &std::path::Path, key: &str, to: &str) -> std::io
     std::fs::write(path, out.join("\r\n") + "\r\n")
 }
 
-/// A start option's text as kept.
+/// A start option's text as kept. Of `controls.ini`, whose lines go before
+/// the variables: its line, by either name of the sensitivity, else the variable.
 fn kept(s: &State, i: usize) -> Option<String> {
     let o = &STARTS[i];
     match o.store {
         Store::Menu => menu::value(s, o.key),
-        Store::Controls => controls_value(o.key),
+        Store::Controls => controls_value(o.key)
+            .or_else(|| (o.key == "sensitivity").then(|| controls_value("mouse_sensitivity")).flatten())
+            .or_else(|| o.first.and_then(|var| std::env::var(var).ok()).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())),
     }
+}
+
+/// Whether `kept` is the value `v`: `1.00`, as the menu's other rows write it, is `1`.
+fn is_value(v: &str, kept: &str) -> bool {
+    v == kept || v.parse::<f64>().is_ok_and(|v| kept.parse::<f64>() == Ok(v))
+}
+
+/// Whether a start option is at its default.
+pub(super) fn is_default(s: &State, i: usize) -> bool {
+    current(s, i) == 0 && unlisted(s, i).is_none()
 }
 
 /// The index of a start option's value as kept (0, the default, when not kept).
 pub(super) fn current(s: &State, i: usize) -> usize {
-    kept(s, i).and_then(|k| STARTS[i].values.iter().position(|(v, _)| *v == k)).unwrap_or(0)
+    kept(s, i).and_then(|k| STARTS[i].values.iter().position(|(v, _)| is_value(v, &k))).unwrap_or(0)
 }
 
 /// A start option's text as kept where its list has no such value (written by hand).
 pub(super) fn unlisted(s: &State, i: usize) -> Option<String> {
-    kept(s, i).filter(|k| STARTS[i].values.iter().all(|(v, _)| v != k))
+    kept(s, i).filter(|k| STARTS[i].values.iter().all(|(v, _)| !is_value(v, k)))
 }
 
 /// A start option set back to a text its list does not have ([`unlisted`]).
@@ -211,13 +204,24 @@ pub(super) fn set_unlisted(s: &mut State, i: usize, to: &str) {
     println!("settings       menu: {} at the next start -> {to}", o.key);
 }
 
-/// Whether what goes first (the environment, the command line) fixes the option.
+/// Whether what goes first (the environment, the command line) fixes the
+/// option. Nothing does one of `controls.ini`: a line there goes before the variable.
 pub(super) fn fixed(i: usize) -> bool {
     match STARTS[i].first {
-        Some(first) if first.starts_with("--") => std::env::args().any(|a| a == first || a.starts_with(&format!("{first}="))),
+        _ if STARTS[i].store == Store::Controls => false,
+        Some(first) if first.starts_with("--") => given(std::env::args(), first),
         Some(var) => std::env::var_os(var).is_some_and(|v| !v.is_empty()) && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&var),
         None => false,
     }
+}
+
+/// Whether the command line `args` gives `option` a value of its own: with
+/// `auto` (what the launcher says for its default) the menu's goes first.
+fn given(args: impl Iterator<Item = String>, option: &str) -> bool {
+    let mut args = args.skip_while(|a| a != option && !a.starts_with(&format!("{option}=")));
+    let Some(arg) = args.next() else { return false };
+    let value = arg.split_once('=').map(|(_, v)| v.to_owned()).or_else(|| args.next());
+    value.is_none_or(|v| !v.trim().eq_ignore_ascii_case("auto"))
 }
 
 /// The variables `larp run` set from the menu's file (not fixed by the user).
@@ -230,17 +234,20 @@ pub fn set_by_menu(var: &'static str) {
 
 /// A start option set to its value `to` and kept.
 pub(super) fn set(s: &mut State, i: usize, to: usize) {
+    if let Err(e) = keep(s, i, to) {
+        println!("settings       menu: {e}");
+    }
+}
+
+/// [`set`], for a caller that tells the player when the file is not written.
+pub(super) fn keep(s: &mut State, i: usize, to: usize) -> Result<(), String> {
     let o = &STARTS[i];
     let value = o.values[to].0;
-    match o.store {
-        Store::Menu => menu::set_value(s, o.key, (to != 0 && !value.is_empty()).then_some(value)),
-        Store::Controls => {
-            if let Err(e) = set_controls_value(o.key, value) {
-                println!("settings       menu: controls.ini not written ({e})");
-            }
-        }
-    }
     println!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));
+    match o.store {
+        Store::Menu => menu::keep_value(s, o.key, (to != 0 && !value.is_empty()).then_some(value)).map_err(|e| format!("menu_style.ini: {e}")),
+        Store::Controls => set_controls_value(o.key, value).map_err(|e| format!("controls.ini: {e}")),
+    }
 }
 
 // ---------------------------------------------------------------- restart
@@ -441,6 +448,41 @@ mod tests {
         assert_eq!(controls_value_in(text, "invert_y").as_deref(), Some("0"));
         assert_eq!(controls_value_in(text, "wheel_invert").as_deref(), Some("1"));
         assert_eq!(controls_value_in(text, "vehicle_auto_center"), None);
+    }
+
+    /// The launcher always names the streaming budget, `auto` for its
+    /// default, and the menu's number then counts: its row is not fixed.
+    #[test]
+    fn only_a_number_on_the_command_line_fixes_a_budget() {
+        let given = |line: &str| given(line.split(' ').map(str::to_owned), "--stream-budget");
+        assert!(!given("larp run --console series-s"));
+        assert!(!given("larp run --stream-budget auto --execute") && !given("larp run --stream-budget=AUTO"));
+        assert!(given("larp run --stream-budget 3000") && given("larp run --stream-budget=3000"));
+        assert!(is_value("1", "1.00") && !is_value("1", "1.1") && is_value("auto", "auto") && !is_value("", "auto"));
+    }
+
+    /// The first value of each is what the layer does with nothing kept.
+    #[test]
+    fn the_first_value_of_every_start_option_is_its_default() {
+        let first: Vec<(&str, &str)> = STARTS.iter().map(|o| (o.key, o.values[0].0)).collect();
+        assert_eq!(
+            first,
+            [
+                ("vehicle_auto_center", "1"),
+                ("sensitivity", "1"),
+                ("invert_y", "0"),
+                ("wheel_invert", "0"),
+                ("controls", "auto"),
+                ("prompts", "auto"),
+                ("ds_triggers", "auto"),
+                ("mfg_unlocker", "0"),
+                ("perf_overlay", "0"),
+                ("advisor", "1"),
+                ("stretch", "0"),
+                ("stream_budget", ""),
+                ("card_budget", ""),
+            ]
+        );
     }
 
     #[test]

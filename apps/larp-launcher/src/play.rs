@@ -678,6 +678,8 @@ const HELD: &[&[&str]] = &[
     &["m.controls"],
     &["m.ds_triggers"],
     &["m.perf_overlay"],
+    // When F10's built-in defaults were restored (see `sync_from_game`); never written here.
+    &["m.restored"],
     &["f.shader_notice"],
     &["f.lighting"],
 ];
@@ -789,9 +791,97 @@ fn last_wanted(s: &Settings, id: &str) -> Held {
 /// an import, which is the player's choice whatever the launcher had.
 pub fn take_from_game(s: &mut Settings, layer: Option<&Layer>) {
     if let Some(id) = crate::paths::title_id(s.get("game_dir")) {
-        s.set("game_seen", id);
+        // (The built-in defaults restored before the import are not news.)
+        let restored = layer.and_then(|l| held(l, &id).remove("m.restored"));
+        s.set("game_seen", restored.map_or(id.clone(), |at| format!("{id};m.restored={at}")));
     }
     sync_from_game(s, layer);
+}
+
+/// Every choice back to its default (but what [`crate::settings::RESET_KEEPS`] names), and with
+/// them everything F10 changed: the game's `settings.ini` and `menu_style.ini` are set aside, so
+/// that PLAY and the game write them anew. The keys in `controls.ini` stay, and the scheme they
+/// are of; the mouse's two options there are the launcher's and go back. How many files were set
+/// aside; or, with every file and choice left as it was, which one could not be and why.
+/// The game must not be running: it would write its files again.
+pub fn reset(s: &mut Settings, layer: Option<&Layer>) -> Result<usize, String> {
+    let dir = s.get("game_dir").to_owned();
+    let Some(layer) = layer else {
+        s.reset(&dir);
+        return Ok(0);
+    };
+    // The language is kept, also one chosen in F10 since.
+    sync_from_game(s, Some(layer));
+    let data = layer.home.join("data");
+    let id = crate::paths::title_id(&dir);
+    // With no game folder to tell the title by, every title's.
+    let titles: Vec<String> = match &id {
+        Some(id) => vec![id.clone()],
+        None => std::fs::read_dir(&data)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.len() == 8 && n.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect(),
+    };
+    let files: Vec<std::path::PathBuf> =
+        titles.iter().flat_map(|t| ["settings.ini", "menu_style.ini"].map(|f| data.join(t).join(f))).collect();
+    let keys = controls_ini(layer);
+    let had = ini_values(&keys);
+    let mouse: Values = [("sensitivity", "1.0"), ("mouse_sensitivity", "1.0"), ("invert_y", "0")]
+        .into_iter()
+        .filter(|(k, v)| had.get(*k).is_some_and(|now| now != v))
+        .map(|(k, v)| (k, v.to_owned()))
+        .collect();
+    let before = std::fs::read(&keys);
+    let mouse_failed = |e: std::io::Error| format!("{}: {e}", keys.display());
+    if !mouse.is_empty() {
+        set_ini_values(&keys, &mouse).map_err(mouse_failed)?;
+    }
+    let aside = larp_core::aside::set_aside(&files).inspect_err(|_| {
+        if !mouse.is_empty() && let Ok(before) = &before {
+            let _ = crate::paths::write_whole(&keys, before);
+        }
+    })?;
+    s.reset(&dir);
+    s.set("keyboard", keys_scheme(layer));
+    match &id {
+        Some(id) => {
+            let want = wanted(s, layer);
+            note_seen(s, layer, id, &want);
+        }
+        None => s.set("game_seen", ""),
+    }
+    Ok(aside.len())
+}
+
+/// The built-in keyboard's scheme by its file: its profile, else Classic PC (the layer's default)
+/// unless the file binds keys.
+fn keys_scheme(layer: &Layer) -> String {
+    let controls = ini_values(&controls_ini(layer));
+    match controls.get("profile").map(String::as_str) {
+        Some(p @ ("classic" | "modern" | "custom")) => p.to_owned(),
+        _ if controls.keys().all(|k| CONTROL_OPTIONS.contains(&k.as_str())) => "classic".to_owned(),
+        _ => "custom".to_owned(),
+    }
+}
+
+/// The launcher's choices that F10 has too, beside the ones of [`HELD`]'s files: its built-in
+/// defaults put back these as well, which it cannot itself, as PLAY gives them by the command
+/// line and by variables.
+const F10_HAS: &[&str] = &[
+    "console", "title_options", "window_mode", "resolution", "frame_rate", "exposure", "upscaler", "sharpening", "frame_generation",
+    "texture_detail", "texture_memory", "stream_budget", "world_lod", "draw_scale", "crowd_density", "traffic_density", "simple_light",
+    "input", "mouse_sens", "invert_y", "prompts", "ds_triggers", "first_person", "perf_panel", "shader_notice",
+];
+
+/// The launcher's defaults for the options of the game's `settings.ini`, for F10's own resets
+/// (`LARP_SETTING_DEFAULTS`): as PLAY writes them with nothing chosen. Those the game's own
+/// default stands for are left out.
+fn setting_defaults(layer: &Layer) -> String {
+    let (file, _) = menu_choices(&Settings::default(), Some(layer));
+    let own: Vec<(&str, &str)> = file.iter().filter(|(k, v)| *k != "language" && v != "default").map(|(k, v)| (*k, v.as_str())).collect();
+    crate::profiles::encode(&own)
 }
 
 /// What the game's own files hold of the launcher's choices ([`menu_choices`] in reverse): a
@@ -807,6 +897,10 @@ pub fn take_from_game(s: &mut Settings, layer: Option<&Layer>) {
 /// taken: the rest is what the launcher wrote for an earlier run, and a choice made here after
 /// it, or one that run could not use (FSR's files missing), is newer. With nothing noted yet,
 /// all of it is taken.
+///
+/// F10's "Restore built-in defaults" (`restored` in `menu_style.ini`, new since the last look)
+/// puts the launcher's choices for the game back too ([`F10_HAS`]); what the files hold besides
+/// those defaults was changed after it, and is taken.
 pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static str> {
     let Some(layer) = layer else { return Vec::new() };
     let Some(id) = crate::paths::title_id(s.get("game_dir")) else { return Vec::new() };
@@ -834,6 +928,14 @@ pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static s
             changed.push(key);
         }
     };
+    if let Some(at) = now.get("m.restored") && seen.as_ref().is_some_and(|m| m.get("m.restored") != Some(at)) {
+        for &(key, default) in crate::settings::DEFAULTS.iter().filter(|(k, _)| F10_HAS.contains(k)) {
+            put(s, key, default.to_owned());
+        }
+        put(s, "keyboard", keys_scheme(layer));
+        let want = wanted(s, layer);
+        file.retain(|k, v| k == "language" || v != "default" && want.get(&format!("f.{k}")) != Some(&*v));
+    }
     if let Some(v) = get(&file, "language") {
         put(s, "language", if v == "default" { "auto".to_owned() } else { v.to_owned() });
     }
@@ -915,14 +1017,7 @@ pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static s
     match get(&file, "darner_mouse") {
         Some("on") => put(s, "keyboard", "darner".to_owned()),
         Some("off") => {
-            let controls = ini_values(&controls_ini(layer));
-            let profile = match get(&controls, "profile") {
-                Some(p @ ("classic" | "modern" | "custom")) => p.to_owned(),
-                // A file with no profile line reads as Classic PC (the layer's default) unless it binds keys.
-                _ if controls.keys().all(|k| CONTROL_OPTIONS.contains(&k.as_str())) => "classic".to_owned(),
-                _ => "custom".to_owned(),
-            };
-            put(s, "keyboard", profile);
+            put(s, "keyboard", keys_scheme(layer));
         }
         _ => {}
     }
@@ -941,6 +1036,12 @@ pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static s
         Some("off") => put(s, "window_mode", "windowed".to_owned()),
         Some("on") if s.get("window_mode") == "windowed" => put(s, "window_mode", "borderless".to_owned()),
         _ => {}
+    }
+    // F10 keeps the default of these as no line at all.
+    for (key, choice, default) in [("m.prompts", "prompts", "auto"), ("m.controls", "input", "auto"), ("m.perf_overlay", "perf_panel", "off")] {
+        if seen.as_ref().is_some_and(|m| m.contains_key(key)) && !now.contains_key(key) {
+            put(s, choice, default.to_owned());
+        }
     }
     if let Some(v) = get(&menu, "prompts").filter(|v| matches!(*v, "xbox" | "auto" | "playstation" | "keys")) {
         put(s, "prompts", v.to_owned());
@@ -1049,6 +1150,7 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         e.push((k.to_owned(), v));
     };
     let bin = &layer.bin;
+    set(&mut e, "LARP_SETTING_DEFAULTS", setting_defaults(layer));
     set(&mut e, "LARP_GAME_DIR", crate::paths::tidy_dir(s.get("game_dir")));
     set(&mut e, "LARP_DATA_DIR", layer.home.join("data").display().to_string());
     set(&mut e, "LARP_CACHE_DIR", layer.home.join("cache").display().to_string());
@@ -2373,6 +2475,215 @@ mod tests {
         write_as_play(&mut s, &layer);
         s.reset(&dir);
         assert_eq!(reopened(&s, &layer).get("frame_rate"), Settings::default().get("frame_rate"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A choice off its default for every key a Reset puts back.
+    const CHANGED: &[(&str, &str)] = &[
+        ("console", "ps5-pro"), ("window_mode", "borderless"), ("resolution", "2560x1440"), ("frame_rate", "30"), ("exposure", "1"),
+        ("upscaler", "fsr quality"), ("fsr_version", "3.1"), ("dlss_model", "k"), ("sharpening", "0.6"), ("frame_generation", "fsr 2x"),
+        ("texture_detail", "1 level down"), ("texture_memory", "800 MB"), ("stream_budget", "2500"), ("input", "pad"), ("keyboard", "modern"),
+        ("darner_mouse", "on"), ("mouse_sens", "1.5"), ("invert_y", "on"), ("prompts", "xbox"), ("ds_triggers", "off"), ("first_person", "on"),
+        ("perf_panel", "on"), ("shader_notice", "always"), ("audio_lock", "off"), ("pipelines_at_menu", "on"), ("pipeline_wait", "8"),
+        ("cpu_reuse", "off"), ("mesh_defer", "off"), ("simple_light", "on"), ("recording_threads", "5"), ("async_compute", "on"),
+        ("world_lod", "0.5"), ("draw_scale", "60%"), ("crowd_density", "50%"), ("traffic_density", "25%"),
+        ("title_options", "rt_local_shadows=low;local_shadow_quality=high"), ("check_seen", "x"), ("mfg_seen", "on"), ("files_seen", "x"),
+        ("extra", "LARP_X=1"), ("close_on_play", "off"), ("achievement_popup", "off"), ("achievement_place", "top"), ("achievement_size", "large"),
+    ];
+
+    /// The game's files as F10 leaves them with nothing at its default: every option of the
+    /// title's at its last choice, the menu's own and the keyboard's lines.
+    fn all_changed_in_f10(layer: &Layer) -> (PathBuf, PathBuf) {
+        let data = layer.home.join("data").join("7952987A");
+        let (ini, menu) = (data.join("settings.ini"), data.join("menu_style.ini"));
+        let all: Values = larp_game::settings::SETTINGS.iter().map(|o| (o.key, o.choices.last().unwrap().text.to_owned())).collect();
+        set_ini_values(&ini, &all).unwrap();
+        std::fs::write(
+            &menu,
+            "advisor = 0\ncard_budget = 4096\nconsole = series-x\ncontrols = pad\nds_triggers = 0\nmfg_unlocker = 1\nperf_overlay = 1\n\
+             prompts = keys\nsee = 40\nstream_budget = 4000\nstretch = 1\n",
+        )
+        .unwrap();
+        std::fs::write(controls_ini(layer), "profile = custom\r\njump = J\r\nsensitivity = 3\r\ninvert_y = 1\r\n").unwrap();
+        (ini, menu)
+    }
+
+    /// Every option of the title's as the launcher's defaults have it in its file, or at the title's own.
+    fn assert_default(ini: &Path, layer: &Layer) {
+        let (now, own) = (ini_values(ini), setting_defaults(layer));
+        let own = crate::profiles::decode(&own);
+        for o in larp_game::settings::SETTINGS.iter().filter(|o| o.key != "language") {
+            let want = own.iter().find(|(k, _)| k == o.key).map_or("default", |(_, v)| v);
+            assert_eq!(now.get(o.key).map_or("default", String::as_str), want, "{}", o.key);
+        }
+    }
+
+    #[test]
+    fn a_reset_leaves_nothing_of_the_launchers_or_f10s_for_the_next_start() {
+        for (key, default) in crate::settings::DEFAULTS.iter().filter(|(k, _)| !crate::settings::RESET_KEEPS.contains(k)) {
+            assert!(CHANGED.iter().any(|(k, v)| k == key && v != default), "{key}");
+        }
+        for reopen_first in [false, true] {
+            let (d, layer, mut s) = played("reset-all", true, CHANGED);
+            let (ini, menu) = all_changed_in_f10(&layer);
+            let (old_ini, old_menu) = (std::fs::read(&ini).unwrap(), std::fs::read(&menu).unwrap());
+            let saves = ini.with_file_name("saves");
+            std::fs::create_dir_all(&saves).unwrap();
+            std::fs::write(saves.join("slot"), "save").unwrap();
+            if reopen_first {
+                s = reopened(&s, &layer);
+            }
+            let language = larp_game::settings::SETTINGS.iter().find(|o| o.key == "language").unwrap().choices.last().unwrap().text;
+            assert_eq!(reset(&mut s, Some(&layer)), Ok(2));
+            assert!(!ini.exists() && !menu.exists());
+            assert_eq!(std::fs::read(ini.with_file_name("settings.old1.ini")).unwrap(), old_ini);
+            assert_eq!(std::fs::read(ini.with_file_name("menu_style.old1.ini")).unwrap(), old_menu);
+            // Opened again, played, opened again and played again.
+            for _ in 0..2 {
+                s = reopened(&s, &layer);
+                apply_keyboard(&s, &layer).unwrap();
+                write_as_play(&mut s, &layer);
+                assert_default(&ini, &layer);
+                for (key, default) in crate::settings::DEFAULTS.iter().filter(|(k, _)| !crate::settings::RESET_KEEPS.contains(k)) {
+                    assert_eq!(s.get(key), if *key == "keyboard" { "custom" } else { default }, "{key}");
+                }
+                assert_eq!(s.get("language"), language);
+                let menu = ini_values(&menu);
+                let mut lines: Vec<(&str, &str)> = menu.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                lines.sort_unstable();
+                assert_eq!(lines, [("controls", "auto"), ("ds_triggers", "auto"), ("perf_overlay", "0"), ("prompts", "auto")]);
+                // The variables and the command line are those of a launcher with nothing chosen.
+                let mut fresh = Settings::default();
+                fresh.set("game_dir", s.get("game_dir"));
+                assert_eq!(environment(&s, &layer, true, ""), environment(&fresh, &layer, true, ""));
+                assert_eq!(arguments(&s), arguments(&fresh));
+            }
+            let keys = ini_values(&controls_ini(&layer));
+            let key = |k: &str| keys.get(k).map(String::as_str);
+            assert_eq!((key("jump"), key("profile"), key("sensitivity"), key("invert_y")), (Some("J"), Some("custom"), Some("1.0"), Some("0")));
+            assert_eq!(std::fs::read_to_string(saves.join("slot")).unwrap(), "save");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn a_reset_that_cannot_set_a_file_aside_says_which_and_changes_nothing() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (d, layer, mut s) = played("reset-held", true, CHANGED);
+        let (ini, menu) = all_changed_in_f10(&layer);
+        s = reopened(&s, &layer);
+        let (before, keys) = (s.clone(), std::fs::read(controls_ini(&layer)).unwrap());
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&menu).unwrap();
+        let why = reset(&mut s, Some(&layer)).unwrap_err();
+        assert!(why.contains("menu_style.ini"), "{why}");
+        assert_eq!(s, before);
+        assert!(ini.is_file() && menu.is_file() && !ini.with_file_name("settings.old1.ini").exists());
+        assert_eq!(std::fs::read(controls_ini(&layer)).unwrap(), keys);
+        drop(held);
+        // Read-only is no hindrance, nor is a game folder not chosen yet.
+        let mut only_read = std::fs::metadata(&ini).unwrap().permissions();
+        only_read.set_readonly(true);
+        std::fs::set_permissions(&ini, only_read.clone()).unwrap();
+        s.set("game_dir", "");
+        assert_eq!(reset(&mut s, Some(&layer)), Ok(2));
+        assert_eq!((s.get("game_seen"), s.get("game_dir")), ("", ""));
+        #[expect(clippy::permissions_set_readonly_false)]
+        only_read.set_readonly(false);
+        std::fs::set_permissions(ini.with_file_name("settings.old1.ini"), only_read).unwrap();
+        // With no layer there are the launcher's own choices only.
+        s.set("upscaler", "fsr quality");
+        assert_eq!(reset(&mut s, None), Ok(0));
+        assert_eq!(s.get("upscaler"), "fsr balanced");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The launcher's defaults that F10 is given are options and values of its own.
+    #[test]
+    fn f10_takes_the_launchers_defaults() {
+        let d = scratch("setting-defaults");
+        for fsr in [true, false] {
+            let given = crate::profiles::decode(&setting_defaults(&layer_in(&d, fsr, false)));
+            assert!(given.iter().any(|(k, v)| k == "upscaler" && v == if fsr { "fsr" } else { "off" }));
+            assert!(given.iter().any(|(k, v)| k == "frame_rate" && v == "60"));
+            for (k, v) in given {
+                let row = larp_game::settings::SETTINGS.iter().find(|o| o.key == k).unwrap_or_else(|| panic!("{k}"));
+                assert!(row.choices.iter().any(|c| c.text == v), "{k} = {v}");
+            }
+            let _ = std::fs::remove_dir_all(d.join("bin"));
+        }
+        for key in F10_HAS {
+            assert!(crate::settings::DEFAULTS.iter().any(|(k, _)| k == key) && !crate::settings::RESET_KEEPS.contains(key), "{key}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The game's files after F10's "Restore built-in defaults", at the time `at`.
+    fn restored_in_f10(ini: &Path, menu: &Path, layer: &Layer, at: &str) {
+        let own = crate::profiles::decode(&setting_defaults(layer));
+        let all: Values = larp_game::settings::SETTINGS
+            .iter()
+            .filter(|o| o.key != "language")
+            .map(|o| (o.key, own.iter().find(|(k, _)| k == o.key).map_or("default", |(_, v)| v).to_owned()))
+            .collect();
+        set_ini_values(ini, &all).unwrap();
+        std::fs::write(menu, format!("restored = {at}\nsee = 40\n")).unwrap();
+        set_ini_values(&controls_ini(layer), &vec![("sensitivity", "1".into()), ("invert_y", "0".into())]).unwrap();
+    }
+
+    #[test]
+    fn f10s_built_in_defaults_put_the_launchers_choices_back_too() {
+        for fsr in [true, false] {
+            let (d, layer, mut s) = played("reset-f10", fsr, CHANGED);
+            let (ini, menu) = all_changed_in_f10(&layer);
+            s = reopened(&s, &layer);
+            write_as_play(&mut s, &layer);
+            restored_in_f10(&ini, &menu, &layer, "1");
+            for _ in 0..2 {
+                s = reopened(&s, &layer);
+                for key in F10_HAS {
+                    let default = crate::settings::DEFAULTS.iter().find(|(k, _)| k == key).unwrap().1;
+                    assert_eq!(s.get(key), default, "{key}");
+                }
+                assert_eq!(s.get("keyboard"), "custom", "the keys stay");
+                assert_eq!((s.get("audio_lock"), s.get("extra")), ("off", "LARP_X=1"), "F10 has neither");
+                write_as_play(&mut s, &layer);
+                assert_default(&ini, &layer);
+                let menu = ini_values(&menu);
+                for (key, default) in [("prompts", "auto"), ("controls", "auto"), ("ds_triggers", "auto"), ("perf_overlay", "0")] {
+                    assert_eq!(menu.get(key).map_or(default, String::as_str), default, "{key}");
+                }
+                assert_eq!(arguments(&s)[4..], ["series-s", "--stream-budget", "auto"]);
+                assert!(environment(&s, &layer, true, "").iter().all(|(n, _)| !n.starts_with("LARP_MOUSE_") && n != "LARP_DISPLAY_MODE"));
+            }
+            // It counts once: what is chosen later stays.
+            s.set("console", "series-x");
+            s = reopened(&s, &layer);
+            write_as_play(&mut s, &layer);
+            assert_eq!(reopened(&s, &layer).get("console"), "series-x");
+            // And what F10 changed after restoring again, in the same session, is taken.
+            restored_in_f10(&ini, &menu, &layer, "2");
+            set_ini_values(&ini, &vec![("frame_rate", "30".into()), ("upscaler_sharpening", "0.4".into())]).unwrap();
+            s = reopened(&s, &layer);
+            assert_eq!((s.get("console"), s.get("frame_rate"), s.get("sharpening")), ("series-s", "30", "0.4"));
+            // An import is the player's choice, whatever was restored before it.
+            s.set("console", "series-x");
+            take_from_game(&mut s, Some(&layer));
+            assert_eq!(s.get("console"), "series-x");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    /// F10 takes the line of a menu option at its default out: the launcher's older choice does
+    /// not come back for it.
+    #[test]
+    fn a_menu_option_put_back_in_f10_stays_so() {
+        let (d, layer, mut s) = played("menu-default", true, &[("prompts", "xbox"), ("input", "pad"), ("perf_panel", "on")]);
+        let menu = layer.home.join("data").join("7952987A").join("menu_style.ini");
+        std::fs::write(&menu, "see = 40\n").unwrap();
+        s = reopened(&s, &layer);
+        assert_eq!((s.get("prompts"), s.get("input"), s.get("perf_panel")), ("auto", "auto", "off"));
+        write_as_play(&mut s, &layer);
+        assert_eq!(ini_values(&menu).get("prompts").map(String::as_str), Some("auto"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -187,11 +187,7 @@ pub(super) fn report(settings: &Path, variables: &str) -> Result<String, String>
 
 /// `path` copied beside itself under a name not taken yet: the copy.
 fn keep(path: &Path) -> std::io::Result<PathBuf> {
-    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let to = (1..)
-        .map(|n| path.with_file_name(format!("{stem}.old{n}.ini")))
-        .find(|p| !p.exists())
-        .unwrap_or_else(|| path.with_extension("ini.old"));
+    let to = larp_core::aside::free_name(path);
     std::fs::copy(path, &to)?;
     Ok(to)
 }
@@ -235,15 +231,10 @@ pub(super) fn clean(settings: &Path) -> Result<String, String> {
 /// them anew with every option at its default. `controls.ini` (the player's
 /// keys) is left alone.
 pub(super) fn reset(settings: &Path) -> Result<String, String> {
-    let mut kept = Vec::new();
-    for path in [settings.to_path_buf(), menu_path(settings)] {
-        if !path.exists() {
-            continue;
-        }
-        let said = |e: std::io::Error| format!("{}: {e}", path.display());
-        kept.push(keep(&path).map_err(said)?.display().to_string());
-        std::fs::remove_file(&path).map_err(said)?;
-    }
+    let kept: Vec<String> = larp_core::aside::set_aside(&[settings.to_path_buf(), menu_path(settings)])?
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
     Ok(format!("{}\t{}", kept.len(), kept.join("\t")))
 }
 

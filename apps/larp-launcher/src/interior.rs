@@ -1746,6 +1746,8 @@ impl App {
                     }
                 }
             }
+            // A game that runs would write its files again.
+            "reset" if paths::game_running() => self.say(self.t("m_close_game"), Kind::Warning),
             "reset" => self.ask(self.t("m_reset"), Kind::Question, Then::Reset),
             "export" | "import" => self.start_share(act == "export"),
             "check" => self.start_files_check(true),

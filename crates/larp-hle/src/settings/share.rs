@@ -890,6 +890,7 @@ mod tests {
             live: false,
             applied: false,
             launch: Default::default(),
+            defaults: Vec::new(),
         };
         let gamma = SETTINGS.iter().position(|d| d.key == "gamma").unwrap();
         let choice = SETTINGS[gamma].choices[0].text;

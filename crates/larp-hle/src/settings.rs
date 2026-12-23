@@ -155,6 +155,31 @@ struct State {
     /// What this session started with, taken once when the settings were
     /// loaded (`restore`).
     launch: restore::Snapshot,
+    /// The options' defaults, by position ([`defaults`]).
+    defaults: Vec<Pick>,
+}
+
+impl State {
+    /// What a reset gives option `o`.
+    fn default_pick(&self, o: usize) -> Pick {
+        self.defaults.get(o).copied().flatten()
+    }
+}
+
+/// The options' defaults where the launcher has its own for them
+/// (`LARP_SETTING_DEFAULTS`: `key=value`s as the settings file takes them,
+/// parted by `;`), so that a reset in the menu gives what one in the launcher
+/// does; `None`, the title's or the layer's, for every other option.
+fn defaults(text: &str) -> Vec<Pick> {
+    let mut picks = vec![None; SETTINGS.len()];
+    for (key, value) in text.split(';').filter_map(|p| p.split_once('=')) {
+        let at = SETTINGS.iter().position(|s| s.key == key.trim());
+        match at.and_then(|i| Some((i, parse(&SETTINGS[i], value.trim())?))) {
+            Some((i, pick)) => picks[i] = pick,
+            None => tracing::warn!("settings: LARP_SETTING_DEFAULTS: {key}={value} is no value of an option, not used"),
+        }
+    }
+    picks
 }
 
 /// A state of the options as the file at its defaults gives them, with no
@@ -171,6 +196,7 @@ pub(crate) fn test_state() -> State {
         unlisted: vec![None; extra::STARTS.len()],
         console: None,
         keyboard_driving: false,
+        restored: None,
     };
     State {
         path: PathBuf::new(),
@@ -181,6 +207,7 @@ pub(crate) fn test_state() -> State {
         live: false,
         applied: false,
         launch,
+        defaults: vec![None; SETTINGS.len()],
     }
 }
 
@@ -953,6 +980,7 @@ pub fn load(path: PathBuf) {
         live: false,
         applied: false,
         launch: restore::Snapshot::default(),
+        defaults: defaults(&std::env::var("LARP_SETTING_DEFAULTS").unwrap_or_default()),
     };
     // What this session started with, before any change in the menu.
     loaded.launch = restore::read(&loaded);

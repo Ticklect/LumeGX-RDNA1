@@ -598,11 +598,17 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         if act & CONFIRM != 0 {
             // The rows not shown as the others stand too, but not what has no row at all.
             for item in rows(&all_tabs(s)[tab]) {
-                if let Item::Opt(o) = item
-                    && s.opts[o].env.is_none()
-                    && !WITHOUT_READER.contains(&s.opts[o].def.key)
-                {
-                    menu::change(s, o, None);
+                match item {
+                    Item::Opt(o) if s.opts[o].env.is_none() && !WITHOUT_READER.contains(&s.opts[o].def.key) => {
+                        let default = s.default_pick(o);
+                        menu::change(s, o, default);
+                    }
+                    Item::Start(i) if !super::extra::fixed(i) && !super::extra::is_default(s, i) => super::extra::set(s, i, 0),
+                    Item::Console if !menu::console_fixed() && menu::value(s, "console").is_some() => menu::set_value(s, "console", None),
+                    Item::KeyboardDriving if mouse::keyboard_driving_wanted() != mouse::keyboard_driving_default() => {
+                        menu::set_keyboard_driving(s, mouse::keyboard_driving_default());
+                    }
+                    _ => {}
                 }
             }
             s.menu.look.ask_reset = false;
@@ -727,7 +733,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             }
             Some(Item::KeyboardDriving) => {
                 let now = usize::from(mouse::keyboard_driving_wanted());
-                let to = if act & RESET != 0 { 0 } else { 1 - now };
+                let to = if act & RESET != 0 { usize::from(mouse::keyboard_driving_default()) } else { 1 - now };
                 if to != now {
                     menu::set_keyboard_driving(s, to != 0);
                 }
@@ -753,7 +759,10 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             }
             Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
                 Some(var) => s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var])),
-                None if act & RESET != 0 => menu::change(s, o, None),
+                None if act & RESET != 0 => {
+                    let default = s.default_pick(o);
+                    menu::change(s, o, default);
+                }
                 None => {
                     if let Some((count, now)) = values_of(s, &Item::Opt(o)) {
                         set_to(s, Item::Opt(o), if back { (now + count - 1) % count } else { (now + 1) % count });
@@ -2468,6 +2477,33 @@ mod tests {
     }
 
     /// A row that does nothing as the others stand is not there, and comes back when it does.
+    /// Resetting a tab puts back every row of it, those taken at the next start too, to the
+    /// launcher's default where it has one.
+    #[test]
+    fn a_tab_reset_covers_the_start_rows() {
+        let dir = std::env::temp_dir().join(format!("larp-tab-reset-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let mut s = crate::settings::test_state();
+        s.path = dir.join("settings.ini");
+        s.defaults = crate::settings::defaults("frame_rate=60");
+        for key in ["stream_budget", "card_budget", "stretch"] {
+            let start = crate::settings::extra::start(key).expect("a start option");
+            crate::settings::extra::set(&mut s, start, 1);
+        }
+        let at = |s: &State, key: &str| s.opts.iter().position(|o| o.def.key == key).expect(key);
+        let (rate, scale) = (at(&s, "frame_rate"), at(&s, "draw_scale"));
+        menu::change(&mut s, rate, Some(0));
+        menu::change(&mut s, scale, Some(0));
+        s.menu.look.tab = all_tabs(&s).iter().position(|t| t.name == "look.tab.performance").expect("the tab");
+        s.menu.look.ask_reset = true;
+        act_on(&mut s, CONFIRM);
+        let kept = crate::settings::menu_values(&s.path);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(s.opts[rate].text(s.opts[rate].wanted), "60");
+        assert_eq!(s.opts[scale].wanted, None);
+        assert_eq!(kept.keys().collect::<Vec<_>>(), ["stretch"], "of another tab");
+    }
+
     #[test]
     fn rows_that_do_nothing_are_not_shown() {
         let mut s = crate::settings::test_state();

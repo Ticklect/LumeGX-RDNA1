@@ -225,6 +225,13 @@ pub(super) fn value(s: &State, key: &str) -> Option<String> {
 
 /// A value of the menu's own file set (`None`: taken out) and the file written.
 pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
+    if let Err(e) = keep_value(s, key, to) {
+        println!("settings       menu: menu file not written ({e})");
+    }
+}
+
+/// [`set_value`], for a caller that tells the player when the file is not written.
+pub(super) fn keep_value(s: &mut State, key: &str, to: Option<&str>) -> std::io::Result<()> {
     let mut v = values(s);
     match to {
         Some(to) => v.insert(key.to_owned(), to.to_owned()),
@@ -232,9 +239,7 @@ pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
     };
     let text: String = v.iter().map(|(k, x)| format!("{k} = {x}\n")).collect();
     s.menu.values = Some(v);
-    if let Err(e) = save(&super::menu_path(&s.path), &text) {
-        println!("settings       menu: menu file not written ({e})");
-    }
+    save(&super::menu_path(&s.path), &text)
 }
 
 /// Whether the classic panel is shown: only where the menu file asks for it.
@@ -1596,6 +1601,7 @@ mod dialog_cap_tests {
             live: false,
             applied: false,
             launch: Default::default(),
+            defaults: Vec::new(),
         });
     }
 

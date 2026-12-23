@@ -7,6 +7,7 @@
 //! * [`runlog`]: the marks of a run in its play log, and the logs kept of runs that ended badly.
 //! * [`recording`]: the title's recording threads by the PC's processors.
 
+pub mod aside;
 pub mod config;
 pub mod i18n;
 pub mod logging;
