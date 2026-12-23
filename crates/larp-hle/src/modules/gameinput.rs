@@ -1109,7 +1109,8 @@ fn host() -> Box<dyn Source> {
     match sdl::start() {
         Ok(sdl) => sdl,
         Err(why) => {
-            tracing::warn!("host pads: from XInput, which sees no DualShock 4 or DualSense: {why}");
+            // The package comes without the DLL: nothing is wrong.
+            tracing::info!("host pads: from XInput, which sees no DualShock 4 or DualSense: {why}");
             Box::new(host::Host::default())
         }
     }

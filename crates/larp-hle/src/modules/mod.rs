@@ -24,6 +24,7 @@ pub mod placement;
 pub mod speech;
 pub mod storage;
 pub mod theme;
+mod titleread;
 pub mod waits;
 pub mod xasync;
 pub mod xg;

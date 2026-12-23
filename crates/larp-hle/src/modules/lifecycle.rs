@@ -3,6 +3,13 @@
 //! routines run, and it has a second to save) and then ends the process.
 //! Closing the title's window does the same here; a new launch then starts
 //! `larp` again, which waits for this process to be gone.
+//!
+//! Before it suspends a title the console constrains it (another program has
+//! the screen), and tells it so by a notification of its own
+//! ([`RegisterAppConstrainedChangeNotification`]). The title's suspend routine
+//! waits for that with no limit (title+0x2217DE0, for the state 8 that only its
+//! constrained routine, +0x2217C90, starts the way to), so both are called here,
+//! in that order.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::too_many_arguments)]
@@ -10,7 +17,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
@@ -21,15 +28,26 @@ use crate::{HleModule, hle_export};
 
 type Routine = extern "system" fn(quiesced: u8, context: *mut c_void);
 
-/// Registration id, routine and context of each suspend routine.
-static ROUTINES: Mutex<Vec<(usize, Routine, usize)>> = Mutex::new(Vec::new());
+/// Registration id, routine and context of each routine for one notification.
+type Routines = Mutex<Vec<(usize, Routine, usize)>>;
 
-fn routines() -> MutexGuard<'static, Vec<(usize, Routine, usize)>> {
-    ROUTINES.lock().unwrap_or_else(|e| e.into_inner())
+/// The suspend routines.
+static ROUTINES: Routines = Mutex::new(Vec::new());
+/// The routines told that the title is constrained.
+static CONSTRAINED: Routines = Mutex::new(Vec::new());
+
+fn locked(routines: &Routines) -> MutexGuard<'_, Vec<(usize, Routine, usize)>> {
+    routines.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// How long the console lets suspend routines run before it ends the title.
-const SUSPEND_DEADLINE: Duration = Duration::from_secs(1);
+/// How long the title may take to be constrained: it is by a frame of its main
+/// loop, so where that stands still (a blocking load) nothing would come.
+const CONSTRAIN_DEADLINE: Duration = Duration::from_secs(1);
+/// How long its suspend routines may run once it is. The console gives a second;
+/// a PC's disk and card may take longer over what the title writes there.
+const SUSPEND_DEADLINE: Duration = Duration::from_secs(4);
+/// How long the end waits for a save being written.
+const SAVE_DEADLINE: Duration = Duration::from_secs(3);
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
 
@@ -38,6 +56,19 @@ pub extern "system" fn RegisterAppStateChangeNotification(
     context: *mut c_void,
     registration: *mut usize,
 ) -> u32 {
+    register(&ROUTINES, routine, context, registration)
+}
+
+/// The routine is called with 1 as the title is constrained, 0 as it no longer is.
+pub extern "system" fn RegisterAppConstrainedChangeNotification(
+    routine: Option<Routine>,
+    context: *mut c_void,
+    registration: *mut usize,
+) -> u32 {
+    register(&CONSTRAINED, routine, context, registration)
+}
+
+fn register(routines: &Routines, routine: Option<Routine>, context: *mut c_void, registration: *mut usize) -> u32 {
     let Some(routine) = routine else {
         return ERROR_INVALID_PARAMETER;
     };
@@ -46,14 +77,18 @@ pub extern "system" fn RegisterAppStateChangeNotification(
     }
     static NEXT: AtomicUsize = AtomicUsize::new(1);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    routines().push((id, routine, context as usize));
+    locked(routines).push((id, routine, context as usize));
     // SAFETY: checked non-null; the title passes room for its registration.
     unsafe { registration.write(id) };
     0
 }
 
 pub extern "system" fn UnregisterAppStateChangeNotification(registration: usize) {
-    routines().retain(|&(id, ..)| id != registration);
+    locked(&ROUTINES).retain(|&(id, ..)| id != registration);
+}
+
+pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: usize) {
+    locked(&CONSTRAINED).retain(|&(id, ..)| id != registration);
 }
 
 /// The window procedure a title window had before ours.
@@ -293,6 +328,18 @@ extern "system" fn window_proc(
     }
 }
 
+/// The layer's own window (shown where the title's is not visible) closed: ends the title as
+/// closing the title's window does. A WM_CLOSE from elsewhere (the task manager) counts too: the
+/// default handling would destroy the window and leave the title running unseen. True for a
+/// close, which goes no further: the window stays until the process ends.
+pub(crate) fn own_window_closed(message: u32, wparam: usize) -> bool {
+    let close = message == wm::WM_CLOSE || (message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize);
+    if close {
+        end_title("window closed", Box::new(|| {}));
+    }
+    close
+}
+
 /// Suspends the title as the console does when it ends it, runs `then`
 /// (once), then ends the process. Returns at once; later calls do nothing.
 pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
@@ -300,8 +347,9 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     if ENDING.swap(true, Ordering::SeqCst) {
         return;
     }
-    let suspend = routines().clone();
-    tracing::info!(routines = suspend.len(), "title: suspending ({why})");
+    let constrain = locked(&CONSTRAINED).clone();
+    let suspend = locked(&ROUTINES).clone();
+    tracing::info!(routines = suspend.len(), constrained = constrain.len(), "title: suspending ({why})");
     // Whoever comes first (the routines or the deadline) runs `then`; the
     // other waits for it, so the process never ends halfway through.
     let then = std::sync::Arc::new(Mutex::new(Some(then)));
@@ -314,21 +362,34 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         end();
     };
     let late = finish.clone();
+    let (constrained, is_constrained) = std::sync::mpsc::channel::<()>();
     // Not on the calling thread: titles hand the suspend to their window
     // thread and wait for it inside the routine.
     std::thread::spawn(move || {
         larp_gpu::threadpol::name("larp: title suspend routines");
         super::placement::title_thread();
-        for (_, routine, context) in suspend {
-            routine(1, context as *mut c_void);
-        }
+        let start = Instant::now();
+        call(constrain);
+        let _ = constrained.send(());
+        let took = start.elapsed().as_millis() as u64;
+        call(suspend);
+        tracing::info!(constrain_ms = took, suspend_ms = start.elapsed().as_millis() as u64 - took, "title: suspended");
         finish("suspended");
     });
     std::thread::spawn(move || {
         larp_gpu::threadpol::name("larp: suspend deadline");
+        if is_constrained.recv_timeout(CONSTRAIN_DEADLINE).is_err() {
+            return late("did not get ready to suspend in time");
+        }
         std::thread::sleep(SUSPEND_DEADLINE);
         late("did not finish suspending in time");
     });
+}
+
+fn call(routines: Vec<(usize, Routine, usize)>) {
+    for (_, routine, context) in routines {
+        routine(1, context as *mut c_void);
+    }
 }
 
 /// Set in the environment of a relaunched `larp`: an inherited handle
@@ -388,8 +449,13 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
+    // The title ends with its last save whole on the disk, not only the one before.
+    if !super::xgamesave::settle(SAVE_DEADLINE) {
+        tracing::warn!("title: a save was still being written as the game ended: the one before it is kept");
+    }
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
+    larp_core::runlog::ended();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
@@ -404,8 +470,43 @@ pub(crate) fn module() -> HleModule {
         exports: vec![
             hle_export!(RegisterAppStateChangeNotification),
             hle_export!(UnregisterAppStateChangeNotification),
+            hle_export!(RegisterAppConstrainedChangeNotification),
+            hle_export!(UnregisterAppConstrainedChangeNotification),
             hle_export!(CreateWindowExW),
             hle_export!(CreateWindowExA),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A title as this one: its suspend waits, with no limit, for what only its
+    /// constrained routine does.
+    #[test]
+    fn a_title_is_constrained_before_it_is_suspended() {
+        static STATE: AtomicUsize = AtomicUsize::new(2);
+        extern "system" fn constrained(on: u8, _: *mut c_void) {
+            assert_eq!((on, STATE.swap(8, Ordering::SeqCst)), (1, 2));
+        }
+        extern "system" fn suspend(on: u8, _: *mut c_void) {
+            assert_eq!((on, STATE.swap(0x20, Ordering::SeqCst)), (1, 8), "it would wait here");
+        }
+        let (mut a, mut b) = (0usize, 0usize);
+        let null = std::ptr::null_mut();
+        assert_eq!(RegisterAppStateChangeNotification(Some(suspend), null, &mut a), 0);
+        assert_eq!(RegisterAppConstrainedChangeNotification(Some(constrained), null, &mut b), 0);
+        assert_eq!(RegisterAppConstrainedChangeNotification(None, null, &mut b), ERROR_INVALID_PARAMETER);
+        assert_ne!(a, b);
+        call(locked(&CONSTRAINED).clone());
+        call(locked(&ROUTINES).clone());
+        assert_eq!(STATE.load(Ordering::SeqCst), 0x20);
+        // Each registration takes away its own only.
+        UnregisterAppConstrainedChangeNotification(a);
+        assert_eq!((locked(&CONSTRAINED).len(), locked(&ROUTINES).len()), (1, 1));
+        UnregisterAppConstrainedChangeNotification(b);
+        UnregisterAppStateChangeNotification(a);
+        assert!(locked(&CONSTRAINED).is_empty() && locked(&ROUTINES).is_empty());
     }
 }

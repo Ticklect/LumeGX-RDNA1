@@ -234,10 +234,12 @@ fn decoders() -> &'static [Sender<Job>] {
 fn decoder(i: usize) -> Option<Sender<Job>> {
     let (send, jobs) = channel::<Job>();
     let started = std::thread::Builder::new().name(format!("larp-opus-{i}")).spawn(move || {
+        larp_core::stack::commit();
         use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
         // SAFETY: this thread's own pseudo handle.
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
-        larp_gpu::threadpol::tag(larp_gpu::threadpol::Role::Audio);
+        // (Which has it below the recording threads and above the title's job threads.)
+        larp_gpu::threadpol::tag(larp_gpu::threadpol::Role::Opus);
         let _flushed = super::audio::Flushed::new();
         for job in jobs {
             finish(&job);

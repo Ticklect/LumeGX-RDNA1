@@ -564,16 +564,7 @@ pub extern "C" fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> Fi
     )
 }
 
-// Kernel reads into title memory. The GPU side leaves blocks of title GPU
-// buffers read-only to see the title's next write, and the kernel's writes
-// fail there instead of faulting into its handler; the title's
-// synchronous reads (title+0x313fc0) read straight into 4 KiB-aligned
-// destinations and retry a failed `ReadFile` forever. So the destination
-// is opened first. A block guarded again before the kernel writes it (the
-// guard over all the views of a page protects other views from other
-// threads) fails that `ReadFile`, and the title's retry opens it again;
-// `fread` has no such retry and reads beside instead (see there).
-
+/// See [`super::titleread`]: the title tries a failed read again without an end.
 pub extern "system" fn ReadFile(
     file: *mut c_void,
     buffer: *mut u8,
@@ -581,44 +572,7 @@ pub extern "system" fn ReadFile(
     read: *mut u32,
     overlapped: *mut c_void,
 ) -> i32 {
-    use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError, SetLastError};
-    // Opened before the read; the consumers of the bytes are told once they
-    // are in, whether the read succeeded or failed (part may be written).
-    larp_gpu::kernel_write_begins(buffer as usize, len as usize);
-    let (done, error) = {
-        // The kernel's write into a page that is not mapped fails the read
-        // with no fault a handler could wait out: no change of the runtime's
-        // takes a view under these bytes away meanwhile (a view is taken
-        // away whole and mapped again to change one page of it, `xmem.rs`).
-        // A read that completes later (overlapped) is not held.
-        let _held = larp_gpu::title_memory_reading(buffer as usize, len as usize);
-        let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
-            file, buffer, len, read, overlapped,
-        );
-        // SAFETY: plain call.
-        (done, unsafe { GetLastError() })
-    };
-    // An overlapped read still under way gets its bytes later, and nothing
-    // here sees it end: its consumers are told now, before the bytes are in.
-    // The title's callers read synchronously, so any such read says that
-    // premise is wrong (said with their count, at each power of two).
-    if done == 0 && error == ERROR_IO_PENDING {
-        static PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = PENDING.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        if n.is_power_of_two() {
-            tracing::warn!(
-                n,
-                len,
-                buffer = format_args!("{:#x}", buffer as usize),
-                "ReadFile: an overlapped read into title memory completes later; its consumers are told before its bytes are in"
-            );
-        }
-    }
-    larp_gpu::kernel_wrote(buffer as usize, len as usize);
-    // The title reads the read's own error, not one of the telling's.
-    // SAFETY: plain call.
-    unsafe { SetLastError(error) };
-    done
+    super::titleread::read(file, buffer, len, read, overlapped)
 }
 
 /// The host CRT reads large requests straight into the caller's buffer
