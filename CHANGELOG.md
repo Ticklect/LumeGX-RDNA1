@@ -33,6 +33,7 @@ Six fixes on top of 1.0.12, for faults from players' logs that do not happen on 
 
 ### Performance
 - **Textures that LumeGX has to unpack come sooner on a busy processor.** In 1.0.12 the unpacking offered its processor to other threads after every 32 or 64 KB, and where every processor was busy each offer cost it their whole turns: in a test outside the game, with all of 12 processor threads busy, a burst of packed textures took 0.7 to 4.5 seconds and takes 0.2 to 0.3 without the offers. It concerns textures seen for the first time, whose unpacked data is not in the cache yet. How much of the late textures and models players report this explains is not known.
+- **An update no longer throws away the cache of unpacked game data** (`cache\dstorage`). LumeGX emptied it whenever a line of its unpacking code had changed, even a comment. 1.0.12 did so to everybody who updated in place: in the logs we have, 43 of the 61 players of 1.0.12 lost theirs so, half of them more than 2.7 GB. What 1.0.11 and 1.0.12 stored is now kept and used, and later versions keep it as long as the data is the same. A release unpacked into a new folder still starts without it, unless the old folder's `cache\dstorage` is copied over.
 
 ## [1.0.12] - 2026-12-23
 

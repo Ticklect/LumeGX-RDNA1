@@ -37,10 +37,15 @@ const ROUND_BYTES: usize = 8;
 /// The tables larp ships with (see [`Tables::parse`]).
 const BUILTIN: &[u8] = include_bytes!("bcpack-tables.bin");
 
-/// What decides this decoder's output: its source and its tables. The
+/// The decoder's revision: raised with any change to the bytes it writes, and
+/// with no other. (A test holds its output to known hashes.)
+pub const REVISION: u32 = 1;
+
+/// What decides this decoder's output: its revision and its tables. The
 /// storage module's store of decoded results is valid only for the decoder
-/// that filled it, and is emptied when either changes.
-pub const IDENTITY: [&[u8]; 2] = [include_bytes!("bcpack.rs"), BUILTIN];
+/// that filled it, and is emptied when either changes. (Not the decoder's
+/// source: a new comment in it emptied every player's store.)
+pub const IDENTITY: [&[u8]; 2] = [&REVISION.to_le_bytes(), BUILTIN];
 
 /// Bytes of the table file (see [`Tables::parse`]).
 pub const TABLES_SIZE: usize = MODELS * BUCKETS * 2
@@ -1364,6 +1369,7 @@ mod tests {
     /// synthesised stream must succeed. A truncated stream and garbage
     /// return the same error; what an error leaves in the destination
     /// is not compared, as earlier chunks are already written.
+    /// Where a golden hash has to change, so has [`REVISION`].
     const GOLDEN_BC1: u64 = 0x8cdd_8aed_6356_8272;
     const GOLDEN_BC3: u64 = 0xfcd0_e0a1_27a5_fbd7;
     const GOLDEN_BC4: u64 = 0xd465_3243_bfd9_85cc;
