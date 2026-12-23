@@ -6,8 +6,101 @@ use std::path::Path;
 use crate::paths::{GAME_EXE, Layer};
 use crate::settings::Settings;
 
+/// Whether the file at `path` is a DLL the layer could load: a whole PE32+ x86-64 DLL, not
+/// merely a file with a DLL's name. A zero-byte, truncated, wrong-architecture or otherwise
+/// corrupt file used to count as present, so the menu offered an upscaler the runtime could
+/// not load and the missing-upscaler warning never fired. The header and every section's raw
+/// data must lie inside the file. The DLL is not loaded here to prove it: mapping an untrusted
+/// binary into the launcher to test it is a worse trade than checking its structure, and no
+/// hash is demanded, so a community build of the same DLL still counts. The answer is kept by
+/// path, size and modification time, since the pickers ask on every frame.
+pub fn dll_ok(path: &Path) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static KEPT: OnceLock<Mutex<HashMap<std::path::PathBuf, (u64, Option<std::time::SystemTime>, bool)>>> = OnceLock::new();
+    let Ok(meta) = std::fs::metadata(path) else { return false };
+    if !meta.is_file() {
+        return false;
+    }
+    let stamp = (meta.len(), meta.modified().ok());
+    let kept = KEPT.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(kept) = kept.lock()
+        && let Some(&(len, modified, ok)) = kept.get(path)
+        && (len, modified) == stamp
+    {
+        return ok;
+    }
+    let ok = read_dll_ok(path, meta.len());
+    if let Ok(mut kept) = kept.lock() {
+        kept.insert(path.to_path_buf(), (stamp.0, stamp.1, ok));
+    }
+    ok
+}
+
+fn read_dll_ok(path: &Path, len: u64) -> bool {
+    use std::io::Read;
+    // Every DLL these checks name is megabytes; a file under a page is a stub or a truncation.
+    if len < 4096 {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    let mut head = vec![0u8; (len.min(64 * 1024)) as usize];
+    if file.read_exact(&mut head).is_err() {
+        return false;
+    }
+    pe_dll_ok(&head, len)
+}
+
+/// The PE structure in `head` (the file's first bytes) of a file of `len` bytes: DOS and PE
+/// signatures, x86-64, the DLL characteristic, a PE32+ optional header, and each section's raw
+/// data inside the file.
+fn pe_dll_ok(head: &[u8], len: u64) -> bool {
+    let u16_at = |at: usize| head.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let u32_at = |at: usize| head.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    if head.get(..2) != Some(&b"MZ"[..]) {
+        return false;
+    }
+    let Some(pe) = u32_at(0x3c).map(|v| v as usize).filter(|&v| v >= 64 && v + 24 <= head.len()) else { return false };
+    if head.get(pe..pe + 4) != Some(&b"PE\0\0"[..]) {
+        return false;
+    }
+    let coff = pe + 4;
+    let (Some(machine), Some(sections), Some(opt_len), Some(characteristics)) =
+        (u16_at(coff), u16_at(coff + 2), u16_at(coff + 16), u16_at(coff + 18))
+    else {
+        return false;
+    };
+    // x86-64, a DLL, and sections the header table can hold.
+    if machine != 0x8664 || characteristics & 0x2000 == 0 || sections == 0 || sections > 96 {
+        return false;
+    }
+    let opt = coff + 20;
+    // PE32+ (0x20b), with an image size: what a 64-bit loader maps.
+    if u16_at(opt) != Some(0x20b) || opt_len < 112 || u32_at(opt + 56).is_none_or(|size| size == 0) {
+        return false;
+    }
+    let table = opt + opt_len as usize;
+    if table + sections as usize * 40 > head.len() {
+        return false;
+    }
+    (0..sections as usize).all(|i| {
+        let at = table + i * 40;
+        match (u32_at(at + 16), u32_at(at + 20)) {
+            // A section with no raw data (uninitialized) has nothing to be truncated.
+            (Some(0), _) => true,
+            (Some(size), Some(ptr)) => ptr > 0 && u64::from(ptr) + u64::from(size) <= len,
+            _ => false,
+        }
+    })
+}
+
+/// FSR's upscaler is there whole: the loader and the upscaler DLL it loads. The loader alone
+/// used to count, and the runtime then had nothing to upscale with.
 pub fn has_fsr(layer: Option<&Layer>) -> bool {
-    layer.is_some_and(|l| l.bin.join("fsr").join("amd_fidelityfx_loader_dx12.dll").is_file())
+    layer.is_some_and(|l| {
+        let dir = l.bin.join("fsr");
+        dll_ok(&dir.join("amd_fidelityfx_loader_dx12.dll")) && dll_ok(&dir.join("amd_fidelityfx_upscaler_dx12.dll"))
+    })
 }
 
 /// HelixSR's FSR 4 beside AMD's files (`bin\helixsr-fsr`, made by the Get it button): the folder.
@@ -15,7 +108,7 @@ pub fn helix_fsr_dir(layer: Option<&Layer>) -> Option<std::path::PathBuf> {
     let dir = layer?.bin.join("helixsr-fsr");
     ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_upscaler_dx12.dll", "amd_fidelityfx_upscaler_dx12.amd.dll"]
         .iter()
-        .all(|n| dir.join(n).is_file())
+        .all(|n| dll_ok(&dir.join(n)))
         .then_some(dir)
 }
 
@@ -25,14 +118,14 @@ pub fn helix_fsr_chosen(s: &Settings, layer: Option<&Layer>) -> bool {
 }
 
 pub fn has_dlss(layer: Option<&Layer>) -> bool {
-    layer.is_some_and(|l| l.bin.join("dlss").join("nvngx_dlss.dll").is_file())
+    layer.is_some_and(|l| dll_ok(&l.bin.join("dlss").join("nvngx_dlss.dll")))
 }
 
 /// HelixSR's DLSS (`bin\helixsr\helixsr.dll`, the HelixSR folder its setup built on this PC; not
 /// in the package: neither its license nor NVIDIA's network allow that): NGX's exports, so the
 /// layer runs DLSS through it on cards without NVIDIA's (`LARP_NGX_CORE`).
 pub fn helixsr_dll(layer: Option<&Layer>) -> Option<std::path::PathBuf> {
-    layer.map(|l| l.bin.join("helixsr").join("helixsr.dll")).filter(|p| p.is_file())
+    layer.map(|l| l.bin.join("helixsr").join("helixsr.dll")).filter(|p| dll_ok(p))
 }
 
 /// HelixSR's Preset K (`bin\helixsr\k`, built by its setup with `--preset-k`): NVIDIA's DLSS 4
@@ -40,9 +133,10 @@ pub fn helixsr_dll(layer: Option<&Layer>) -> Option<std::path::PathBuf> {
 /// place of the Model E network of `helixsr_dll`.
 pub fn helixsr_k_dll(layer: Option<&Layer>) -> Option<std::path::PathBuf> {
     let k = layer?.bin.join("helixsr").join("k");
-    let built = ["helixsr.dll", "helixsr_modelk_kernels.pak", "helixsr_modelk_weights.bin"]
-        .iter()
-        .all(|n| std::fs::metadata(k.join(n)).is_ok_and(|m| m.is_file() && m.len() > 0));
+    let built = dll_ok(&k.join("helixsr.dll"))
+        && ["helixsr_modelk_kernels.pak", "helixsr_modelk_weights.bin"]
+            .iter()
+            .all(|n| std::fs::metadata(k.join(n)).is_ok_and(|m| m.is_file() && m.len() > 0));
     built.then(|| k.join("helixsr.dll"))
 }
 
@@ -103,11 +197,11 @@ fn takes_size(size: &str) -> bool {
 
 /// Intel's XeSS upscaler (`bin\xess\libxess.dll`), apart from its frame generation ([`has_xess`]).
 pub fn has_xess_sr(layer: Option<&Layer>) -> bool {
-    layer.is_some_and(|l| l.bin.join("xess").join("libxess.dll").is_file())
+    layer.is_some_and(|l| dll_ok(&l.bin.join("xess").join("libxess.dll")))
 }
 
 pub fn has_xess(layer: Option<&Layer>) -> bool {
-    layer.is_some_and(|l| l.bin.join("xess").join("libxess_fg.dll").is_file() && l.bin.join("xess").join("libxell.dll").is_file())
+    layer.is_some_and(|l| dll_ok(&l.bin.join("xess").join("libxess_fg.dll")) && dll_ok(&l.bin.join("xess").join("libxell.dll")))
 }
 
 /// Intel's frame generation's multiplier for a choice of the picker (`xess 2x` to `4x`).
@@ -1135,15 +1229,36 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    /// A whole PE32+ x86-64 DLL, as `dll_ok` takes one: headers and one section in the file.
+    fn write_dll(path: &Path) {
+        let mut bytes = vec![0u8; 4096];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[0x3c..0x40].copy_from_slice(&128u32.to_le_bytes());
+        bytes[128..132].copy_from_slice(b"PE\0\0");
+        let coff = 132;
+        bytes[coff..coff + 2].copy_from_slice(&0x8664u16.to_le_bytes());
+        bytes[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes());
+        bytes[coff + 16..coff + 18].copy_from_slice(&240u16.to_le_bytes());
+        bytes[coff + 18..coff + 20].copy_from_slice(&0x2022u16.to_le_bytes());
+        let opt = coff + 20;
+        bytes[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        bytes[opt + 56..opt + 60].copy_from_slice(&0x2000u32.to_le_bytes());
+        let section = opt + 240;
+        bytes[section + 16..section + 20].copy_from_slice(&512u32.to_le_bytes());
+        bytes[section + 20..section + 24].copy_from_slice(&512u32.to_le_bytes());
+        std::fs::write(path, bytes).unwrap();
+    }
+
     fn layer_in(dir: &Path, fsr: bool, dlss: bool) -> Layer {
         let bin = dir.join("bin");
         if fsr {
             std::fs::create_dir_all(bin.join("fsr")).unwrap();
-            std::fs::write(bin.join("fsr").join("amd_fidelityfx_loader_dx12.dll"), b"x").unwrap();
+            write_dll(&bin.join("fsr").join("amd_fidelityfx_loader_dx12.dll"));
+            write_dll(&bin.join("fsr").join("amd_fidelityfx_upscaler_dx12.dll"));
         }
         if dlss {
             std::fs::create_dir_all(bin.join("dlss")).unwrap();
-            std::fs::write(bin.join("dlss").join("nvngx_dlss.dll"), b"x").unwrap();
+            write_dll(&bin.join("dlss").join("nvngx_dlss.dll"));
         }
         Layer { exe: bin.join("larp.exe"), bin, replace: None, home: dir.to_path_buf() }
     }
@@ -1384,7 +1499,7 @@ mod tests {
         // There: DLSS, run by HelixSR's DLL as NGX's core.
         let dll = d.join("bin").join("helixsr").join("helixsr.dll");
         std::fs::create_dir_all(dll.parent().unwrap()).unwrap();
-        std::fs::write(&dll, b"x").unwrap();
+        write_dll(&dll);
         let (file, _) = menu_choices(&s, Some(&layer));
         assert!(file.contains(&("upscaler", "dlss".into())));
         assert!(file.contains(&("upscaler_mode", "quality".into())));
@@ -1405,7 +1520,7 @@ mod tests {
         let layer = layer_in(&d, true, true);
         let dll = d.join("bin").join("helixsr").join("helixsr.dll");
         std::fs::create_dir_all(dll.parent().unwrap()).unwrap();
-        std::fs::write(&dll, b"x").unwrap();
+        write_dll(&dll);
         let e = environment(&s, &layer, true, "");
         let get = |k: &str| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         if crate::system::has_nvidia() {
@@ -1428,7 +1543,7 @@ mod tests {
         for dll in ["helixsr/helixsr.dll", "xess/libxess.dll", "xess/libxess_fg.dll", "xess/libxell.dll"] {
             let dll = layer.bin.join(dll);
             std::fs::create_dir_all(dll.parent().unwrap()).unwrap();
-            std::fs::write(&dll, b"x").unwrap();
+            write_dll(&dll);
         }
         let mut choices: Vec<(&str, String)> = crate::system::RES_SIZES.iter().map(|v| ("resolution", (*v).to_owned())).collect();
         for up in ["fsr", "dlss", "xess"] {
@@ -1483,11 +1598,17 @@ mod tests {
             assert_eq!(missing_upscaler(&s, Some(&bare)), name, "{choice}");
             assert_eq!(missing_upscaler(&s, None), name, "{choice}, no layer");
         }
-        // Each one there: nothing is missing.
-        for (choice, file) in [("fsr balanced", "fsr/amd_fidelityfx_loader_dx12.dll"), ("dlss quality", "helixsr/helixsr.dll"), ("xess quality", "xess/libxess.dll")] {
-            let dll = bare.bin.join(file);
-            std::fs::create_dir_all(dll.parent().unwrap()).unwrap();
-            std::fs::write(&dll, b"x").unwrap();
+        // Each one there whole: nothing is missing. FSR is its loader and its upscaler DLL.
+        for (choice, files) in [
+            ("fsr balanced", &["fsr/amd_fidelityfx_loader_dx12.dll", "fsr/amd_fidelityfx_upscaler_dx12.dll"][..]),
+            ("dlss quality", &["helixsr/helixsr.dll"][..]),
+            ("xess quality", &["xess/libxess.dll"][..]),
+        ] {
+            for file in files {
+                let dll = bare.bin.join(file);
+                std::fs::create_dir_all(dll.parent().unwrap()).unwrap();
+                write_dll(&dll);
+            }
             s.set("upscaler", choice);
             assert_eq!(missing_upscaler(&s, Some(&bare)), None, "{choice}");
         }
@@ -1504,14 +1625,14 @@ mod tests {
         let helixsr = d.join("bin").join("helixsr");
         let k = helixsr.join("k");
         std::fs::create_dir_all(&k).unwrap();
-        std::fs::write(helixsr.join("helixsr.dll"), b"x").unwrap();
+        write_dll(&helixsr.join("helixsr.dll"));
         let core = |s: &Settings| {
             environment(s, &layer, true, "20260101-000000").into_iter().find(|(n, _)| n == "LARP_NGX_CORE").map(|(_, v)| v)
         };
         let model_e = Some(helixsr.join("helixsr.dll").display().to_string());
         // Chosen, not built (its DLL without its weights): Model E.
         s.set("dlss_model", "k");
-        std::fs::write(k.join("helixsr.dll"), b"x").unwrap();
+        write_dll(&k.join("helixsr.dll"));
         std::fs::write(k.join("helixsr_modelk_kernels.pak"), b"x").unwrap();
         assert_eq!(helixsr_k_dll(Some(&layer)), None);
         assert_eq!(core(&s), model_e);
@@ -1537,12 +1658,12 @@ mod tests {
         let amd = Some(d.join("bin").join("fsr").display().to_string());
         let helix = d.join("bin").join("helixsr-fsr");
         std::fs::create_dir_all(&helix).unwrap();
-        std::fs::write(helix.join("amd_fidelityfx_loader_dx12.dll"), b"x").unwrap();
-        std::fs::write(helix.join("amd_fidelityfx_upscaler_dx12.dll"), b"x").unwrap();
+        write_dll(&helix.join("amd_fidelityfx_loader_dx12.dll"));
+        write_dll(&helix.join("amd_fidelityfx_upscaler_dx12.dll"));
         // AMD's own upscaler, which it passes the rest to, is missing: AMD's folder.
         assert!(!helix_fsr_chosen(&s, Some(&layer)));
         assert_eq!(path(&s), amd);
-        std::fs::write(helix.join("amd_fidelityfx_upscaler_dx12.amd.dll"), b"x").unwrap();
+        write_dll(&helix.join("amd_fidelityfx_upscaler_dx12.amd.dll"));
         assert!(helix_fsr_chosen(&s, Some(&layer)));
         assert_eq!(path(&s), Some(helix.display().to_string()));
         for other in ["newest", "3.1"] {
@@ -1567,8 +1688,8 @@ mod tests {
         // Got: its multiplier and its folder.
         let xess = d.join("bin").join("xess");
         std::fs::create_dir_all(&xess).unwrap();
-        std::fs::write(xess.join("libxess_fg.dll"), b"x").unwrap();
-        std::fs::write(xess.join("libxell.dll"), b"x").unwrap();
+        write_dll(&xess.join("libxess_fg.dll"));
+        write_dll(&xess.join("libxell.dll"));
         let e = environment(&s, &layer_in(&d, true, false), true, "20260101-000000");
         let get = |k: &str| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("LARP_XESS_FG"), Some("3"));
@@ -1623,7 +1744,7 @@ mod tests {
         assert_eq!(fresh.get("upscaler"), "fsr balanced");
         let hx = layer.bin.join("helixsr");
         std::fs::create_dir_all(&hx).unwrap();
-        std::fs::write(hx.join("helixsr.dll"), b"x").unwrap();
+        write_dll(&hx.join("helixsr.dll"));
         let reference = load_settings(&ini, Some(&layer));
         assert_eq!(reference.get("upscaler"), "dlss balanced");
         std::fs::write(&ini, "stream_budget = 3000\nframe_generation = fsr 2x\nmesh_defer = off\n").unwrap();
@@ -1654,6 +1775,45 @@ mod tests {
         assert_eq!(fresh.get("stream_budget"), "auto");
         assert!(arguments(&fresh).ends_with(&["--stream-budget".into(), "auto".into()]));
         assert!(arguments(&Settings::parse("stream_budget = 2500\n")).ends_with(&["--stream-budget".into(), "2500".into()]));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_dll_counts_only_where_it_is_whole() {
+        let d = scratch("dll-ok");
+        let dll = d.join("thing.dll");
+        // Nothing there, an empty file, a stub, and text with a DLL's name: none of them is one.
+        assert!(!dll_ok(&dll));
+        for bytes in [&b""[..], &b"x"[..], &b"MZ"[..], &[0u8; 8192][..]] {
+            std::fs::write(&dll, bytes).unwrap();
+            assert!(!dll_ok(&dll), "{} bytes", bytes.len());
+        }
+        write_dll(&dll);
+        assert!(dll_ok(&dll));
+        let whole = std::fs::read(&dll).unwrap();
+        // Truncated into its section, a 32-bit machine, and not a DLL at all.
+        std::fs::write(&dll, &whole[..600]).unwrap();
+        assert!(!dll_ok(&dll), "truncated");
+        // A same-size rewrite is told from the kept answer by its modification time.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let mut wrong = whole.clone();
+        wrong[132..134].copy_from_slice(&0x14cu16.to_le_bytes());
+        std::fs::write(&dll, &wrong).unwrap();
+        assert!(!dll_ok(&dll), "x86, not x86-64");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let mut exe = whole.clone();
+        exe[150..152].copy_from_slice(&0x0022u16.to_le_bytes());
+        std::fs::write(&dll, &exe).unwrap();
+        assert!(!dll_ok(&dll), "an executable, not a DLL");
+        // FSR is its loader and its upscaler: either one corrupt and FSR is not offered, and a
+        // choice of it is named missing instead of falling back in silence.
+        let layer = layer_in(&d, true, false);
+        assert!(has_fsr(Some(&layer)));
+        std::fs::write(layer.bin.join("fsr").join("amd_fidelityfx_upscaler_dx12.dll"), b"").unwrap();
+        assert!(!has_fsr(Some(&layer)));
+        let mut s = Settings::default();
+        s.set("upscaler", "fsr balanced");
+        assert_eq!(missing_upscaler(&s, Some(&layer)), Some("FSR"));
         let _ = std::fs::remove_dir_all(d);
     }
 
