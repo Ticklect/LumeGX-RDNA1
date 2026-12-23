@@ -3991,7 +3991,7 @@ pub fn dred_after_crash() {
 /// Indirect mesh dispatches since the last frame line: the largest group
 /// count a record asked for, and the groups asked in all (from the lists'
 /// budget buffers, a run late).
-static MESH_GROUPS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static MESH_GROUPS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// The indirect budget the lists spent since the last frame line (a run
 /// late, as [`MESH_GROUPS`]): the most one list's run spent, and the runs
@@ -14211,6 +14211,8 @@ impl HostList {
                 // Word 10: batched mesh records the ring had no room for
                 // (`crate::indirect::mesh_records_batch_args`).
                 MESH_GROUPS[2].fetch_add(u64::from(words.add(10).read_volatile()), Ordering::Relaxed);
+                // Word 3: those that ran after their batch instead (`crate::meshrecords::again_now`).
+                MESH_GROUPS[4].fetch_add(u64::from(words.add(3).read_volatile()), Ordering::Relaxed);
                 // Word 11: the most one batch asked of the records buffer, in 256 bytes.
                 let asked = u64::from(words.add(11).read_volatile()) << 8;
                 MESH_GROUPS[3].fetch_max(asked, Ordering::Relaxed);
@@ -16113,6 +16115,7 @@ impl Meter {
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
         let batch_dropped = MESH_GROUPS[2].swap(0, Ordering::Relaxed);
         let batch_most = MESH_GROUPS[3].swap(0, Ordering::Relaxed);
+        let batch_again = MESH_GROUPS[4].swap(0, Ordering::Relaxed);
         // Each time the most of the run grows by a sixteenth of the room, and with every loss.
         static BATCH_TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let step = batch_most >> 23;
@@ -16121,6 +16124,14 @@ impl Meter {
                 most_mb = batch_most >> 20,
                 batches_of = crate::meshrecords::batch_now(),
                 "mesh records: the most one batch asked of its room in the records buffer since the last report"
+            );
+        }
+        if batch_again > 0 {
+            tracing::info!(
+                batch_again,
+                asked_mb = batch_most >> 20,
+                batches_of = crate::meshrecords::batch_now(),
+                "mesh records: batched records the ring had no room for ran after their batch since the last report (LARP_MESH_RECORDS_AGAIN)"
             );
         }
         if batch_dropped > 0 {
