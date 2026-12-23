@@ -141,6 +141,19 @@ extern "C" UINT64 larp_d3d12ma_pool_heaps(D3D12MA::Pool* pool, LarpHeapFill* out
     return n;
 }
 
+// The pool's heaps themselves, at most `most` of them into `out`, each with a reference the caller
+// gives back; how many.
+extern "C" UINT64 larp_d3d12ma_pool_held(D3D12MA::Pool* pool, ID3D12Heap** out, UINT64 most) {
+    D3D12MA::BlockVector* blocks = blocks_of(pool);
+    D3D12MA::MutexLockRead lock(blocks->GetMutex(), true);
+    UINT64 n = 0;
+    for (size_t i = 0; i < blocks->GetBlockCount() && n < most; ++i) {
+        out[n] = blocks->GetBlock(i)->GetHeap();
+        out[n++]->AddRef();
+    }
+    return n;
+}
+
 // The number of the pool's heap `piece` lies in; 0: in none of this pool's.
 extern "C" UINT64 larp_d3d12ma_piece_heap(D3D12MA::Pool* pool, D3D12MA::Allocation* piece) {
     D3D12MA::NormalBlock* block = (piece->*get(HeapOf{}))();

@@ -145,8 +145,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_NONE,
     D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-    D3D12_RESOURCE_HEAP_TIER_2, ID3D12Device1, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
+    D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_HEAP_TIER_2, ID3D12Heap, ID3D12Resource,
 };
 
 const PAGE: usize = 64 << 10;
@@ -731,6 +731,19 @@ fn earlier_copies(placement: u64, kind: Kind) -> Vec<usize> {
 pub(crate) fn pool_reserved() {
     let held = ended().take().map_or_else(Vec::new, |e| e.held);
     let placement = crate::regions::pool_placements();
+    if placement > 1 {
+        crate::ownheap::reset_begins();
+        crate::seat::pool_goes();
+    }
+    pool_let_go(placement, held);
+    if placement > 1 {
+        crate::ownheap::reset_let_go();
+    }
+}
+
+/// [`pool_reserved`]'s letting go, for `placement`; `held`: what the title
+/// released since its reset began.
+fn pool_let_go(placement: u64, held: Vec<ID3D12Resource>) {
     if !matches!(let_go(), LetGo::AtReset | LetGo::Slots) || placement <= 1 {
         held.into_iter().for_each(crate::host::retire);
         return;
@@ -780,6 +793,9 @@ pub(crate) fn pool_reserved() {
          are made; the card's own memory in use {before} -> {} MB (LARP_POOL_LET_GO_STALE)",
         in_use()
     );
+    if objects == 0 {
+        crate::seat::make_room(before << 20);
+    }
 }
 
 /// Once a second (`crate::hostmem::second`), for what [`pool_reserved`] did
@@ -973,7 +989,10 @@ struct Making {
 /// The heaps' descriptions.
 fn descs(heaps: &[ID3D12Heap]) -> Vec<D3D12_HEAP_DESC> {
     // SAFETY: plain queries on live heaps.
-    heaps.iter().map(|heap| unsafe { heap.GetDesc() }).collect()
+    let desc = |heap: &ID3D12Heap| unsafe { heap.GetDesc() };
+    // (How it was made is no part of what it is.)
+    let same = |d: D3D12_HEAP_DESC| D3D12_HEAP_DESC { Flags: d.Flags & !D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT, ..d };
+    heaps.iter().map(|heap| same(desc(heap))).collect()
 }
 
 impl Making {
@@ -982,6 +1001,11 @@ impl Making {
     fn fill(&mut self, host: &crate::host::Host) -> windows::core::Result<()> {
         while let Some(asked) = self.asked.get(self.layout.heaps.len()).copied() {
             let heap = match best(&descs(&self.free), &asked) {
+                // (One the system has moved to the PC's memory is slower than a new one is to make.)
+                Some(at) if !crate::seat::keeps(host, &self.free[at]) => {
+                    self.free.swap_remove(at);
+                    continue;
+                }
                 Some(at) => self.earlier(at, &asked),
                 None => {
                     self.let_go_unfit();
@@ -1088,27 +1112,21 @@ impl Making {
     /// A heap made for `desc`.
     fn make(&self, host: &crate::host::Host, desc: &D3D12_HEAP_DESC) -> windows::core::Result<ID3D12Heap> {
         let (range, n) = (self.layout.range, self.layout.heaps.len());
-        let mut heap: Option<ID3D12Heap> = None;
         // (Without it each member gets memory of its own, more in all: with
         // the heap leaving the driver short, the caches go and the page file
         // is grown first.)
         if !crate::shortmem::leaves_room(desc.SizeInBytes) {
             return Err(crate::shortmem::no_room());
         }
-        // SAFETY: plain creation.
-        unsafe { host.device.CreateHeap(desc, &mut heap) }?;
-        let heap = heap.ok_or_else(windows::core::Error::empty)?;
-        crate::shortmem::granted(crate::shortmem::Of::Card, desc.SizeInBytes);
-        crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
-        crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
         // larpcity #3789 / #4650 (also in VODKA 0.5.3): the pool's members are the title's
         // render targets and depth buffers. Left at WDDM's default priority on a card of
         // under 10 GiB, this heap is the first thing the system moves to PC memory when a
         // new heap needs room, and the card then waits ~100 ms a frame on it (#4650: 25.9
-        // -> 7.7 fps). Kept at HIGH (`LARP_RESIDENCY_ALIAS_POOL=0` leaves the default).
-        if alias_pool_high() {
-            stay_on_card(host, &heap);
-        }
+        // -> 7.7 fps). Kept above the rest (`LARP_RESIDENCY_ALIAS_POOL=0` leaves the default).
+        let heap = crate::seat::make(host, desc, alias_pool_high())?;
+        crate::shortmem::granted(crate::shortmem::Of::Card, desc.SizeInBytes);
+        crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
+        crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
         Ok(heap)
     }
 
@@ -1292,28 +1310,38 @@ fn lay_out(
     })
 }
 
-/// Whether the alias pool's heaps are kept at `D3D12_RESIDENCY_PRIORITY_HIGH`, so the
+/// Whether the alias pool's heaps are kept at the highest residency priority, so the
 /// system pages other memory out first when the card is short of room
 /// (`LARP_RESIDENCY_ALIAS_POOL`: on unless `0`).
 pub(crate) fn alias_pool_high() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
         let on = std::env::var("LARP_RESIDENCY_ALIAS_POOL").map_or(true, |v| v.trim() != "0");
-        tracing::info!(on, "alias pool: heaps at HIGH residency priority (LARP_RESIDENCY_ALIAS_POOL)");
+        tracing::info!(on, "alias pool: heaps at the highest residency priority (LARP_RESIDENCY_ALIAS_POOL)");
         on
     });
     *ON
 }
 
 /// `object`, a heap or a committed resource, is among the last the system
-/// moves to the PC's memory when the card is past its budget.
+/// moves to the PC's memory when the card is past its budget, and brought back if it is there.
+/// (At `D3D12_RESIDENCY_PRIORITY_HIGH`, as before, a pool once there stayed: `crate::seat`.)
 pub(crate) fn stay_on_card(host: &crate::host::Host, object: &impl windows::core::Interface) {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_MAXIMUM};
+    rank(host, object, if crate::seat::asked() { D3D12_RESIDENCY_PRIORITY_MAXIMUM } else { D3D12_RESIDENCY_PRIORITY_HIGH });
+}
+
+pub(crate) fn rank(
+    host: &crate::host::Host,
+    object: &impl windows::core::Interface,
+    priority: windows::Win32::Graphics::Direct3D12::D3D12_RESIDENCY_PRIORITY,
+) {
     use windows::Win32::Graphics::Direct3D12::*;
     let (Ok(device), Ok(pageable)) = (host.device.cast::<ID3D12Device1>(), object.cast::<ID3D12Pageable>()) else {
         return;
     };
     // SAFETY: one live pageable and one priority for it.
     let asked = unsafe {
-        device.SetResidencyPriority(1, [Some(pageable)].as_ptr(), [D3D12_RESIDENCY_PRIORITY_HIGH].as_ptr())
+        device.SetResidencyPriority(1, [Some(pageable)].as_ptr(), [priority].as_ptr())
     };
     if let Err(error) = asked {
         static SAID: std::sync::Once = std::sync::Once::new();

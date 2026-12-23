@@ -253,6 +253,11 @@ extern "C" UINT64 larp_d3d12ma_heaps(Heaps* heaps, UINT32 pool, LarpHeapFill* ou
     return larp_d3d12ma_pool_heaps(heaps->pools[pool], out, most);
 }
 
+extern "C" UINT64 larp_d3d12ma_pool_held(D3D12MA::Pool* pool, ID3D12Heap** out, UINT64 most);
+extern "C" UINT64 larp_d3d12ma_heaps_held(Heaps* heaps, UINT32 pool, ID3D12Heap** out, UINT64 most) {
+    return larp_d3d12ma_pool_held(heaps->pools[pool], out, most);
+}
+
 extern "C" void larp_d3d12ma_sort(Heaps* heaps, UINT32 pool) { larp_d3d12ma_pool_sort(heaps->pools[pool]); }
 
 // The piece `texture` holds as its private data, with a reference; none for a texture not placed here.

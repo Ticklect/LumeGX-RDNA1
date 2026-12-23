@@ -155,6 +155,8 @@ pub(crate) unsafe fn execute(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12C
             guard.sent(queue.as_raw() as usize, list.as_raw() as usize);
         }
     }
+    // (Heaps evicted for a moment are resident again first.)
+    let _here = crate::seat::entering();
     // SAFETY: the caller's.
     unsafe { queue.ExecuteCommandLists(lists) }
 }

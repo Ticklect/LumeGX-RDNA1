@@ -44,7 +44,7 @@
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Heap, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
 use windows::core::{HRESULT, Interface};
 
@@ -65,6 +65,7 @@ unsafe extern "C" {
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
     fn larp_d3d12ma_fill(heaps: *mut c_void, out: *mut Fill);
     fn larp_d3d12ma_heaps(heaps: *mut c_void, pool: u32, out: *mut HeapFill, most: u64) -> u64;
+    fn larp_d3d12ma_heaps_held(heaps: *mut c_void, pool: u32, out: *mut *mut c_void, most: u64) -> u64;
     fn larp_d3d12ma_sort(heaps: *mut c_void, pool: u32);
     fn larp_d3d12ma_heap_of(heaps: *mut c_void, texture: *mut c_void, pool: *mut u32) -> u64;
     fn larp_d3d12ma_relocate(
@@ -311,6 +312,22 @@ pub(crate) fn fill_line(pools: &[Fill; 3]) -> String {
     };
     let [a, b, c] = pools;
     format!("{}; {}; {}", one("textures", a), one("targets", b), one("small", c))
+}
+
+/// The heaps of the pools whose textures are only read ([`MOVABLE`]), for `crate::seat`.
+pub(crate) fn movable_heaps() -> Vec<ID3D12Heap> {
+    let Some(Some(allocator)) = ALLOCATOR.get() else { return Vec::new() };
+    let mut all = Vec::new();
+    for pool in MOVABLE {
+        let mut out = [std::ptr::null_mut(); MOST_HEAPS];
+        // SAFETY: the allocator is live for the run; `out` holds that many, each with a reference
+        // that is ours.
+        unsafe {
+            let n = larp_d3d12ma_heaps_held(allocator.0, pool, out.as_mut_ptr(), MOST_HEAPS as u64) as usize;
+            all.extend(out[..n].iter().map(|&heap| ID3D12Heap::from_raw(heap)));
+        }
+    }
+    all
 }
 
 impl Allocator {

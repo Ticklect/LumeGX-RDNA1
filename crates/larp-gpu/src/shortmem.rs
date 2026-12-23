@@ -126,6 +126,8 @@ fn give_back_thread() {
             copies: crate::shadow::let_go_idle(),
             allocators: crate::allocators::let_go_idle(),
         };
+        // What went was partly the process's own blocks.
+        crate::ownheap::give_back();
         let mut desk = desk();
         (desk.made, desk.last) = (round, given);
         drop(desk);
