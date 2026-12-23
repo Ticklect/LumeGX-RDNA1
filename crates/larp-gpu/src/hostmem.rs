@@ -446,8 +446,10 @@ pub(crate) fn second() {
         crate::cardmem::second(own[1], own[0]);
         crate::cardmem::reserve_second(own);
     }
+    crate::pager::limit::second(crate::cardmem::figures().map(|f| (f.used, f.target())));
     crate::poolheap::let_go_stale();
     crate::commitmem::second();
+    crate::ownheap::second();
     if passed || now >= CARD_WRITTEN.load(Ordering::Relaxed) + CARD_EVERY.as_millis() as u64 {
         CARD_WRITTEN.store(now, Ordering::Relaxed);
         card_line(groups, passed);
