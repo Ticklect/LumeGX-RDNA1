@@ -973,6 +973,98 @@ pub(super) mod tests {
         assert!(least >= 800 - FOR_LOADS / MIB - 40 && most <= 800, "{least} to {most} MB");
     }
 
+    /// What a card of 6 GB with its automatic budget does while the title loads without end.
+    #[derive(Debug)]
+    struct SixGb {
+        /// The seconds the limit came and the first load was refused at.
+        limited: Option<usize>,
+        refused: Option<usize>,
+        /// The detail as that load was refused, and the most the pool and the card came to.
+        detail_then: u64,
+        pool: u64,
+        card: u64,
+    }
+
+    const SIX_TARGET: u64 = 5250 * MIB;
+
+    /// `others`: on the card beside the pool; `free`: in the textures' heaps. Loads of 4 MB, ten a
+    /// second, what was refused as late ones in the next. The detail wanted is 700 MB and does not
+    /// go under 300, the least players' logs show; the pool is taken to be on the card whole.
+    fn six_gb(others: u64, free: u64) -> SixGb {
+        let lowered = super::super::auto_budget_mb(6144, crate::console::Console::SeriesS).0 * MIB;
+        let titles = [1029, 96, 100, 80, 100, 16, 8, 16, 1, 0].map(|mb: u64| mb * MIB);
+        let share: u64 = super::super::category_budgets(titles, lowered, 3977 * MIB).iter().sum();
+        let _serial = limited(0, 0, lowered, 0);
+        needed::SHARE.store(share, Relaxed);
+        let mut auto = Auto::new(share, 3977 * MIB);
+        let (mut rest, mut waiting) = (900 * MIB, 0);
+        let mut details = vec![700 * MIB; 4];
+        let mut of = SixGb { limited: None, refused: None, detail_then: 0, pool: 0, card: 0 };
+        for s in 0..300 {
+            let limit = LIMIT.load(Relaxed);
+            details.push(if limit == 0 { 700 * MIB } else { limit.clamp(300 * MIB, 700 * MIB) });
+            // On the card, and in the pool, some seconds after the title let it go.
+            let detail = details[details.len() - 4];
+            needed::tests::set_detail(detail);
+            let t = Locked::take();
+            t.set_used(rest + detail);
+            crate::cardmem::set_card(others + t.used(), SIX_TARGET, free);
+            t.settle();
+            let late = std::mem::take(&mut waiting);
+            for n in 0..late + 10 {
+                needed::LOADING.set(Some(if n < late { needed::Who::Late } else { needed::Who::Other }));
+                needed::IN_HEAPS.set(free != 0);
+                if t.used() + 4 * MIB <= t.budget() && active(&t).is_none() || t.lend(4 * MIB) {
+                    t.set_used(t.used() + 4 * MIB);
+                    rest += 4 * MIB;
+                } else {
+                    waiting = (waiting + 1).min(100);
+                    if of.refused.is_none() {
+                        (of.refused, of.detail_then) = (Some(s), detail);
+                    }
+                }
+                t.settle();
+            }
+            needed::LOADING.set(None);
+            needed::IN_HEAPS.set(false);
+            let card = others + t.used();
+            (of.pool, of.card) = (of.pool.max(t.used()), of.card.max(card));
+            LIMIT.store(auto.step(card, SIX_TARGET, detail), Relaxed);
+            if LIMIT.load(Relaxed) != 0 && of.limited.is_none() {
+                of.limited = Some(s);
+            }
+        }
+        LIMIT.store(0, Relaxed);
+        of
+    }
+
+    /// On a card of 6 GB that is past its target before the pool is full, the detail is cut before
+    /// a load is refused. Where the pool is full first, a load is refused with no limit yet, and
+    /// the title's own thinning is what answers. What loads take past the budget is bounded, and
+    /// the free space of the heaps does not come on top of it.
+    #[test]
+    fn on_a_card_of_6_gb_detail_goes_before_loads_are_refused() {
+        // Past the target by so much with 2000 MB in the pool, as players' cards were.
+        for over in [100, 600, 1100] {
+            for free in [0, 400, 2000] {
+                let of = six_gb(SIX_TARGET + over * MIB - 2000 * MIB, free * MIB);
+                assert!(of.limited.unwrap() < of.refused.unwrap(), "{over} {free}: {of:?}");
+                assert!(of.detail_then < 700 * MIB, "{over} {free}: {of:?}");
+                assert_eq!(of.pool, 2756 * MIB, "{over} {free}");
+                assert_eq!(of.card - SIX_TARGET, (over + 756) * MIB, "{over} {free}");
+            }
+        }
+        // At its target with the budget full: past it by what late loads take, once.
+        for free in [0, 2000] {
+            let of = six_gb(SIX_TARGET - 2500 * MIB, free * MIB);
+            assert!(of.card <= SIX_TARGET + 256 * MIB, "{free}: {of:?}");
+        }
+        // The pool full with 200 MB of the card left.
+        let of = six_gb(SIX_TARGET - 2700 * MIB, 0);
+        assert!(of.limited.is_none_or(|s| s > of.refused.unwrap()), "{of:?}");
+        assert!(of.card <= SIX_TARGET + 56 * MIB, "{of:?}");
+    }
+
     /// The automatic limit with a card whose use follows the detail some seconds late.
     fn drive(auto: &mut Auto, target: u64, others: impl Fn(u64) -> u64, follows: u64, seconds: u64) -> Vec<(u64, u64)> {
         let held = |limit: u64| if limit == 0 { WANTED } else { limit.min(WANTED) };

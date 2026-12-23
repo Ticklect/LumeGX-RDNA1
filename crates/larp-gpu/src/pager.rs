@@ -352,9 +352,11 @@ pub const AUTO_BUDGET: u64 = u64::MAX;
 ///   PS5 Pro. The title's own budget, 3977 MB as a Series S and 6236 as a
 ///   Series X, is never passed ([`lower_budget`]), so a Series S has it from
 ///   12 GB on and a Series X from 18.
-/// - 5 to 7 GiB (6 GB cards): 2000, the script's own fallback "if VRAM runs
-///   out" and the budget the docs give 6 GB cards; a third of the card's
-///   memory, which other builds take on cards under 10 GiB, comes to the same.
+/// - 5 to 7 GiB (6 GB cards): 2500. At 2000, as until 1.0.12, loads waited for
+///   seconds on most of the PCs whose logs we have, and the title's stop at a
+///   starved pool was met; clancy-larp names 2200 to 2500 as what worked for
+///   its players. Up to 500 MB more of the card are taken for it, which only
+///   texture detail gives back ([`limit`]).
 /// - under 5 GiB (4 GB cards): 1500, the budget the docs give a 4 GB card.
 /// - not known (0): 3000, as before.
 pub fn auto_budget_mb(dedicated_mb: u64, console: crate::console::Console) -> (u64, &'static str) {
@@ -366,7 +368,7 @@ pub fn auto_budget_mb(dedicated_mb: u64, console: crate::console::Console) -> (u
         0 => (3000, "the card's memory is not known: the budget of an 8 GB card"),
         mb if mb > run => (3000 + (mb - run), "a card with room past what a run takes"),
         mb if mb >= 7 * 1024 => (3000, "a card of 8 GB or more"),
-        mb if mb >= 5 * 1024 => (2000, "a card of 6 GB"),
+        mb if mb >= 5 * 1024 => (2500, "a card of 6 GB"),
         _ => (1500, "a card of 4 GB or less"),
     }
 }
@@ -2030,7 +2032,7 @@ mod budget_tests {
         assert_eq!([12_272, 16_304].map(x), [3000, 4456]);
         assert!([20 * 1024, 24 * 1024, 32_479].map(x).iter().all(|&mb| mb >= 6236));
         // 6 GB cards.
-        assert_eq!([7 * 1024 - 1, 6144, 6128, 5 * 1024].map(mb), [2000; 4]);
+        assert_eq!([7 * 1024 - 1, 6144, 6128, 5 * 1024].map(mb), [2500; 4]);
         // 4 GB cards and below.
         assert_eq!([5 * 1024 - 1, 4096, 2048, 1].map(mb), [1500; 4]);
         // Not known: as before.

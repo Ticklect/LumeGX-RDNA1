@@ -5,7 +5,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [1.0.13] - 2026-12-23
 
-Four fixes on top of 1.0.12, for faults from players' logs that do not happen on our PCs: "not seen in its own case yet" says that nobody has met the fault with the fix to confirm that it is gone. Shaders are not made again for this version.
+Five fixes on top of 1.0.12, for faults from players' logs that do not happen on our PCs: "not seen in its own case yet" says that nobody has met the fault with the fix to confirm that it is gone. Shaders are not made again for this version.
 
 ### Stability
 
@@ -14,6 +14,7 @@ Four fixes on top of 1.0.12, for faults from players' logs that do not happen on
 - **The game no longer closes at its first pictures with OptiScaler's `dxgi.dll` in `bin` and frame generation on.** This is the same error, there at every start. With such a file beside LumeGX the pictures go through the game's own queue even with `LARP_FG_PRESENT_QUEUE=1`. Not seen in its own case yet.
 - **The phone, menus and other screens no longer wait behind the world on cards with less memory.** With the memory for streamed data full, the files of a screen stood in line with houses and people: up to 15 seconds in a player's log on a 6 GB card. Only the pause menus, the shops and the map were let past. The files of every screen may now take up to 384 MB more (`LARP_STREAM_LOAN_NEEDED`). Not seen in its own case yet.
 - **Clothes, models and the base of textures wait less for a full memory on cards with less memory.** In players' logs on 6 GB cards some of them waited up to 36 seconds. What has waited for more than a second may now take up to 256 MB past the budget for streamed data; the rest of the 384 MB stays for the files of screens. The game is still told that its memory is full, so that it gives back what it no longer needs. For the base of textures LumeGX now also counts the space that textures given back have left free on the card. Where more is wanted than fits even so, waits remain, and a card that is already full can get slower by what is taken (`LARP_STREAM_LOAN_NEEDED`). Not seen in its own case yet.
+- **The automatic streaming budget of 6 GB cards is 2500 MB, not 2000.** At 2000 the game's loads waited for more than two seconds on five of six PCs whose logs we have. The card has to hold up to 500 MB more for it: if it stutters, set *Streaming budget* to 2000 in the launcher (`LARP_STREAM_BUDGET`). A budget you chose stays as it is. Not seen in its own case yet.
 
 ## [1.0.12] - 2026-12-23
 
