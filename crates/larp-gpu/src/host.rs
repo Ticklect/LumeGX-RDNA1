@@ -2639,7 +2639,7 @@ fn say_features(caps: &crate::caps::Caps, native_half: bool, rdna2: bool) {
 /// enhanced barriers (`#852`), so hybrid-GPU laptops do not stall on an iGPU
 /// that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`. Falls back to the
 /// default adapter if `IDXGIFactory6` enumeration yields none.
-unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
+pub(crate) unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     unsafe { pick_host_device() }.map(|(device, _)| device)
 }
 
@@ -15826,8 +15826,6 @@ struct Presenter {
     height: u32,
     format: DXGI_FORMAT,
     buffers: u32,
-    /// The buffers are the presents' queue's ([`crate::presentqueue`]).
-    own: bool,
     copy: HostList,
     /// With presents sent ahead ([`late`]): a list for each
     /// present in the air, and the submission it last flew as (it is used
@@ -16565,8 +16563,9 @@ impl Host {
         }
         let p = presenter.as_mut()?;
         let buffers = buffers();
-        let own_queue = crate::presentqueue::wanted();
-        if (p.width, p.height, p.format, p.buffers, p.own) != (width, height, format, buffers, own_queue) {
+        // Frame generation was turned on: a swap chain on the presents' own queue.
+        let to_own = crate::presentqueue::own().is_none() && crate::presentqueue::wanted();
+        if to_own || (p.width, p.height, p.format, p.buffers) != (width, height, format, buffers) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             if !crate::dlssfg::before_resize() {
@@ -16578,16 +16577,10 @@ impl Host {
             }
             // No back buffer is held; every submission was waited for.
             let _noted = crate::stall::doing(crate::stall::Doing::Present, 1);
-            let resized = crate::presentqueue::resize(
-                &p.swap_chain,
-                self.graphics_queue(),
-                &self.device,
-                own_queue,
-                (buffers, [width, height], format, swap_chain_flags()),
-            );
+            // SAFETY: as said.
+            let resized = unsafe { p.swap_chain.ResizeBuffers(buffers, width, height, format, swap_chain_flags()) };
             match resized {
-                Ok(own) => {
-                    p.own = own;
+                Ok(()) => {
                     (p.width, p.height, p.format, p.buffers) = (width, height, format, buffers);
                     crate::hdr::apply_swap_chain(&p.swap_chain, format);
                     tracing::info!(
@@ -16606,6 +16599,23 @@ impl Host {
                 }
             }
         }
+        if to_own {
+            let was = presenter.take()?;
+            let Presenter { swap_chain, .. } = was;
+            match crate::presentqueue::remake(swap_chain, self.graphics_queue(), &self.device) {
+                Ok(swap_chain) => {
+                    crate::hdr::apply_swap_chain(&swap_chain, format);
+                    no_alt_enter(&swap_chain, was.hwnd);
+                    *presenter = Some(Presenter { swap_chain, ..was });
+                }
+                Err(e) => {
+                    // The next present makes one.
+                    tracing::warn!(error = %e, "swap chain: not made again on another queue");
+                    return None;
+                }
+            }
+        }
+        let p = presenter.as_mut()?;
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
@@ -16831,31 +16841,23 @@ impl Host {
             let swap_chain = match crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc) {
                 Some(intel) => intel,
                 None => {
-                    let swap_chain = factory
-                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                        .cast::<IDXGISwapChain3>()?;
-                    match crate::fsrfg::wrap(swap_chain, &self.queues[crate::queues::GRAPHICS]) {
-                        Ok(amd) => amd,
-                        Err(Some(ours)) => ours,
-                        Err(None) => factory
-                            .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                            .cast::<IDXGISwapChain3>()?,
+                    let graphics = self.graphics_queue();
+                    let make = |queue: &ID3D12CommandQueue| {
+                        factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()
+                    };
+                    if crate::fsrfg::proxy_asked() {
+                        match crate::fsrfg::wrap(make(graphics)?, graphics) {
+                            Ok(amd) => amd,
+                            Err(Some(ours)) => ours,
+                            Err(None) => make(graphics)?,
+                        }
+                    } else {
+                        crate::presentqueue::for_making(&self.device, graphics, make)?
                     }
                 }
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
-            // DXGI's own Alt+Enter puts the swap chain into its full-screen
-            // state, where a flip-model swap chain presents nothing until
-            // its buffers are made again for the screen; ours follow the
-            // title's picture. The layer takes the key itself
-            // ([`alt_enter`]). On the factory the swap chain names as its
-            // parent, which is the one whose association counts.
-            let associated = swap_chain
-                .GetParent::<IDXGIFactory1>()
-                .and_then(|parent| parent.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER));
-            if let Err(e) = associated {
-                tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
-            }
+            no_alt_enter(&swap_chain, hwnd);
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
             // Apply startup display mode (`LARP_DISPLAY_MODE=borderless|fullscreen|windowed`)
             // asynchronously via PostMessageW to the window thread so we never deadlock the
@@ -16897,13 +16899,30 @@ impl Host {
                 height,
                 format,
                 buffers,
-                own: false,
                 copy,
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
             })
         }
+    }
+}
+
+/// DXGI's own Alt+Enter puts the swap chain into its full-screen
+/// state, where a flip-model swap chain presents nothing until
+/// its buffers are made again for the screen; ours follow the
+/// title's picture. The layer takes the key itself
+/// ([`alt_enter`]). On the factory the swap chain names as its
+/// parent, which is the one whose association counts.
+fn no_alt_enter(swap_chain: &IDXGISwapChain3, hwnd: HWND) {
+    // SAFETY: plain calls on our swap chain and window.
+    let associated = unsafe {
+        swap_chain
+            .GetParent::<IDXGIFactory1>()
+            .and_then(|parent| parent.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER))
+    };
+    if let Err(e) = associated {
+        tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
     }
 }
 
