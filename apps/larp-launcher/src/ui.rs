@@ -305,6 +305,13 @@ pub struct App {
     reco_offer: Option<(String, String, Vec<(&'static str, String)>)>,
     root: Root,
     lang: Lang,
+    /// Picker choices by key, made once per language/host state instead of
+    /// every frame (they probe the filesystem for which upscalers are
+    /// there): key, language, RTX, Intel-or-not once known, when made
+    /// (refreshed after a few seconds so a runtime installed while the
+    /// launcher is open appears), and the choices. Interior mutability:
+    /// labels are read while drawing (`&self`).
+    choices_cache: std::cell::RefCell<Vec<(String, Lang, bool, Option<bool>, std::time::Instant, std::rc::Rc<(Vec<String>, Vec<String>)>)>>,
     s: Settings,
     saved: Settings,
     /// `launcher.ini` as this window last read or wrote it: what differs there now is another
@@ -441,6 +448,7 @@ impl App {
             discord: Default::default(),
             s,
             lang,
+            choices_cache: std::cell::RefCell::new(Vec::new()),
             has_nvidia: system::has_nvidia(),
             has_rtx: system::has_rtx(),
             hw: None,
@@ -1169,12 +1177,33 @@ impl App {
 
     /// The label a picker shows for `value` of `key`.
     fn label_of(&self, key: &str, value: &str) -> String {
-        let (values, labels) = self.choices(key);
+        let choices = self.choices(key);
+        let (values, labels) = &*choices;
         values.iter().position(|v| v == value).map_or_else(|| value.to_owned(), |i| labels[i].clone())
     }
 
-    /// A picker's values and labels.
-    fn choices(&self, key: &str) -> (Vec<String>, Vec<String>) {
+    /// A picker's values and labels, cached (see `choices_cache`): drawing
+    /// a page asks every frame, and making them probes the filesystem.
+    fn choices(&self, key: &str) -> std::rc::Rc<(Vec<String>, Vec<String>)> {
+        let intel = self.hw.as_ref().map(Hardware::is_intel);
+        {
+            let cache = self.choices_cache.borrow();
+            if let Some((.., made, choices)) = cache.iter().find(|(k, lang, rtx, i, ..)| {
+                k == key && *lang == self.lang && *rtx == self.has_rtx && *i == intel
+            }) && made.elapsed() < std::time::Duration::from_secs(5)
+            {
+                return choices.clone();
+            }
+        }
+        let made = std::rc::Rc::new(self.make_choices(key));
+        let mut cache = self.choices_cache.borrow_mut();
+        cache.retain(|(k, lang, rtx, i, ..)| !(k == key && *lang == self.lang && *rtx == self.has_rtx && *i == intel));
+        cache.push((key.to_owned(), self.lang, self.has_rtx, intel, std::time::Instant::now(), made.clone()));
+        made
+    }
+
+    /// A picker's values and labels, made fresh (filesystem probes and all).
+    fn make_choices(&self, key: &str) -> (Vec<String>, Vec<String>) {
         let t = |k| self.t(k).to_owned();
         let pairs: Vec<(String, String)> = match key {
             "console" => vec![("series-s".into(), t("v_series_s")), ("series-x".into(), t("v_series_x")), (profiles::PS5_PRO.into(), t("prof_ps5pro"))],

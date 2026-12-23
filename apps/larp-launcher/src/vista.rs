@@ -714,8 +714,12 @@ impl App {
         let value = self.label_of(key, self.s.get(key));
         let h = Self::quick_card(ui, r, key, look, value.split(" (").next().unwrap_or(&value));
         let pop = egui::Popup::menu(&h).width(r.width().max(230.));
-        let (choices, labels) = self.choices(key);
+        // The choices (with their filesystem checks for which upscalers are
+        // there) are made only while the popup is open, not every frame
+        // Home is shown.
         pop.show(|ui| {
+            let cached = self.choices(key);
+            let (choices, labels) = &*cached;
             ui.set_min_width((r.width() - 16.).max(216.));
             for (v, name) in choices.iter().zip(labels.iter()) {
                 if ui

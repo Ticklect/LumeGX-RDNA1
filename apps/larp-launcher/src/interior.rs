@@ -254,7 +254,8 @@ impl App {
     ) {
         let tone = self.color();
         let p = ui.painter();
-        let (vs, names) = self.choices(key);
+        let choices = self.choices(key);
+        let (vs, names) = &*choices;
         let val = self.label_of(key, self.s.get(key));
         let res = if enabled {
             hit(ui, r, ("choose", key))
