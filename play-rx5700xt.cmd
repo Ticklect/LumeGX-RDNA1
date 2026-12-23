@@ -24,7 +24,7 @@ rem
 rem The first start of a new build compiles the game's pipelines (some 60,000 at the title,
 rem then about 23,000 on the first loading screen; on a 4-core CPU that takes a long while).
 rem With LARP_PIPELINE_HOLD=drawn (the default here) the title waits at its menu, with the
-rem count shown at the top, for the pipelines earlier runs drew and dispatched; then six
+rem count shown at the top, for the pipelines earlier runs drew and dispatched, and at a first start for those players needed; then
 rem workers make the rest beside the game. They are kept on disk. With none the title does not
 rem wait at the menu, but each of the loading screen's one-time passes waits for its own
 rem pipeline, made on the game's thread: the window says it is not responding, and on an

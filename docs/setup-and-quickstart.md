@@ -8,7 +8,7 @@
 
 To run the game, you need **two things**:
 1. **Your unpacked game folder** containing `game_scarlett_master.exe`, the `.rpf` archives (`appdata0.rpf`, `common.rpf`, `levels.rpf`, etc.), and `data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes).
-2. **The full Larp runtime folder** (which includes `configure.cmd`, `series-s.cmd`, `series-x.cmd`, `options.ini`, `bin\dlss\`, `bin\fsr\`, `bin\shader-replace\`, and `bin\SDL3.dll`).
+2. **The full Larp runtime folder** (which includes `configure.cmd`, `series-s.cmd`, `series-x.cmd`, `options.ini`, `bin\dlss\`, `bin\fsr\`, and `bin\shader-replace\`). `bin\SDL3.dll` is not in the package; it is only for pads XInput does not see ([Controls](controls-and-input.md)).
 
 > [!WARNING]
 > **Do not run `larp.exe` in an empty folder!**
@@ -30,7 +30,7 @@ Larp\
 └── bin\
     ├── larp.exe          <-- replace this with the Enhanced release binary
     ├── launch.ps1
-    ├── SDL3.dll
+    ├── SDL3.dll         (optional — not in the package, see docs/controls-and-input.md)
     ├── dlss\
     ├── fsr\
     └── shader-replace\
