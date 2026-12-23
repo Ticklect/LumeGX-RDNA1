@@ -316,13 +316,15 @@ float3 openings_light(uint gi, bool use, bool any, float3 o, float3 n, float3 d,
         float4 c0 = asfloat(portals.Load4(k * 64)), c1 = asfloat(portals.Load4(k * 64 + 16));
         float4 c2 = asfloat(portals.Load4(k * 64 + 32)), c3 = asfloat(portals.Load4(k * 64 + 48));
         float3 a = c0.xyz - e - o, b = c1.xyz - e - o, c = c2.xyz - e - o, q = c3.xyz - e - o;
-        float omega = triangle_angle(a, b, c) + (c0.w >= 4 ? triangle_angle(a, c, q) : 0);
         float3 centre = (c0.w >= 4 ? (a + b + c + q) * 0.25 : (a + b + c) / 3);
         float dist = length(centre);
         float3 dc = dist > 0 ? centre / dist : 0;
         float4 dir_out = 0;
         float4 light_out = 0;
-        if ((solid ? any : use) && omega > 1e-5 && dist < 40 && dot(dc, n) > -0.1) {
+        // The cheap culls first (as `rp_openings`): the solid angle's atan2s only for an opening that can count.
+        float omega = (solid ? any : use) && dist < 40 && dot(dc, n) > -0.1
+            ? triangle_angle(a, b, c) + (c0.w >= 4 ? triangle_angle(a, c, q) : 0) : 0;
+        if (omega > 1e-5) {
             // The share of the opening not behind a solid cell short of it (the grid, if filled): the ways to its
             // centre and to its corners a quarter of the way in. A couch in front of a window, which the grid
             // holds once seen, shades the part of it it covers, not the whole (the player's figure is not held).
@@ -331,15 +333,17 @@ float3 openings_light(uint gi, bool use, bool any, float3 o, float3 n, float3 d,
                 int3 origin = occ_origin();
                 float3 from = e + o + n * (0.5 * occ_cell);
                 bool quad = c0.w >= 4;
-                seen = (opening_way(from, centre, origin) + opening_way(from, lerp(a, centre, 0.25), origin)
-                    + opening_way(from, lerp(b, centre, 0.25), origin) + opening_way(from, lerp(c, centre, 0.25), origin)
-                    + (quad ? opening_way(from, lerp(q, centre, 0.25), origin) : 0)) / (quad ? 5 : 4);
+                // What hangs at the opening itself (`opening_plane_open`) first: shut there, the ways to it
+                // (five marches) are multiplied by 0 and need not be walked. The log is kept either way.
+                float plane = 1;
                 if (OPEN_PLANE) {
-                    // What hangs at the opening itself (`opening_plane_open`).
                     uint shut, total;
-                    seen *= opening_plane_open(c0.xyz, c1.xyz, c2.xyz, c3.xyz, quad, e + o, origin, shut, total);
+                    plane = opening_plane_open(c0.xyz, c1.xyz, c2.xyz, c3.xyz, quad, e + o, origin, shut, total);
                     if (OPEN_PLANE_LOG) occ.Store(occ_plane_at(k), (value & 0xffffu) << 16 | total << 8 | shut);
                 }
+                seen = plane > 0 ? plane * ((opening_way(from, centre, origin) + opening_way(from, lerp(a, centre, 0.25), origin)
+                    + opening_way(from, lerp(b, centre, 0.25), origin) + opening_way(from, lerp(c, centre, 0.25), origin)
+                    + (quad ? opening_way(from, lerp(q, centre, 0.25), origin) : 0)) / (quad ? 5 : 4)) : 0;
             }
             if (seen > 0) {
                 // Beyond the opening: the open sky where the grid lets the way out through (outside rules: unseen is
@@ -418,14 +422,18 @@ void reflection_fill(uint3 id : SV_DispatchThreadID)
     uint w, h;
     history.GetDimensions(w, h);
     if (id.x >= w || id.y >= h || (g4_flags & G4_CUBE) == 0) return;
-    float gate = daylight_gate();
-    if (!(gate > 0)) return;
-    uint sw, sh, rw, rh;
+    // The interior test first: outdoors the whole dispatch was the gate's four cube loads a pixel for
+    // pixels that then returned. The gate (a frame-uniform value) is read only inside a room.
+    uint sw, sh;
     stencil.GetDimensions(sw, sh);
-    resolved.GetDimensions(rw, rh);
-    if (sw == 0 || rw == 0) return;
+    if (sw == 0) return;
     float2 uv = (float2(id.xy) + 0.5) / float2(w, h);
     if ((stencil[min(uint2(uv * float2(sw, sh)), uint2(sw, sh) - 1)].g & stencil_bits) == 0) return;
+    float gate = daylight_gate();
+    if (!(gate > 0)) return;
+    uint rw, rh;
+    resolved.GetDimensions(rw, rh);
+    if (rw == 0) return;
     if ((g4_flags & G4_EXITS) != 0) {
         uint2 cells = uint2(g4_exits & 0xffffu, g4_exits >> 16);
         uint2 e = min(uint2(uv * float2(cells)), cells - 1);

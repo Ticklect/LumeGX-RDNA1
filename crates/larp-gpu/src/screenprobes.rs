@@ -606,6 +606,20 @@ fn source() -> &'static str {
     })
 }
 
+/// The shader and its pasted includes can have different checkout line endings. A splice
+/// must not pick CRLF for a multi-line anchor just because an unrelated include has CRLF.
+/// Keep uniform inputs unchanged; canonicalise only genuinely mixed text, only for an
+/// enabled splice. Callers still return the original bytes if any anchor is not unique.
+fn splice_input(text: &str) -> (String, &'static str) {
+    if !text.contains("\r\n") {
+        return (text.to_owned(), "\n");
+    }
+    if text.split_inclusive('\n').any(|line| line.ends_with('\n') && !line.ends_with("\r\n")) {
+        return (text.replace("\r\n", "\n"), "\n");
+    }
+    (text.to_owned(), "\r\n")
+}
+
 /// The pass's text: the opening plane and its log as given, and a `#define NAME 1` line for each of `defined` before
 /// it; with none of them, the text as it is. With `WORLD_CACHE` the world cache's part is pasted at its end
 /// (`screenprobes_cache.hlsli`), and the trace's rays that reach nothing inside read its store
@@ -1837,6 +1851,42 @@ fn history_texture(device: &ID3D12Device, width: u32, height: u32) -> Option<ID3
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn trace_splices_survive_mixed_include_endings() {
+        let lf = super::source_with(false, false, &[]).replace("\r\n", "\n");
+        let terms = super::terms::trace_part;
+        let cache = super::worldcache::trace_part;
+        let reference_cache = cache(&lf);
+        let reference_terms = terms(&lf);
+        let reference_both = terms(&reference_cache);
+        assert_eq!(reference_cache.matches("from_cache = wc_ray(origin, dir, inv_k, light);").count(), 1);
+        assert_eq!(reference_terms.matches("InterlockedAdd(t_gn[primary], 1);").count(), 1);
+        for text in [
+            lf.clone(),
+            lf.replace('\n', "\r\n"),
+            lf.replacen('\n', "\r\n", 1),
+            lf.replace('\n', "\r\n").replacen("\r\n", "\n", 1),
+        ] {
+            let c = cache(&text);
+            assert_eq!(c.replace("\r\n", "\n"), reference_cache);
+            assert_eq!(terms(&text).replace("\r\n", "\n"), reference_terms);
+            assert_eq!(terms(&c).replace("\r\n", "\n"), reference_both);
+        }
+        // A real missing or duplicate anchor must still reject the entire splice,
+        // including on mixed input: no partially instrumented shader on failure.
+        let mixed = lf.replacen('\n', "\r\n", 1);
+        for (splice, anchor) in [
+            (cache as fn(&str) -> String, "            light = hit_mean;\n        } else if (dir.z > -0.05) {"),
+            (terms as fn(&str) -> String, "    if (gi == 0 && active) {\n        float3 s = lights[0].rgb + lights[1].rgb;"),
+        ] {
+            assert!(mixed.contains(anchor));
+            let missing = mixed.replacen(anchor, "/* missing anchor */", 1);
+            let duplicate = format!("{mixed}\n{}", anchor.replace('\n', "\r\n"));
+            assert_eq!(splice(&missing), missing);
+            assert_eq!(splice(&duplicate), duplicate);
+        }
+    }
+
     use windows::core::s;
 
     /// The title's grids at its global illumination qualities, by the probes its buffers hold (1920 x 1072 on screen);
@@ -1902,6 +1952,8 @@ mod tests {
         let end = call + off[call..].find("\n                }\n").expect("its end") + "\n                }\n".len();
         let without = format!("{}{}", &off[..call], &off[end..]);
         let without = without.replace("static const bool OPEN_PLANE = false;", "").replace("static const bool OPEN_PLANE_LOG = false;", "");
+        // No plane test is left: the room places' own (`rp_openings`) is pasted only with
+        // ROOM_PLACES defined, which this call does not define.
         assert!(!without.contains("if (OPEN_PLANE)"));
         let trace = |text: &str| crate::host::compile(text, s!("trace"), s!("cs_5_1")).expect("the trace compiles");
         assert_eq!(trace(&off), trace(&without), "with the opening plane off the trace is its code without the test");

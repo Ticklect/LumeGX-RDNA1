@@ -36,12 +36,29 @@
 //!   streamed textures (the texture detail, [`ask_texture_drop`]), which the
 //!   title then streams by its own level choice; on a card that stays full,
 //!   or stalls near its budget (the layer waiting on it while the system
-//!   pages its memory, [`NEAR`]), the layer takes a level off by itself, for
-//!   the run ([`second`]);
+//!   pages its memory, [NEAR]), the layer takes a level off by itself, for
+//!   the run ([`second`]); only under the opt-in `LARP_TEXTURE_RESTORE=1`
+//!   (off by default, `crate::texture_restore`) may such a level be given
+//!   back after sustained ample room, never the player's own drop and
+//!   never above the title's choice;
 //! - the rest is required and is never refused.
 //!
+//! **Pressure, after admission** (G3-01/G3-04). Admission alone cannot
+//! answer a budget that shrinks or required pools that arrive after copies
+//! filled the allowance during load, so a controller ([`Stage`]) watches
+//! the use against the target with grace and hysteresis: sustained over
+//! target first releases held-free memory (empty card heaps, idle sparse
+//! chunks, spare command allocators, idle upload memory), and only if the
+//! card stays over does it demote cold placeable copies, byte-capped a
+//! frame, to be remade in the PC's memory on next use. A budget shrink
+//! while over target shortens the grace instead of drifting. Nothing
+//! required, owned or in flight is touched, and no picture changes: a
+//! demoted copy holds title memory's bytes and is refreshed as before.
+//! `LARP_PRESSURE_DEMOTE=0` leaves the controller at calm (admission and
+//! the kept trim as before).
+//!
 //! What was given up is counted in every build and said with the account's
-//! line ([`line`]).
+//! line ([`line`]) and, at info, with the card's line ([`pressure_line`]).
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -120,6 +137,63 @@ pub(crate) fn layer_budget(system: u64) -> u64 {
 /// The lower of the system's budget `system` and the launch's `asked`, 0 being neither.
 fn budget_of(system: u64, asked: u64) -> u64 {
     if asked != 0 && (system == 0 || asked < system) { asked } else { system }
+}
+
+/// The layer's budget of the card's memory at the start (the host's own
+/// figure, the launch's where lower; 0: not known, or no host yet): what
+/// fixed overheads are sized by, once, where they are made
+/// ([`table_arena_pages`], [`scratch_spare_bytes`]).
+/// A budget that later shrinks does not resize them; the margin in
+/// [`Figures::target`] is for that.
+pub(crate) fn start_budget() -> u64 {
+    crate::host::host().map_or(0, |h| layer_budget(h.caps.local_budget))
+}
+
+/// Pages of the published-table arena (`crate::tabledirect`, 8 KiB pages)
+/// for a card budget of `budget` bytes (0: not known), `asked` being
+/// `LARP_TABLE_ARENA_PAGES` where set. The flat 8,192 pages (64 MiB) were
+/// about a tenth taken at their peak in a 6 GB card's log (810 pages);
+/// 4,096 pages (32 MiB) is still five times that peak, 2,048 (16 MiB) on
+/// a 4 GB card two and a half times, and a publish with no page free
+/// falls back to building the list at the bind, so a smaller arena costs
+/// CPU at worst, never a wrong picture. A large or unknown budget keeps
+/// the old size.
+pub(crate) fn table_arena_pages(budget: u64, asked: Option<u64>) -> u32 {
+    if let Some(pages) = asked {
+        return pages.clamp(512, 16_384) as u32;
+    }
+    match budget {
+        0 => 8_192,
+        b if b >= 9 << 30 => 8_192,
+        b if b >= 9 << 29 => 4_096,
+        _ => 2_048,
+    }
+}
+
+/// Bytes of list scratch chunks kept while no list holds them
+/// (`crate::host`'s spare pool) for a card budget of `budget` bytes (0:
+/// not known), `asked_mb` being `LARP_SCRATCH_SPARE_MB` where set. The
+/// spare is idle by definition: past the cap a chunk is freed and the
+/// next list makes its own, so a smaller cap on a small card trades a
+/// bounded number of chunk makings for card memory held for nothing. A
+/// large or unknown budget keeps the old 128 MiB.
+pub(crate) fn scratch_spare_bytes(budget: u64, asked_mb: Option<u64>) -> u64 {
+    if let Some(mb) = asked_mb {
+        return mb.clamp(4, 512) << 20;
+    }
+    match budget {
+        0 => 128 << 20,
+        b if b >= 9 << 30 => 128 << 20,
+        b if b >= 9 << 29 => 64 << 20,
+        _ => 32 << 20,
+    }
+}
+
+/// The mesh-record capacity is part of the draw's admission limit, not just
+/// a cache size. Keep the established capacity at every budget unless the
+/// operator explicitly overrides it. Some dispatches cannot be split.
+pub(crate) fn mesh_half_bytes(asked_mb: Option<u64>) -> u64 {
+    asked_mb.unwrap_or(128).clamp(16, 1024) << 20
 }
 
 /// Whether the card's memory is reserved for the process ([`reserve_second`]) with
@@ -277,6 +351,483 @@ const MARGIN_LEAST: u64 = 256 << 20;
 const RESERVE_LEAST: u64 = 256 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
 
+/// The most use at which a placeable copy is still admitted to the card
+/// for a `budget` (G3-04). Reserve a quarter on small budgets, 1,280 MiB
+/// between 5,120 and 6,400 MiB, then a fifth on larger budgets. The
+/// required pools arriving after load (targets, alias pool, pipelines)
+/// are sized by the title and the output, not by the card.
+fn admit_limit(budget: u64) -> u64 {
+    // Smooth, no cliff at any budget: a quarter, floored by a fifth and
+    // capped at the least reserve. 5,072 MB reserves 1,268; 7,050
+    // reserves its fifth (1,410) as before; a 4 GB card's budget
+    // reserves a quarter where it needs it most.
+    let reserve = (budget / 5).max((budget / 4).min(ADMIT_RESERVE_LEAST));
+    budget.saturating_sub(reserve)
+}
+/// Plateau between the small-budget quarter and large-budget fifth reserves.
+const ADMIT_RESERVE_LEAST: u64 = 1280 << 20;
+
+/// How hard the card-pressure controller is pressing (module comment).
+/// Ordered: each stage does everything the one below it does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub(crate) enum Stage {
+    /// At or under the target, or only briefly over it (a load, a scene
+    /// change): admission and the kept trim only.
+    Calm = 0,
+    /// Sustained over the target: held-free memory is released (empty
+    /// card heaps incl. the spare, idle sparse chunks unmapped, spare
+    /// command allocators dropped, idle upload memory let go early).
+    HeldFree = 1,
+    /// Still over after that had its chance, or past the budget itself:
+    /// cold placeable copies are demoted too, byte-capped a frame.
+    Demote = 2,
+}
+
+impl Stage {
+    fn name(self) -> &'static str {
+        match self {
+            Stage::Calm => "calm",
+            Stage::HeldFree => "held-free release",
+            Stage::Demote => "demotion",
+        }
+    }
+}
+
+/// Milliseconds sustained over the target before held-free release, and
+/// before demotion. A load passes the target for a moment; paging is a
+/// cliff measured in seconds (the field data in [FULL_PAST]), so the
+/// grace is short against a session and long against a spike. Past the
+/// budget itself the demotion grace is the shorter one.
+const HELD_FREE_AFTER_MS: u64 = 1_000;
+const DEMOTE_AFTER_MS: u64 = 3_000;
+const DEMOTE_PAST_BUDGET_MS: u64 = 1_000;
+/// Milliseconds back under the exit line before a stage is left: the
+/// hysteresis that keeps a use hovering at the target from releasing and
+/// remaking the same memory every few frames.
+const LEAVE_AFTER_MS: u64 = 2_000;
+/// A budget shrink of at least this while over the target shortens the
+/// grace to [`SHRINK_GRACE_MS`]: the room the copies were admitted into
+/// is gone, and waiting the full grace only pages meanwhile (G3-04).
+/// Shrink trigger: budget/256, floored at 16 MiB.
+fn shrink_least(budget: u64) -> u64 {
+    (budget / 256).max(16 << 20)
+}
+const SHRINK_GRACE_MS: u64 = 200;
+
+/// The card-pressure controller's state. Stepped once a look
+/// ([`lock_look`]) with the figures and the milliseconds since the last
+/// look; pure but for the counters its caller keeps, so the staging,
+/// grace, hysteresis and shrink rules are unit-tested.
+#[derive(Debug)]
+struct Controller {
+    stage: Stage,
+    /// Milliseconds in a row over the target (and, of those, past the
+    /// budget), and back under the current stage's exit line.
+    over_ms: u64,
+    past_ms: u64,
+    under_ms: u64,
+    /// The last budget seen (0: none yet) and the shrink not yet answered:
+    /// bytes the budget fell while over the target, capped, decaying once
+    /// back under it.
+    budget: u64,
+    shrink_debt: u64,
+    /// A shrink seen while under target, and how long ago (ms): if use
+    /// crosses the target within the window, it becomes debt — copies
+    /// admitted into the old room are stranded either way.
+    recent_shrink: u64,
+    recent_shrink_ms: u64,
+    /// Milliseconds at Demote while still over target, and whether
+    /// non-convergence was escalated this episode.
+    demote_ms: u64,
+    escalated: bool,
+    /// The time-over-target integral since the last line, in MB·ms: how
+    /// much paging exposure there was, not just whether (STUTTER-03).
+    integral_mb_ms: u64,
+    /// The demotion token bucket, in bytes (negative: overshoot debt a
+    /// single large copy charged), and when it was last refilled. Per
+    /// second, not per frame: paging frames are slow exactly when
+    /// reclaim is urgent, and fast frames must not get a huge budget.
+    bucket: i64,
+    bucket_at: Option<std::time::Instant>,
+}
+
+impl Controller {
+    const NEW: Controller = Controller {
+        stage: Stage::Calm,
+        over_ms: 0,
+        past_ms: 0,
+        under_ms: 0,
+        budget: 0,
+        shrink_debt: 0,
+        recent_shrink: 0,
+        recent_shrink_ms: 0,
+        demote_ms: 0,
+        escalated: false,
+        integral_mb_ms: 0,
+        bucket: 0,
+        bucket_at: None,
+    };
+
+    /// One look: `f` the figures, `dt_ms` since the last look (clamped by
+    /// the caller, so a suspended title does not wake to a full grace
+    /// already spent). The stage after it; a change is the caller's to say.
+    fn step(&mut self, f: Figures, dt_ms: u64) -> Stage {
+        if self.budget != 0 && f.budget < self.budget {
+            let fell = self.budget - f.budget;
+            if f.used > f.target() {
+                self.shrink_debt = self.shrink_debt.saturating_add(fell).min(f.budget / 8);
+            } else {
+                self.recent_shrink = self.recent_shrink.saturating_add(fell);
+                self.recent_shrink_ms = 0;
+            }
+        }
+        self.recent_shrink_ms = self.recent_shrink_ms.saturating_add(dt_ms);
+        if self.recent_shrink_ms > 10_000 {
+            self.recent_shrink = 0;
+        }
+        if f.used > f.target() && self.recent_shrink > 0 {
+            self.shrink_debt = self
+                .shrink_debt
+                .saturating_add(self.recent_shrink)
+                .min(f.budget / 8);
+            self.recent_shrink = 0;
+        }
+        self.budget = f.budget;
+        let over = f.used.saturating_sub(f.target());
+        self.integral_mb_ms = self
+            .integral_mb_ms
+            .saturating_add((over >> 20).saturating_mul(dt_ms));
+        if over > 0 {
+            self.over_ms = self.over_ms.saturating_add(dt_ms);
+            self.under_ms = 0;
+            if f.used > f.budget {
+                self.past_ms = self.past_ms.saturating_add(dt_ms);
+            } else {
+                self.past_ms = 0;
+            }
+            // A shrink while over: most of the entry grace is already
+            // spent. Entry only: held-free still gets its staged chance
+            // before demotion, shrink or not.
+            if self.shrink_debt >= shrink_least(f.budget) && self.stage == Stage::Calm {
+                self.over_ms = self
+                    .over_ms
+                    .max(HELD_FREE_AFTER_MS.saturating_sub(SHRINK_GRACE_MS));
+            }
+            if self.stage == Stage::Calm && self.over_ms >= HELD_FREE_AFTER_MS {
+                self.stage = Stage::HeldFree;
+            }
+            // Severity-scaled grace: far past budget, paging frames are
+            // 150-190 ms and waiting is the cost. A shrink debt of
+            // budget/16 or more likewise satisfies the demote grace —
+            // budget shrink is a first-class 8 GB event.
+            if f.used > f.budget + f.budget / 4 {
+                self.stage = Stage::Demote;
+            } else if f.used > f.budget + f.budget / 16 {
+                self.past_ms = self.past_ms.max(DEMOTE_PAST_BUDGET_MS - SHRINK_GRACE_MS);
+            }
+            if self.stage == Stage::HeldFree
+                && (self.over_ms >= DEMOTE_AFTER_MS
+                    || self.past_ms >= DEMOTE_PAST_BUDGET_MS
+                    || self.shrink_debt >= f.budget / 16)
+            {
+                self.stage = Stage::Demote;
+            }
+            if self.stage == Stage::Demote {
+                self.demote_ms = self.demote_ms.saturating_add(dt_ms);
+            }
+        } else {
+            self.demote_ms = 0;
+            self.escalated = false;
+            // Decay, not reset: a use oscillating around the target
+            // pages half the time and must still press.
+            self.over_ms = self.over_ms.saturating_sub(dt_ms / 2);
+            self.past_ms = self.past_ms.saturating_sub(dt_ms / 2);
+            self.shrink_debt = self.shrink_debt.saturating_sub(dt_ms << 16);
+            // Exit lines below the target, deeper the harder the stage:
+            // what was released is not remade for a use still near it.
+            let exit = match self.stage {
+                Stage::Calm => f.target(),
+                Stage::HeldFree => f.target().saturating_sub(f.budget / 16),
+                Stage::Demote => f.target().saturating_sub(f.budget / 32),
+            };
+            if f.used <= exit {
+                self.under_ms = self.under_ms.saturating_add(dt_ms);
+                if self.under_ms >= LEAVE_AFTER_MS {
+                    self.stage = match self.stage {
+                        Stage::Demote => Stage::HeldFree,
+                        _ => Stage::Calm,
+                    };
+                    self.under_ms = 0;
+                }
+            } else {
+                self.under_ms = 0;
+            }
+        }
+        self.stage
+    }
+
+    /// Demotion bytes allowed now for a `budget`: the token bucket
+    /// refilled at [`demote_cap`] x 15 a second (the 15 fps paging
+    /// rate), burst two caps. Spending may take it negative (one large
+    /// copy is never undemotable); the debt is repaid by refill before
+    /// more goes.
+    fn allowance(&mut self, budget: u64) -> u64 {
+        self.allowance_at(budget, Instant::now())
+    }
+
+    fn allowance_at(&mut self, budget: u64, now: Instant) -> u64 {
+        let cap = demote_cap(budget) as i64;
+        if let Some(at) = self.bucket_at {
+            // Keep sub-millisecond credit and avoid an overflowing multiply after a long suspend.
+            let elapsed = now.saturating_duration_since(at).as_nanos();
+            let refill = elapsed.saturating_mul(cap as u128 * 15) / 1_000_000_000;
+            self.bucket = (i128::from(self.bucket) + refill.min(i64::MAX as u128) as i128)
+                .min(i128::from(2 * cap)) as i64;
+        } else {
+            self.bucket = cap;
+        }
+        self.bucket_at = Some(now);
+        self.bucket.max(0) as u64
+    }
+
+    fn spend(&mut self, bytes: u64) {
+        self.bucket = self.bucket.saturating_sub(i64::try_from(bytes).unwrap_or(i64::MAX));
+    }
+}
+
+/// The demotion rate's unit for a `budget`: refilled fifteen of these
+/// a second, burst two ([`Controller::allowance`]). Enough to clear a
+/// few hundred MB in a second or two of paging, little enough that the
+/// drops, retirements and later remakes cannot bunch into one tail.
+fn demote_cap(budget: u64) -> u64 {
+    (budget / 256).clamp(8 << 20, 32 << 20)
+}
+
+/// Whether the pressure controller presses at all
+/// (`LARP_PRESSURE_DEMOTE`, on unless `0` / `off`).
+fn pressure_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(
+        &ON,
+        "LARP_PRESSURE_DEMOTE",
+        "card-pressure held-free release and cold-copy demotion",
+    )
+}
+
+static CONTROLLER: Mutex<Controller> = Mutex::new(Controller::NEW);
+/// The stage now, for readers that must not take a look or a lock
+/// (`crate::staging`, `crate::sparse`): one relaxed load.
+static STAGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(Stage::Calm as u8);
+
+/// The pressure stage now ([`Stage`]).
+pub(crate) fn stage() -> Stage {
+    match STAGE.load(Relaxed) {
+        1 => Stage::HeldFree,
+        2 => Stage::Demote,
+        _ => Stage::Calm,
+    }
+}
+
+/// A look's figures step the controller ([`Controller::step`]); a stage
+/// change is said at info with the figures that caused it, so a user log
+/// shows when release and demotion started and stopped and why.
+/// Bytes pressure release/demotion has given back this run: the
+/// full-card watch (`second`) defers its texture-level drop while
+/// this is still rising, so reclaim gets its chance before quality
+/// is taken for the run.
+static RECLAIMED: AtomicU64 = AtomicU64::new(0);
+/// Figures vanished after being seen (device removed / driver loss):
+/// latched for the run; pressure never re-enters on a transient return.
+static REMOVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Reclaim at Demote for 10 s and still far over: not converging
+/// (e.g. stale-placement duplication no demotion can absorb). The
+/// full-card path proceeds; auto-drop deferral stops.
+static ESCALATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn step_controller(f: Option<Figures>, dt_ms: u64) {
+    let Some(f) = f.filter(|f| f.budget != 0) else {
+        // No figures (device removed, driver loss): fall back to calm
+        // explicitly, not press on stale evidence.
+        if STAGE.swap(Stage::Calm as u8, Relaxed) != Stage::Calm as u8 {
+            let mut c = CONTROLLER
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            c.stage = Stage::Calm;
+            c.over_ms = 0;
+            c.past_ms = 0;
+            tracing::info!("card memory: pressure calm (no figures reported)");
+        }
+        return;
+    };
+    if !pressure_asked() {
+        return;
+    }
+    let (was, now, debt, escalate) = {
+        let mut c = CONTROLLER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let was = c.stage;
+        let now = c.step(f, dt_ms.min(250));
+        let escalate = now == Stage::Demote
+            && c.demote_ms >= 10_000
+            && f.used > f.budget + f.budget / 16
+            && !std::mem::replace(&mut c.escalated, true);
+        if now != Stage::Demote {
+            c.escalated = false;
+        }
+        ESCALATED.store(c.escalated, Relaxed);
+        (was, now, c.shrink_debt, escalate)
+    };
+    if escalate {
+        tracing::warn!(
+            "card memory: pressure reclaim not converging ({} MB in use of a budget of {} MB after 10 s of demotion): what is over is not cold copies or held-free memory (stale placements or required pools); the full-card path proceeds and texture-level deferral stops",
+            f.used >> 20,
+            f.budget >> 20,
+        );
+    }
+    if now != was {
+        STAGE.store(now as u8, Relaxed);
+        let mb = |b: u64| b >> 20;
+        tracing::info!(
+            "card memory: pressure {} (was {}): {} MB in use, target {} MB, budget {} MB{} (LARP_PRESSURE_DEMOTE=0 leaves held-free memory and cold copies where they are)",
+            now.name(),
+            was.name(),
+            mb(f.used),
+            mb(f.target()),
+            mb(f.budget),
+            if debt >= shrink_least(f.budget) {
+                format!(", the budget shrank {} MB under it", mb(debt))
+            } else {
+                String::new()
+            },
+        );
+    }
+}
+
+/// Once a frame at most, before a submission (`crate::host`'s sweep, with
+/// no submission lock held): the staged release the controller asks for.
+/// Held-free first and every frame it lasts (each site is bounded and
+/// idempotent: an empty heap, an idle chunk, a spare allocator); demotion
+/// only at [`Stage::Demote`], token-bucket capped ([`demote_cap`]).
+/// What each gave back is counted for [`pressure_line`]. A device removed
+/// is not answered here: the host's own failure path owns that, and every
+/// release below is of memory nothing names, through the same retirement
+/// as the idle paths, so a removal mid-sweep frees nothing twice.
+pub(crate) fn pressure_sweep() {
+    static SWEPT_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    let frame = crate::frame::current();
+    if SWEPT_FRAME.swap(frame, Relaxed) == frame {
+        return;
+    }
+    // Whole sweep gated on figures present and not removed: after a
+    // removal nothing here releases or demotes into a dead device.
+    if REMOVED.load(Relaxed) || figures().is_none() {
+        return;
+    }
+    let stage = stage();
+    // Commit pressure alone also earns held-free release: empty heaps
+    // and spare allocators are commit as much as VRAM, and the OOM
+    // cliff is the same shape. Demotion stays card-stage only.
+    if stage == Stage::Calm && !crate::commitmem::tight() {
+        return;
+    }
+    // Held-free release every 15 frames, not every frame: an empty heap
+    // released and remade by the next placement each frame is heap
+    // churn, not pressure relief. Demotion below is token-bucket
+    // capped per second, scanned every fourth frame.
+    if frame % 15 == 0 {
+        let [heaps, heap_bytes] = crate::heaps::let_go_empty_card();
+        let allocators = crate::allocators::trim_free();
+        if heaps > 0 || allocators > 0 {
+            add(RELEASED_HEAPS, heaps);
+            add(RELEASED_BYTES, heap_bytes);
+            add(RELEASED_ALLOCATORS, allocators);
+            RECLAIMED.fetch_add(heap_bytes, Relaxed);
+        }
+    }
+    if stage < Stage::Demote {
+        return;
+    }
+    // Joint card+commit decision: a demoted copy remakes in PC memory
+    // on next ask, which is commit. At commit-critical that trades a
+    // paging frame for an OOM refusal; held-free release above still
+    // runs, demotion waits.
+    if crate::commitmem::kept_cap_at(crate::commitmem::level()) == Some(0) {
+        return;
+    }
+    // The demote scan walks every copy: every fourth frame, the token
+    // bucket carrying the rate between scans.
+    if frame % 4 != 0 {
+        return;
+    }
+    let Some(f) = figures() else { return };
+    let allowance = CONTROLLER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .allowance(f.budget);
+    if allowance == 0 {
+        return;
+    }
+    let (bytes, copies) = crate::shadow::demote_cold(allowance);
+    if bytes > 0 {
+        CONTROLLER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .spend(bytes);
+        add(DEMOTED_BYTES, bytes);
+        add(DEMOTED_COPIES, copies);
+        RECLAIMED.fetch_add(bytes, Relaxed);
+        tracing::debug!(
+            "card memory: {copies} cold copies demoted ({} MB) under pressure; remade in the PC's memory on next use",
+            bytes >> 20
+        );
+    }
+}
+
+/// The pressure part of the card's line (`crate::hostmem` `card_line`, at
+/// info in every build): the stage, what release and demotion gave back
+/// since the last line, the kept store's hit rate, and the
+/// time-over-target integral. The counts are taken.
+pub(crate) fn pressure_line() -> String {
+    // Only this line's counts are taken; the budget line (`line`, debug)
+    // keeps its own.
+    let take = |i: usize| COUNT[i].swap(0, Relaxed);
+    let (heaps, heap_bytes, allocators) = (
+        take(RELEASED_HEAPS),
+        take(RELEASED_BYTES),
+        take(RELEASED_ALLOCATORS),
+    );
+    let (copies, demoted) = (take(DEMOTED_COPIES), take(DEMOTED_BYTES));
+    let (hit, miss) = (take(KEPT_HIT), take(KEPT_MISS));
+    let integral = {
+        let mut ctl = CONTROLLER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut ctl.integral_mb_ms)
+    };
+    let mb = |b: u64| b >> 20;
+    let asks = hit + miss;
+    format!(
+        "; pressure: {} (commit {}), released {} empty card heaps ({} MB) and {} spare allocators, demoted {} cold copies ({} MB), kept textures answered {}/{} asks ({}%), over the target by {} MB·s since the last line",
+        stage().name(),
+        match crate::commitmem::level() {
+            crate::commitmem::Pressure::None => "none",
+            crate::commitmem::Pressure::Tight => "tight",
+            crate::commitmem::Pressure::Critical => "critical",
+        },
+        heaps,
+        mb(heap_bytes),
+        allocators,
+        copies,
+        mb(demoted),
+        hit,
+        asks,
+        if asks == 0 { 0 } else { hit * 100 / asks },
+        integral / 1000,
+    )
+}
+
 /// How long figures are held when no frame begins (a load).
 const HELD: Duration = Duration::from_millis(50);
 
@@ -332,7 +883,7 @@ impl Look {
 
     /// Whether a copy of `bytes` may be placed on the card ([`may_place`]):
     /// the use, with what was allowed since the look and these bytes, stays
-    /// at or under four fifths of the budget; counted with the look if so.
+    /// at or under [`admit_limit`]; counted with the look if so.
     /// With `heaps_now` (the heaps' bytes now), what the heaps grew by since
     /// the look and what they are growing by are in the sum; `None` leaves
     /// the heaps out ([`mixed`] off). With no figures, it may, and nothing
@@ -344,7 +895,7 @@ impl Look {
             Some(now) => now.saturating_sub(self.heaps).checked_add(self.growing)?,
             None => 0,
         };
-        if f.used.checked_add(next)?.checked_add(heaps)? > f.budget / 10 * 8 {
+        if f.used.checked_add(next)?.checked_add(heaps)? > admit_limit(f.budget) {
             return None;
         }
         self.placed = next;
@@ -452,14 +1003,31 @@ fn lock_look() -> std::sync::MutexGuard<'static, Look> {
         return l;
     }
     let asked = ASKED.load(Relaxed);
-    let figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
-        system,
-        used,
-    });
-    l.sample(figures, crate::texheap::bytes().map_or(0, |[heaps, _]| heaps));
-    publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
+    let figures = crate::host::host()
+        .and_then(|h| h.video_memory())
+        .map(|[system, used, ..]| Figures {
+            budget: if asked == 0 {
+                system
+            } else {
+                system.min(asked)
+            },
+            system,
+            used,
+        });
+    let dt_ms = l.at.map_or(0, |at| at.elapsed().as_millis() as u64);
+    l.sample(
+        figures,
+        crate::texheap::bytes().map_or(0, |[heaps, _]| heaps),
+    );
+    publish_room(
+        &ROOM_LOOK,
+        l.figures.map(|f| f.target().saturating_sub(f.used)),
+    );
     (l.frame, l.at) = (frame, Some(Instant::now()));
+    // Under the look's lock, so the figures stepped on are this look's;
+    // the controller's lock is only ever taken inside the look's or alone
+    // (`pressure_sweep` reads `figures` before it), never the other way.
+    step_controller(figures, dt_ms);
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
@@ -505,9 +1073,19 @@ pub fn texture_drop() -> u32 {
 }
 
 /// The levels the layer took off by itself this run, past the player's
-/// ([`second`]). Never given back in the run: the textures that come back
-/// with a level fill the card again, and each change is streamed anew.
+/// ([`second`]). Given back only under the opt-in restoration
+/// (`crate::texture_restore`, `LARP_TEXTURE_RESTORE=1`, off by default):
+/// the textures that come back with a level fill the card again, and
+/// each change is streamed anew, so restoration needs sustained ample
+/// room, settles between levels, and locks out if a level has to be
+/// taken off again soon after. The player's own drop is never restored
+/// and the effective drop never goes below it, so the result is never
+/// above the title's choice; no setting is written.
 static AUTO_DROP: AtomicU64 = AtomicU64::new(0);
+
+/// The opt-in restoration's state (`crate::texture_restore`), stepped
+/// once a second by [`second`].
+static RESTORE: Mutex<crate::texture_restore::Restore> = Mutex::new(crate::texture_restore::Restore::new());
 
 /// Whether the card is full now ([`Watch::full`]), for the panel.
 static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -517,6 +1095,7 @@ static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 /// decides the frame: on an RX 5700 XT of 8 GB (LumeGX-RDNA1 issue 2) 20 and
 /// 37 MB past ran as under it (16 to 21 frames a second), 193 MB past ran at
 /// 4 to 5 with 150 to 190 ms of the card's time a frame.
+/// Keep the original texture-quality trigger; cache reclamation is independent.
 const FULL_PAST: u64 = 128 << 20;
 /// The seconds in a row past it that make a full card: a load passes it for
 /// a moment and comes back.
@@ -532,6 +1111,7 @@ const SETTLE_SECONDS: u32 = 30;
 /// a frame for the whole session, then 32 to 39 ms a frame for 15 s with the use 75 to 123
 /// MB under the budget (streamed textures 86 to 1,180 MB in two minutes), the use passed the
 /// budget by 10 MB and the device was removed 6 s later, a full card never seen.
+/// Keep the original 160 MiB band; widening it can reduce texture detail earlier.
 const NEAR: u64 = 160 << 20;
 /// Milliseconds of a second the layer waited on the card that make a stalled second (the
 /// user's stall: 32 to 39 ms a frame at 9 to 12 frames a second, 300 to 450 ms).
@@ -540,7 +1120,7 @@ const STALL_WAIT_MS: u64 = 250;
 /// a moment near the budget is not one.
 const STALL_SECONDS: u32 = 2;
 
-/// Whether a card that stalls near its budget counts as full ([`NEAR`];
+/// Whether a card that stalls near its budget counts as full ([NEAR];
 /// `LARP_TEXTURE_AUTO_STALL`, on unless `0` / `off`).
 fn stall_asked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -556,17 +1136,37 @@ pub(crate) fn waited_on_card(us: u64) {
 }
 
 /// The watch on a full card, a step a second ([`Watch::step`]).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Watch {
-    /// Seconds in a row the card stalled near its budget ([`NEAR`]).
+    /// Seconds in a row the card stalled near its budget ([NEAR]).
     stalled: u32,
-    /// Seconds in a row the use was [`FULL_PAST`] past the budget.
+    /// Seconds in a row the use was [FULL_PAST] past the budget.
     past: u32,
     /// Seconds left of [`SETTLE_SECONDS`].
     settle: u32,
     /// Whether this full card was said with nothing left to take off; again
     /// once the use was back under the budget.
     said: bool,
+    /// Seconds of texture-level drop still deferred while pressure
+    /// reclaim is landing ([`second`]): reclaim first, quality last,
+    /// but bounded so a card that stays full still gets its level.
+    defer_left: u32,
+    /// Whether the deferral was said this episode.
+    defer_said: bool,
+}
+
+/// Seconds a full card's texture-level drop is deferred while pressure
+/// reclaim is still landing: demotion starts ~1 s past budget and
+/// reclaims at a token-bucket rate plus retirement lag, so the 5 s
+/// full-card drop could take a level for the run just before the
+/// reclaim showed — the IQ loss the pressure controller exists to
+/// prevent. Bounded: after this, the drop proceeds as before.
+const DEFER_SECONDS: u32 = 10;
+
+impl Default for Watch {
+    fn default() -> Watch {
+        Watch { stalled: 0, past: 0, settle: 0, said: false, defer_left: DEFER_SECONDS, defer_said: false }
+    }
 }
 
 /// What a second of the watch asks for.
@@ -577,11 +1177,13 @@ enum Act {
     Drop,
     /// The card is full and there is nothing to take off: say it.
     Say,
+    /// Full, but pressure reclaim is landing: defer the level drop.
+    Defer,
 }
 
 impl Watch {
-    /// Whether the card counts as full: past the budget by [`FULL_PAST`],
-    /// or stalling near it ([`NEAR`]).
+    /// Whether the card counts as full: past the budget by [FULL_PAST],
+    /// or stalling near it ([NEAR]).
     fn full(&self) -> bool {
         self.past >= FULL_SECONDS || self.stalls()
     }
@@ -594,7 +1196,7 @@ impl Watch {
     /// A second with `used` of the system's `budget` in use and `waited_ms`
     /// of it the layer waited on the card (0 leaves stalls out); `may_drop`:
     /// a level can be taken off the streamed textures.
-    fn step(&mut self, used: u64, budget: u64, waited_ms: u64, may_drop: bool) -> Act {
+    fn step(&mut self, used: u64, budget: u64, waited_ms: u64, may_drop: bool, reclaiming: bool) -> Act {
         // A budget of 0 is no reading (some drivers early in a run, or
         // under Wine): no full card, no stall, no level taken off for the run.
         // From larpcity/larp bde4e376b (#162).
@@ -610,6 +1212,8 @@ impl Watch {
             self.past = 0;
             if used <= budget && !stalling {
                 self.said = false;
+                self.defer_left = DEFER_SECONDS;
+                self.defer_said = false;
             }
             if !self.stalls() {
                 return Act::Nothing;
@@ -621,15 +1225,21 @@ impl Watch {
             return Act::Nothing;
         }
         if may_drop {
+            if reclaiming && self.defer_left > 0 {
+                self.defer_left -= 1;
+                return Act::Defer;
+            }
             self.settle = SETTLE_SECONDS;
             self.said = false;
+            self.defer_left = DEFER_SECONDS;
+            self.defer_said = false;
             return Act::Drop;
         }
         if std::mem::replace(&mut self.said, true) { Act::Nothing } else { Act::Say }
     }
 }
 
-static WATCH: Mutex<Watch> = Mutex::new(Watch { stalled: 0, past: 0, settle: 0, said: false });
+static WATCH: Mutex<Watch> = Mutex::new(Watch { stalled: 0, past: 0, settle: 0, said: false, defer_left: DEFER_SECONDS, defer_said: false });
 
 /// Whether the layer takes levels off the streamed textures by itself on a
 /// full card (`LARP_TEXTURE_AUTO`, on unless `0` / `off`).
@@ -645,19 +1255,41 @@ fn auto_drop_asked() -> bool {
 /// `LARP_TEXTURE_AUTO=0`, or a build without the band choice) it is said
 /// once, with what the player can lower. The system's own budget, not the
 /// launch's (`--card-budget`): past that one nothing slows. A card that
-/// stalls near its budget for [`STALL_SECONDS`] ([`NEAR`]) counts as full
+/// stalls near its budget for [`STALL_SECONDS`] ([NEAR]) counts as full
 /// too: it pages before the use shows it past the budget.
 pub(crate) fn second(used: u64, budget: u64) {
     let may_drop = TEXTURE_DROP_PLACED.load(Relaxed) && texture_drop() < MOST_TEXTURE_DROP && auto_drop_asked();
     let waited_ms = WAITED_US.swap(0, Relaxed) / 1000;
     let waits = if stall_asked() { waited_ms } else { 0 };
-    let (act, past, stalled) = {
+    // Reclaim landing: pressure stage up and bytes given back since
+    // the last second. The level drop defers while that lasts
+    // ([`DEFER_SECONDS`]), so quality is taken only if reclaim fails.
+    static RECLAIM_SEEN: AtomicU64 = AtomicU64::new(0);
+    let reclaimed = RECLAIMED.load(Relaxed);
+    let reclaim_delta = reclaimed.wrapping_sub(RECLAIM_SEEN.swap(reclaimed, Relaxed));
+    let over_budget = used.saturating_sub(budget);
+    // Rate-aware: defer only while reclaim is on course to close the
+    // overage within the deferral window, and not once escalated.
+    let reclaiming = stage() >= Stage::HeldFree
+        && !ESCALATED.load(Relaxed)
+        && reclaim_delta.saturating_mul(DEFER_SECONDS as u64) >= over_budget
+        && reclaim_delta > 0;
+    let (act, past, stalled, defer_say) = {
         let mut w = WATCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let act = w.step(used, budget, waits, may_drop);
+        let act = w.step(used, budget, waits, may_drop, reclaiming);
+        let defer_say = act == Act::Defer && !std::mem::replace(&mut w.defer_said, true);
         FULL.store(w.full(), Relaxed);
-        (act, w.past, (w.past < FULL_SECONDS && w.stalls()).then_some(w.stalled))
+        (act, w.past, (w.past < FULL_SECONDS && w.stalls()).then_some(w.stalled), defer_say)
     };
+    if defer_say {
+        tracing::info!(
+            "card memory: full, but pressure reclaim is landing ({} MB given back in the last second, stage {}): the streamed textures' level drop is deferred while it lasts, at most {DEFER_SECONDS} s",
+            reclaim_delta >> 20,
+            stage().name(),
+        );
+    }
     let mb = |b: u64| b >> 20;
+    let dropped = act == Act::Drop;
     if let (Some(seconds), Act::Drop | Act::Say) = (stalled, &act) {
         tracing::warn!(
             "card memory: the card stalls near its budget, {} MB in use of {} MB with the layer waiting on it {waited_ms} ms \
@@ -668,7 +1300,7 @@ pub(crate) fn second(used: u64, budget: u64) {
         );
     }
     match act {
-        Act::Nothing => {}
+        Act::Nothing | Act::Defer => {}
         Act::Drop => {
             AUTO_DROP.fetch_add(1, Relaxed);
             tracing::warn!(
@@ -696,12 +1328,75 @@ pub(crate) fn second(used: u64, budget: u64) {
             },
         ),
     }
+    restore_second(used, budget, dropped);
+}
+
+/// The opt-in restoration's second (`crate::texture_restore`,
+/// `LARP_TEXTURE_RESTORE=1`, off by default), stepped by [`second`] after
+/// the full-card watch, so a level dropped this second is seen by it (a
+/// re-drop soon after a restore locks restoration out for the run). The
+/// estimate for what a restored level streams back in is the streamed
+/// textures' taken heap bytes: room for another streamed set of the
+/// present size, on top of the margin, under the target. The layer's
+/// budget (`--card-budget` where lower) is the one held to; a system
+/// budget of 0 is no reading and restores nothing. A restore only lowers
+/// [`AUTO_DROP`] in memory: the player's drop and `settings.ini` are
+/// untouched, and the effective drop never goes below the player's.
+fn restore_second(used: u64, budget: u64, dropped: bool) {
+    use crate::texture_restore::{Act as RestoreAct, Second};
+    let budget = if budget == 0 { 0 } else { layer_budget(budget) };
+    let streamed_estimate = crate::texheap::bytes().map_or(0, |[_, taken]| taken);
+    let act = RESTORE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).step(Second {
+        enabled: crate::texture_restore::enabled(),
+        used,
+        budget,
+        streamed_estimate,
+        player_drop: TEXTURE_DROP.load(Relaxed) as u32,
+        auto_drop: AUTO_DROP.load(Relaxed) as u32,
+        effective_drop: texture_drop(),
+        dropped,
+    });
+    let mb = |b: u64| b >> 20;
+    match act {
+        RestoreAct::Nothing => {}
+        RestoreAct::Restore => {
+            // One auto-dropped level back, never below none: the
+            // effective drop stays at or above the player's choice.
+            let _ = AUTO_DROP.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1));
+            tracing::info!(
+                "card memory: {} MB in use of a budget of {} MB, with an estimated {} MB to stream back and a {} MB margin \
+                 under the {} MB target for {} s: streamed textures are now {} levels below the title's choice \
+                 (LARP_TEXTURE_RESTORE=1; the player's texture detail and settings are unchanged)",
+                mb(used),
+                mb(budget),
+                mb(streamed_estimate),
+                mb(crate::texture_restore::margin(budget)),
+                mb(crate::texture_restore::target(budget)),
+                crate::texture_restore::SUSTAIN_SECONDS,
+                texture_drop(),
+            );
+        }
+        RestoreAct::Lockout => tracing::warn!(
+            "card memory: a texture level had to be taken off again within {} s of one being restored \
+             (LARP_TEXTURE_RESTORE=1): restoration is locked out for this run, and levels the layer takes off stay off",
+            crate::texture_restore::LOCKOUT_WINDOW_SECONDS,
+        ),
+    }
 }
 
 /// For the panel: the levels the layer took off by itself this run, and
 /// whether the card is full now.
 pub(crate) fn full_card() -> (u32, bool) {
     (AUTO_DROP.load(Relaxed) as u32, FULL.load(Relaxed))
+}
+
+/// Headroom for quality restoration (`larp_hle` `lod_restore`): the card's
+/// room under target at the last look (`None`: no figures yet, or the
+/// system reports none — callers fail closed) and whether the card is
+/// full/paging. Reads published state only; takes no look of its own, so
+/// it is safe on a per-frame path under no lock of the title's.
+pub fn headroom() -> (Option<u64>, bool) {
+    (room().1, full_card().1)
 }
 
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
@@ -753,7 +1448,12 @@ impl Drop for Growing {
 /// A policy, not a bound: a texture that finds no room in the heaps there
 /// are has a heap made all the same (`crate::texheap`), and that heap is in
 /// the allocator's count, so in the next answers here and of [`may_place`].
+/// While the retention guard's charge stands (`crate::retention`, opt-in)
+/// the answer is no without a look.
 pub(crate) fn grow(bytes: u64) -> (bool, Growing) {
+    if crate::retention::guard_blocks_optional() {
+        return (false, Growing(0));
+    }
     let mixed = mixed();
     let mut l = lock_look();
     if l.figures.is_none() {
@@ -791,14 +1491,19 @@ fn mixed() -> bool {
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// under four fifths of the budget. Copies are made as the world loads,
-/// before its textures and targets are on the card: the fifth is theirs.
+/// under [`admit_limit`]. Copies are made as the world loads, before its
+/// textures and targets are on the card: the reserve is theirs.
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks. A
 /// policy of the layer's, not a bound of the card's: the caller asks only
 /// for a copy it can make, after its own limits, and gives back one that is
-/// then not made ([`unplace`]).
+/// then not made ([`unplace`]). While the retention guard's charge
+/// stands (`crate::retention`, opt-in) the answer is no without a look:
+/// the copy goes in the PC's memory instead.
 pub(crate) fn may_place(bytes: u64) -> Option<Placed> {
+    if crate::retention::guard_blocks_optional() {
+        return None;
+    }
     let mut l = lock_look();
     // (With no figures nothing is counted: the heaps are not asked.)
     let heaps = (l.figures.is_some() && mixed()).then(heaps_now);
@@ -902,7 +1607,19 @@ pub(crate) const OWN_HEAP: usize = 5;
 pub(crate) const PLACED: usize = 6;
 pub(crate) const PLACED_SMALL: usize = 7;
 pub(crate) const PLACED_SMALL_SAVED: usize = 8;
-const COUNTS: usize = 9;
+/// Held-free release under pressure ([`pressure_sweep`]): empty card
+/// heaps and their bytes, spare command allocators dropped.
+pub(crate) const RELEASED_HEAPS: usize = 9;
+pub(crate) const RELEASED_BYTES: usize = 10;
+pub(crate) const RELEASED_ALLOCATORS: usize = 11;
+/// Cold copies demoted under pressure, and their card bytes.
+pub(crate) const DEMOTED_COPIES: usize = 12;
+pub(crate) const DEMOTED_BYTES: usize = 13;
+/// Kept-store asks answered from a kept texture, and not answered
+/// (`crate::mips`): the hit rate the trim's floor is judged by.
+pub(crate) const KEPT_HIT: usize = 14;
+pub(crate) const KEPT_MISS: usize = 15;
+const COUNTS: usize = 16;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -915,11 +1632,15 @@ pub(crate) fn add(what: usize, n: u64) {
 /// `kept` bytes of kept textures and the account `a`; the counts are since
 /// the last call.
 pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
-    let c: [u64; COUNTS] = std::array::from_fn(|i| COUNT[i].swap(0, Relaxed));
     let mb = |b: u64| b >> 20;
+    // Figures first (G3-05): swapping the counters before this check
+    // discarded a window's census whenever the system reported none.
     let Some(f) = figures() else {
         return "; the card's budget: the system reports no figures, so nothing is bounded".to_owned();
     };
+    // Only this line's counts (the first nine); the pressure line keeps
+    // its own (RELEASED_* onwards), so do not swap all COUNTS here.
+    let c: [u64; 9] = std::array::from_fn(|i| COUNT[i].swap(0, Relaxed));
     let mut by = [0u64; CLASSES.len()];
     for (pool, bytes) in a.largest(crate::hostmem::Place::Card) {
         by[class(pool) as usize] += bytes;
@@ -932,11 +1653,14 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let named: u64 = by.iter().sum();
     by[Class::Required as usize] += f.used.saturating_sub(named);
     let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
-    let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
+    let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all, dedicated, dedicated_bytes, holes]| {
         format!(
-            "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::block()),
-            mb(all.saturating_sub(pooled))
+            "; the streamed textures' heaps: {blocks} holding {} MB, {} MB in heaps of one texture \
+             ({dedicated} such heaps made since the start, {} MB of them in all; {holes} textures \
+             took free space of a heap there was)",
+            mb(pooled),
+            mb(all.saturating_sub(pooled)),
+            mb(dedicated_bytes)
         )
     });
     format!(
@@ -1057,7 +1781,7 @@ mod full_card_tests {
     fn waiting(w: &mut Watch, seconds: u32, past: i64, waited_ms: u64, may_drop: bool) -> Vec<(u32, Act)> {
         let used = (BUDGET as i64 + past * (1 << 20)) as u64;
         (1..=seconds)
-            .map(|s| (s, w.step(used, BUDGET, waited_ms, may_drop)))
+            .map(|s| (s, w.step(used, BUDGET, waited_ms, may_drop, false)))
             .filter(|(_, a)| *a != Act::Nothing)
             .collect()
     }
@@ -1066,11 +1790,29 @@ mod full_card_tests {
     fn a_budget_of_zero_is_no_reading_and_never_a_full_card() {
         let mut w = Watch::default();
         let acts: Vec<Act> =
-            (0..60).map(|_| w.step(4 << 30, 0, 1000, true)).filter(|a| *a != Act::Nothing).collect();
+            (0..60).map(|_| w.step(4 << 30, 0, 1000, true, false)).filter(|a| *a != Act::Nothing).collect();
         assert_eq!(acts, []);
         assert!(!w.full());
         // A real reading afterwards is watched as before.
         assert_eq!(run(&mut w, 70, 193, true), [(5, Act::Drop), (35, Act::Drop), (65, Act::Drop)]);
+    }
+
+    #[test]
+    fn reclaim_landing_defers_the_level_drop_bounded() {
+        // Full card, reclaim landing every second: the drop defers
+        // DEFER_SECONDS past the usual fifth second, then proceeds.
+        let mut w = Watch::default();
+        let used = BUDGET + 193 * (1 << 20);
+        let acts: Vec<(u32, Act)> = (1..=20)
+            .map(|s| (s, w.step(used, BUDGET, 0, true, true)))
+            .filter(|(_, a)| *a != Act::Nothing)
+            .collect();
+        assert_eq!(acts.first(), Some(&(5, Act::Defer)));
+        assert_eq!(acts.last(), Some(&(5 + DEFER_SECONDS, Act::Drop)));
+        assert_eq!(acts.iter().filter(|(_, a)| *a == Act::Defer).count(), DEFER_SECONDS as usize);
+        // Reclaim stops: no deferral.
+        let mut w = Watch::default();
+        assert_eq!(run(&mut w, 6, 193, true), [(5, Act::Drop)]);
     }
 
     #[test]
@@ -1170,8 +1912,8 @@ mod full_card_tests {
 mod placement_budget_tests {
     use super::*;
 
-    /// Figures of a `budget` (copies are placed up to four fifths of it) with
-    /// `used` in use.
+    /// Figures in bytes. The small budgets below reserve a quarter (rounded
+    /// down); check independent boundary values rather than calling the policy.
     fn figures(used: u64, budget: u64) -> Figures {
         Figures { budget, system: budget, used }
     }
@@ -1184,8 +1926,8 @@ mod placement_budget_tests {
 
     #[test]
     fn only_one_racing_request_can_take_the_last_bytes() {
-        // A limit of 24 (a budget of 30) with 16 in use: room for one copy of 8.
-        let l = std::sync::Mutex::new(look(Some(figures(16, 30))));
+        // Limit 23 (30 minus its rounded-down quarter); 15 used leaves exactly 8.
+        let l = std::sync::Mutex::new(look(Some(figures(15, 30))));
         let barrier = std::sync::Barrier::new(8);
         let winners = std::thread::scope(|s| {
             let workers: Vec<_> = (0..8)
@@ -1204,7 +1946,7 @@ mod placement_budget_tests {
         assert!(l.admit(1, Some(0)).is_none());
         assert_eq!(l.placed, 8);
         // Past the limit already: not even nothing fits.
-        let mut over = look(Some(figures(25, 30)));
+        let mut over = look(Some(figures(24, 30)));
         assert!(over.admit(0, Some(0)).is_none());
         // A sum past 64 bits is refused, and counts nothing.
         let mut big = look(Some(figures(0, u64::MAX)));
@@ -1228,8 +1970,9 @@ mod placement_budget_tests {
         });
         let l = l.into_inner().unwrap();
         assert_eq!(l.placed, taken, "each allowed copy counted once");
-        assert!(1_000 + l.placed <= budget / 10 * 8);
-        assert!(budget / 10 * 8 - (1_000 + l.placed) < 7, "filled to within a copy of the limit");
+        let limit = 7_500; // 10,000 minus its quarter.
+        assert!(1_000 + l.placed <= limit);
+        assert!(limit - (1_000 + l.placed) < 7, "filled to within a copy of the limit");
     }
 
     #[test]
@@ -1244,18 +1987,18 @@ mod placement_budget_tests {
     fn a_new_look_counts_copies_anew_with_its_own_heaps() {
         let mut l = look(Some(figures(0, 100)));
         assert!(l.admit(60, Some(0)).is_some());
-        assert!(l.admit(21, Some(0)).is_none());
+        assert!(l.admit(16, Some(0)).is_none());
         // The next look's use holds the 60; what is allowed from here is counted against it.
         l.sample(Some(figures(60, 100)), 512);
         assert_eq!((l.placed, l.heaps), (0, 512));
-        assert!(l.admit(21, Some(0)).is_none());
-        assert!(l.admit(20, Some(0)).is_some());
-        assert_eq!(l.placed, 20);
+        assert!(l.admit(16, Some(0)).is_none());
+        assert!(l.admit(15, Some(0)).is_some());
+        assert_eq!(l.placed, 15);
         // A look with no figures clears the count too, and the next one starts from nothing.
         l.sample(None, 0);
         assert_eq!(l.placed, 0);
         l.sample(Some(figures(0, 100)), 0);
-        assert!(l.admit(80, Some(0)).is_some());
+        assert!(l.admit(75, Some(0)).is_some());
     }
 
     #[test]
@@ -1267,8 +2010,8 @@ mod placement_budget_tests {
         // Its buffer was not had: the room is the look's again.
         l.give_back(failed);
         assert_eq!(l.placed, 30);
-        assert!(l.admit(50, Some(0)).is_some());
-        assert_eq!(l.placed, 80);
+        assert!(l.admit(45, Some(0)).is_some());
+        assert_eq!(l.placed, 75);
         // A copy allowed by one look and given back after the next was taken
         // takes nothing off the next: that look's use was taken without it.
         let late = l.admit(0, Some(0)).unwrap();
@@ -1321,17 +2064,27 @@ mod placement_budget_tests {
         let l = std::sync::Mutex::new(look(None));
         let taken = AtomicU64::new(u64::MAX - 64);
         let made = std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..8).map(|_| scope.spawn(|| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
                 let mut made = 0;
                 for _ in 0..256 {
-                    assert_eq!(place_on(&l, &taken, u64::MAX, 128, true, None), Err(NotPlaced::Limit));
+                            assert_eq!(
+                                place_on(&l, &taken, u64::MAX, 128, true, None),
+                                Err(NotPlaced::Limit)
+                            );
                     if place_on(&l, &taken, u64::MAX, 1, true, None).is_ok() {
                         made += 1;
                     }
                 }
                 made
-            })).collect();
-            workers.into_iter().map(|w| w.join().unwrap()).sum::<usize>()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|w| w.join().unwrap())
+                .sum::<usize>()
         });
         assert_eq!(made, 64);
         assert_eq!(taken.load(Relaxed), u64::MAX);
@@ -1347,8 +2100,8 @@ mod placement_budget_tests {
         // Past the caller's own limit: the budget is not asked.
         assert_eq!(place_on(&l, &taken, 50, 31, true, None), Err(NotPlaced::Limit));
         assert_eq!((taken.load(Relaxed), l.lock().unwrap().placed), (20, 20));
-        // Past the budget (20 + 61 > 80): the caller's count is taken back.
-        assert_eq!(place_on(&l, &taken, 1000, 61, true, None), Err(NotPlaced::Budget));
+        // One past the admission limit (20 + 56 > 75): the caller's count is taken back.
+        assert_eq!(place_on(&l, &taken, 1000, 56, true, None), Err(NotPlaced::Budget));
         assert_eq!((taken.load(Relaxed), l.lock().unwrap().placed), (20, 20));
         // Allowed and not made: taken off both.
         assert_eq!(place_on(&l, &taken, 50, 30, false, None), Err(NotPlaced::NotMade));
@@ -1375,9 +2128,10 @@ mod placement_budget_tests {
         assert_eq!(l.lock().unwrap().placed, 0);
     }
 
-    /// A budget whose target is `target` MB and whose copies' limit (four
-    /// fifths) is past it: 356 less the least margin of 256 gives 100.
     const MB: u64 = 1 << 20;
+    // A 356 MiB budget targets 100 MiB of use and admits copies up to
+    // 267 MiB (three quarters). These are deliberately separate limits.
+    const COPY_LIMIT_356_MB: u64 = 267 * MB;
 
     #[test]
     fn copies_and_heaps_share_the_room_in_either_order() {
@@ -1391,7 +2145,7 @@ mod placement_budget_tests {
         assert_eq!(l.admit_growth(64 * MB, 0, false), (true, 0));
         assert_eq!(l.growing, 0);
         // A heap first, still being made: a copy is counted with it.
-        let limit = f.budget / 10 * 8;
+        let limit = COPY_LIMIT_356_MB;
         let mut l = look(Some(f));
         assert_eq!(l.admit_growth(64 * MB, 0, true), (true, 64 * MB));
         assert!(l.admit(limit - 64 * MB + 1, Some(0)).is_none());
@@ -1439,7 +2193,7 @@ mod placement_budget_tests {
         // Refused: nothing held. The allocator made it all the same.
         assert_eq!(l.admit_growth(64 * MB, 0, true), (false, 0));
         assert_eq!(l.growing, 0);
-        let limit = f.budget / 10 * 8;
+        let limit = COPY_LIMIT_356_MB;
         assert!(l.admit(limit - 90 * MB - 64 * MB + 1, Some(64 * MB)).is_none());
         assert!(l.admit(limit - 90 * MB - 64 * MB, Some(64 * MB)).is_some());
         assert_eq!(l.admit_growth(1, 64 * MB, true), (false, 0));
@@ -1503,14 +2257,14 @@ mod placement_budget_tests {
 
     #[test]
     fn a_copy_refused_for_the_heaps_growth_is_counted_nowhere() {
-        // The caller's path ([`place_by`]) against a look whose heaps grew by 70 since it: a
+        // The caller's path ([`place_by`]) against a look whose heaps grew by 65 since it: a
         // copy the budget refuses for them leaves the caller's count as it was (the caller
         // then keeps its copy in the PC's memory), and one not made gives its room back.
         let f = figures(0, 100);
         let l = std::sync::Mutex::new(look(Some(f)));
         let taken = AtomicU64::new(0);
         let on = |size: u64, made: bool| {
-            place_by(&taken, 1000, size, |b| l.lock().unwrap().admit(b, Some(70)), |p| l.lock().unwrap().give_back(p), || made.then_some(()))
+            place_by(&taken, 1000, size, |b| l.lock().unwrap().admit(b, Some(65)), |p| l.lock().unwrap().give_back(p), || made.then_some(()))
         };
         assert_eq!(on(11, true), Err(NotPlaced::Budget));
         assert_eq!((taken.load(Relaxed), l.lock().unwrap().placed), (0, 0));
@@ -1601,11 +2355,311 @@ mod reserve_tests {
     }
 
     #[test]
+    fn fixed_overheads_scale_by_budget_with_safe_floors() {
+        const GIB: u64 = 1 << 30;
+        // Unknown or large budget: the sizes there were.
+        for budget in [0, 12 * GIB, 9 * GIB] {
+            assert_eq!(table_arena_pages(budget, None), 8_192);
+            assert_eq!(scratch_spare_bytes(budget, None), 128 << 20);
+        }
+        // A 6 GB card's budget (about 5.1 GiB in the log) and an 8 GB
+        // card's (about 7.3 GiB): arena and spare halve, mesh records
+        // do not move (the 64 MiB half was measured bad on a 5700 XT).
+        for budget in [5_072 << 20, 7_300 << 20] {
+            assert_eq!(table_arena_pages(budget, None), 4_096);
+            assert_eq!(scratch_spare_bytes(budget, None), 64 << 20);
+        }
+        // A 4 GB card: arena 16 MiB (still 2.5x the logged peak), spare
+        // 32 MiB. Mesh-record capacity is independent of the budget.
+        let budget = 3_600 << 20;
+        assert_eq!(table_arena_pages(budget, None), 2_048);
+        assert_eq!(scratch_spare_bytes(budget, None), 32 << 20);
+        // What was asked for wins, within bounds.
+        assert_eq!(table_arena_pages(budget, Some(8_192)), 8_192);
+        assert_eq!(table_arena_pages(budget, Some(1)), 512);
+        assert_eq!(scratch_spare_bytes(budget, Some(128)), 128 << 20);
+        assert_eq!(scratch_spare_bytes(budget, Some(0)), 4 << 20);
+    }
+
+    #[test]
+    fn mesh_halves_do_not_shrink_unless_explicitly_selected() {
+        assert_eq!(mesh_half_bytes(None), 128 << 20);
+        assert_eq!(mesh_half_bytes(Some(64)), 64 << 20);
+        assert_eq!(mesh_half_bytes(Some(0)), 16 << 20);
+        assert_eq!(mesh_half_bytes(Some(u64::MAX)), 1024 << 20);
+
+        // 256 vertices, 256 primitives, 60 vertex components. On the
+        // tier-zero mesh path a 96 MiB half would require a second part;
+        // 3,000 indirect records then exceed draw's 4,096-entry limit.
+        let record_bytes = (4 + 256 + 60 * 256) * 4;
+        let parts = |half: u64| 4096_u64.div_ceil(2 * half / record_bytes);
+        assert_eq!(3_000 * parts(mesh_half_bytes(None)), 3_000);
+        assert_eq!(3_000 * parts(96 << 20), 6_000);
+    }
+
+    #[test]
     fn the_layers_budget_is_the_launchs_where_lower() {
         assert_eq!(budget_of(7_300 * MB, 0), 7_300 * MB);
         assert_eq!(budget_of(31_000 * MB, 7_168 * MB), 7_168 * MB);
         assert_eq!(budget_of(7_300 * MB, 12_000 * MB), 7_300 * MB);
         assert_eq!(budget_of(0, 7_168 * MB), 7_168 * MB);
         assert_eq!(budget_of(0, 0), 0);
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    const MB: u64 = 1 << 20;
+    const GB: u64 = 1 << 30;
+
+    fn figures(budget: u64) -> Figures {
+        Figures {
+            budget,
+            system: budget,
+            used: 0,
+        }
+    }
+
+    #[test]
+    fn the_target_is_the_budget_less_a_sixteenth_with_a_floor() {
+        // No budget, or one the least margin covers whole: no target.
+        assert_eq!(figures(0).target(), 0);
+        assert_eq!(figures(256 * MB).target(), 0);
+        assert_eq!(figures(256 * MB + 1).target(), 1);
+        // At 4 GiB a sixteenth is the least margin exactly.
+        assert_eq!(figures(4 * GB).target(), 4 * GB - 256 * MB);
+        // Past it the margin is a sixteenth, rounded down with the budget.
+        assert_eq!(figures(4 * GB + 16).target(), 4 * GB + 16 - (256 * MB + 1));
+        assert_eq!(figures(8 * GB).target(), 8 * GB - 512 * MB);
+        assert_eq!(figures(16 * GB).target(), 15 * GB);
+        assert_eq!(figures(u64::MAX).target(), u64::MAX - u64::MAX / 16);
+    }
+
+    #[test]
+    fn the_reserve_is_a_sixteenth_between_its_bounds() {
+        assert_eq!(figures(0).reserve(), RESERVE_LEAST);
+        assert_eq!(figures(4 * GB).reserve(), 256 * MB);
+        assert_eq!(figures(8 * GB).reserve(), 512 * MB);
+        // At 16 GiB a sixteenth is the most; past it, no more.
+        assert_eq!(figures(16 * GB).reserve(), RESERVE_MOST);
+        assert_eq!(figures(32 * GB).reserve(), RESERVE_MOST);
+        assert_eq!(figures(u64::MAX).reserve(), RESERVE_MOST);
+    }
+
+    #[test]
+    fn target_and_reserve_stay_sane_at_every_budget() {
+        let budgets = [
+            0,
+            1,
+            MB,
+            256 * MB,
+            GB,
+            4 * GB,
+            5_072 * MB,
+            7_300 * MB,
+            10 * GB,
+            16 * GB,
+            64 * GB,
+            u64::MAX,
+        ];
+        let mut last = 0;
+        for budget in budgets {
+            let f = figures(budget);
+            assert!(f.target() <= budget, "budget {budget}");
+            assert!(
+                (RESERVE_LEAST..=RESERVE_MOST).contains(&f.reserve()),
+                "budget {budget}"
+            );
+            assert!(f.target() >= last, "target falls at budget {budget}");
+            last = f.target();
+        }
+    }
+
+    #[test]
+    fn the_room_is_rounded_down_and_its_count_wraps() {
+        let word = AtomicU64::new(NO_FIGURES as u64);
+        assert_eq!(read_room(&word), (0, None));
+        // Under one unit is no room, never rounded up past the look.
+        publish_room(&word, Some(ROOM_UNIT - 1));
+        assert_eq!(read_room(&word), (1, Some(0)));
+        publish_room(&word, Some(ROOM_UNIT + 123));
+        assert_eq!(read_room(&word), (2, Some(ROOM_UNIT)));
+        publish_room(&word, None);
+        assert_eq!(read_room(&word), (3, None));
+        // A room past the word's units is held at the last unit but one,
+        // so it never reads as no figures.
+        publish_room(&word, Some(u64::MAX));
+        assert_eq!(
+            read_room(&word),
+            (4, Some(u64::from(NO_FIGURES - 1) * ROOM_UNIT))
+        );
+        // The count wraps at 32 bits; it is only compared for change.
+        let word = AtomicU64::new(u64::from(u32::MAX) << 32 | u64::from(NO_FIGURES));
+        publish_room(&word, Some(0));
+        assert_eq!(read_room(&word), (0, Some(0)));
+    }
+
+    #[test]
+    fn every_pool_has_its_class_and_the_classes_are_in_order() {
+        use crate::hostmem::Pool;
+        assert_eq!(class(Pool::Streamed), Class::TitleDemand);
+        assert_eq!(class(Pool::Geometry), Class::TitleDemand);
+        assert_eq!(class(Pool::Copies), Class::Placeable);
+        assert_eq!(class(Pool::Bind), Class::Placeable);
+        for pool in [
+            Pool::Textures,
+            Pool::FedHeap,
+            Pool::RayTracing,
+            Pool::FrameGen,
+            Pool::Sharpen,
+            Pool::Upload,
+            Pool::ReadBack,
+            Pool::Diagnostics,
+            Pool::AliasPool,
+        ] {
+            assert_eq!(class(pool), Class::Required, "{pool:?}");
+        }
+        // No pool is a cache whole: the kept textures are counted apart.
+        for pool in crate::hostmem::POOLS {
+            assert_ne!(class(pool), Class::Cache, "{pool:?}");
+        }
+        // The line's classes are the enum's, in the order they give way.
+        for (i, (c, _)) in CLASSES.iter().enumerate() {
+            assert_eq!(*c as usize, i);
+        }
+    }
+
+    #[test]
+    fn a_launch_budget_equal_to_the_systems_changes_nothing() {
+        assert_eq!(budget_of(7_300 * MB, 7_300 * MB), 7_300 * MB);
+        assert_eq!(budget_of(7_300 * MB, 7_300 * MB - 1), 7_300 * MB - 1);
+        assert_eq!(budget_of(1, u64::MAX), 1);
+    }
+}
+
+#[cfg(test)]
+mod pressure_tests {
+    use super::*;
+
+    const MB: u64 = 1 << 20;
+    /// Person 1's shape: a 5,072 MB budget, target about 4,755 MB.
+    fn figures(used_mb: u64, budget_mb: u64) -> Figures {
+        Figures {
+            budget: budget_mb * MB,
+            system: budget_mb * MB,
+            used: used_mb * MB,
+        }
+    }
+
+    fn run(c: &mut Controller, used_mb: u64, budget_mb: u64, ms: u64) -> Stage {
+        let mut stage = c.stage;
+        for _ in 0..ms / 100 {
+            stage = c.step(figures(used_mb, budget_mb), 100);
+        }
+        stage
+    }
+
+    #[test]
+    fn a_spike_over_the_target_releases_nothing() {
+        let mut c = Controller::NEW;
+        assert_eq!(run(&mut c, 5_781, 5_072, 900), Stage::Calm);
+        assert_eq!(run(&mut c, 4_000, 5_072, 5_000), Stage::Calm);
+        // The integral still records the exposure.
+        assert!(c.integral_mb_ms > 0);
+    }
+
+    #[test]
+    fn sustained_over_target_releases_held_free_then_demotes() {
+        let mut c = Controller::NEW;
+        // Over the target but under the budget: held-free at 1 s, demotion at 3 s.
+        assert_eq!(run(&mut c, 4_900, 5_072, 1_000), Stage::HeldFree);
+        assert_eq!(run(&mut c, 4_900, 5_072, 1_900), Stage::HeldFree);
+        assert_eq!(run(&mut c, 4_900, 5_072, 100), Stage::Demote);
+    }
+
+    #[test]
+    fn past_the_budget_demotes_sooner() {
+        let mut c = Controller::NEW;
+        assert_eq!(run(&mut c, 5_781, 5_072, 1_000), Stage::Demote);
+    }
+
+    #[test]
+    fn leaving_needs_the_exit_line_held() {
+        let mut c = Controller::NEW;
+        assert_eq!(run(&mut c, 5_781, 5_072, 1_000), Stage::Demote);
+        // Under the target but above the demote exit line: stays.
+        let target = figures(0, 5_072).target() / MB;
+        assert_eq!(run(&mut c, target - 10, 5_072, 10_000), Stage::Demote);
+        // Well under: one stage at a time, each held.
+        assert_eq!(run(&mut c, 4_000, 5_072, 2_000), Stage::HeldFree);
+        assert_eq!(run(&mut c, 4_000, 5_072, 2_000), Stage::Calm);
+    }
+
+    #[test]
+    fn a_budget_shrink_while_over_shortens_the_grace() {
+        let mut c = Controller::NEW;
+        assert_eq!(run(&mut c, 4_900, 5_372, 100), Stage::Calm);
+        // The budget falls 300 MB under the use (Person 1's session): the
+        // held-free stage comes after the short grace, not the full one.
+        assert_eq!(run(&mut c, 4_900, 5_072, 200), Stage::Calm);
+        assert_eq!(run(&mut c, 4_900, 5_072, 100), Stage::HeldFree);
+        assert!(c.shrink_debt >= shrink_least(5_072 * MB));
+        // Demotion still waits its staged turn after held-free.
+        assert_eq!(run(&mut c, 4_900, 5_072, 300), Stage::HeldFree);
+        assert_eq!(run(&mut c, 4_900, 5_072, 2_700), Stage::Demote);
+    }
+
+    #[test]
+    fn a_shrink_under_the_target_is_no_debt() {
+        let mut c = Controller::NEW;
+        assert_eq!(run(&mut c, 3_000, 5_372, 100), Stage::Calm);
+        assert_eq!(run(&mut c, 3_000, 5_072, 5_000), Stage::Calm);
+        assert_eq!(c.shrink_debt, 0);
+    }
+
+    #[test]
+    fn admission_reserves_more_on_a_small_card() {
+        // 5,072 MiB reserves a quarter: the limit is 3,804 MiB.
+        assert_eq!(admit_limit(5_072 * MB), 5_072 * MB - 5_072 * MB / 4);
+        // Mid-sized budgets reserve a flat 1,280 MiB.
+        assert_eq!(admit_limit(6_000 * MB), 4_720 * MB);
+        // At 7,050 MiB a fifth is already more than the plateau.
+        assert_eq!(admit_limit(7_050 * MB), 7_050 * MB - 7_050 * MB / 5);
+        // Large budgets keep four fifths; tiny ones reserve a rounded-down quarter.
+        assert_eq!(admit_limit(16_000 * MB), 16_000 * MB - 16_000 * MB / 5);
+        assert_eq!(admit_limit(30), 23);
+        assert_eq!(admit_limit(0), 0);
+    }
+
+    #[test]
+    fn the_demotion_cap_scales_and_bounds() {
+        assert_eq!(demote_cap(5_072 * MB), 5_072 * MB / 256);
+        assert_eq!(demote_cap(1 << 30), 8 * MB);
+        assert_eq!(demote_cap(64 << 30), 32 * MB);
+        let mut c = Controller::NEW;
+        let now = Instant::now();
+        let budget = 5_072 * MB;
+        let cap = demote_cap(budget);
+        assert_eq!(c.allowance_at(budget, now), cap);
+        c.spend(10 * MB);
+        assert_eq!(c.allowance_at(budget, now), cap - 10 * MB);
+        c.spend(64 * MB);
+        assert_eq!(c.allowance_at(budget, now), 0);
+        assert_eq!(c.allowance_at(budget, now + Duration::from_secs(1)), 2 * cap);
+        assert_eq!(c.allowance_at(budget, now + Duration::from_secs(365 * 86400)), 2 * cap);
+    }
+
+    #[test]
+    fn automatic_quality_pressure_keeps_the_stock_thresholds() {
+        let mut watch = Watch::default();
+        for _ in 0..8 {
+            assert!(matches!(watch.step(5172 * MB, 5072 * MB, 0, true, false), Act::Nothing));
+        }
+        let mut watch = Watch::default();
+        for _ in 0..8 {
+            assert!(matches!(watch.step(6860 * MB, 7050 * MB, 300, true, false), Act::Nothing));
+        }
     }
 }

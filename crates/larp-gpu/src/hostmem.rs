@@ -200,10 +200,12 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
 
 /// `heap`, made for `pool` and used whole by it, is counted into it until
 /// the host destroys it.
-pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
+/// Returns the same driver-reported size that was charged to the census.
+pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) -> u64 {
     // SAFETY: a plain query of a live heap.
     let desc = unsafe { heap.GetDesc() };
     tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes);
+    desc.SizeInBytes
 }
 
 /// A heap of `crate::heaps`' of `bytes` was made at `place`;
@@ -406,9 +408,18 @@ const CARD_EVERY: Duration = Duration::from_secs(10);
 /// When the card's line was last written, as [`WRITTEN`].
 static CARD_WRITTEN: AtomicU64 = AtomicU64::new(0);
 
+/// When the reclaim census was last written, as [`WRITTEN`], and how
+/// often it is written without pressure. The census
+/// (`crate::poolheap::census_line`, `crate::shadow::reclaim_census_line`)
+/// is telemetry only: it releases nothing and changes no residency.
+/// `LARP_RECLAIM_CENSUS=0` turns it off.
+static CENSUS_WRITTEN: AtomicU64 = AtomicU64::new(0);
+const CENSUS_EVERY: Duration = Duration::from_secs(30);
+
 /// Once a second (the frame line's): writes the card's line every
-/// [`CARD_EVERY`] and the account's line (debug) every [`EVERY`], both at
-/// once when the card's use first passes its budget.
+/// [`CARD_EVERY`] and the full account census at info every [`EVERY`]
+/// (G3-05: release logs must attribute the memory), both at once when
+/// the card's use first passes its budget.
 pub(crate) fn second() {
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
@@ -420,14 +431,22 @@ pub(crate) fn second() {
         crate::cardmem::second(own[1], own[0]);
         crate::cardmem::reserve_second(own);
     }
-    crate::poolheap::let_go_stale();
+    crate::retention::second();
     crate::commitmem::second();
     if passed || now >= CARD_WRITTEN.load(Ordering::Relaxed) + CARD_EVERY.as_millis() as u64 {
         CARD_WRITTEN.store(now, Ordering::Relaxed);
         card_line(groups, passed);
     }
-    if !tracing::enabled!(tracing::Level::DEBUG) {
-        return;
+    // The reclaim census: every `CENSUS_EVERY`, and at once when the
+    // card's use first passes its budget, in every build (not debug-only:
+    // the field logs it must explain are release logs).
+    static CENSUS_ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("LARP_RECLAIM_CENSUS").map_or(true, |v| v.trim() != "0"));
+    if *CENSUS_ON && (passed || now >= CENSUS_WRITTEN.load(Ordering::Relaxed) + CENSUS_EVERY.as_millis() as u64) {
+        CENSUS_WRITTEN.store(now, Ordering::Relaxed);
+        let why = if passed { "as the card's use passes its budget: " } else { "" };
+        tracing::info!("{why}{}", crate::poolheap::census_line());
+        tracing::info!("{why}{}", crate::shadow::reclaim_census_line());
     }
     if !passed && now < WRITTEN.load(Ordering::Relaxed) + EVERY.as_millis() as u64 {
         return;
@@ -460,11 +479,12 @@ fn card_line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
     let mut by: Vec<(Pool, u64)> =
         POOLS.iter().map(|&p| (p, ROUNDED_BY[p as usize].load(Ordering::Relaxed))).filter(|&(_, b)| b >= 1 << 20).collect();
     by.sort_by_key(|&(_, b)| std::cmp::Reverse(b));
-    let rounded = by.iter().take(4).map(|&(p, b)| format!("{} {}", p.name(), mb(b))).collect::<Vec<_>>().join(", ");
+    let rounded = by.iter().map(|&(p, b)| format!("{} {}", p.name(), mb(b))).collect::<Vec<_>>().join(", ");
     tracing::info!(
         "card memory{}: the card's own {} MB in use of a budget of {} MB{}; the PC's shared with the card {} MB in use; \
-         the layer's account on the card {} MB, largest: {pools}; committed of 64 KiB or more {}, rounded to 256 KiB \
-         steps about {} MB more ({rounded}); free in the layer's heaps {} MB (of it streamed textures' {}); {}{}{}",
+         the layer's account on the card {} MB, largest: {pools}; committed card resources of 64 KiB or more with \
+         256 KiB rounding waste {}, that waste about {} MB ({rounded}); free in the layer's heaps {} MB (of it \
+         streamed textures' {}){}; {}{}{}{}",
         if passed { ", as its use passes the budget" } else { "" },
         mb(own[1]),
         mb(own[0]),
@@ -475,6 +495,7 @@ fn card_line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         mb(ROUNDED[1].load(Ordering::Relaxed)),
         mb(a.free[Place::Card as usize]),
         mb(a.streamed_free),
+        crate::cardmem::pressure_line(),
         crate::heaps::line(),
         crate::poolheap::earlier_alive().map_or(String::new(), |s| format!("; {s}")),
         crate::uppack::counts().map_or(String::new(), |[n, live, backing, fallbacks]| format!(
@@ -482,6 +503,7 @@ fn card_line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             mb(live),
             mb(backing)
         )),
+        crate::retention::counts().map_or(String::new(), |s| format!("; {s}")),
     );
     if let Some(fill) = crate::texheap::fill() {
         tracing::info!("card memory, streamed textures' heaps: {}", crate::texheap::fill_line(&fill));
@@ -524,9 +546,24 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             )
         },
     );
-    tracing::debug!(
-        "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
-         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
+    // Residual delta since the last census: what no pool names moved
+    // by this much (driver, swap chain, upscaler internals together;
+    // the frame-generation pool itself is named in the list above).
+    static LAST_RESIDUAL: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
+    let residual = groups.map(|[own, _]| own[1] as i64 - card as i64);
+    let residual_delta = residual.and_then(|r| {
+        let before = LAST_RESIDUAL.swap(r, Ordering::Relaxed);
+        // First census: unknown, never a fabricated zero.
+        if before == i64::MIN { None } else { Some((r - before) / (1 << 20)) }
+    });
+    let attribution = groups.and_then(|[own, _]| {
+        larp_core::diag::attribution(own[1], card, ROUNDED[1].load(Ordering::Relaxed))
+    });
+    tracing::info!(
+        "memory census, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
+         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}; \
+         depth twins alive {}, depth textures without one {}; alias pool on card {}; frame generation pool {}; \
+         mesh groups high-water {}; unnamed residual delta since last census {} MB; {}; {}{}{}{}",
         if passed { ", as the card's use passes its budget" } else { "" },
         mb(card),
         list(Place::Card),
@@ -536,6 +573,25 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         list(Place::Pc),
         mb(a.free[1]),
         system,
+        crate::resource::TWINS[0].load(Ordering::Relaxed),
+        crate::resource::TWINS[1].load(Ordering::Relaxed),
+        mb(a.pools[Pool::AliasPool as usize][Place::Card as usize]),
+        mb(a.pools[Pool::FrameGen as usize][Place::Card as usize]),
+        larp_core::diag::get(larp_core::diag::C::MeshGroupsHighWater),
+        residual_delta.map_or_else(|| "unknown".to_owned(), |d| d.to_string()),
+        attribution.map_or_else(
+            || "attribution unknown (no system figures)".to_owned(),
+            |(pct, unnamed, pass)| format!(
+                "attributed {pct:.1}% of the system's own-use figure (pools + measured rounding; \
+                 pipeline estimates excluded), unnamed residual {} MB, {}",
+                unnamed / (1 << 20),
+                if pass {
+                    "meets >=95% and <=256 MB unnamed"
+                } else {
+                    "below the >=95% / <=256 MB unnamed bar"
+                }
+            )
+        ),
         match title_wc_heap_use() {
             Some([used, size, largest]) if size > 0 => format!(
                 "; the title's write-combined heap: {} of {} handed out, its largest allocation {}{}",
@@ -558,6 +614,12 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         match UNTAGGED.load(Ordering::Relaxed) {
             0 => String::new(),
             n => format!("; {n} objects not counted (they took no private data)"),
+        },
+        match crate::oom::figures() {
+            [0, _] => String::new(),
+            [refused, recovered] => format!(
+                "; {refused} allocations refused for want of memory, {recovered} made after a refusal"
+            ),
         },
         crate::cardmem::line(&a, kept)
     );

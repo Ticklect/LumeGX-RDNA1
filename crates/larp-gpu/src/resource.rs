@@ -2354,7 +2354,7 @@ fn host_texture(
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
         let mut texture: Option<ID3D12Resource> = None;
-        if let Some((pool_heap, offset)) = &in_pool {
+        if let Some(crate::poolheap::Placement { heap: pool_heap, offset, generation: placement, heap_bytes }) = &in_pool {
             let _zone = larp_tracy::zone!("host texture: CreatePlacedResource2");
             // SAFETY: as the committed creation below, in a live heap at
             // an offset of its layout's.
@@ -2370,7 +2370,7 @@ fn host_texture(
                 )
             };
             match (made, texture.take()) {
-                (Ok(()), Some(t)) if crate::poolheap::hold(&t, pool_heap, crate::poolheap::Kind::Texture) => {
+                (Ok(()), Some(t)) if crate::poolheap::hold(&t, pool_heap, crate::poolheap::Kind::Texture, 0, *placement, *heap_bytes) => {
                     pooled.set(true);
                     return Ok(Some(t));
                 }
@@ -2658,11 +2658,13 @@ impl Drop for Resource {
                 crate::host::retire(twin);
             }
         }
+        crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        // Do not advertise the placement as free of title objects before
+        // its view records are invalidated: the stale sweep can run now.
         if let Backing::Address(at) = self.backing {
             crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
         }
-        crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
-        crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(

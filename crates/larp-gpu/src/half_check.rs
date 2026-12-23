@@ -2,13 +2,20 @@
 //! where they give the console's bits, translated programs use them instead of the long
 //! integer sequence. Runs once, before any program is translated or read from the cache.
 
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::Arc;
+use std::time::Duration;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::System::Threading::CreateEventW;
 use windows::core::{Error, Interface, Result};
 
 use larp_shader::emit::half_check::CardHalf;
 
 use crate::host::{root_param_descriptor, root_signature_from_params, transition};
+
+/// `WAIT_TIMEOUT` as an HRESULT: the check did not answer in its cap.
+const WAIT_TIMEOUT_HRESULT: i32 = 0x8007_05B4u32 as i32;
 
 /// What the check found: whether native half math gives the console's bits (subnormal
 /// results kept), and how to use the card's conversions (to nearest even, toward zero). Each
@@ -34,10 +41,45 @@ pub(crate) fn run(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> (bool, C
                     }
                 }
             }
-            Err(e) => tracing::warn!(error = %e, "half conversion check did not run"),
+            Err(e) => {
+                tracing::warn!(error = %e, "half conversion check did not run");
+                if e.code().0 == WAIT_TIMEOUT_HRESULT {
+                    // The card did not answer: the next forms queue
+                    // behind the same dispatch and would only stand
+                    // their own caps out at startup. `Off` it is.
+                    break;
+                }
+            }
+        }
+        if math && out.iter().all(|how| *how != CardHalf::Off) {
+            // Nothing a later form could improve: both conversions and
+            // the math already give the console's bits in a form at
+            // least as wide. (Each form used to run regardless, three
+            // blocking waits at every startup.)
+            break;
         }
     }
     (math, out[0], out[1])
+}
+
+/// Hold a submitted probe until its fence completes or its device is removed,
+/// without hanging startup on a driver that never answers. The reaper owns the
+/// fence, the still-armed event, and all objects referenced by the dispatch.
+fn retire_probe<T: Send + Sync + 'static>(device: &ID3D12Device, fence: ID3D12Fence, objects: T) {
+    let flight = Arc::new((device.clone(), fence, objects));
+    let pending = Arc::clone(&flight);
+    let worker = std::thread::Builder::new().name("half-probe-retire".into()).spawn(move || {
+        // SAFETY: both COM objects remain alive in pending throughout polling.
+        while unsafe { pending.1.GetCompletedValue() == 0 && pending.0.GetDeviceRemovedReason().is_ok() } {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    });
+    if let Err(error) = worker {
+        // No reaper could be created. Keep at most this one timed-out probe
+        // alive until process exit rather than releasing live GPU resources.
+        tracing::warn!(%error, "cannot start half-probe retirement; retaining its resources");
+        std::mem::forget(flight);
+    }
 }
 
 fn check(device: &ID3D12Device, queue: &ID3D12CommandQueue, how: CardHalf) -> Result<(bool, bool, bool)> {
@@ -81,11 +123,37 @@ fn check(device: &ID3D12Device, queue: &ID3D12CommandQueue, how: CardHalf) -> Re
             D3D12_RESOURCE_STATE_COPY_SOURCE,
         )]);
         list.CopyBufferRegion(&readback, 0, &output, 0, size);
-        list.Close()?;
-        queue.ExecuteCommandLists(&[Some(list.cast()?)]);
-        queue.Signal(&fence, 1)?;
-        fence.SetEventOnCompletion(1, HANDLE::default())?;
+        crate::host::close_list(&list)?;
+        // Everything that can fail before submission happens before the GPU
+        // gets any references. OwnedHandle closes the event on every normal
+        // return, including an unsuccessful registration or map.
+        let command: ID3D12CommandList = list.cast()?;
+        let event = OwnedHandle::from_raw_handle(CreateEventW(None, false, false, None)?.0);
+        let handle = HANDLE(event.as_raw_handle());
+        fence.SetEventOnCompletion(1, handle)?;
+        queue.ExecuteCommandLists(&[Some(command)]);
+        let signal = queue.Signal(&fence, 1);
+        let removed = || device.GetDeviceRemovedReason().is_err();
+        let outcome = signal.as_ref().ok().map(|_| {
+            crate::cardwait::wait(handle, "the half-conversion check", crate::cardwait::Mode::Probe(10_000), &removed, &|| {})
+        });
+
+        // A signalled event alone is not proof of GPU completion. In
+        // particular, device removal sets fences to UINT64_MAX, not to a
+        // readable result. Never map until the requested value is real.
+        let completed = fence.GetCompletedValue();
         device.GetDeviceRemovedReason()?;
+        if completed == u64::MAX {
+            return Err(Error::new(windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED, "half probe device removed"));
+        }
+        if completed == 0 {
+            tracing::warn!(?signal, ?outcome, "half probe still in flight; retaining resources and using exact fallback");
+            retire_probe(device, fence, (event, queue.clone(), root, pso, output, readback, allocator, list));
+            return Err(Error::new(
+                windows::core::HRESULT(WAIT_TIMEOUT_HRESULT),
+                "half probe did not confirm completion; using the exact integer conversion",
+            ));
+        }
         let mut mapped = std::ptr::null_mut();
         readback.Map(0, Some(&D3D12_RANGE { Begin: 0, End: size as usize }), Some(&mut mapped))?;
         let got: Vec<[u32; 3]> =

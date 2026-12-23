@@ -34,7 +34,13 @@
 //!   A mask a title image gives a thread with `SetThreadAffinityMask` (the
 //!   video library's, for its own threads: one console processor) is not
 //!   passed on either ([`SetThreadAffinityMask`]): it would take the thread
-//!   off those cores, or put it on one processor of them.
+//!   off those cores, or put it on one processor of them. That holds where
+//!   the cores are all alike and nothing is bound, too: a uniform host is
+//!   exactly where a raw console mask pins a thread to one of its
+//!   processors, and the scheduler spreads the thread better unpinned. In
+//!   `title` mode such a mask is translated like a group mask; in `free`
+//!   mode it is dropped, as every mask is. `LARP_AFFINITY_RAW=1` passes
+//!   every affinity mask to the host as it was given, for comparing.
 //!
 //!   A thread the card driver starts from the host's own side under Proton
 //!   is not a Windows thread: it takes its creator's mask (Linux), which is
@@ -398,7 +404,7 @@ pub extern "system" fn CreateThread(
     if bound_to().is_none() {
         return create(attributes, stack, start, parameter, flags, id);
     }
-    let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
+    let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id,);
     if thread.is_null() {
         return thread;
     }
@@ -409,22 +415,29 @@ pub extern "system" fn CreateThread(
     thread
 }
 
-/// A title image's mask for a thread: in [`Mode::Fast`] not passed on (the
-/// module's text; the answer is the mask the thread is taken to have, the
-/// better cores); in the other modes the host's call as it is.
+/// A title image's mask for a thread: not passed on as it was given, in
+/// any mode (the module's text, [`affinity`]); in `title` mode a mask of
+/// console processors is translated to the host's cores. The answer is
+/// the mask the thread is taken to have had.
 pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
-    static SAID: std::sync::Once = std::sync::Once::new();
-    match bound_to() {
-        Some(bound) => {
-            SAID.call_once(|| {
-                tracing::debug!(
-                    asked = listed(mask as u64),
-                    "thread placement: a title image places a thread with SetThreadAffinityMask; not passed on"
-                )
-            });
-            bound
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    if raw_affinity() {
+        return set(thread, mask);
+    }
+    let bound = bound_to().map(|mask| mask as u64);
+    let cores = (mode() == Mode::Title)
+        .then(|| cores().as_ref().ok())
+        .flatten();
+    match affinity(mode(), bound, mask as u64, cores) {
+        Affinity::Apply(host) => {
+            let done = set(thread, host as usize);
+            said(mask as u64, Some(host), done != 0);
+            done
         }
-        None => host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize)(thread, mask),
+        Affinity::Drop(answer) => {
+            said(mask as u64, None, true);
+            answer.map_or_else(|| mask_now(thread), |mask| mask as usize)
+        }
     }
 }
 
@@ -474,15 +487,91 @@ enum Placed {
 }
 
 fn placed(mask: u64) -> Placed {
+    placed_with(mask, cores().as_ref().ok())
+}
+
+/// [`placed`], with the host's cores given (`None`: it has no core for
+/// each console processor).
+fn placed_with(mask: u64, cores: Option<&[u64; CONSOLE_PROCESSORS]>) -> Placed {
     if mask == 0 || mask >> CONSOLE_PROCESSORS != 0 {
         return Placed::AsItIs;
     }
-    match cores() {
-        Ok(cores) => Placed::Host(
+    match cores {
+        Some(cores) => Placed::Host(
             (0..CONSOLE_PROCESSORS).filter(|k| mask >> k & 1 == 1).fold(0, |host, k| host | cores[k]),
         ),
-        Err(_) => Placed::Dropped,
+        None => Placed::Dropped,
     }
+}
+
+/// What is done with a mask a title image gives a thread with
+/// `SetThreadAffinityMask`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Affinity {
+    /// Set this mask of host processors.
+    Apply(u64),
+    /// Set nothing; the answer is this mask where it is known (the better
+    /// cores a bound thread is taken to have), else the mask the thread
+    /// already has.
+    Drop(Option<u64>),
+}
+
+/// [`Affinity`] for `mask` in `mode`, where threads are bound to `bound`
+/// and a console processor is a host core of `cores` ([`placed_with`]).
+/// A mask of one processor is never applied as it was given: it is a
+/// console processor's number, not a host placement, and applying it pins
+/// the thread to one host processor.
+fn affinity(
+    mode: Mode,
+    bound: Option<u64>,
+    mask: u64,
+    cores: Option<&[u64; CONSOLE_PROCESSORS]>,
+) -> Affinity {
+    match mode {
+        // Bound to the better cores, or all alike and bound to nothing:
+        // either way the title's mask is not passed on.
+        Mode::Fast => Affinity::Drop(bound),
+        Mode::Free => Affinity::Drop(None),
+        Mode::Title => match placed_with(mask, cores) {
+            Placed::Host(host) => Affinity::Apply(host),
+            Placed::Dropped => Affinity::Drop(None),
+            Placed::AsItIs if mask.count_ones() == 1 => Affinity::Drop(None),
+            Placed::AsItIs => Affinity::Apply(mask),
+        },
+    }
+}
+
+/// Whether every affinity mask goes to the host as it was given
+/// (`LARP_AFFINITY_RAW=1`, the module's text).
+fn raw_affinity() -> bool {
+    static RAW: OnceLock<bool> = OnceLock::new();
+    *RAW.get_or_init(|| {
+        let raw = std::env::var("LARP_AFFINITY_RAW").is_ok_and(|v| v.trim() == "1");
+        if raw {
+            tracing::warn!("thread placement: LARP_AFFINITY_RAW=1; the title's affinity masks are passed to the host as given");
+        }
+        raw
+    })
+}
+
+/// The mask `thread` already has, as the answer a dropped mask gives.
+fn mask_now(thread: *mut c_void) -> usize {
+    let mut now = GroupAffinity {
+        mask: 0,
+        group: 0,
+        reserved: [0; 3],
+    };
+    let get = host!("kernel32.dll", "GetThreadGroupAffinity": extern "system" fn(*mut c_void, *mut GroupAffinity) -> i32);
+    if get(thread, &mut now) != 0 && now.mask != 0 {
+        return now.mask;
+    }
+    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+    let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+    let (mut allowed, mut system) = (0usize, 0usize);
+    if get(process, &mut allowed, &mut system) != 0 {
+        return allowed;
+    }
+    0
 }
 
 /// Says each mask of console processors the title places threads with once,
@@ -518,7 +607,18 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
     // SAFETY: the title passes a `GROUP_AFFINITY`.
     let asked = unsafe { affinity.read_unaligned() };
-    let placed = if mode() == Mode::Title { placed(asked.mask as u64) } else { Placed::Dropped };
+    let placed = if raw_affinity() {
+        Placed::AsItIs
+    } else if mode() == Mode::Title {
+        match placed(asked.mask as u64) {
+            // Past the console's processors and a single one of them: a
+            // pin to one host processor, not a placement.
+            Placed::AsItIs if asked.mask.count_ones() == 1 => Placed::Dropped,
+            placed => placed,
+        }
+    } else {
+        Placed::Dropped
+    };
     match placed {
         Placed::AsItIs => set(thread, affinity, previous),
         Placed::Host(mask) => {
@@ -550,12 +650,56 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processtopology-*",
             "api-ms-win-core-processthreads-*",
         ],
-        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread),],
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::{Affinity, Mode, affinity};
+
+    #[test]
+    fn a_raw_affinity_mask_is_not_passed_on_on_a_uniform_cpu() {
+        // The video library's one console processor, on a host whose cores
+        // are all alike (nothing bound): dropped, not a pin to one host
+        // processor. The same in `free`, and bound to the better cores the
+        // answer is those cores.
+        assert_eq!(affinity(Mode::Fast, None, 0b1, None), Affinity::Drop(None));
+        assert_eq!(
+            affinity(Mode::Fast, None, 0b1111_0000, None),
+            Affinity::Drop(None)
+        );
+        assert_eq!(affinity(Mode::Free, None, 0b1, None), Affinity::Drop(None));
+        assert_eq!(
+            affinity(Mode::Fast, Some(0xFF), 0b1, None),
+            Affinity::Drop(Some(0xFF))
+        );
+    }
+
+    #[test]
+    fn in_title_mode_an_affinity_mask_is_translated_or_dropped() {
+        // Console processors 8 to 12, a host core of two threads each.
+        let cores: [u64; 14] = std::array::from_fn(|k| 0b11 << (2 * k));
+        assert_eq!(
+            affinity(Mode::Title, None, 0b1_1111 << 8, Some(&cores)),
+            Affinity::Apply(0b11_1111_1111 << 16)
+        );
+        assert_eq!(
+            affinity(Mode::Title, None, 0b1, Some(&cores)),
+            Affinity::Apply(0b11)
+        );
+        // No core for each console processor: dropped. A mask past the
+        // console's processors goes as it is, unless it is one processor.
+        assert_eq!(affinity(Mode::Title, None, 0b1, None), Affinity::Drop(None));
+        assert_eq!(
+            affinity(Mode::Title, None, (1 << 16) - 1, None),
+            Affinity::Apply((1 << 16) - 1)
+        );
+        assert_eq!(
+            affinity(Mode::Title, None, 1 << 20, Some(&cores)),
+            Affinity::Drop(None)
+        );
+    }
     #[test]
     fn kinds_count_cores_and_threads_fastest_first() {
         // Two fast cores of two threads each, two slower ones of one.

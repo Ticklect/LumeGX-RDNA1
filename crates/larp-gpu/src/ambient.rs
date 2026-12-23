@@ -1702,16 +1702,21 @@ void main(uint3 id : SV_DispatchThreadID)
         fill = low;
     }
     if (!(fill > 0.0)) return;
-    float3 a = albedo[id.xy].rgb;
-    float ao = 1.0;
-    if (power > 0.0)
-        ao = pow(saturate(length(bent[id.xy].rgb * 2.0 - 1.0)), power);
     float4 c = scene[id.xy];
     // Into the shadows only: a pixel already as bright as the fill gets
     // less of it, one twice as bright none (the sun's patches, the window,
     // the light the title has stay as it made them).
     float lit = dot(c.rgb, float3(0.2126, 0.7152, 0.0722));
     float into = saturate(1.0 - lit / (2.0 * fill));
+    // None of it: the added term is `a * a * fill_colour * (ao * 0)`, zero
+    // for the finite albedo/occlusion read here, so neither texture is read
+    // and the texel is left as it stands (a NaN `into` is not 0 and takes
+    // the old path whole).
+    if (into == 0.0 && fill < 1.0e30) return;
+    float3 a = albedo[id.xy].rgb;
+    float ao = 1.0;
+    if (power > 0.0)
+        ao = pow(saturate(length(bent[id.xy].rgb * 2.0 - 1.0)), power);
     c.rgb += a * a * fill_colour * (ao * into);
     scene[id.xy] = c;
 }
@@ -1818,8 +1823,6 @@ void main(uint3 id : SV_DispatchThreadID)
     // flashing in the frames a texel fell on the bulb).
     float most = most_times * asfloat(level.Load(8));
     if (!(most > 0.0 && most < 65504.0)) most = 65504.0;
-    float nearest = -1.0e30;
-    float furthest = 1.0e30;
     uint k;
     for (k = 0; k < 16; k++) {
         uint2 at = uint2((float2(id.xy) + (float2(k & 3, k >> 2) + 0.5) / 4.0) * size);
@@ -1835,41 +1838,27 @@ void main(uint3 id : SV_DispatchThreadID)
         // cell's texels in turn tinted the wall red and blue in turn)
         lit[k] = l > most ? lerp(c * (most / l), most.xxx, 1.0 - most / l) : c;
         deep[k] = 0.0;
-        nearest = max(nearest, deep[k]);
-        furthest = min(furthest, deep[k]);
     }
-    // Each texel's share in the near layer goes from none to all across the middle of the
-    // cell's depths, over a quarter of their range and no less than a quarter of a step: a
-    // texel is not in one layer this frame and the other the next, and in a cell of one depth
-    // the two layers are the same.
-    float middle = 0.5 * (nearest + furthest);
-    float soft = max(0.25 * (nearest - furthest), 0.25);
-    // Colour and count, and the depths' sum: of the near layer, of the far one.
+    // No depth is read (`depth_on` is off: the plane came back all zeros),
+    // so every counted texel's depth is 0, the middle of the cell's depths
+    // is 0 and its share in each layer was `smoothstep(-0.25, 0.25, 0)`,
+    // exactly one half: the near and far sums, layers and depths were the
+    // same value twice. One sum is kept and stored in both places, so the
+    // buffer holds what it held, word for word, until depth returns.
     float4 near_sum = 0.0;
-    float4 far_sum = 0.0;
-    float2 depths = 0.0;
     for (k = 0; k < 16; k++) {
         if (deep[k] == NO_LAYER) continue;
-        float share = smoothstep(-soft, soft, deep[k] - middle);
-        near_sum += float4(lit[k], 1.0) * share;
-        depths.x += deep[k] * share;
-        far_sum += float4(lit[k], 1.0) * (1.0 - share);
-        depths.y += deep[k] * (1.0 - share);
+        near_sum += float4(lit[k], 1.0) * 0.5;
     }
     float4 near_layer = 0.0;
-    float4 far_layer = 0.0;
     float2 at_depth = NO_LAYER;
     if (near_sum.a > 0.001) {
         near_layer = float4(near_sum.rgb / near_sum.a, near_sum.a / 16.0);
-        at_depth.x = depths.x / near_sum.a;
-    }
-    if (far_sum.a > 0.001) {
-        far_layer = float4(far_sum.rgb / far_sum.a, far_sum.a / 16.0);
-        at_depth.y = depths.y / far_sum.a;
+        at_depth = 0.0;
     }
     uint cell = CELLS_AT + (id.y * CELLS_WIDE + id.x) * CELL_BYTES;
     level.Store4(cell, asuint(near_layer));
-    level.Store4(cell + 16, asuint(far_layer));
+    level.Store4(cell + 16, asuint(near_layer));
     level.Store2(cell + 32, asuint(at_depth));
 }
 ";
@@ -1886,33 +1875,37 @@ RWByteAddressBuffer level : register(u1);
 void main(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= CELLS_WIDE || id.y >= CELLS_HIGH) return;
-    float2 mine = asfloat(level.Load2(CELLS_AT + (id.y * CELLS_WIDE + id.x) * CELL_BYTES + 32));
+    // The cell's two depths are one (`CELLS`: no depth is read), as are
+    // every neighbour's two layers, so the near and far layer sums below
+    // were the same accumulation twice: one is kept and stored in both
+    // places. The whole-cell `sum`/`weight` still add both layers in
+    // their old order, so their rounding is unchanged.
+    float mine = asfloat(level.Load(CELLS_AT + (id.y * CELLS_WIDE + id.x) * CELL_BYTES + 32));
     float3 sum = 0.0;
     float weight = 0.0;
     float3 near_sum = 0.0;
-    float3 far_sum = 0.0;
-    float2 weights = 0.0;
+    float weights = 0.0;
     for (int y = -3; y <= 3; y++) {
         for (int x = -3; x <= 3; x++) {
             int2 c = int2(id.xy) + int2(x, y);
             if (any(c < 0) || c.x >= CELLS_WIDE || c.y >= CELLS_HIGH) continue;
             uint at = CELLS_AT + uint(c.y * CELLS_WIDE + c.x) * CELL_BYTES;
-            float2 theirs = asfloat(level.Load2(at + 32));
+            float theirs = asfloat(level.Load(at + 32));
             float bell = exp(-0.22 * float(x * x + y * y));
-            for (uint j = 0; j < 2; j++) {
-                float4 cell = asfloat(level.Load4(at + j * 16));
-                if (!(cell.a > 0.0 && all(cell.rgb >= 0.0) && all(cell.rgb < 65504.0))) continue;
+            float agree_mine = agree(mine, theirs);
+            // Both layers hold this one value (`CELLS`): read once, added
+            // twice in the old order, so every sum rounds as it did.
+            float4 cell = asfloat(level.Load4(at));
+            if (cell.a > 0.0 && all(cell.rgb >= 0.0) && all(cell.rgb < 65504.0)) {
                 float w = bell * cell.a;
-                sum += cell.rgb * w;
-                weight += w;
-                float2 k = w * float2(agree(mine.x, theirs[j]), agree(mine.y, theirs[j]));
-                if (k.x > 0.0) {
-                    near_sum += cell.rgb * k.x;
-                    weights.x += k.x;
-                }
-                if (k.y > 0.0) {
-                    far_sum += cell.rgb * k.y;
-                    weights.y += k.y;
+                float k = w * agree_mine;
+                for (uint j = 0; j < 2; j++) {
+                    sum += cell.rgb * w;
+                    weight += w;
+                    if (k > 0.0) {
+                        near_sum += cell.rgb * k;
+                        weights += k;
+                    }
                 }
             }
         }
@@ -1923,15 +1916,13 @@ void main(uint3 id : SV_DispatchThreadID)
     uint out_at = SPREAD_AT + (id.y * CELLS_WIDE + id.x) * CELL_BYTES;
     level.Store3(out_at, asuint(around));
     float4 near_layer = float4(around, NO_LAYER);
-    float4 far_layer = float4(around, NO_LAYER);
     // A layer few texels stand for (a lamp's bulb before a far street, one texel of a cell)
     // is not the light of its depth: by its weight around, up to one whole cell's, it goes
     // from the light of every depth to its own. On its own it lit the lamp's post with the
     // bulb's light in the frames a texel fell on the bulb.
-    if (mine.x != NO_LAYER && weights.x > 0.0001) near_layer = float4(lerp(around, near_sum / weights.x, saturate(weights.x)), mine.x);
-    if (mine.y != NO_LAYER && weights.y > 0.0001) far_layer = float4(lerp(around, far_sum / weights.y, saturate(weights.y)), mine.y);
+    if (mine != NO_LAYER && weights > 0.0001) near_layer = float4(lerp(around, near_sum / weights, saturate(weights)), mine);
     level.Store4(out_at + 16, asuint(near_layer));
-    level.Store4(out_at + 32, asuint(far_layer));
+    level.Store4(out_at + 32, asuint(near_layer));
 }
 ";
 
@@ -2061,20 +2052,20 @@ void main(uint3 id : SV_DispatchThreadID)
         target[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
         return;
     }
-    float4 c = target[id.xy];
-    if ((flags & 1u) != 0 && any((asuint(c.rgb) & 0x7f800000u) == 0x7f800000u))
-        c = float4(0.0, 0.0, 0.0, 0.0);
+    // The scale first (the mask and the exits are pure reads): where it
+    // comes to 1 -- outside a room, or the mirror ray leaves it -- the
+    // texel was read, multiplied by 1 and written back. With no finite
+    // test to make it is not read at all; with one, a finite texel is
+    // read but not written. A texel the finite test zeroes is written,
+    // as before.
     float k = scale;
+    float inside = 0.0;
     if ((flags & 2u) != 0) {
         float2 at = (float2(id.xy) + 0.5) * float2(stencil_width, stencil_height) / float2(width, height);
         uint2 s = min(uint2(at), uint2(stencil_width - 1, stencil_height - 1));
         uint2 cell = s / 2;
         uint word = mask.Load((cell.y * words + cell.x / 4) * 4);
-        float inside = saturate(float((word >> (8 * (cell.x & 3))) & 0xffu) / 4.0);
-        if ((flags & 4u) != 0) {
-            target[id.xy] = float4(c.rgb * lerp(float3(1.0, 1.0, 1.0), float3(0.3, 1.6, 0.3), inside), c.a);
-            return;
-        }
+        inside = saturate(float((word >> (8 * (cell.x & 3))) & 0xffu) / 4.0);
         k = lerp(1.0, scale, inside);
     }
     if ((flags & 8u) != 0) {
@@ -2083,6 +2074,16 @@ void main(uint3 id : SV_DispatchThreadID)
         uint2 e = min(uint2((float2(id.xy) + 0.5) * float2(cells) / float2(width, height)), cells - 1);
         if (exits.Load((e.y * cells.x + e.x) * 4) != 0) k = 1.0;
     }
+    if (k == 1.0 && (flags & 5u) == 0) return;
+    float4 c = target[id.xy];
+    bool zeroed = (flags & 1u) != 0 && any((asuint(c.rgb) & 0x7f800000u) == 0x7f800000u);
+    if (zeroed)
+        c = float4(0.0, 0.0, 0.0, 0.0);
+    if ((flags & 4u) != 0) {
+        target[id.xy] = float4(c.rgb * lerp(float3(1.0, 1.0, 1.0), float3(0.3, 1.6, 0.3), inside), c.a);
+        return;
+    }
+    if (k == 1.0 && !zeroed) return;
     target[id.xy] = c * k;
 }
 ";
@@ -2455,6 +2456,26 @@ mod tests {
                 Err(e) => panic!("{what} did not compile: {e}"),
             }
         }
+    }
+
+    /// The cells' one layer stored twice, and the spread's one sum, rest
+    /// on no depth being read: every counted texel's depth is 0, so the
+    /// two layers were one value. Depth returning must bring the second
+    /// layer's work back with it.
+    #[test]
+    fn the_cells_one_layer_rests_on_no_depth() {
+        assert!(
+            !super::depth_on(),
+            "depth is read again: CELLS and SPREAD keep one layer"
+        );
+        assert!(super::CELLS.contains("deep[k] = 0.0;"));
+        assert!(!super::CELLS.contains("far_sum"));
+        assert!(!super::SPREAD.contains("far_sum"));
+        // The identity skips: the fill's `into == 0` and the scaling
+        // pass's `k == 1` (with its finite test still made).
+        assert!(super::SOURCE.contains("if (into == 0.0 && fill < 1.0e30) return;"));
+        assert!(super::CLEAR.contains("if (k == 1.0 && (flags & 5u) == 0) return;"));
+        assert!(super::CLEAR.contains("if (k == 1.0 && !zeroed) return;"));
     }
 
     /// The floor shows as the floor asked for where the exposure is as far

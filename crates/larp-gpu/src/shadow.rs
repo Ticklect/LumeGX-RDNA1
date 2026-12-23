@@ -62,7 +62,7 @@ pub(crate) struct Shadow {
     gpu: u64,
     /// Where the title buffer starts and how long it is.
     start: u64,
-    len: u64,
+    pub(crate) len: u64,
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never).
     copied: Mutex<Vec<u64>>,
@@ -250,14 +250,21 @@ pub(crate) static MERGE_SETTLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 
 ///
 /// The smallest title buffer whose copy goes to the card's memory, in
 /// bytes. One run's gameplay has ten title buffers of 16 MiB or more, 494
-/// MB, and 1,650 MB of the card's budget free. From 1 MiB up and 1,024 MB
-/// in all ([`CARD_MOST`]; it was 16 and 512): the shader writes of the
+/// MB, and 1,650 MB of the card's budget free. From 1 MiB up and
+/// [`card_most`] in all (it was 16 and 512): the shader writes of the
 /// smaller buffers are then found by the card's hashes too, and with that
 /// the first room's walls were drawn in every run.
 const CARD_LEAST: u64 = 1 << 20;
-/// The most bytes of copies in the card's memory (their "before" twins not
-/// counted: a copy shaders write takes its size twice).
-const CARD_MOST: u64 = 1024 << 20;
+/// The most bytes of copies in the card's memory for a card `budget`
+/// (their "before" twins not counted: a copy shaders write takes its
+/// size twice): an eighth of the budget, between 256 MB and the 1,024 MB
+/// a large card had (G3-04). A flat gigabyte is a fifth of a 6 GB card's
+/// budget admitted during load, before the required pools arrive; the
+/// admission limit (`crate::cardmem`) and demotion ([`demote_cold`])
+/// bound the rest. No figures: the large card's cap, as before.
+fn card_most(budget: Option<u64>) -> u64 {
+    budget.map_or(1024 << 20, |b| (b / 8).clamp(256 << 20, 1024 << 20))
+}
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -283,6 +290,191 @@ pub(crate) fn card_stats() -> [u64; 10] {
     out
 }
 
+/// How cold a copy last asked for `idle_ms` ago and `idle_frames` frames
+/// ago is, for [`reclaim_census_line`]: 0 warm, then past the thresholds
+/// a demotion would use (2 s, 10 s, 60 s, each with its frames, as
+/// `crate::host::long_ago` asks both). Pure, so the buckets are testable
+/// without a clock.
+fn idle_bucket_of(idle_ms: u64, idle_frames: u64) -> usize {
+    if idle_ms >= 60_000 && idle_frames >= 600 {
+        3
+    } else if idle_ms >= 10_000 && idle_frames >= 120 {
+        2
+    } else if idle_ms >= 2_000 && idle_frames >= 30 {
+        1
+    } else {
+        0
+    }
+}
+
+#[cfg(test)]
+mod reclaim_census_tests {
+    use super::idle_bucket_of;
+
+    #[test]
+    fn cold_needs_both_time_and_frames() {
+        assert_eq!(idle_bucket_of(0, 0), 0);
+        assert_eq!(idle_bucket_of(120_000, 3), 0);
+        assert_eq!(idle_bucket_of(1_999, 10_000), 0);
+        assert_eq!(idle_bucket_of(2_000, 30), 1);
+        assert_eq!(idle_bucket_of(10_000, 120), 2);
+        assert_eq!(idle_bucket_of(60_000, 600), 3);
+    }
+}
+
+/// The reclaim census of the title copies, for `crate::hostmem`'s
+/// periodic and pressure lines: telemetry only. It demotes, drops and
+/// re-places nothing and changes no residency; it says how much could
+/// be reclaimed and what stands in the way, which the logs could not:
+/// card copies by idle age, the cold bytes a strict demotion guard
+/// would take now, and the bytes each guard excludes (a descriptor slot
+/// showing the copy, another holder of it, pending shader writes,
+/// dirty/sent ranges, and the classes that are never demotable: owned,
+/// fed, uploaded, taken, pieces, windows). Guard buckets overlap and
+/// must not be summed. Duplication is said apart: a card copy's
+/// "before" twin is card bytes beside it, its staging side is PC bytes
+/// (not VRAM), and an owned copy placed in the alias pool is counted
+/// there (`crate::poolheap::census_line`), not here.
+pub(crate) fn reclaim_census_line() -> String {
+    let mb = |b: u64| b >> 20;
+    let now = crate::host::moment();
+    let idle_of = |used: u64| {
+        if used == 0 {
+            return (0, 0);
+        }
+        (
+            (now & 0xffff_ffff).saturating_sub(used & 0xffff_ffff) * 100,
+            (now >> 32).saturating_sub(used >> 32),
+        )
+    };
+    // Snapshot under the lock, classify after it: no table lock is held
+    // while a copy's own locks are taken. The snapshot itself is one of
+    // the holders counted below (hence `> 2`, not `> 1`).
+    let mut seen = std::collections::HashSet::new();
+    let copies: Vec<Arc<Shadow>> = CARDED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(|w| w.upgrade())
+        .filter(|s| seen.insert(Arc::as_ptr(s) as usize))
+        .collect();
+    let (mut total_n, mut total, mut strict) = (0u64, 0u64, 0u64);
+    let (mut slot, mut held, mut pending, mut dirty, mut never) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut bucket_n = [0u64; 4];
+    let mut bucket_bytes = [0u64; 4];
+    for s in &copies {
+        let Some(card) = &s.card else { continue };
+        let size = card.size;
+        total_n += 1;
+        total += size;
+        let (idle_ms, idle_frames) = idle_of(s.used.load(Ordering::Relaxed));
+        let bucket = idle_bucket_of(idle_ms, idle_frames);
+        bucket_n[bucket] += 1;
+        bucket_bytes[bucket] += size;
+        let is_never = s.owned || s.fed || s.taken || s.pieces || s.uploaded.is_some() || s.window
+            || card.before.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        let is_slot = crate::host::references(&s.buffer) > 1;
+        let is_held = Arc::strong_count(s) > 2;
+        let is_pending = s.writes_pending();
+        let is_dirty = {
+            let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
+            !dirty.is_empty() || !sent.is_empty()
+        };
+        if is_never {
+            never += size;
+        }
+        if is_slot {
+            slot += size;
+        }
+        if is_held {
+            held += size;
+        }
+        if is_pending {
+            pending += size;
+        }
+        if is_dirty {
+            dirty += size;
+        }
+        if bucket >= 1 && !is_never && !is_slot && !is_held && !is_pending && !is_dirty {
+            strict += size;
+        }
+    }
+    // Windows outside buffers and owned copies, each once, from their
+    // tables: tuples only, no copy is kept alive by asking.
+    let mut loose_seen = std::collections::HashSet::new();
+    let (mut win_n, mut win, mut win_mapped, mut win_cold) = (0u64, 0u64, 0u64, 0u64);
+    let (mut owned_n, mut owned, mut owned_slab) = (0u64, 0u64, 0u64);
+    {
+        let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        for s in loose.values() {
+            if !loose_seen.insert(Arc::as_ptr(s) as usize) {
+                continue;
+            }
+            win_n += 1;
+            win += s.len;
+            if s.mapped {
+                win_mapped += s.len;
+            }
+            let (idle_ms, idle_frames) = idle_of(s.used.load(Ordering::Relaxed));
+            if !s.owned && idle_bucket_of(idle_ms, idle_frames) >= 2 {
+                win_cold += s.len;
+            }
+            if s.owned {
+                owned_n += 1;
+                owned += s.len.next_multiple_of(1 << 16);
+                if s.slab.is_some() {
+                    owned_slab += s.len.next_multiple_of(1 << 16);
+                }
+            }
+        }
+    }
+    {
+        let table = buffers();
+        for entry in table.values() {
+            let Some(s) = &entry.shadow else { continue };
+            if !s.owned || !loose_seen.insert(Arc::as_ptr(s) as usize) {
+                continue;
+            }
+            owned_n += 1;
+            owned += s.len.next_multiple_of(1 << 16);
+            if s.slab.is_some() {
+                owned_slab += s.len.next_multiple_of(1 << 16);
+            }
+        }
+    }
+    format!(
+        "reclaim census, title copies: card copies {total_n}, {} MB (before twins {} MB of card bytes beside them, \
+         staging the same again in PC memory); by idle age warm {} ({} MB), 2 s+ {} ({} MB), 10 s+ {} ({} MB), \
+         60 s+ {} ({} MB); cold and strictly demotable now {} MB; cold-or-not bytes each guard excludes (overlapping, \
+         do not sum): slot-shown {} MB, other holder {} MB, pending writes {} MB, dirty/sent {} MB, never-demotable \
+         class {} MB; windows {win_n}, {} MB ({} MB mapped on the card, {} MB idle 10 s+ and not owned); owned \
+         copies {owned_n}, {} MB ({} MB of it in slab heaps; the rest placed in the alias pool or committed, counted \
+         with the pool, not added here)",
+        mb(total),
+        mb(CARD_BYTES[1].load(Ordering::Relaxed)),
+        bucket_n[0],
+        mb(bucket_bytes[0]),
+        bucket_n[1],
+        mb(bucket_bytes[1]),
+        bucket_n[2],
+        mb(bucket_bytes[2]),
+        bucket_n[3],
+        mb(bucket_bytes[3]),
+        mb(strict),
+        mb(slot),
+        mb(held),
+        mb(pending),
+        mb(dirty),
+        mb(never),
+        mb(win),
+        mb(win_mapped),
+        mb(win_cold),
+        mb(owned),
+        mb(owned_slab),
+    )
+}
+
 /// The bytes of the hashes kept on the card for a copy of `size` bytes: 16
 /// for each 64 KiB piece (a copy that does not start on a piece boundary
 /// has one piece more).
@@ -295,7 +487,8 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
+    let least = CARD_LEAST;
+    let most = card_most(crate::cardmem::figures().map(|f| f.budget));
     if size < least || size >= 1 << 30 {
         return None;
     }
@@ -303,7 +496,7 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
-    // [`CARD_MOST`] at most, and only while the card has room by the
+    // [`card_most`] at most, and only while the card has room by the
     // layer's budget (`crate::cardmem::place`).
     crate::cardmem::place(&CARD_BYTES[0], most, size, || host.uav_buffer(crate::hostmem::Pool::Copies, size)).ok()
 }
@@ -869,7 +1062,9 @@ fn workers() -> &'static Workers {
     STARTED.call_once(|| {
         let n = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6);
         for i in 0..n {
-            let _ = std::thread::Builder::new().name(format!("larp-wide-{i}")).spawn(move || {
+            let _ = std::thread::Builder::new()
+                .name(format!("larp-wide-{i}"))
+                .spawn(move || {
                 crate::host::frame_thread();
                 let workers = WORKERS.get().expect("made above");
                 loop {
@@ -1615,6 +1810,205 @@ pub(crate) fn let_go_idle() {
     }
 }
 
+/// Cold placeable copies demoted under card pressure
+/// (`crate::cardmem` stage demote, G3-01/G3-04): at most `cap` card
+/// bytes, the coldest first, of
+/// - mapped windows (`WINDOW_MAPPED_MOST`) and title-buffer card copies
+///   ([`card_most`]) that nothing else holds: the table's is the only
+///   `Arc`, the copy's is the only reference on its host buffer (no
+///   descriptor slot views it, so no future list can read it through a
+///   slot made earlier), no shader writes are pending copy-back, and
+///   nothing asked for it for [`DEMOTE_IDLE_MS`] and
+///   [`DEMOTE_IDLE_FRAMES`] frames.
+///
+/// Demotion is letting the copy go, as [`let_go_idle`] does a window:
+/// the next ask remakes it, and while the card is over its target the
+/// admission limit refuses the card, so it is remade in the PC's memory
+/// and refreshed from title memory as any copy there. The bytes are
+/// title memory's either way; no picture changes. What is never
+/// demoted: memory the GPU owns (its only holder of the bytes), the fed
+/// heap, buffer objects' uploaded copies, taken/pieces copies, and
+/// anything a list, slot or flight still names — the guards above are
+/// the whole safety argument, and they are [`let_go_idle`]'s, whose
+/// idle time alone is shortened here. (Letting a mapped window go at
+/// the target after 2 s is what an upstream build did and this layer
+/// declined after a device fault in a freed heap; the difference here
+/// is the sustained-pressure stage with grace, the byte cap, and the
+/// same reference guards — still the first thing to A/B on RDNA1, and
+/// `LARP_PRESSURE_DEMOTE=0` turns the whole controller off.)
+///
+/// Returns the card bytes demoted and the copies. Called before a
+/// submission, by the sweeping thread, with no lock held; the copies go
+/// through deferred retirement, so one a submission still running names
+/// (none should: the guards) would still not be freed under it.
+/// Whether mapped-window demotion is asked for
+/// (`LARP_PRESSURE_DEMOTE_WINDOWS=1` / `on`; default off, see
+/// [`demote_cold`]).
+fn windows_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_PRESSURE_DEMOTE_WINDOWS")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on"));
+        tracing::info!(on, "perf: mapped-window demotion under card pressure (LARP_PRESSURE_DEMOTE_WINDOWS)");
+        on
+    })
+}
+
+pub(crate) fn demote_cold(cap: u64) -> (u64, u64) {
+    const DEMOTE_IDLE_MS: u64 = 2_000;
+    const DEMOTE_IDLE_FRAMES: u64 = 30;
+    // Mapped windows wait far longer: letting one go at 2 s at the
+    // target is the upstream behaviour declined after the RX 6800 XT
+    // fault (see `let_go_idle`), so a window here is one nothing has
+    // asked for in 10 s under sustained pressure, not a load burst's.
+    const WINDOW_IDLE_MS: u64 = 10_000;
+    const WINDOW_IDLE_FRAMES: u64 = 120;
+    let cold = |s: &Shadow, ms: u64, frames: u64| {
+        !s.owned
+            && !s.fed
+            && s.uploaded.is_none()
+            && !s.taken
+            && !s.pieces
+            && !s.writes_pending()
+            // No CPU-side change still to go to the card side, and none
+            // sent whose merge relay is outstanding: either would be
+            // state only this copy holds.
+            && s.card.as_ref().is_none_or(|c| {
+                c.dirty.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+                    && c.sent.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+                    // No "before" twin was ever made: no shader write was
+                    // ever declared for this copy. A copy with declared
+                    // writes may also hold undeclared writes that live
+                    // only on the card side until a later declared piece
+                    // merges them; demoting it would lose them silently.
+                    // Those copies are never demoted.
+                    && c.before.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+            })
+            && crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, frames)
+    };
+    let mut gone: Vec<Arc<Shadow>> = Vec::new();
+    let mut bytes = 0u64;
+    // Mapped windows first, but only when asked
+    // (`LARP_PRESSURE_DEMOTE_WINDOWS=1`): letting a mapped window go is
+    // the behaviour declined after the RX 6800 XT fault, its yield on
+    // the logged cards is ~0, and it soaks separately from copy
+    // demotion. Default off.
+    if windows_asked() {
+        let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut candidates: Vec<(u64, (u64, u64))> = map
+            .iter()
+            .filter(|(_, s)| {
+                s.mapped
+                    && cold(s, WINDOW_IDLE_MS, WINDOW_IDLE_FRAMES)
+                    && Arc::strong_count(s) == 1
+                    && crate::host::references(&s.buffer) == 1
+            })
+            .map(|(key, s)| (s.used.load(Ordering::Relaxed), *key))
+            .collect();
+        candidates.sort_unstable();
+        for (_, key) in candidates {
+            let Some(s) = map.get(&key) else { continue };
+            if bytes > 0 && bytes.saturating_add(s.len) > cap {
+                continue;
+            }
+            if let Some(s) = map.remove(&key) {
+                bytes = bytes.saturating_add(s.len);
+                gone.push(s);
+            }
+            if bytes >= cap {
+                break;
+            }
+        }
+    }
+    // Then title-buffer card copies, coldest first. The entry stays;
+    // its copy is remade at the next ask.
+    if bytes < cap {
+        // Read first: the write lock invalidates every thread's kept
+        // lookup answer, so it is taken only with a candidate in hand.
+        // Census by bytes of why card copies are not demotable: the
+        // cold fraction is unmeasured, and this distinguishes "cold
+        // but slot-pinned" from "hot" from "declared writes" in logs.
+        let mut census = [0u64; 5];
+        let mut candidates: Vec<(u64, (u64, usize))> = buffers()
+            .iter()
+            .filter_map(|(key, e)| {
+                let s = e.shadow.as_ref()?;
+                let card = s.card.as_ref()?;
+                if e.object.is_some() {
+                    return None;
+                }
+                let size = card.size;
+                if Arc::strong_count(s) > 1 {
+                    census[1] += size;
+                    return None;
+                }
+                if crate::host::references(&s.buffer) > 1 {
+                    census[2] += size;
+                    return None;
+                }
+                if !cold(s, DEMOTE_IDLE_MS, DEMOTE_IDLE_FRAMES) {
+                    census[3] += size;
+                    return None;
+                }
+                census[0] += size;
+                census[4] += 1;
+                Some((s.used.load(Ordering::Relaxed), *key))
+            })
+            .collect();
+        tracing::debug!(
+            demotable_mb = census[0] >> 20,
+            arc_held_mb = census[1] >> 20,
+            slot_held_mb = census[2] >> 20,
+            hot_or_written_mb = census[3] >> 20,
+            candidates = census[4],
+            "card copies by demotion state"
+        );
+        candidates.sort_unstable();
+        if !candidates.is_empty() {
+            let mut map = buffers_mut();
+            for (_, key) in candidates {
+                let Some(e) = map.get_mut(&key) else { continue };
+                if e.object.is_some() { continue; }
+                let Some(s) = &e.shadow else { continue };
+                // Asked again under the write lock: a lookup since the read
+                // may hold it now.
+                if !(s.card.is_some()
+                    && cold(s, DEMOTE_IDLE_MS, DEMOTE_IDLE_FRAMES)
+                    && Arc::strong_count(s) == 1
+                    && crate::host::references(&s.buffer) == 1)
+                {
+                    continue;
+                }
+                // The card side and its "before" twin, if made.
+                let size = s.card.as_ref().map_or(s.len, |c| {
+                    c.size
+                        + if c.before.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                            card_hash_bytes(c.size)
+                        } else {
+                            0
+                        }
+                });
+                if bytes > 0 && bytes.saturating_add(size) > cap {
+                    continue;
+                }
+                if let Some(s) = e.shadow.take() {
+                    crate::descriptor::stage::changed(key.0, e.end);
+                    bytes = bytes.saturating_add(size);
+                    gone.push(s);
+                }
+                if bytes >= cap {
+                    break;
+                }
+            }
+        }
+    }
+    let copies = gone.len() as u64;
+    for shadow in gone {
+        crate::host::retire_release(shadow.len as usize, shadow);
+    }
+    (bytes, copies)
+}
+
 /// Of windows outside buffers, each given as its copy (the `Arc`'s
 /// address), its bytes, the holders of the `Arc` and the references on its
 /// host buffer, each copy once: how many there are and their bytes; those
@@ -1698,6 +2092,12 @@ pub(crate) fn memory_line() {
         numbered[3] >> 20,
         numbered[4],
         numbered[5] >> 20,
+    );
+    let reap = crate::host::reaper_report();
+    tracing::info!(
+        "  reaper: {} objects {} MB pending (most {} MB / {} objects), {} chunks dropped, {} objects dropped inline, \
+         synchronous bury {} completion entries (most {} at once)",
+        reap[0], reap[1] >> 20, reap[2] >> 20, reap[3], reap[4], reap[5], reap[6], reap[7],
     );
     let [shapes, shapes_most, entries, room, free, ownerless, cap, entry_bytes] = crate::descriptor::views_counts();
     tracing::info!(
@@ -1849,6 +2249,11 @@ impl Shadow {
     /// and what the title declared (diagnostics, `crate::askwhy`).
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
         let _zone = larp_tracy::zone_fine!("mirror: refresh asked");
+        // A card copy's last use, for pressure demotion ([`demote_cold`]):
+        // noted as a window's is, only where it can be demoted.
+        if self.card.is_some() {
+            crate::host::note_used(&self.used);
+        }
         // The layer's card buffer: only held.
         if self.owned {
             self.owned_use(list, address, len, ask);
@@ -1866,6 +2271,9 @@ impl Shadow {
         let _zone = larp_tracy::zone_fine!("mirror: refreshes asked together");
         let mut steps = Vec::with_capacity(asks.len());
         for &(shadow, address, len, ask) in asks {
+            if shadow.card.is_some() {
+                crate::host::note_used(&shadow.used);
+            }
             if shadow.owned {
                 shadow.owned_use(list, address, len, ask);
                 continue;
@@ -2052,8 +2460,10 @@ impl Shadow {
     /// placed before (`crate::ownedslab`), so it is still zeroed.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
-            let buffer = host()?.uav_buffer_from(&heap, offset, size).filter(|buffer| crate::poolheap::hold(buffer, &heap, crate::poolheap::Kind::Buffer));
+        let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|crate::poolheap::Placement { heap, offset, generation: placement, heap_bytes }| {
+            let buffer = host()?
+                .uav_buffer_from(&heap, offset, size)
+                .filter(|buffer| crate::poolheap::hold(buffer, &heap, crate::poolheap::Kind::Buffer, size, placement, heap_bytes));
             if buffer.is_none() {
                 crate::poolheap::refused();
             }
@@ -2064,11 +2474,12 @@ impl Shadow {
         let mut slab = None;
         let pooled = pooled.or_else(|| {
             let (heap, offset, placed) = crate::ownedslab::place(size)?;
-            // (Placed as the alias pool's buffers are; held as a buffer, which
-            // the pool's letting go of stale textures leaves alone.)
+            // (Placed as the alias pool's buffers are; held as a slab
+            // buffer, which the pool's letting go of stale textures and
+            // its census leave alone: a slab heap is not the pool's.)
             let buffer = host()?
                 .uav_buffer_from(&heap, offset, size)
-                .filter(|buffer| crate::poolheap::hold(buffer, &heap, crate::poolheap::Kind::Buffer))?;
+                .filter(|buffer| crate::poolheap::hold(buffer, &heap, crate::poolheap::Kind::SlabBuffer, size, 0, 0))?;
             slab = Some(placed);
             Some(buffer)
         });
@@ -2697,10 +3108,16 @@ impl Shadow {
         }
         let base = start / PAGE;
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        busy.into_iter().find_map(|(a, e)| match crate::watch::asked(a, e) {
+        busy.into_iter()
+            .find_map(|(a, e)| match crate::watch::asked(a, e) {
             Some((_, written)) => written
                 .into_iter()
-                .any(|(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
+                    .any(|(page, write)| {
+                        page >= base
+                            && copied
+                                .get(page - base)
+                                .is_none_or(|&at| at == 0 || write > at)
+                    })
                 .then_some(2),
             None => Some(1),
         })
@@ -3177,7 +3594,9 @@ impl Shadow {
                 crate::regions::why(a, b, crate::regions::Why::Final);
                 self.copy(a, b)
             };
-            let plain = match crate::finals::refresh(&self.held, lo, hi, crate::finals::Path::BySize, once) {
+            let plain =
+                match crate::finals::refresh(&self.held, lo, hi, crate::finals::Path::BySize, once)
+                {
                 Some((plain, bytes)) => {
                     copied += bytes;
                     plain
@@ -5008,6 +5427,17 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn card_copies_are_capped_by_the_budget() {
+        const MB: u64 = 1 << 20;
+        assert_eq!(card_most(None), 1024 * MB);
+        // Person 1 (5,072 MB budget) and Person 2 (7,050 MB).
+        assert_eq!(card_most(Some(5_072 * MB)), 634 * MB);
+        assert_eq!(card_most(Some(7_050 * MB)), 881 * MB + MB / 4);
+        assert_eq!(card_most(Some(16_000 * MB)), 1024 * MB);
+        assert_eq!(card_most(Some(1_024 * MB)), 256 * MB);
+    }
 
     /// The memory line's count of windows: each copy once, and apart those
     /// the sweep cannot let go, by what keeps them.

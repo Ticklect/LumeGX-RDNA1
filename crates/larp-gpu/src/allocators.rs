@@ -59,6 +59,20 @@ impl<T> Home<T> {
         item
     }
 
+    /// All but the `keep` most recently returned of each kind, oldest
+    /// first: the spare allocators a pressure trim drops. The hot ones
+    /// (last returned, first reused) stay.
+    fn trim(&self, keep: [usize; 2], most: usize, free_count: &AtomicUsize) -> Vec<T> {
+        let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
+        let mut drained = Vec::new();
+        for (kind, q) in by_kind.iter_mut().enumerate() {
+            let excess = q.len().saturating_sub(keep[kind]).min(most.saturating_sub(drained.len()));
+            free_count.fetch_sub(excess, Relaxed);
+            drained.extend(q.drain(..excess));
+        }
+        drained
+    }
+
     fn drain_all(&self, free_count: &AtomicUsize) -> Vec<T> {
         let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
         let mut drained = Vec::with_capacity(by_kind[DIRECT].len() + by_kind[COPY].len());
@@ -72,6 +86,38 @@ impl<T> Home<T> {
 
 /// Reset allocators currently held across all threads' [`Home`] pools.
 static FREE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Every thread's [`Home`] ever made, weakly: a pressure trim
+/// ([`trim_free`]) reaches the spares of threads that are not running a
+/// list now. Dead entries are pruned at each trim.
+static HOMES: Mutex<Vec<Weak<Home<Arc<Pooled>>>>> = Mutex::new(Vec::new());
+
+/// Spare reset allocators dropped under card pressure
+/// (`crate::cardmem` stage held-free, G3-01): all but a few per kind per
+/// thread, oldest first, at most [`TRIM_MOST`] a sweep so the kernel
+/// frees cannot bunch into one frame. A dropped allocator is reset and
+/// lease-free (it is in a home pool), so no list the card may run names
+/// it; the next list that wants one makes it again. Their bytes are the
+/// driver's, uncounted here: the count is what is reported.
+pub(crate) fn trim_free() -> u64 {
+    const KEEP: [usize; 2] = [2, 1];
+    const TRIM_MOST: usize = 16;
+    let homes: Vec<Arc<Home<Arc<Pooled>>>> = {
+        let mut all = HOMES.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|w| w.strong_count() > 0);
+        all.iter().filter_map(Weak::upgrade).collect()
+    };
+    let mut dropped = 0usize;
+    for home in homes {
+        if dropped >= TRIM_MOST {
+            break;
+        }
+        let gone = home.trim(KEEP, TRIM_MOST - dropped, &FREE_COUNT);
+        dropped += gone.len();
+        drop(gone);
+    }
+    dropped as u64
+}
 
 /// One allocator and what it is used for.
 struct Pooled {
@@ -218,6 +264,25 @@ mod tests {
     }
 
     #[test]
+    fn trimming_a_home_keeps_the_hottest_spares() {
+        let free_count = AtomicUsize::new(0);
+        let home = Home::new();
+        for i in 0..5 {
+            home.push(DIRECT, i, &free_count);
+        }
+        home.push(COPY, 100, &free_count);
+        home.push(COPY, 101, &free_count);
+        // Oldest excess goes; the last returned (first reused) stay.
+        assert_eq!(home.trim([2, 1], 16, &free_count), [0, 1, 2, 100]);
+        assert_eq!(free_count.load(Relaxed), 3);
+        assert_eq!(home.pop(DIRECT, &free_count), Some(4));
+        assert_eq!(home.pop(DIRECT, &free_count), Some(3));
+        assert_eq!(home.pop(COPY, &free_count), Some(101));
+        // Nothing excess: nothing goes.
+        assert!(home.trim([2, 1], 16, &free_count).is_empty());
+    }
+
+    #[test]
     fn dropping_home_drains_buffered_items_and_invalidates_weak_return() {
         let free_count = AtomicUsize::new(0);
         let home = Arc::new(Home::new());
@@ -285,7 +350,17 @@ fn open_with<T>(
             match found {
                 Some(p) => Ok(p),
                 None => {
-                    let home = taken.home.get_or_insert_with(|| Arc::new(Home::new())).clone();
+                    let home = taken
+                        .home
+                        .get_or_insert_with(|| {
+                            let home = Arc::new(Home::new());
+                            HOMES
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(Arc::downgrade(&home));
+                            home
+                        })
+                        .clone();
                     let p = take(kind, true, Some(&home))?;
                     claim(&p, frame);
                     taken.by_kind[kind].push(p.clone());

@@ -157,13 +157,15 @@ float3 rp_openings(float3 p, float3 n, CubeLevels cube) {
         if (!(omega > 1e-5)) continue;
         float seen = 1;
         if ((g4_flags & G4_OCC) != 0) {
-            seen = (opening_way(from, centre, origin) + opening_way(from, lerp(a, centre, 0.25), origin)
-                + opening_way(from, lerp(b, centre, 0.25), origin) + opening_way(from, lerp(c, centre, 0.25), origin)
-                + (quad ? opening_way(from, lerp(q, centre, 0.25), origin) : 0)) / (quad ? 5 : 4);
-            if (OPEN_PLANE && seen > 0) {
+            // The opening's own plane first, as in `openings_light`: shut there, the ways need not be walked.
+            float plane = 1;
+            if (OPEN_PLANE) {
                 uint shut, total;
-                seen *= opening_plane_open(c0.xyz, c1.xyz, c2.xyz, c3.xyz, quad, p, origin, shut, total);
+                plane = opening_plane_open(c0.xyz, c1.xyz, c2.xyz, c3.xyz, quad, p, origin, shut, total);
             }
+            seen = plane > 0 ? plane * ((opening_way(from, centre, origin) + opening_way(from, lerp(a, centre, 0.25), origin)
+                + opening_way(from, lerp(b, centre, 0.25), origin) + opening_way(from, lerp(c, centre, 0.25), origin)
+                + (quad ? opening_way(from, lerp(q, centre, 0.25), origin) : 0)) / (quad ? 5 : 4)) : 0;
         }
         if (!(seen > 0)) continue;
         bool sky_way = dc.z > 0.05 && occ_open(p - eye() + centre, dc, dc, false);

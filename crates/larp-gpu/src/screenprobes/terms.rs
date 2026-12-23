@@ -148,8 +148,7 @@ fn places(nl: &str) -> Vec<(String, String)> {
 
 /// The pass's text with the split (see [`places`]).
 pub(super) fn trace_part(text: &str) -> String {
-    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut out = text.to_owned();
+    let (mut out, nl) = super::splice_input(text);
     for (from, to) in places(nl) {
         if out.matches(from.as_str()).count() != 1 {
             tracing::error!(place = %from.lines().next().unwrap_or_default(), "screen probes: a place of the terms' log is not found once; not logged");

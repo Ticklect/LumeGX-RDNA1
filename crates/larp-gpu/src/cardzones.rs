@@ -54,6 +54,13 @@
 //! NVIDIA driver. What the copy queue costs the host queues is in the time
 //! their submissions stand behind a wait for it ([`behind`]).
 //!
+//! The report also gives the two host queues' busy time as unions of their
+//! lists' spans and the time both were busy at once ([`overlap_ticks`]):
+//! the overlap an async-compute A/B has to move, which the per-queue sums
+//! alone cannot show (they add stretches, so work beside the other queue
+//! and work exposed on the frame's tail look the same). The copy queue
+//! takes no timestamps (above), so it is in neither union.
+//!
 //! The sums (`LARP_CARD_TIMES`, [`times`]): each stretch between two
 //! timestamps is added to its mark's name when the list lands, by queue, and
 //! the frame line is followed by the heaviest forty. Dispatches go under
@@ -109,22 +116,38 @@ pub(crate) fn times() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
 }
 
+/// Whether per-pass distributions are kept (`LARP_CARD_PASSES` set and
+/// not 0): with [`times`]'s timestamps, each kind of work also keeps a
+/// log-bucket histogram of its stretches (`larp_core::frametime::Hist`),
+/// so a pass reports p50/p95/p99 of its stretches and not only its mean
+/// and its single longest stretch, which between them cannot say whether
+/// a pass is steadily dear or occasionally ruinous — the difference
+/// between an average-fps cost and a lows cost. The histogram is updated
+/// where the sums already are, on the thread that lands flights, never
+/// on a recording or present thread; off, one cached branch per landed
+/// list. It implies the timestamps and the by-pipeline marks, as
+/// [`times`] does.
+pub(crate) fn passes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_CARD_PASSES").is_ok_and(|value| !value.is_empty() && value != "0"))
+}
+
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
 fn on() -> bool {
-    larp_tracy::ON || times()
+    larp_tracy::ON || times() || passes()
 }
 
 /// Whether a draw is marked by its pipeline and not by its targets.
 #[inline(always)]
 pub(crate) fn draws_by_pipeline() -> bool {
-    times()
+    times() || passes()
 }
 
 /// Marks a list keeps: one timestamp each and one at the close. By
 /// pipeline a list marks far more often than for the profiler's zones.
 fn limit() -> usize {
-    if times() { 4095 } else { 255 }
+    if times() || passes() { 4095 } else { 255 }
 }
 
 /// Marks not taken since the last report because their list was full.
@@ -138,7 +161,7 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 /// At each frame presented.
 #[inline(always)]
 pub(crate) fn frame() {
-    if times() {
+    if times() || passes() {
         FRAMES.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -295,7 +318,7 @@ fn marked<'a>(
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
     if m.marks.is_empty() {
-        m.on = times() || larp_tracy::connected();
+        m.on = times() || passes() || larp_tracy::connected();
         if m.on && m.stamps.is_none() {
             m.stamps = stamps(limit() as u32 + 2);
             m.on = m.stamps.is_some();
@@ -402,15 +425,17 @@ static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 /// else it runs among them. [`layer_close`] takes its last.
 pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
     crate::host::label(list, || name.to_owned());
-    if !on() || !(times() || larp_tracy::connected()) {
+    if !on() || !(times() || passes() || larp_tracy::connected()) {
         return;
     }
     let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
     let mut layer = match spare {
         Some(layer) => layer,
         None => {
-            // One mark, the close's, and a measured read-back's.
-            let Some(stamps) = stamps(3) else {
+            // The present's copy marks its parts (scene, interface,
+            // panel) with [`layer_mark`]; room for those, the close's
+            // timestamp and a measured read-back's.
+            let Some(stamps) = stamps(10) else {
                 return;
             };
             let zones = OnList::default();
@@ -423,6 +448,35 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
     layer.sent = Sending::default();
     marked(|| list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name));
     LAYERS.with(|l| l.borrow_mut().push(layer));
+}
+
+/// In `list`, a list of the layer's own that [`layer`] began on this
+/// thread: the work recorded from here is another kind, named `name`
+/// (the present's copy split into its scene, interface and panel parts,
+/// so a full-screen composite's cost is itemised under
+/// `LARP_CARD_TIMES` instead of one zone). No mark where the list took
+/// none, or where its timestamps have no room for this mark, the
+/// close's and a measured read-back's.
+pub(crate) fn layer_mark(list: &ID3D12GraphicsCommandList, name: &'static str) {
+    if !on() {
+        return;
+    }
+    let at = list.as_raw() as usize;
+    LAYERS.with(|layers| {
+        let layers = layers.borrow();
+        if let Some(layer) = layers.iter().rev().find(|x| x.list == at && x.zones.marks().closed == 0) {
+            let room = {
+                let marks = layer.zones.marks();
+                marks
+                    .stamps
+                    .as_ref()
+                    .is_some_and(|stamps| marks.marks.len() + 2 < stamps.count as usize)
+            };
+            if room {
+                marked(|| list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name));
+            }
+        }
+    });
 }
 
 /// Before `list`, a list of the layer's own that [`layer`] began, is
@@ -659,8 +713,10 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending, list: u64) {
     // SAFETY: the mapped buffer the list's run copied `closed` timestamps
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
-    if times() {
+    if times() || passes() {
         sum(queue, &m.marks, t);
+    }
+    if times() {
         // The list's end: its close, or behind the read-back a close that
         // measured it took first, so that the time to the next list holds
         // one read-back as any list's does.
@@ -718,6 +774,11 @@ static SUMS: [Mutex<Option<std::collections::HashMap<String, Sum>>>; 2] = [const
 /// named only where the phase hook is placed: a profiler's build or `LARP_PHASE_COUNTS`).
 static PHASE_SUMS: [Mutex<Option<std::collections::HashMap<&'static str, Sum>>>; 2] = [const { Mutex::new(None) }; 2];
 
+/// Per-pass stretch histograms by mark name, per host queue
+/// (`LARP_CARD_PASSES`): ticks, as the sums hold them.
+static PASS_HISTS: [Mutex<Option<std::collections::HashMap<String, larp_core::frametime::Hist>>>; 2] =
+    [const { Mutex::new(None) }; 2];
+
 /// Adds a landed list's stretches to the sums of `queue`.
 fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
     {
@@ -727,6 +788,17 @@ fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
             let s = by_phase.entry(mark.scope.unwrap_or("no phase named")).or_default();
             s.stretches += 1;
             s.ticks += t[k + 1].saturating_sub(t[k]);
+        }
+    }
+    if passes() {
+        let mut hists = PASS_HISTS[queue].lock().unwrap_or_else(|e| e.into_inner());
+        let hists = hists.get_or_insert_with(Default::default);
+        for (k, mark) in marks.iter().enumerate() {
+            let hist = match hists.get_mut(mark.name.as_ref()) {
+                Some(hist) => hist,
+                None => hists.entry(mark.name.as_ref().to_owned()).or_default(),
+            };
+            hist.add(t[k + 1].saturating_sub(t[k]));
         }
     }
     let mut sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
@@ -872,6 +944,49 @@ fn between(queue: usize, late: u64, hz: u64) -> Gaps {
     gaps
 }
 
+/// Merged `[start, end)` spans, in order; empty and backwards spans go.
+fn merged(spans: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut spans: Vec<(u64, u64)> = spans.iter().copied().filter(|(start, end)| end > start).collect();
+    spans.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        match out.last_mut() {
+            Some((_, last_end)) if start <= *last_end => *last_end = (*last_end).max(end),
+            _ => out.push((start, end)),
+        }
+    }
+    out
+}
+
+/// Ticks each of two queues' spans cover, and ticks both cover at once.
+/// Both host queues are direct queues of one device, so their timestamps
+/// share a clock and a frequency; the caller checks the frequencies agree
+/// before comparing spans across queues.
+fn overlap_ticks(a: &[(u64, u64)], b: &[(u64, u64)]) -> (u64, u64, u64) {
+    let (a, b) = (merged(a), merged(b));
+    let cover = |spans: &[(u64, u64)]| spans.iter().map(|(start, end)| end - start).sum();
+    let (mut i, mut j, mut both) = (0, 0, 0u64);
+    while i < a.len() && j < b.len() {
+        let (start, end) = (a[i].0.max(b[j].0), a[i].1.min(b[j].1));
+        both += end.saturating_sub(start);
+        if a[i].1 <= b[j].1 { i += 1 } else { j += 1 }
+    }
+    (cover(&a), cover(&b), both)
+}
+
+#[cfg(test)]
+#[test]
+fn overlap_of_the_two_queues_spans() {
+    // Disjoint, nested, partly over, touching, and a queue's own spans
+    // overlapping each other (counted once).
+    assert_eq!(overlap_ticks(&[(0, 10)], &[(20, 30)]), (10, 10, 0));
+    assert_eq!(overlap_ticks(&[(0, 100)], &[(10, 20), (30, 40)]), (100, 20, 20));
+    assert_eq!(overlap_ticks(&[(0, 50)], &[(40, 90)]), (50, 50, 10));
+    assert_eq!(overlap_ticks(&[(0, 10)], &[(10, 20)]), (10, 10, 0));
+    assert_eq!(overlap_ticks(&[(0, 60), (40, 80), (90, 90)], &[(50, 100)]), (80, 50, 30));
+    assert_eq!(overlap_ticks(&[], &[(0, 10)]), (0, 10, 0));
+}
+
 /// With `LARP_CARD_TIMES`, behind the frame line: the card's time since
 /// the last report by what ran, over the frames presented since. Per queue the sum of all
 /// stretches a frame and the marks full lists did not take; then the
@@ -884,10 +999,28 @@ fn between(queue: usize, late: u64, hz: u64) -> Gaps {
 /// summed over all pipelines by the program of their last stage, the
 /// heaviest thirty.
 pub(crate) fn report() {
-    if !times() {
+    if !times() && !passes() {
         return;
     }
     let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
+    // Before `between` takes each queue's spans: how long both were busy
+    // at once. Spans are the lists landed since the last report, so a list
+    // still running at either end is clipped to the window; over a report
+    // of hundreds of frames that is under a list a queue.
+    let overlap = {
+        let hz = [0, 1].map(|queue| crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0));
+        match hz {
+            [Some(hz), Some(other)] if hz == other => {
+                let spans = [0, 1].map(|queue| {
+                    SPANS[queue].lock().unwrap_or_else(|e| e.into_inner()).spans.iter().map(|s| (s.start, s.end)).collect::<Vec<_>>()
+                });
+                let (graphics, compute, both) = overlap_ticks(&spans[0], &spans[1]);
+                let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64 / frames;
+                Some((ms(graphics), ms(compute), ms(both)))
+            }
+            _ => None,
+        }
+    };
     let mut all: Vec<(f64, f64, f64, String)> = Vec::new();
     let mut queues = [(0.0, 0); 2];
     // The draws again by the program of their last stage: one pixel
@@ -895,6 +1028,8 @@ pub(crate) fn report() {
     let mut last_stage: std::collections::HashMap<String, f64> = Default::default();
     // Per queue, by the waits put on it: how its submissions stood.
     let mut stood: Vec<String> = Vec::new();
+    // Per-pass distribution rows (`LARP_CARD_PASSES`), by ms a frame.
+    let mut pass_rows: Vec<(f64, String)> = Vec::new();
     for queue in 0..2 {
         let hz = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0);
         let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000), hz.unwrap_or(0));
@@ -904,6 +1039,27 @@ pub(crate) fn report() {
         let Some(hz) = hz else {
             continue;
         };
+        if passes() {
+            let hists = PASS_HISTS[queue].lock().unwrap_or_else(|e| e.into_inner()).take();
+            for (name, hist) in hists.unwrap_or_default() {
+                let ms = |ticks: f64| ticks * 1e3 / hz as f64;
+                let at = |permille| ms(hist.percentile(permille).unwrap_or(0.0));
+                let per_frame = ms(hist.total as f64) / frames;
+                pass_rows.push((
+                    per_frame,
+                    format!(
+                        "{name}{} {per_frame:.3} ms/frame in {:.1} stretches/frame, stretch p50 ~{:.3} p95 ~{:.3} \
+                         p99 ~{:.3} longest {:.3} ms",
+                        ["", " (compute queue)"][queue],
+                        hist.count as f64 / frames,
+                        at(500),
+                        at(950),
+                        at(990),
+                        ms(hist.longest as f64),
+                    ),
+                ));
+            }
+        }
         let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
         let tag = ["", " (compute queue)"][queue];
@@ -967,6 +1123,12 @@ pub(crate) fn report() {
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
     last_stage.sort_by(|a, b| b.1.total_cmp(&a.1));
     let draws: Vec<String> = last_stage.iter().take(30).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
+    larp_core::diag::set_card_summary(
+        queues[0].0,
+        queues[1].0,
+        all.iter().filter(|(_, _, _, name)| name == BETWEEN || name == &format!("{BETWEEN} (compute queue)")).map(|(ms, _, _, _)| *ms).sum(),
+        frames as u64,
+    );
     tracing::info!(
         "the card's time by what ran (LARP_CARD_TIMES), per frame over {frames:.0} frames: graphics queue {:.2} ms in {} kinds, compute \
          queue {:.2} ms in {} kinds, {:.1} marks not taken (list full); the heaviest as ms a frame (stretches a \
@@ -981,6 +1143,32 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
+    if let Some((graphics, compute, both)) = overlap {
+        tracing::info!(
+            "the host queues busy (LARP_CARD_TIMES), ms a frame over {frames:.0} frames: graphics {graphics:.2}, \
+             compute {compute:.2}, both at once {both:.2}, compute with graphics idle {:.2}, graphics with compute \
+             idle {:.2} (the copy queue takes no timestamps and is in neither)",
+            compute - both,
+            graphics - both,
+        );
+    }
+    if passes() {
+        // The denominator is title frames presented since the last
+        // report; the stretches are of lists that landed in it, which
+        // lag the presents by the flights in the air, so a window that
+        // starts or stops mid-scene is biased by that lag and a steady
+        // one is not. Graphics and compute run at once: their ms/frame
+        // are not added together, here or anywhere.
+        pass_rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+        tracing::info!(
+            "the card's passes by distribution (LARP_CARD_PASSES), per title frame over {frames:.0} frames, \
+             the heaviest twenty-four of {} kinds; stretch percentiles are histogram bucket edges (within a \
+             factor of sqrt(2) above the true value), means and longest exact; a stretch holds whatever ran \
+             after the work it is named for up to the next mark: {}",
+            pass_rows.len(),
+            pass_rows.iter().take(24).map(|(_, row)| row.as_str()).collect::<Vec<_>>().join("; ")
+        );
+    }
     for queue in 0..2 {
         let Some(by_phase) = PHASE_SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
             continue;

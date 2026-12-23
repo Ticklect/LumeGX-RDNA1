@@ -41,12 +41,15 @@
 //! **The shapes.** As the title's pager hands them out:
 //! - A chunk of over 61441 bytes gets a block of its own: 64 KiB pages, a
 //!   power of two of them, aligned to the block's size, from a buddy
-//!   allocator over the arena's pages ([`Buddy`]); the lowest free address
-//!   that fits is taken.
+//!   allocator over the arena's pages ([`Buddy`]); the smallest free
+//!   block that fits is taken, the lowest address of that order
+//!   (best-fit, G3-06: lowest-address split large low blocks for small
+//!   chunks and stranded the arena's free space).
 //! - A smaller chunk gets 4 KiB slots in a small page (one 64 KiB page of 16
 //!   slots); a chunk of the CPU (a resource map's virtual chunk) and one of
-//!   the GPU (a physical chunk) never share a page. The first run of free
-//!   slots that fits is taken, in the lowest page that has one.
+//!   the GPU (a physical chunk) never share a page. The shortest run of
+//!   free slots that fits is taken, in the page whose longest run is the
+//!   shortest that fits, the lowest such page.
 //! - A map with a page count (`small_pages`, the trim of its last virtual
 //!   chunk) gives back all of that chunk but its first slots: its page
 //!   becomes a small page whose first `small_pages` slots stay handed out.
@@ -259,14 +262,20 @@ pub const AUTO_BUDGET: u64 = u64::MAX;
 ///   out" and the budget the docs give 6 GB cards; a third of the card's
 ///   memory, which other builds take on cards under 10 GiB, comes to the same.
 /// - under 5 GiB (4 GB cards): 1500, the budget the docs give a 4 GB card.
-/// - not known (0): 3000, as before.
+/// - not known (0): 1500, the small tier (G3-04). An adapter that does
+///   not report its memory is likelier small, shared or virtual than an
+///   8 GB card, and the 8 GB budget on it streams the card into paging;
+///   the loan still lets a streaming pause through.
 pub fn auto_budget_mb(dedicated_mb: u64, console: crate::console::Console) -> (u64, &'static str) {
     let run = match console {
         crate::console::Console::SeriesS => 11 * 1024,
         crate::console::Console::SeriesX => 14 * 1024 + 512,
     };
     match dedicated_mb {
-        0 => (3000, "the card's memory is not known: the budget of an 8 GB card"),
+        0 => (
+            1500,
+            "the card's memory is not known: the budget of a 4 GB card",
+        ),
         mb if mb > run => (3000 + (mb - run), "a card with room past what a run takes"),
         mb if mb >= 7 * 1024 => (3000, "a card of 8 GB or more"),
         mb if mb >= 5 * 1024 => (2000, "a card of 6 GB"),
@@ -755,10 +764,25 @@ fn longest_free(used: u16) -> (u32, u32) {
     best
 }
 
-/// The first run of `n` free slots in a small page's bitmap.
-fn first_fit(used: u16, n: u32) -> Option<u32> {
-    let mask = ((1u32 << n) - 1) as u16;
-    (0..=16 - n).find(|&slot| used & (mask << slot) == 0)
+/// The best-fitting run of `n` free slots in a small page's bitmap:
+/// the shortest free run that holds `n`, its lowest start (G3-06:
+/// first-fit ate the longest run for every small chunk).
+fn best_fit(used: u16, n: u32) -> Option<u32> {
+    let (mut best, mut at, mut run) = (None::<(u32, u32)>, 0u32, 0u32);
+    for slot in 0..=16 {
+        if slot < 16 && used >> slot & 1 == 0 {
+            if run == 0 {
+                at = slot;
+            }
+            run += 1;
+        } else {
+            if run >= n && best.is_none_or(|(_, len)| run < len) {
+                best = Some((at, run));
+            }
+            run = 0;
+        }
+    }
+    best.map(|(at, _)| at)
 }
 
 /// The buddy allocator over the arena's pages: free blocks by order, each
@@ -782,10 +806,13 @@ impl Buddy {
         Buddy { free }
     }
 
-    /// A block of 2^`order` pages: the lowest free one that fits.
+    /// A block of 2^`order` pages: the smallest free block that fits,
+    /// its lowest address (best-fit, G3-06). Splitting a larger block
+    /// only when no exact one is free keeps large blocks whole for the
+    /// large chunks, at the same search cost (the free lists are by
+    /// order already).
     fn take(&mut self, order: usize) -> Option<u32> {
-        let (mut k, at) =
-            (order..=MAX_ORDER).filter_map(|k| Some((k, *self.free[k].first()?))).min_by_key(|&(_, at)| at)?;
+        let (mut k, at) = (order..=MAX_ORDER).find_map(|k| Some((k, *self.free[k].first()?)))?;
         self.free[k].remove(&at);
         while k > order {
             k -= 1;
@@ -1031,12 +1058,16 @@ impl State {
     /// unless it stands at the budget.
     fn slots(&mut self, t: &Locked, n: u32, gpu: bool) -> Option<usize> {
         if n <= 15 {
-            let found = (n as usize..=16)
-                .filter_map(|run| self.runs[usize::from(gpu)][run].first().copied())
-                .min();
+            // Best-fit (G3-06): the page whose longest free run is the
+            // shortest that holds `n` (the runs index is by that
+            // length), the lowest such page; not the lowest page with
+            // any run, which consumed the longest runs first.
+            let found =
+                (n as usize..=16).find_map(|run| self.runs[usize::from(gpu)][run].first().copied());
             if let Some(page) = found {
                 let mut s = self.small[&page];
-                let slot = first_fit(s.used, n).expect("a page indexed by its longest free run has it");
+                let slot =
+                    best_fit(s.used, n).expect("a page indexed by its longest free run has it");
                 s.used |= (((1u32 << n) - 1) as u16) << slot;
                 self.set_small(page, s);
                 return Some(self.address(page) + slot as usize * SLOT);
@@ -1543,7 +1574,9 @@ fn loan_past_room() -> bool {
     {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| {
-            let off = std::env::var("LARP_STREAM_LOAN_PAST_ROOM").ok().is_some_and(|v| {
+            let off = std::env::var("LARP_STREAM_LOAN_PAST_ROOM")
+                .ok()
+                .is_some_and(|v| {
                 let v = v.trim();
                 v == "0" || v.eq_ignore_ascii_case("off")
             });
@@ -1582,8 +1615,48 @@ mod budget_tests {
         assert_eq!([7 * 1024 - 1, 6144, 6128, 5 * 1024].map(mb), [2000; 4]);
         // 4 GB cards and below.
         assert_eq!([5 * 1024 - 1, 4096, 2048, 1].map(mb), [1500; 4]);
-        // Not known: as before.
-        assert_eq!(mb(0), 3000);
+        // Not known: the small tier, not an 8 GB card's budget.
+        assert_eq!(mb(0), 1500);
+    }
+}
+
+#[cfg(test)]
+mod fit_tests {
+    use super::{Buddy, best_fit};
+
+    #[test]
+    fn the_buddy_takes_the_smallest_block_that_fits() {
+        // 16 pages: take a 4-page block (order 2) at 0, give it back
+        // split by a 1-page take, and a later 1-page take must use the
+        // exact free page, not split the whole 8-page block at 8.
+        let mut b = Buddy::new(16);
+        assert_eq!(b.take(3), Some(0));
+        assert_eq!(b.take(0), Some(8));
+        // Free: page 9 (order 0), 10-11 (order 1), 12-15 (order 2).
+        // Lowest-address would split 10-11 for a page; best-fit takes 9.
+        assert_eq!(b.take(0), Some(9));
+        // An order-1 take uses 10-11 whole, not half of 12-15.
+        assert_eq!(b.take(1), Some(10));
+        assert_eq!(b.take(2), Some(12));
+        assert_eq!(b.take(0), None);
+        // Given back, blocks merge again.
+        b.give(12, 2);
+        b.give(10, 1);
+        b.give(9, 0);
+        b.give(8, 0);
+        assert_eq!(b.take(3), Some(8));
+    }
+
+    #[test]
+    fn small_slots_take_the_shortest_run_that_fits() {
+        // Free runs: slots 0-1 (2), 4-11 (8), 13-15 (3).
+        let used: u16 = 0b0001_0000_0000_1100;
+        assert_eq!(best_fit(used, 2), Some(0));
+        assert_eq!(best_fit(used, 3), Some(13), "not the 8-run at 4");
+        assert_eq!(best_fit(used, 4), Some(4));
+        assert_eq!(best_fit(used, 9), None);
+        assert_eq!(best_fit(0, 16), Some(0));
+        assert_eq!(best_fit(u16::MAX, 1), None);
     }
 }
 

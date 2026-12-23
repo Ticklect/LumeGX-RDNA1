@@ -8,6 +8,8 @@
 // reads, under the block list's own read lock, as the allocator's own statistics take it.
 #include "D3D12MemAlloc.cpp"
 
+#include <cstdint>
+
 namespace {
 
 template <typename Tag, typename Tag::type Member> struct Reach {
@@ -92,4 +94,24 @@ extern "C" void larp_d3d12ma_pool_fill(D3D12MA::Pool* pool, LarpPoolFill* out) {
         m->AddDetailedStatistics(s);
         if (s.UnusedRangeSizeMax > out->hole) out->hole = s.UnusedRangeSizeMax;
     }
+}
+
+// Every heap of a pool with its bytes taken and its size, by heap pointer:
+// what a kept texture's eviction is scored by (`crate::mips`, G4-01: a
+// texture in a nearly empty heap pins the whole heap). Writes at most
+// `cap` entries into each of `heaps`, `taken`, `sizes`; returns how many
+// heaps the pool has (more than `cap`: the caller asks again larger).
+extern "C" UINT64 larp_d3d12ma_heap_occupancy(D3D12MA::Pool* pool, UINT64* heaps, UINT64* taken,
+                                              UINT64* sizes, UINT64 cap) {
+    D3D12MA::BlockVector* blocks = (pool->*get(PoolInner{}))->GetBlockVector();
+    D3D12MA::MutexLockRead lock(blocks->GetMutex(), true);
+    const UINT64 count = blocks->GetBlockCount();
+    for (UINT64 i = 0; i < count && i < cap; ++i) {
+        const D3D12MA::NormalBlock* block = blocks->GetBlock((size_t)i);
+        const D3D12MA::BlockMetadata* m = block->m_pMetadata;
+        heaps[i] = (UINT64)(uintptr_t)block->GetHeap();
+        sizes[i] = m->GetSize();
+        taken[i] = sizes[i] - m->GetSumFreeSize();
+    }
+    return count;
 }

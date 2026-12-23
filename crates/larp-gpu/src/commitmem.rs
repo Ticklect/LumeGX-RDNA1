@@ -26,6 +26,26 @@
 //! Each cut is read where its cache is looked at anyway (one relaxed load),
 //! and lifts by itself once the level falls: the caches fill again as the
 //! frames ask. Nothing the title or a frame needs is let go.
+//!
+//! **World entry ([`preflight`]).** An upscaler context is made in the
+//! menus but its heavy allocation lands at the first dispatch -- entering
+//! the world, beside the streamed pool's growth -- and a second upscaler
+//! stacked in an injected proxy (OptiScaler/HelixSR-style) makes its own
+//! burst in the same seconds. Field logs (anonymised) show that stack
+//! dying at world entry in half its runs while card-own VRAM stayed low:
+//! system commit, not the card budget, ran out (`0x8007000E` texture/twin
+//! failures, then the proxy's own exception), and the once-a-second level
+//! above could still read none when the burst started. So every upscaler
+//! context creation/initialisation first takes [`preflight`]: a fresh
+//! commit reading (raising the level at once, not up to a second later),
+//! the reclaimable caches let go before the burst when commit is tight,
+//! and creations ordered one at a time so two contexts of ours never
+//! burst together. It never refuses and never touches a quality setting:
+//! worst case it discloses, in named figures, that commit is critical and
+//! a stacked proxy/second upscaler is the likely other claimant, and a
+//! failed creation is retried once after a release
+//! ([`release_for_retry`]) before the existing record-nothing fallback is
+//! disclosed as such ([`failed`]).
 
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
@@ -100,6 +120,44 @@ pub(crate) fn tight() -> bool {
     level() >= Pressure::Tight
 }
 
+/// OOM and upscaler preflight can run before the first periodic tick.
+fn watch_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_for(crate::caps::Switch::from_env_or("LARP_COMMIT_PRESSURE", crate::caps::Switch::Auto), crate::host::on_wine()))
+}
+
+/// An allocation was refused for want of memory (`crate::oom`): the
+/// reading once a second is too slow for that, and in the field the
+/// warning preceded the crash with nothing done in between. So the
+/// level goes to critical at once (unless the watch is off, whose
+/// caches are left as they are) and the empty heaps of placed buffers
+/// let go now, not at the next second. The level then falls by the
+/// ordinary readings ([`step`]) once commit is back: the caches fill
+/// again as the frames ask, and no quality setting is touched. A
+/// refusal for card memory raises it too: the kept mip textures and
+/// upload memory the critical cuts let go are card memory as well.
+pub(crate) fn note_alloc_failure() {
+    if !watch_enabled() {
+        return;
+    }
+    let was = level();
+    if was < Pressure::Critical {
+        LEVEL.store(Pressure::Critical as u8, Relaxed);
+        tracing::warn!(
+            "commit pressure: critical (was {}): an allocation was refused for want of memory; \
+             no kept mip textures and the tight cuts until the readings say otherwise",
+            was.name()
+        );
+    }
+    let [heaps, bytes] = crate::heaps::let_go_empty();
+    if heaps > 0 {
+        tracing::debug!(
+            "commit pressure: {heaps} empty heaps of placed buffers let go at once ({} MB)",
+            bytes >> 20
+        );
+    }
+}
+
 /// The ceiling of the kept mip textures at `level`: none at none, [`TIGHT_KEPT`] when tight, 0
 /// when critical.
 pub(crate) fn kept_cap_at(level: Pressure) -> Option<u64> {
@@ -160,6 +218,7 @@ pub(crate) fn second() {
             on,
             &format!("{}; {figures}", if wine { "Wine's commit figures are not Windows'" } else { "Windows" }),
         );
+
         on
     });
     if !on {
@@ -201,6 +260,125 @@ pub(crate) fn second() {
             tracing::debug!("commit pressure: {heaps} empty heaps of placed buffers let go ({} MB)", bytes >> 20);
         }
     }
+}
+
+/// One upscaler creation burst at a time, across XeSS/FSR/DLSS: two
+/// contexts of ours (a mode change, a second title context) must not
+/// allocate their temp heaps in the same instant on a commit-tight PC.
+/// Held only across the runtime's create/init call itself.
+static ORDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// What an upscaler context of `output` size is estimated to commit at
+/// creation/initialisation (temp heaps, history, pipelines): a disclosed
+/// estimate for the preflight comparison, not an accounting figure.
+/// 64 bytes per output pixel is ~236 MB at 2560x1440, the field case.
+pub(crate) fn context_estimate(output: [u32; 2]) -> u64 {
+    u64::from(output[0]).saturating_mul(u64::from(output[1])).saturating_mul(64)
+}
+
+/// Whether a creation burst should first let the reclaimable caches go:
+/// commit already tight/critical, or the burst alone would take more
+/// than half of what is left. Never a refusal (that would cut quality
+/// by recording nothing); release-then-proceed is the whole guard.
+pub(crate) fn release_first(level: Pressure, commit_left: Option<u64>, estimate: u64) -> bool {
+    level >= Pressure::Tight || commit_left.is_some_and(|left| estimate > left / 2)
+}
+
+/// The ordered-creation guard [`preflight`] hands back; drop it when the
+/// runtime's create/init call is done.
+pub(crate) struct Preflight {
+    _order: std::sync::MutexGuard<'static, ()>,
+    /// The level at the fresh reading (after any release).
+    pub(crate) level: Pressure,
+    /// Commit left at the fresh reading, where Windows reported it.
+    pub(crate) commit_left: Option<u64>,
+}
+
+impl Preflight {
+    /// Whether a failed creation is worth one retry after a release:
+    /// only where commit was actually tight, so a plain refusal (bad
+    /// arguments, unsupported card) is not repeated pointlessly.
+    pub(crate) fn retry_worth_it(&self) -> bool {
+        self.level >= Pressure::Tight
+    }
+}
+
+/// Before an upscaler context is created or initialised (`what`, for the
+/// log; `estimate` from [`context_estimate`]): order the burst, read
+/// commit afresh, raise the level at once if the reading says so (the
+/// once-a-second watch may not have run since the menus), and let the
+/// reclaimable caches go first where [`release_first`] says to. A tight
+/// or critical reading is disclosed with its figures and the stacked-
+/// proxy advice; creation then proceeds unchanged either way.
+pub(crate) fn preflight(what: &str, estimate: u64) -> Preflight {
+    let order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    if !watch_enabled() {
+        return Preflight { _order: order, level: Pressure::None, commit_left: None };
+    }
+    let mut reading = read();
+    let mut level = level();
+    if let Some([left, ..]) = reading {
+        let now = step(level, left);
+        if now > level {
+            // Raise only: lowering stays the once-a-second watch's job,
+            // with its hysteresis, so a burst cannot flap the caches.
+            LEVEL.store(now as u8, Relaxed);
+            level = now;
+        }
+    }
+    if release_first(level, reading.map(|[left, ..]| left), estimate) {
+        let [heaps, bytes] = crate::heaps::let_go_empty();
+        if heaps > 0 {
+            tracing::debug!(
+                "world-entry guard: {heaps} empty heaps let go before {what} ({} MB)",
+                bytes >> 20
+            );
+        }
+        reading = read().or(reading);
+        if let Some([left, ..]) = reading {
+            level = step(level, left).max(level);
+        }
+    }
+    if level >= Pressure::Tight {
+        let mb = |b: u64| format!("{} MB", b >> 20);
+        let left = reading.map_or_else(|| "unknown".to_owned(), |[left, ..]| mb(left));
+        let room = crate::cardmem::room().1.map_or_else(|| "unknown".to_owned(), mb);
+        tracing::warn!(
+            "world-entry guard: {what} with commit {} ({left} left, ~{} MB estimated for the context, card room \
+             {room}); reclaimable caches were let go first and no quality setting was changed. If an upscaler \
+             proxy/second upscaler is stacked on this one, it claims commit in the same seconds -- removing it \
+             or enlarging the page file is what gives this burst room",
+            level.name(),
+            estimate >> 20
+        );
+    }
+    Preflight { _order: order, level, commit_left: reading.map(|[left, ..]| left) }
+}
+
+/// After a creation failed under tight commit: let the reclaimable
+/// caches go once more and say so, for the caller's single retry.
+pub(crate) fn release_for_retry(what: &str) {
+    let [heaps, bytes] = crate::heaps::let_go_empty();
+    let left =
+        read().map_or_else(|| "unknown".to_owned(), |[left, ..]| format!("{} MB", left >> 20));
+    tracing::warn!(
+        "world-entry guard: {what} failed under commit pressure; {heaps} empty heaps let go ({} MB, {left} of \
+         commit left) and it is retried once, unchanged",
+        bytes >> 20
+    );
+}
+
+/// A creation that still failed: the fallback (dispatches record
+/// nothing) disclosed by name with the commit figure, never silently
+/// and never as a quality change the player did not choose.
+pub(crate) fn failed(what: &str) {
+    let left =
+        read().map_or_else(|| "unknown".to_owned(), |[left, ..]| format!("{} MB", left >> 20));
+    tracing::error!(
+        "world-entry guard: {what} could not be made ({left} of commit left); its dispatches record nothing and \
+         the output keeps what it had -- no quality setting was changed. A stacked upscaler proxy/second \
+         upscaler, or a page file too small for this PC, is the likely cause"
+    );
 }
 
 #[cfg(test)]
@@ -262,6 +440,27 @@ mod tests {
         assert_eq!(idle_ms_at(Pressure::Critical, 5_000), 2_000);
         // Never longer than the time the PC's physical memory already asks for.
         assert_eq!(idle_ms_at(Pressure::Tight, 2_000), 2_000);
+    }
+
+
+    #[test]
+    fn a_world_entry_burst_releases_first_only_when_commit_is_short() {
+        // The field case: 1.4-1.9 GB left, 2560x1440 XeSS (~236 MB est).
+        let est = context_estimate([2560, 1440]);
+        assert_eq!(est >> 20, 225);
+        assert!(release_first(Pressure::Tight, Some(1_600 * MB), est));
+        assert!(release_first(Pressure::Critical, Some(900 * MB), est));
+        // Plenty left and no pressure: proceed without touching caches.
+        assert!(!release_first(Pressure::None, Some(8_000 * MB), est));
+        // No reading (Wine/off): level alone decides, never a refusal.
+        assert!(!release_first(Pressure::None, None, est));
+        // A burst over half of what is left releases even before the
+        // level itself trips (two stacked contexts in the same second).
+        assert!(release_first(Pressure::None, Some(400 * MB), est));
+        assert!(!release_first(Pressure::None, Some(500 * MB), est));
+        // Degenerate sizes estimate to nothing, not a panic.
+        assert_eq!(context_estimate([0, 1440]), 0);
+        assert_eq!(context_estimate([u32::MAX, u32::MAX]), u64::MAX);
     }
 
     #[test]

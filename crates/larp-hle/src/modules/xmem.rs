@@ -245,6 +245,9 @@ pub extern "system" fn XMemVirtualAlloc(
         });
     }
     if at.is_null() {
+        // Counted with the other nulls handed to the title; the warning
+        // below is this path's own, fuller one.
+        ALLOC_NULLS.fetch_add(1, Ordering::Relaxed);
         let error = std::io::Error::last_os_error();
         tracing::warn!(
             base = format_args!("{base:p}"),
@@ -376,6 +379,77 @@ const ALLOC_32BIT: u64 = 1 << 33;
 /// pointer handed out.
 const HEADER: usize = 2 * size_of::<usize>();
 
+/// Allocations handed to the title as null, and allocations the host heap
+/// refused that the fallback below served instead. A title built for a
+/// console whose memory is simply there does not check every allocation:
+/// the field's commonest crash is a title thread writing through a null
+/// pointer at one offset (23 incidents, 5 systems in the December logs),
+/// which is what constructing an object in a failed allocation looks
+/// like. These counters, with the warning at each null, are how the next
+/// such crash is told apart from a null the layer never handed out.
+static ALLOC_NULLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ALLOC_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many allocations have been handed to the title as null.
+pub fn alloc_nulls() -> u64 {
+    ALLOC_NULLS.load(Ordering::Relaxed)
+}
+
+/// System commit in use and its limit, in MiB, if Windows says.
+fn commit_mb() -> Option<(usize, usize)> {
+    let mut info = PERFORMANCE_INFORMATION {
+        cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the buffer and size describe a writable PERFORMANCE_INFORMATION.
+    let queried = unsafe { K32GetPerformanceInfo(&mut info, info.cb) } != 0;
+    queried.then(|| {
+        (
+            info.CommitTotal * info.PageSize / MIB,
+            info.CommitLimit * info.PageSize / MIB,
+        )
+    })
+}
+
+/// Counts an allocation handed to the title as null and says so, with
+/// what was asked and how much commit was left: the evidence a later
+/// null-write crash in title code is matched against.
+fn note_alloc_null(what: &str, size: usize, attributes: u64) {
+    let count = ALLOC_NULLS.fetch_add(1, Ordering::Relaxed) + 1;
+    let (commit, limit) = commit_mb().unwrap_or((0, 0));
+    tracing::warn!(
+        what,
+        size,
+        attributes = format_args!("{attributes:#x}"),
+        count,
+        commit_mb = commit,
+        commit_limit_mb = limit,
+        "xmem: allocation handed to the title as null"
+    );
+}
+
+/// The header's alignment word: the alignment, with its low bit set when
+/// the block is a whole `VirtualAlloc` reservation (the fallback in
+/// [`XMemAllocDefault`]) rather than a host-heap block. An alignment is a
+/// power of two of at least 16, so the low bit is free.
+fn header_align_word(align: usize, fallback: bool) -> usize {
+    align | usize::from(fallback)
+}
+
+/// The alignment and fallback flag a header word holds.
+fn decode_header_align_word(word: usize) -> (usize, bool) {
+    (word & !1, word & 1 != 0)
+}
+
+/// Whether the fallback can serve `align`: a `VirtualAlloc` reservation
+/// starts 64 KiB-aligned, so the user pointer a whole alignment into it
+/// is aligned for any alignment up to that, and the reservation's base
+/// is the user pointer less the alignment, which is all
+/// [`XMemFreeDefault`] needs to release it.
+fn fallback_serves(align: usize) -> bool {
+    align <= 64 << 10
+}
+
 fn layout(size: usize, attributes: u64) -> Option<Layout> {
     // An alignment of at least 16 leaves room for the header.
     let align = 1usize << (attributes >> ALIGNMENT_SHIFT & 0x1f).max(4);
@@ -423,7 +497,36 @@ pub extern "system" fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void {
         hook => {
             // SAFETY: the title's own routine of this type.
             let alloc: AllocRoutine = unsafe { std::mem::transmute(hook) };
-            alloc(size, attributes)
+            let at = alloc(size, attributes);
+            if !at.is_null() || size == 0 {
+                // A null for zero bytes is an allocator's ordinary
+                // answer, not a refusal: no re-ask, and not counted
+                // among the nulls a crash is matched against.
+                return at;
+            }
+            // The title's allocator refused, which on the console its
+            // callers do not expect: asked again after a short wait, in
+            // case the refusal was a commit limit a growing page file
+            // lifts or a free that had not landed yet (the same reason
+            // `commit_again` re-asks a refused commit). The wait is
+            // bounded and only on a path that otherwise hands the title
+            // a null to write through. A null that survives is counted
+            // and logged, so a later null-write crash can be matched
+            // to it or ruled out.
+            for pause_ms in [20, 40, 80] {
+                std::thread::sleep(std::time::Duration::from_millis(pause_ms));
+                let at = alloc(size, attributes);
+                if !at.is_null() {
+                    tracing::warn!(
+                        size,
+                        pause_ms,
+                        "xmem: the title's allocator refused, then served when asked again"
+                    );
+                    return at;
+                }
+            }
+            note_alloc_null("title allocator hook", size, attributes);
+            std::ptr::null_mut()
         }
     }
 }
@@ -452,6 +555,10 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         );
     }
     let Some(layout) = layout(size, attributes) else {
+        // No layout satisfies the ask (a size/alignment pair that
+        // overflows): nothing can serve it, but it is still a null
+        // handed to the title, so it is counted and logged as one.
+        note_alloc_null("default allocator, unsatisfiable layout", size, attributes);
         return std::ptr::null_mut();
     };
     // shortcut: the host heap's addresses lie above 2^40, unlike the
@@ -459,17 +566,54 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     // (the title uses its GPU heap). Sub-allocate from a
     // reservation below 2^40 if one does.
     // SAFETY: the layout has a non-zero size.
-    let block = unsafe { alloc(layout) };
+    let mut block = unsafe { alloc(layout) };
+    let mut fallback = false;
+    if block.is_null() && fallback_serves(layout.align()) {
+        // The host heap refused (commit pressure is the usual reason).
+        // Before the title is handed a null it may not check, the same
+        // bytes are asked of `VirtualAlloc` directly, with the
+        // commit-limit re-ask the virtual path already gets. The block
+        // is a whole reservation then; the header's alignment word says
+        // so, and `XMemFreeDefault` releases it as one.
+        // SAFETY: a fresh reservation of the layout's size, committed.
+        let reserve = || unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                layout.size(),
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        let mut at = reserve();
+        if at.is_null() {
+            at = commit_again(reserve);
+        }
+        if !at.is_null() {
+            block = at.cast();
+            fallback = true;
+            let count = ALLOC_FALLBACKS.fetch_add(1, Ordering::Relaxed) + 1;
+            if count == 1 || count % 256 == 0 {
+                tracing::warn!(
+                    size,
+                    count,
+                    "xmem: the host heap refused an allocation; served from a reservation instead"
+                );
+            }
+        }
+    }
     if block.is_null() {
-        return block.cast();
+        note_alloc_null("default allocator", size, attributes);
+        return std::ptr::null_mut();
     }
     // SAFETY: the block holds the alignment (at least the header) and then
-    // `size` bytes.
+    // `size` bytes; a fallback reservation is 64 KiB-aligned and the
+    // alignment it serves is no more than that, so the user pointer a
+    // whole alignment in is aligned as asked either way.
     unsafe {
         let user = block.add(layout.align());
         user.sub(HEADER)
             .cast::<[usize; 2]>()
-            .write([layout.size(), layout.align()]);
+            .write([layout.size(), header_align_word(layout.align(), fallback)]);
         user.cast()
     }
 }
@@ -487,7 +631,14 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
             return;
         }
         let user = address.cast::<u8>();
-        let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        let [size, word] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        let (align, fallback) = decode_header_align_word(word);
+        if fallback {
+            // A whole reservation: its base is a whole alignment below
+            // the user pointer (see `fallback_serves`).
+            VirtualFree(user.sub(align).cast(), 0, MEM_RELEASE);
+            return;
+        }
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
@@ -946,6 +1097,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     while i < n {
         let Some(first) = physical.placed(pages[i]) else {
             tracing::warn!(page = pages[i], "XMemMapPhysicalPages: unknown page");
+            note_alloc_null("map physical pages, unknown page", n * PAGE, 0);
             return std::ptr::null_mut();
         };
         // One view per run of consecutive slices of one section.
@@ -967,6 +1119,10 @@ pub extern "system" fn XMemMapPhysicalPages(
             larp_gpu::title_memory_view_short(why, 1);
         }
         if !map_joined(&mut physical, base + i * PAGE, run * PAGE, first) {
+            // The mapping failure itself is logged where it happens;
+            // this counts the null the title is handed for it, the
+            // same evidence as an allocation null.
+            note_alloc_null("map physical pages, host mapping failed", n * PAGE, 0);
             return std::ptr::null_mut();
         }
         i += run;
@@ -1707,5 +1863,43 @@ mod commit_retry_tests {
         for error in [8, 14, 87, 0] {
             assert!(!commit_limit_refusal(error), "error {error}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_align_word_round_trips() {
+        for align in [16, 32, 4096, 64 << 10, 1 << 20] {
+            assert_eq!(
+                decode_header_align_word(header_align_word(align, false)),
+                (align, false)
+            );
+            assert_eq!(
+                decode_header_align_word(header_align_word(align, true)),
+                (align, true)
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_serves_only_alignments_a_reservation_guarantees() {
+        assert!(fallback_serves(16));
+        assert!(fallback_serves(64 << 10));
+        assert!(!fallback_serves(128 << 10));
+    }
+
+    #[test]
+    fn layout_refuses_unsatisfiable_asks() {
+        // Alignment field 31 asks for 2^31 alignment; with a size that
+        // leaves no room for the header offset the layout is refused,
+        // which is a null the caller now counts and logs.
+        let huge_align = 31u64 << ALIGNMENT_SHIFT;
+        assert!(layout(usize::MAX, huge_align).is_none());
+        let ordinary = layout(64, 4 << ALIGNMENT_SHIFT).expect("64 bytes at 16 alignment");
+        assert_eq!(ordinary.align(), 16);
+        assert!(ordinary.size() >= 64 + HEADER);
     }
 }

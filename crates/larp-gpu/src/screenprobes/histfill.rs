@@ -97,10 +97,12 @@ bool in_room(int2 p) {\r
 void fill(uint3 id : SV_DispatchThreadID) {\r
     if (id.x >= width || id.y >= height) return;\r
     uint meta = counts[id.xy];\r
-    uint2 result = uint2(light[id.xy], meta);\r
+    // The pixel's own light is never written back (`back` writes only where the count changed, and then the\r
+    // neighbours' mean), and its depth is read only where the count lets it take theirs.\r
+    uint2 result = uint2(0, meta);\r
     uint c = meta & 15;\r
-    float z = abs(depth[id.xy]);\r
-    if (meta < 64 && c + gap <= 15 && z > 0) {\r
+    float z = meta < 64 && c + gap <= 15 ? abs(depth[id.xy]) : 0;\r
+    if (z > 0) {\r
         int lived[32];\r
         int best = -1;\r
         float2 g = 0;\r

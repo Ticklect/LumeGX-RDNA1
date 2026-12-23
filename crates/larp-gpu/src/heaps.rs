@@ -174,27 +174,24 @@ impl Heap {
 struct Pool {
     /// By number; `None`: released, the number free for the next heap made.
     heaps: Vec<Option<Heap>>,
-    /// Said once: no more heaps of this kind can be made.
-    refused: bool,
-    /// After a heap refused for want of memory: none is asked for again
-    /// before then ([`OOM_RETRY`]); buffers are committed meanwhile.
+    /// After a heap was refused: none is asked for again before then
+    /// (`crate::oom::backoff_ms`); buffers are committed meanwhile, at
+    /// the same size and quality, only dearer to make and free.
     retry_at: Option<std::time::Instant>,
-    /// Whether a refusal for want of memory was said.
-    oom_said: bool,
+    /// Refusals in a row, for the backoff; 0 once a heap is made again.
+    failures: u32,
+    /// Whether a refusal was said since the last heap made.
+    said: bool,
 }
 
-/// How long after a heap refused for want of memory (`E_OUTOFMEMORY`, a card
-/// full for a moment) another is asked for. Any other failure stops heaps of
-/// that kind for the run, as before (from Larp-Navi 5174005).
-const OOM_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
 static POOLS: Mutex<[Pool; 4]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false, retry_at: None, oom_said: false },
-    Pool { heaps: Vec::new(), refused: false, retry_at: None, oom_said: false },
-    Pool { heaps: Vec::new(), refused: false, retry_at: None, oom_said: false },
-    Pool { heaps: Vec::new(), refused: false, retry_at: None, oom_said: false },
+    Pool { heaps: Vec::new(), retry_at: None, failures: 0, said: false },
+    Pool { heaps: Vec::new(), retry_at: None, failures: 0, said: false },
+    Pool { heaps: Vec::new(), retry_at: None, failures: 0, said: false },
+    Pool { heaps: Vec::new(), retry_at: None, failures: 0, said: false },
 ]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
@@ -243,9 +240,6 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             h.free_bytes -= len;
             return Some((h.heap.clone(), i, at));
         }
-        if pool.refused {
-            return None;
-        }
         if let Some(at) = pool.retry_at {
             if std::time::Instant::now() < at {
                 return None;
@@ -274,25 +268,31 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
     let Some(heap) = made.as_ref().ok().and(heap) else {
-        let out_of_memory = made.as_ref().err().is_some_and(|e| e.code() == windows::Win32::Foundation::E_OUTOFMEMORY);
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
-        if out_of_memory {
-            pool.retry_at = Some(std::time::Instant::now() + OOM_RETRY);
-            if !std::mem::replace(&mut pool.oom_said, true) {
+        larp_core::diag::add(larp_core::diag::C::AllocFailures, 1);
+        larp_core::diag::add(larp_core::diag::C::AllocFailureBytes, size);
+        // No refusal is kept for the run: want of memory is a moment
+        // (a card full, a commit limit a page file then grows past),
+        // and any other failure may be one too. Buffers are committed
+        // meanwhile; a heap is asked for again after a backoff that
+        // doubles while refusals last (`crate::oom`).
+        let out_of_memory = made.as_ref().err().is_some_and(|e| crate::oom::is_oom_code(e.code().0));
+        {
+            let mut pools = pools();
+            let pool = &mut pools[kind as usize];
+            pool.failures = pool.failures.saturating_add(1);
+            let wait = crate::oom::backoff_ms(pool.failures + 1);
+            pool.retry_at = Some(std::time::Instant::now() + std::time::Duration::from_millis(wait));
+            if !std::mem::replace(&mut pool.said, true) {
                 tracing::warn!(
                     kind = kind as usize,
-                    "no heap for placed buffers for want of memory: buffers of this kind are committed for a second, \
-                     then a heap is asked for again (said once)"
+                    error = ?made.err(),
+                    wait_ms = wait,
+                    "no heap for placed buffers: buffers of this kind are committed meanwhile, then a heap is asked for again (said once a run of refusals)"
                 );
             }
-        } else if !pool.refused {
-            pool.refused = true;
-            tracing::warn!(
-                kind = kind as usize,
-                error = ?made.err(),
-                "no heap for placed buffers: buffers of this kind are committed from now on"
-            );
+        }
+        if out_of_memory {
+            crate::oom::note_failure("a heap of placed buffers", size);
         }
         return None;
     };
@@ -307,6 +307,16 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let made = Heap { heap: heap.clone(), size, free, free_bytes: size - len };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
+    if pool.failures > 0 {
+        tracing::info!(
+            kind = kind as usize,
+            failures = pool.failures,
+            "a heap for placed buffers was made again after refusals: buffers of this kind are placed again"
+        );
+        pool.failures = 0;
+        pool.said = false;
+        pool.retry_at = None;
+    }
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
             pool.heaps[i] = Some(made);
@@ -374,10 +384,25 @@ fn release(kind: usize, h: Heap) {
 /// taken, so no buffer and no [`Tiles`] lies in it. The next piece wanted
 /// makes a heap again.
 pub(crate) fn let_go_empty() -> [u64; 2] {
+    let_go_empty_of(None)
+}
+
+/// [`let_go_empty`] for the card's heaps alone, spare included, under
+/// card pressure (`crate::cardmem` stage held-free, G3-01): the PC-memory
+/// kinds (upload, readback, shared) are commit, not VRAM, and their
+/// spares stay for the next frame's copies.
+pub(crate) fn let_go_empty_card() -> [u64; 2] {
+    let_go_empty_of(Some(Kind::Card as usize))
+}
+
+fn let_go_empty_of(only: Option<usize>) -> [u64; 2] {
     let gone: Vec<(usize, Heap)> = {
         let mut pools = pools();
         let mut gone = Vec::new();
         for (kind, pool) in pools.iter_mut().enumerate() {
+            if only.is_some_and(|k| k != kind) {
+                continue;
+            }
             for slot in &mut pool.heaps {
                 if slot.as_ref().is_some_and(Heap::empty)
                     && let Some(h) = slot.take()
@@ -492,6 +517,9 @@ pub(crate) fn buffer(
     // SAFETY: a heap of ours and a piece of it nothing else lies in.
     let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, state, None, &mut made) };
     let Some(buffer) = placed.as_ref().ok().and(made) else {
+        if placed.as_ref().err().is_some_and(|e| crate::oom::is_oom_code(e.code().0)) {
+            crate::oom::note_failure("a placed buffer", size);
+        }
         give(kind as usize, number, at, len);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -664,5 +692,20 @@ mod size_tests {
         assert!(!placed(MOST + STEP));
         assert!(!placed(128 * MB));
         assert!(placed(STEP));
+    }
+
+    #[test]
+    fn the_small_card_boundary_is_exact_and_a_heap_is_never_under_its_piece() {
+        // One byte under the small-card budget is small; at it, not.
+        assert_eq!(card_heap_for(Switch::Auto, crate::cardmem::SMALL_CARD - 1), SMALL_HEAP);
+        assert_eq!(card_heap_for(Switch::Auto, crate::cardmem::SMALL_CARD), HEAP);
+        assert!(placed(0));
+        // A piece between the two heap sizes, and past both: the heap
+        // made for it is its size, whatever the kind.
+        assert_eq!(heap_for(Kind::Card, 64 * MB, SMALL_HEAP), 64 * MB);
+        for kind in [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared] {
+            assert_eq!(heap_for(kind, 200 * MB, SMALL_HEAP), 200 * MB);
+            assert_eq!(heap_for(kind, 0, SMALL_HEAP), if kind == Kind::Card { SMALL_HEAP } else { HEAP });
+        }
     }
 }
