@@ -10000,8 +10000,9 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
-                WaitForSingleObject(event, INFINITE);
-                Ok(())
+                wait_unfed(event, "a level read back");
+                // (A removal sets the event too: the level was not copied then.)
+                self.device.GetDeviceRemovedReason()
             })()
         });
         if let Err(e) = ran {
@@ -10164,13 +10165,17 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let waiting = larp_tracy::zone!("wait: the card (card copies fetched)");
-                WaitForSingleObject(event, INFINITE);
+                wait_unfed(event, "the relay's fetch");
                 drop(waiting);
+                // A removal sets the event too, and nothing was fetched then.
+                self.device.GetDeviceRemovedReason()?;
                 Ok(after)
             })()
         });
         let after = match ran {
             Ok(after) => after,
+            // The landing names its flights and ends the run ([`Host::relay_land`]).
+            Err(_) if card_removed() => return,
             Err(e) => fail(format_args!("what shaders wrote to the card's memory could not be fetched ({e})")),
         };
         if tries > 1 {
@@ -10390,8 +10395,7 @@ impl Host {
                 })
                 .collect();
             if !flights.is_empty() {
-                // SAFETY: a plain query.
-                if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                let lost = || -> ! {
                     // A removed device's fences read as reached (vkd3d-proton
                     // with its fault report and breadcrumbs off), so these are
                     // every flight the line held, the ones the card finished
@@ -10408,9 +10412,15 @@ impl Host {
                         self.removal_data(&runs) + &crate::listguard::recent(),
                         last_notes(&runs)
                     ));
+                };
+                if card_removed() {
+                    lost();
                 }
                 let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
                 self.relay_card_back(&plans, fetch);
+                if card_removed() {
+                    lost();
+                }
                 let mut back: Vec<Declared> = Vec::new();
                 for flight in &flights {
                     for (shadow, ranges) in &flight.back {
@@ -10606,7 +10616,8 @@ impl Host {
                     wait_card(self.event, "a submission waited for at once");
                     stood(waiting);
                     working(was_working);
-                    Ok(())
+                    // (A removal sets the event too: nothing was fetched then.)
+                    self.device.GetDeviceRemovedReason()
                 })()
             });
             if let Err(e) = ran {
@@ -11821,7 +11832,7 @@ impl Host {
                         #[cfg(not(feature = "diagnostics"))]
                         {
                             let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
-                            WaitForSingleObject(self.event, INFINITE);
+                            wait_unfed(self.event, "a host submission");
                         }
                         stood(started);
                         working(true);
@@ -15288,33 +15299,95 @@ fn unfinished_flights() {
     say_flights(&flights, "unfinished", 1, false);
 }
 
-/// Diagnostics: the rest of a wait for the card that already took long, in
-/// 1 s slices; a removed host device ends the run here. With vkd3d-proton's
-/// fault report or breadcrumbs on (`VKD3D_CONFIG=fault`, `breadcrumbs`) a
-/// removed device's fences stay where they were (its `command.c`,
-/// `d3d12_device_removed_unblocks_fences`), so the wait would never end.
-#[cfg(feature = "diagnostics")]
-fn wait_long(event: HANDLE, what: &str) {
-    loop {
-        // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 1000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
-            return;
+/// Whether the host device is removed.
+fn card_removed() -> bool {
+    // SAFETY: a plain query.
+    host().is_some_and(|host| unsafe { host.device.GetDeviceRemovedReason() }.is_err())
+}
+
+/// How a wait for the card in slices came out ([`wait_slices`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Slices {
+    Ended,
+    Removed,
+    NotYet,
+}
+
+/// Up to `most` waits of a second (`wait`, true where it ended), with a look for a removed device
+/// after each that ran out.
+fn wait_slices(most: Option<u32>, mut wait: impl FnMut(u32) -> bool, removed: impl Fn() -> bool) -> Slices {
+    let mut left = most;
+    while left != Some(0) {
+        if wait(1000) {
+            return Slices::Ended;
         }
-        // SAFETY: a plain query.
-        if let Some(host) = host()
-            && unsafe { host.device.GetDeviceRemovedReason() }.is_err()
-        {
-            fail(format_args!("host GPU device removed while {what} waited for the card"));
+        if removed() {
+            return Slices::Removed;
         }
+        left = left.map(|n| n - 1);
     }
+    Slices::NotYet
+}
+
+#[cfg(test)]
+#[test]
+fn a_wait_for_the_card_ends_with_it_with_its_loss_or_at_its_limit() {
+    use std::cell::Cell;
+    let n = Cell::new(0);
+    let ends_at = |at: u32| {
+        n.set(0);
+        let n = &n;
+        move |ms: u32| {
+            assert_eq!(ms, 1000);
+            n.set(n.get() + 1);
+            n.get() == at
+        }
+    };
+    assert_eq!(wait_slices(None, ends_at(300), || false), Slices::Ended);
+    assert_eq!(n.get(), 300, "no limit of its own");
+    assert_eq!(wait_slices(None, ends_at(300), || n.get() == 4), Slices::Removed);
+    assert_eq!(wait_slices(Some(55), ends_at(300), || false), Slices::NotYet);
+    assert_eq!(n.get(), 55);
+    // An end is an end, removed or not: the caller asks where it reads what the card made.
+    assert_eq!(wait_slices(Some(55), ends_at(1), || true), Slices::Ended);
+}
+
+/// Whether `event` is set within `ms`.
+fn set_within(event: HANDLE, ms: u32) -> bool {
+    // SAFETY: an event of ours.
+    let came = unsafe { WaitForSingleObject(event, ms) };
+    came != windows::Win32::Foundation::WAIT_TIMEOUT
+}
+
+/// The rest of a wait for the card that already took long, in 1 s slices; a
+/// removed host device ends the run here. With vkd3d-proton's fault report or
+/// breadcrumbs on (`VKD3D_CONFIG=fault`, `breadcrumbs`) a removed device's
+/// fences stay where they were (its `command.c`,
+/// `d3d12_device_removed_unblocks_fences`), so the wait would never end.
+fn wait_long(event: HANDLE, what: &str) {
+    if wait_slices(None, |ms| set_within(event, ms), card_removed) == Slices::Removed {
+        fail(format_args!("host GPU device removed while {what} waited for the card"));
+    }
+}
+
+/// Waits for `event` as [`wait_card`] does, with the title's watchdog left as
+/// it is: its 30 s end a run whose card does not come back.
+fn wait_unfed(event: HANDLE, what: &'static str) {
+    let started = std::time::Instant::now();
+    if set_within(event, CARD_WAIT_FEED_AFTER_MS) {
+        return;
+    }
+    tracing::warn!(what, "card wait: not ended after 5 s");
+    wait_long(event, what);
+    tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
 }
 
 /// Waits for `event`, which the card sets at a fence value. With the
 /// debugging aids, a wait of more than 10 s is said (once per wait, and
 /// again when it ends): a title that stops making frames with no other
 /// line then shows whether the card is what it waits for (a shader that
-/// does not end, a fence nothing signals) or not; a removed device found
-/// after that ends the run ([`wait_long`]).
+/// does not end, a fence nothing signals) or not. In every build a removed
+/// device found after the first seconds ends the run ([`wait_long`]).
 fn wait_card(event: HANDLE, what: &'static str) {
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
     #[cfg(feature = "diagnostics")]
@@ -15331,8 +15404,7 @@ fn wait_card(event: HANDLE, what: &'static str) {
     }
     #[cfg(not(feature = "diagnostics"))]
     {
-        // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, CARD_WAIT_FEED_AFTER_MS) } != windows::Win32::Foundation::WAIT_TIMEOUT {
+        if set_within(event, CARD_WAIT_FEED_AFTER_MS) {
             return;
         }
         let started = std::time::Instant::now();
@@ -15340,29 +15412,29 @@ fn wait_card(event: HANDLE, what: &'static str) {
         if feed.is_some() {
             tracing::warn!(what, "card wait: not ended after 5 s; the title's watchdog is fed while it lasts, 60 s at most");
         }
-        // SAFETY: an event of ours.
-        let ended = unsafe { WaitForSingleObject(event, CARD_WAIT_FEED_MOST_MS) } != windows::Win32::Foundation::WAIT_TIMEOUT;
+        let came = wait_slices(Some(CARD_WAIT_FEED_MOST_S), |ms| set_within(event, ms), card_removed);
         drop(feed);
-        if ended {
+        if came == Slices::Removed {
+            fail(format_args!("host GPU device removed while {what} waited for the card"));
+        }
+        if came == Slices::Ended {
             tracing::warn!(what, ms = started.elapsed().as_millis() as u64 + u64::from(CARD_WAIT_FEED_AFTER_MS), "card wait: ended after all");
             return;
         }
         tracing::warn!(what, "card wait: not ended after 60 s; the title's watchdog is no longer fed for it");
-        // SAFETY: an event of ours.
-        unsafe { WaitForSingleObject(event, INFINITE) };
+        wait_long(event, what);
     }
 }
 
 /// How long (ms) a wait for the card lasts before the title's watchdog is fed for it
 /// ([`wait_card`]): past the frame times of a card that is merely busy.
-#[cfg(not(feature = "diagnostics"))]
 const CARD_WAIT_FEED_AFTER_MS: u32 = 5_000;
 
-/// How long (ms) after [`CARD_WAIT_FEED_AFTER_MS`] the watchdog is fed at most: a card
+/// How long (s) after [`CARD_WAIT_FEED_AFTER_MS`] the watchdog is fed at most: a card
 /// that has not ended by then is not coming back, and the watchdog's 30 s then end a run
 /// whose GPU timeout was raised far or turned off.
 #[cfg(not(feature = "diagnostics"))]
-const CARD_WAIT_FEED_MOST_MS: u32 = 55_000;
+const CARD_WAIT_FEED_MOST_S: u32 = 55;
 
 /// Reads title memory at `src` into `dst`; false if a page of it is not
 /// readable.

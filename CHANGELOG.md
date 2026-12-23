@@ -36,6 +36,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Game
 
 #### Fixed
+- **LumeGX no longer waits for ever for a graphics card that is gone.** With some drivers a lost card never answers; three of the waits had no end then, and the game stood still with nothing in the log. They now look for the loss every second and end with the crash record. What a lost card did not copy is no longer put into the game's memory either. (After an idea of Ticklect's.)
 - **A texture whose memory a shader has just written is no longer read half written.** LumeGX told the texture of the new bytes before they were all in place, so it could keep a mix of old and new. (By Ticklect.)
 - **An object can no longer be drawn with the values of the one before it.** Where LumeGX had no bytes for a block of a shader's values (the game had set none, or memory for them ran out), the block of the object drawn before stayed in place: a wrong place, colour or material for a frame. It now reads zeros. How often it happened is not known; the log counts it from now on. (By Ticklect.)
 - **Depth, masks and small textures are read as sharply as on the console.** Where the game asks for one texel, LumeGX had the card blend it with its neighbours, and with the next smaller version of the texture. That can show as soft or light outlines where near and far meet, and as smeared masks. (`LARP_POINT_SAMPLERS=0`: as before. Found by the Ravana project.) Not looked at in the game yet.
