@@ -1039,6 +1039,22 @@ static PT: [(&str, &str); 322] = [
     ("xess_missing", "ausente ou incompleto: Baixar (73 MB) para o upscaler e a geração de quadros Intel XeSS"),
 ];
 
+/// A missing key, shown as itself so the gap is visible, interned once:
+/// lookups repeat per frame, so leaking a fresh copy each time would grow
+/// without bound. One leaked allocation per distinct missing key, ever.
+fn intern_missing(key: &str) -> &'static str {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static INTERNED: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let mut set = INTERNED.get_or_init(|| Mutex::new(HashSet::new())).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&known) = set.get(key) {
+        return known;
+    }
+    let leaked: &'static str = Box::leak(key.to_owned().into_boxed_str());
+    set.insert(leaked);
+    leaked
+}
+
 /// The text of `key` in `lang` (the key itself where it has none, so that a missing one shows).
 pub fn text(lang: Lang, key: &str) -> &'static str {
     let table: &[(&str, &str)] = match lang {
@@ -1055,7 +1071,7 @@ pub fn text(lang: Lang, key: &str) -> &'static str {
     };
     let find = |table: &[(&str, &'static str)]| table.binary_search_by(|e| e.0.cmp(key)).ok().map(|i| table[i].1);
     // A text a later language does not have yet shows in English.
-    find(table).or_else(|| find(&EN)).unwrap_or_else(|| Box::leak(key.to_owned().into_boxed_str()))
+    find(table).or_else(|| find(&EN)).unwrap_or_else(|| intern_missing(key))
 }
 
 /// A text written in the code in Spanish, Portuguese and English, in one of the later
@@ -1108,6 +1124,14 @@ pub fn fmt(template: &str, args: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_key_is_interned_once() {
+        let a = text(Lang::En, "no_such_key");
+        let b = text(Lang::En, "no_such_key");
+        assert_eq!(a, "no_such_key");
+        assert!(std::ptr::eq(a, b), "repeated missing lookups must not leak afresh");
+    }
 
     #[test]
     fn both_tables_have_every_key_in_order() {
