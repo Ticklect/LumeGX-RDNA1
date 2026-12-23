@@ -10,10 +10,10 @@
 //
 // By day and at dusk nothing is kept and the trace is as without it (`street_night`); in between the two are blended.
 //
-// In `sky`, past the levels: the head (the grid's origin in the world, the share the trace takes; whether cells are
+// In `sky`, past the light kept by place (`screenprobes_kept.hlsli`, whose bytes these are): the head (the grid's origin in the world, the share the trace takes; whether cells are
 // held, the most a cell counts for), then a level a point of the grid (16 bytes), the groups of cells (32), the cells (36:
 // tag, weight, colour; then this frame's sums in fixed point and their count).
-static const uint SL_HEAD = LAMP_AT + 96;
+static const uint SL_HEAD = LAMP_AT + 96 + 13664256;
 static const uint SL_LEVELS = SL_HEAD + 32;
 static const uint SL_GROUPS = SL_LEVELS + 1024 * 16;
 static const uint SL_CELLS = SL_GROUPS + 256 * 32;
@@ -35,9 +35,6 @@ static const float SL_LIFE = 3600;
 static const float SL_UNIT = 8192;
 
 bool sl_on() { return (hygiene & (HY_STREET | HY_HOLD)) == HY_STREET && has_stencil != 0 && (g4_flags & G4_CUBE) != 0; }
-// 1 by night, 0 by day and at dusk: the sky's level (30 degrees up, the scene's units) is about 0.01 by night, 600 at sunset
-// and 7000 at noon; from 20 up the sky outshines what street lamps give by far.
-float street_night() { return 1 - saturate(log2(max(cube_level_at(0.5), 1e-9) / 2.5) / 3); }
 // The box's first cell: groups of cells are whole in it.
 int3 sl_base() { return int3(floor(eye() / float3(10, 10, 5))) * int3(4, 4, 2) - SL_SIDE / 2; }
 // A figure or a vehicle by the title's stencil classes: it moves.

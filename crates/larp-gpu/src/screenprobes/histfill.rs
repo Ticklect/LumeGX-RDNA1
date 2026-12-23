@@ -137,7 +137,7 @@ void moved(uint3 id : SV_DispatchThreadID) {\r
     View v = view_at(now), o = view_at(before);\r
     if (o.frame + 1 != v.frame || o.tile != tile || o.across != across) return;\r
     float3 p = place_of(v, id.xy, z);\r
-    float height = v.at.z + p.z;\r
+    float ground = v.at.z + p.z;\r
     float3 q = p + v.at - o.at;\r
     float3 a = o.r[0], b = o.r[1], d = o.r[2];\r
     float3x3 inv = transpose(float3x3(cross(b, d), cross(d, a), cross(a, b))) / dot(a, cross(b, d));\r
@@ -145,7 +145,7 @@ void moved(uint3 id : SV_DispatchThreadID) {\r
     if (s.z <= 0.05) return;\r
     float2 was = (float2(s.x, -s.y) / s.z + 1) * 0.5 * o.size - 0.5;\r
     if (any(was < 0) || any(was > o.size - 1)) return;\r
-    float open = open_at(now, id.xy, tile, across, height, z), open_then = open_at(before, was, tile, across, height, s.z);\r
+    float open = open_at(now, id.xy, tile, across, ground, z), open_then = open_at(before, was, tile, across, ground, s.z);\r
     float share = 1.0 - 1.0 / c;\r
     float change = open / max(open_then, 0.01);\r
     light[id.xy] = e5(d5(light[id.xy]) * lerp(1, clamp(change, 0.2, 2), share));\r
@@ -188,7 +188,8 @@ void fill(uint3 id : SV_DispatchThreadID) {\r
     if (z > 0) {\r
         bool shaded = false;\r
         uint half_at = 0, tile = 1, across = 1;\r
-        float height = 0;\r
+        // (Not `height`: that is the picture's.)\r
+        float ground = 0;\r
         if (cars != 0) {\r
             half_at = now_half();\r
             tile = max(shade.Load(half_at + 64), 1);\r
@@ -196,7 +197,7 @@ void fill(uint3 id : SV_DispatchThreadID) {\r
             shaded = across != 0 && by_vehicle(half_at, id.xy, tile, across);\r
             if (shaded) {\r
                 View v = view_at(half_at);\r
-                height = v.at.z + place_of(v, id.xy, z).z;\r
+                ground = v.at.z + place_of(v, id.xy, z).z;\r
             }\r
         }\r
         int lived[32];\r
@@ -222,14 +223,14 @@ void fill(uint3 id : SV_DispatchThreadID) {\r
                 int2 q = int2(id.xy) + int2(DIRS[j & 7] * (RINGS[j >> 3] * scale));\r
                 float3 l = d5(light[q]);\r
                 if (shaded) {\r
-                    float open = open_at(half_at, q, tile, across, height, z);\r
+                    float open = open_at(half_at, q, tile, across, ground, z);\r
                     if (open < 0.5) continue;\r
                     l /= open;\r
                 }\r
                 sum += l;\r
                 n += 1;\r
             }\r
-            float3 mean = sum / max(n, 1) * (shaded ? open_at(half_at, id.xy, tile, across, height, z) : 1);\r
+            float3 mean = sum / max(n, 1) * (shaded ? open_at(half_at, id.xy, tile, across, ground, z) : 1);\r
             if (n > 0 && all(mean == mean) && all(mean < 1e30)) result = uint2(e5(mean), (meta & 0xF0u) | (uint)best);\r
         }\r
     }\r
@@ -281,6 +282,7 @@ fn kind(format: DXGI_FORMAT, typeless: DXGI_FORMAT, typed: DXGI_FORMAT) -> bool 
 /// history counts (t1+17) and its depth (t1+16); whether anything was recorded (the caller then sets the
 /// title's pipeline and roots again).
 pub(crate) fn dispatched(list: &HostList, views: &Views) -> bool {
+    let _light = crate::lighting::hold();
     let Some(host) = crate::host::host() else { return false };
     let Some(pass) = pass(&host.device) else { return false };
     let Some(fill) = pipelines(&host.device, pass) else { return false };

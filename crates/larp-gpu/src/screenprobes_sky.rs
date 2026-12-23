@@ -18,14 +18,19 @@ use super::*;
 
 /// Whether the sky term is on (part of the lighting set; the simple light takes its light outside from it too).
 pub(super) fn sky_term() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+    static ON: PerLight<bool> = PerLight::new();
     *ON.get_or_init(|| simple::on() || switch("sky term", "1").is_some_and(|v| v.trim() == "1"))
 }
 
 /// Whether the openings term is on (part of the lighting set).
 fn openings() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+    static ON: PerLight<bool> = PerLight::new();
     *ON.get_or_init(|| switch("openings", "1").is_some_and(|v| v.trim() == "1"))
+}
+
+/// Whether the room's openings are read: by the set's term, or by the simple light, for those no camera has seen.
+fn openings_read() -> bool {
+    openings() || simple::on()
 }
 
 /// Whether an opening the grid shows covered at its own plane gives no light (`LARP_PROBE_OPENING_PLANE`, on; `0` leaves it out; with the
@@ -34,7 +39,7 @@ fn openings() -> bool {
 /// `opening_plane_open`: most of 3 x 3 points over the opening's face solid just inside it, the opening shut; half or
 /// fewer, open. Set in the pass's text (`super::source`), so with it off the pass is the code it was.
 pub(super) fn opening_plane() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+    static ON: PerLight<bool> = PerLight::new();
     *ON.get_or_init(|| {
         let on = openings() && !std::env::var("LARP_PROBE_OPENING_PLANE").is_ok_and(|v| matches!(v.trim(), "0" | "off"));
         if on {
@@ -47,18 +52,18 @@ pub(super) fn opening_plane() -> bool {
 /// With the opening plane: the log says, every 64 traces where the openings changed, each opening's points tested
 /// and shut and the share it keeps (`LARP_PROBE_OPENING_LOG=1`, off).
 pub(super) fn opening_plane_log() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+    static ON: PerLight<bool> = PerLight::new();
     *ON.get_or_init(|| opening_plane() && std::env::var("LARP_PROBE_OPENING_LOG").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Whether the room's openings are wanted by the probes (`crate::portals` reads them then).
 pub(crate) fn openings_on() -> bool {
-    openings() && fast() && trace()
+    openings_read() && fast() && trace()
 }
 
 /// The share of the probes' light a reflection miss inside takes (part of the lighting set).
 pub(super) fn refl_share() -> f32 {
-    static SHARE: OnceLock<f32> = OnceLock::new();
+    static SHARE: PerLight<f32> = PerLight::new();
     *SHARE.get_or_init(|| {
         switch("refl fill", "0.5").and_then(|v| v.trim().parse::<f32>().ok()).filter(|s| s.is_finite() && *s > 0.0).map_or(0.0, |s| s.min(1.0))
     })
@@ -74,10 +79,36 @@ pub(super) fn occ_wanted() -> bool {
     sky_term() || openings()
 }
 
+/// Whether the ways of a probe inside whose own place in the grid is solid start in the air before it
+/// (`LARP_PROBE_OCC_START=0` leaves it out): the shader's `occ_start`, a `#define` of the pass's text.
+pub(super) fn occ_start() -> bool {
+    static ON: PerLight<bool> = PerLight::new();
+    *ON.get_or_init(|| {
+        let on = openings() && !std::env::var("LARP_PROBE_OCC_START").is_ok_and(|v| v.trim() == "0");
+        if on {
+            tracing::info!("screen probes: a surface inside whose own cell of the grid is solid looks for the openings from the air before it (LARP_PROBE_OCC_START=0 leaves it out)");
+        }
+        on
+    })
+}
+
+/// Whether what is too thin to stop the light marks no cell of the occupancy grid in a room (`LARP_PROBE_OCC_THIN=0` leaves
+/// it out): the shader's `thin_at`, a `#define` of the pass's text.
+pub(super) fn occ_thin() -> bool {
+    static ON: PerLight<bool> = PerLight::new();
+    *ON.get_or_init(|| {
+        let on = occ_wanted() && !std::env::var("LARP_PROBE_OCC_THIN").is_ok_and(|v| v.trim() == "0");
+        if on {
+            tracing::info!("screen probes: thin things in a room (a fan's bars, a stud) mark no cell of the occupancy grid (LARP_PROBE_OCC_THIN=0: they do)");
+        }
+        on
+    })
+}
+
 /// Whether a probe's ray outside passes the solid cells that hold only the surface it starts on
 /// (`LARP_PROBE_OCC_OWN=0` leaves it out): the shader's `occ_own`, a `#define` of the pass's text.
 pub(super) fn occ_own() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+    static ON: PerLight<bool> = PerLight::new();
     *ON.get_or_init(|| {
         let on = sky_term() && !std::env::var("LARP_PROBE_OCC_OWN").is_ok_and(|v| v.trim() == "0");
         if on {
@@ -90,7 +121,7 @@ pub(super) fn occ_own() -> bool {
 /// Whether figures and vehicles mark no cell of the occupancy grid (`LARP_PROBE_OCC_BODIES=1`: they do): the shader's
 /// `body_at`, a `#define` of the pass's text.
 pub(super) fn occ_no_bodies() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+    static ON: PerLight<bool> = PerLight::new();
     *ON.get_or_init(|| {
         let on = occ_wanted() && !std::env::var("LARP_PROBE_OCC_BODIES").is_ok_and(|v| v.trim() == "1");
         if on {
@@ -112,6 +143,24 @@ const PORTALS_MOST: usize = 256;
 const PLANE_LOG_BYTES: u64 = PORTALS_MOST as u64 * 4;
 fn occ_bytes() -> u64 {
     OCC_BYTES + if opening_plane_log() { PLANE_LOG_BYTES } else { 0 }
+}
+
+/// The occupancy grid, one for both lights: it holds the places of surfaces, no light, so a switch finds it filled. Made
+/// for the larger use of the two.
+pub(super) fn occ_grid(device: &ID3D12Device) -> windows::core::Result<(ID3D12Resource, u64)> {
+    static GRID: Mutex<Option<(ID3D12Resource, u64)>> = Mutex::new(None);
+    let mut grid = GRID.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(have) = grid.as_ref() {
+        return Ok(have.clone());
+    }
+    let bytes = crate::lighting::Light::ALL.map(|l| {
+        let _light = crate::lighting::hold_to(l);
+        occ_bytes()
+    });
+    let bytes = bytes[0].max(bytes[1]);
+    let made = (buffer(device, bytes)?, bytes);
+    *grid = Some(made.clone());
+    Ok(made)
 }
 const PORTALS_RADIUS: f32 = 40.0;
 
@@ -148,7 +197,7 @@ pub(super) fn warm(device: &ID3D12Device, pass: &Pass) {
 }
 
 fn pipes(device: &ID3D12Device, pass: &Pass) -> Option<&'static Pipes> {
-    static PIPES: OnceLock<Option<Pipes>> = OnceLock::new();
+    static PIPES: PerLight<Option<Pipes>> = PerLight::new();
     PIPES
         .get_or_init(|| {
             let made = || -> windows::core::Result<Pipes> {
@@ -161,7 +210,7 @@ fn pipes(device: &ID3D12Device, pass: &Pass) -> Option<&'static Pipes> {
                     occ_carve: make(1)?,
                     occ_solid: make(2)?,
                     reflect: make(3)?,
-                    occ: buffer(device, occ_bytes())?,
+                    occ: occ_grid(device)?.0,
                     plane_log: if opening_plane_log() { Some(readback(device, PLANE_LOG_BYTES)?) } else { None },
                 })
             };
@@ -252,7 +301,7 @@ pub(super) fn frame(
     if !occ_wanted() {
         return Frame { constants, occ: None, records: Vec::new() };
     }
-    let mut flags = if sky_term() { G4_SKY } else { 0 } | if openings() { G4_OPENINGS } else { 0 };
+    let mut flags = if sky_term() { G4_SKY } else { 0 } | if openings_read() { G4_OPENINGS } else { 0 };
     if cube {
         flags |= G4_CUBE;
     }
@@ -265,7 +314,7 @@ pub(super) fn frame(
     }
     let mut count = 0u32;
     let mut kept = Vec::new();
-    if openings() {
+    if openings_read() {
         let records = crate::portals::records_near_camera(at, PORTALS_RADIUS, PORTALS_MOST);
         let bytes = (records.len() * crate::portals::RECORD_BYTES) as u64;
         if bytes > 0
@@ -420,6 +469,7 @@ pub(super) fn depth_noted() -> Option<Arc<crate::resource::HostTexture>> {
 /// the reflections' fill: behind the title's ray misses and their scaling (`crate::ambient`), over the reflections'
 /// image `target` (the title's, in the unordered access layout).
 pub(crate) fn reflections_filled(list: &HostList, state: &mut crate::draw::State, target: &Arc<crate::resource::HostTexture>) {
+    let _light = crate::lighting::hold();
     let share = refl_share();
     if share <= 0.0 || !fast() || !trace() {
         return;
@@ -498,7 +548,6 @@ pub(crate) fn reflections_filled(list: &HostList, state: &mut crate::draw::State
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::core::s;
 
     /// The occupancy grid's slot of a world cell (the shader's `occ_at`, inside the window).
@@ -619,9 +668,7 @@ mod tests {
     unsafe fn dispatch(code: &[u8], grid: &[u32], portals: &[[f32; 16]], probe: [f32; 3]) -> Vec<(f32, u32, u32)> {
         // SAFETY: as the caller's.
         unsafe {
-            let mut device: Option<ID3D12Device> = None;
-            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).expect("a device");
-            let device = device.expect("a device");
+            let device = super::super::worldcache::tests::Card::fast();
             let params = [
                 crate::host::root_param_constants(1, G4_CONSTANTS),
                 root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 8),

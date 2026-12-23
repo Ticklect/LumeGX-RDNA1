@@ -4,7 +4,9 @@
 //! over the probes on screen. By night most of a street's indirect light comes that way, so it was wrong by up to 2 EV
 //! with the way the camera looked, had no colour, and was nothing where the lamps' list was not found. Here the light of
 //! the street's surfaces is kept by where they are (`screenprobes_street.hlsli`), and a probe takes the level at its own
-//! place. By daylight nothing is kept and nothing changes.
+//! place, or that of the light kept by place where it is the brighter ([`super::kept`], which knows the direction but looks
+//! no farther than 16 m: from beyond that comes most of the light of a front across a wide street). By daylight nothing is
+//! kept and nothing changes.
 
 use super::*;
 
@@ -19,9 +21,9 @@ fn asked(value: Option<&str>) -> bool {
 }
 
 pub(super) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+    static ON: PerLight<bool> = PerLight::new();
     *ON.get_or_init(|| {
-        let on = light_set() && asked(std::env::var("LARP_PROBE_STREET_LIGHT").ok().as_deref());
+        let on = light_set() && kept::on() && asked(std::env::var("LARP_PROBE_STREET_LIGHT").ok().as_deref());
         if on {
             tracing::info!("screen probes: the street's light by night from its surfaces by place, not from the view (LARP_PROBE_STREET_LIGHT=0 leaves it out)");
         }

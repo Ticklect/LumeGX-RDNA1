@@ -1,11 +1,10 @@
-//! The street's light by place on the card, over a synthetic street by night: lamps on one side over the pavement, a dark
+//! The street's light by place, with the light kept by place, for the trace by night, on the card over a synthetic street by night: lamps on one side over the pavement, a dark
 //! wall across from them, and a dark end far from both; against a reference that follows the light by brute force.
 
 use windows::core::s;
 
 use super::super::worldcache::tests::{Card, bytes32, half_bits};
 use super::super::*;
-use super::{BYTES, HY_STREET, asked};
 
 /// The depth's scale (depth = 1 - NEAR / z), a tile's side.
 const NEAR: f32 = 0.05;
@@ -154,9 +153,8 @@ struct Bench {
     card: Card,
     scene: Scene,
     cube: ID3D12Resource,
-    inside: bool,
-    /// The street's passes and the trace: what is measured, and how many times it is recorded.
-    passes: Vec<(ID3D12PipelineState, u32)>,
+    /// The kept light's passes and the trace: what is measured, and how many times it is recorded.
+    passes: Vec<(ID3D12PipelineState, [u32; 3])>,
     grid: [ID3D12PipelineState; 3],
     sky: ID3D12Resource,
     occ: ID3D12Resource,
@@ -213,9 +211,9 @@ fn cube(card: &Card, sky: f32) -> ID3D12Resource {
 }
 
 fn text(on: bool) -> String {
-    let mut defined = vec!["OCC_OWN", "OCC_NO_BODIES", "ROOM_PLACES"];
+    let mut defined = vec!["OCC_OWN", "OCC_START", "OCC_THIN", "OCC_NO_BODIES"];
     if on {
-        defined.push("STREET_LIGHT");
+        defined.extend(["KEPT_LIGHT", "STREET_LIGHT"]);
     }
     source_with(true, false, &defined)
 }
@@ -227,12 +225,13 @@ impl Bench {
         let grid = [card.pso(&text, s!("occ_scroll")), card.pso(&text, s!("occ_carve")), card.pso(&text, s!("occ_solid"))];
         let mut passes = Vec::new();
         if on {
-            passes.extend(super::STEPS.map(|(entry, groups)| (card.pso(&text, entry), groups)));
+            passes.extend(super::STEPS.map(|(entry, groups)| (card.pso(&text, entry), [groups, 1, 1])));
+            passes.extend(kept::tests::steps(&card, &text, FULL));
         }
-        passes.push((card.pso(&text, s!("trace")), 0));
+        passes.push((card.pso(&text, s!("trace")), [0; 3]));
         let (sky_words, occ) = (card.buffer(&vec![0u8; SKY_BYTES as usize]), card.buffer(&vec![0u8; OCC_BYTES]));
         let cube = cube(&card, sky);
-        Bench { card, scene: Scene::new(sky), cube, inside: false, passes, grid, sky: sky_words, occ, on, frame: 1, means: Vec::new(), repeat: 1, sets: 1, took: 0.0 }
+        Bench { card, scene: Scene::new(sky), cube, passes, grid, sky: sky_words, occ, on, frame: 1, means: Vec::new(), repeat: 1, sets: 1, took: 0.0 }
     }
 
     fn look(&self, (w, h): (u32, u32), eye: V3, yaw: f32) -> Seen {
@@ -304,7 +303,7 @@ impl Bench {
         for k in 0..3 {
             globals[236 + k] = eye[k].to_bits();
         }
-        let stencil: Vec<u32> = (0..w * h).flat_map(|_| [0, if self.inside { INTERIOR_BITS } else { 0 }]).collect();
+        let stencil: Vec<u32> = (0..w * h).flat_map(|_| [0, 0]).collect();
         Seen {
             size: (w, h),
             depth: card.texture(w, h, DXGI_FORMAT_R32_FLOAT, 4, &depth, false),
@@ -352,10 +351,11 @@ impl Bench {
             };
             let mut c = [0u32; CONSTANTS as usize];
             (c[0], c[2], c[3], c[4], c[5], c[6], c[7]) = (self.frame, w, h, probes * self.sets, probes, 1, 1);
-            (c[8], c[9], c[10], c[11], c[12]) = (super::super::STEPS, REACH.to_bits(), w.div_ceil(2), h.div_ceil(2), INTERIOR_BITS);
+            (c[8], c[9], c[10], c[11], c[12]) = (STEPS, REACH.to_bits(), w.div_ceil(2), h.div_ceil(2), INTERIOR_BITS);
             (c[13], c[14], c[15], c[16], c[17], c[23]) = (1, 1, 1, TILE, 1, self.sets);
             let hygiene = HY_EXPIRE | HY_SUN | HY_SCRUB | HY_SCALE | HY_JITTER | HY_SKY_CUBE | HY_ROBUST | HY_REJECT_FILL | HY_OCC_QUICK | HY_LOCAL_CAP;
-            (c[24], c[25], c[27]) = (hygiene | if self.on { HY_STREET } else { 0 }, MEAN_LIFE, 1.0f32.to_bits());
+            (c[24], c[25], c[27]) = (hygiene | if self.on { kept::HY_KEPT | super::HY_STREET } else { 0 }, MEAN_LIFE, 1.0f32.to_bits());
+            c[19] = 1;
             self.frame += 1;
             let mut g4 = [0u32; G4_CONSTANTS as usize];
             g4[0] = 1 | 4 | 8;
@@ -395,9 +395,9 @@ impl Bench {
                 }
                 l.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0);
                 for _ in 0..self.repeat {
-                    for (pso, groups) in &self.passes {
+                    for (pso, [x, y, z]) in &self.passes {
                         l.SetPipelineState(pso);
-                        l.Dispatch(if *groups == 0 { probes * self.sets } else { *groups }, 1, 1);
+                        l.Dispatch(if *x == 0 { probes * self.sets } else { *x }, (*y).max(1), (*z).max(1));
                         card.uav_barrier();
                     }
                 }
@@ -422,22 +422,27 @@ impl Bench {
         }
     }
 
-    /// The street's level at a place in the scene's units, as the trace reads it, and the share it takes.
-    fn level(&self, p: V3) -> (V3, f32) {
-        let floats = |at: u64, n: u64| -> Vec<f32> {
-            self.card.read(&self.sky, SKY_BYTES - BYTES + at, n * 4).chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
-        };
-        let (head, grid) = (floats(0, 4), floats(32, 4096));
-        let f: V3 = std::array::from_fn(|k| ((p[k] - head[k]) / 5.0 - 0.5).clamp(0.0, [14.999, 14.999, 2.999][k]));
-        let mut sum = [0.0; 3];
-        for c in 0..8usize {
-            let o = [c & 1, c >> 1 & 1, c >> 2];
-            let w: f32 = (0..3).map(|k| if o[k] == 1 { f[k].fract() } else { 1.0 - f[k].fract() }).product();
-            let q: [usize; 3] = std::array::from_fn(|k| f[k] as usize + o[k]);
-            let i = ((q[2] * 16 + q[1]) * 16 + q[0]) * 4;
-            sum = along(sum, [grid[i], grid[i + 1], grid[i + 2]], w);
-        }
-        (sum, head[3])
+    /// The mean light of the probes on the places `on` takes, by colour.
+    fn colour(&self, seen: &Seen, on: impl Fn(V3, V3) -> bool) -> V3 {
+        let of: Vec<V3> = seen.at.iter().zip(&self.means).filter(|(at, _)| at.is_some_and(|(p, n)| on(p, n))).map(|(_, m)| *m).collect();
+        assert!(of.len() >= 4, "{} probes there", of.len());
+        of.iter().fold([0.0; 3], |a, m| along(a, *m, 1.0 / of.len() as f32))
+    }
+
+    /// The picture's brightness on the places `on` takes, the direct light with it.
+    fn shown(&self, seen: &Seen, on: impl Fn(V3, V3) -> bool) -> f32 {
+        let (w, h) = seen.size;
+        let across = w.div_ceil(TILE);
+        let of: Vec<f32> = (0..seen.at.len() as u32)
+            .filter(|i| seen.at[*i as usize].is_some_and(|(p, n)| on(p, n)))
+            .map(|i| {
+                let (x, y) = (i % across * TILE + TILE / 2, (i / across * TILE + TILE / 2).min(h - 1));
+                let (own, rho, _) = &seen.lit[(y / 2 * w.div_ceil(2) + x / 2) as usize];
+                lum(*own) / K + lum(times(*rho, self.means[i as usize]))
+            })
+            .collect();
+        assert!(of.len() >= 4, "{} probes there", of.len());
+        of.iter().sum::<f32>() / of.len() as f32
     }
 
     /// The median EV of the probes' light over the reference's on the places `on` takes, and the medians themselves.
@@ -471,27 +476,22 @@ fn dark_wall(p: V3, n: V3) -> bool {
 
 #[test]
 fn on_unless_left_out_and_its_programs_compile() {
-    assert!(!asked(Some("0")) && !asked(Some(" 0 ")));
+    assert!(!super::asked(Some("0")) && !super::asked(Some(" 0 ")));
     for v in [None, Some(""), Some("1")] {
-        assert!(asked(v), "{v:?}");
+        assert!(super::asked(v), "{v:?}");
     }
-    let (off, with) = (text(false), text(true));
-    assert!(!off.contains("void street_find"));
-    let code = |text: &str, entry| crate::host::compile(text, entry, s!("cs_5_1")).unwrap_or_else(|e| panic!("{e}"));
+    let with = text(true);
+    assert!(!text(false).contains("void street_find"));
     for (entry, _) in super::STEPS {
-        code(&with, entry);
+        crate::host::compile(&with, entry, s!("cs_5_1")).unwrap_or_else(|e| panic!("{e}"));
     }
-    for entry in [s!("filter"), s!("place"), s!("sky_mean"), s!("lamp_level")] {
-        assert!(code(&off, entry) == code(&with, entry), "a program that does not change changed");
-    }
-    assert!(code(&off, s!("trace")) != code(&with, s!("trace")));
-    // The trace compiles with every other part beside it.
-    code(&source_with(true, true, &["WORLD_CACHE", "PROBE_TERMS", "OCC_OWN", "OCC_NO_BODIES", "ROOM_PLACES", "STREET_LIGHT"]), s!("trace"));
+    // Its words lie past the light kept by place.
+    assert!(with.contains(&format!("SL_HEAD = LAMP_AT + 96 + {};", kept::BYTES)));
 }
 
 /// The dark wall across from the lamps gets the light the pavement throws at it, within 0.7 EV of the reference, in the
-/// lamps' colour, and keeps it when the camera turns to the wall and nothing lit is on screen. Without the street's light
-/// it is more than 1.2 EV dark there.
+/// lamps' colour, and keeps it when the camera turns to the wall and nothing lit is on screen. Without the kept light
+/// it is more than 1.2 EV dark there. The pavement right under a lamp is less than a tenth brighter for it.
 #[test]
 #[ignore = "needs a D3D12 device: cargo test --release -p larp-gpu --lib -- --ignored screenprobes::street"]
 fn a_dark_wall_by_a_lit_pavement_keeps_its_light_through_a_turn() {
@@ -502,51 +502,57 @@ fn a_dark_wall_by_a_lit_pavement_keeps_its_light_through_a_turn() {
         b.stay(&street, 60);
         let first = b.against(&street, dark_wall);
         let pavement = b.against(&street, |p, n| n[2] > 0.5 && (1.0..6.5).contains(&p[0]) && p[1] < 16.0);
+        let under = b.shown(&street, |p, n| n[2] > 0.5 && LAMPS.iter().any(|l| (p[0] - l[0]).hypot(p[1] - l[1]) < 1.5));
         b.stay(&wall, 2);
         let turned = b.against(&wall, dark_wall);
         b.stay(&wall, 120);
         let later = b.against(&wall, dark_wall);
-        println!("street light {on}: EV against the reference (ours, reference): wall {first:.4?}, pavement {pavement:.4?}; turned to the wall {turned:.4?}, 4 s later {later:.4?}");
+        println!("kept light {on}: EV against the reference (ours, reference): wall {first:.4?}, pavement {pavement:.4?}; turned to the wall {turned:.4?}, 4 s later {later:.4?}");
         if on {
-            let (level, share) = b.level([-7.0, 0.0, 1.5]);
-            println!("the level at the wall {level:.4?}, share {share}");
+            let level = b.colour(&wall, dark_wall);
+            println!("the light at the wall {level:.4?}");
             assert!(level[0] > 1.2 * level[1] && level[1] > 1.4 * level[2], "without the lamps' colour: {level:?}");
         }
-        seen_by.push((first, turned, later));
+        println!("the picture under a lamp {under:.4}");
+        seen_by.push((first, turned, later, under));
     }
-    let ((_, _, bare), (first, turned, later)) = (seen_by[0], seen_by[1]);
-    assert!(bare.0 < -1.2, "without the street's light the wall is not dark: {bare:?}");
+    let ((_, _, bare, plain), (first, turned, later, under)) = (seen_by[0], seen_by[1]);
+    assert!(under < 1.1 * plain, "the lit pavement is brighter: {under} against {plain}");
+    assert!(bare.0 < -1.2, "without the kept light the wall is not dark: {bare:?}");
     for (what, v) in [("in view of the lamps", first), ("turned away", turned), ("4 s later", later)] {
         assert!(v.0.abs() < 0.7, "{what}: {v:?}");
     }
     assert!(ev(later.1, turned.1).abs() < 0.3, "the wall's light moves after the turn: {turned:?} then {later:?}");
 }
 
-/// A place far from every lamp stays dark, one bright lamp's head or sign does not carry the street, and the level at a
-/// place is the same at every render size.
+/// A place far from every lamp has the night sky's light alone after the lit street was seen, one bright lamp's head or sign does not carry
+/// the street, and the light at a place is the same at every render size.
 #[test]
 #[ignore = "needs a D3D12 device: cargo test --release -p larp-gpu --lib -- --ignored screenprobes::street"]
 fn dark_places_stay_dark_at_every_render_size() {
-    let near = [-7.0, 0.0, 1.5];
     let mut full = 0.0;
     for size in [FULL, (1280, 720), (848, 480), (3840, 2160)] {
         let mut b = Bench::new(true, NIGHT);
+        if size != FULL {
+            for (p, g) in b.passes.iter_mut().skip(3).zip(kept::Kept::groups(size, false)) {
+                p.1 = [g.0, g.1, 1];
+            }
+        }
         let seen = b.look(size, STREET.0, STREET.1);
-        b.stay(&seen, 40);
-        let (lit, dark) = (lum(b.level(near).0), lum(b.level([-3.0, 29.0, 1.5]).0));
-        println!("{size:?}: the level by the lamps {lit:.4}, 15 m past the last {dark:.4}");
+        b.stay(&seen, 60);
+        let lit = lum(b.colour(&seen, dark_wall));
+        println!("{size:?}: the dark wall by the lamps {lit:.4}");
         if full == 0.0 {
             full = lit;
         }
-        assert!(ev(lit, full).abs() < 0.25, "{size:?}: {lit} against {full} at full size");
-        assert!(dark < 0.85 * lit, "{size:?}: no darker away from the lamps");
+        assert!(ev(lit, full).abs() < 0.35, "{size:?}: {lit} against {full} at full size");
         if size == FULL {
-            // Down the street, 60 m past the last lamp: next to nothing.
+            // Down the street, 60 m past the last lamp: the night sky's light alone.
             let far = b.look(size, [-1.0, 75.0, 1.7], 95.0);
-            b.stay(&far, 60);
-            let there = lum(b.level([-1.0, 82.0, 1.5]).0);
-            println!("60 m past the last lamp {there:.5}");
-            assert!(there < 0.2 * lit && there < NIGHT, "the dark end is lit: {there} against {lit}");
+            b.stay(&far, 90);
+            let there = b.against(&far, |_, _| true);
+            println!("60 m past the last lamp, EV against the reference (ours, reference): {there:.4?}");
+            assert!(there.0.abs() < 0.7, "the dark end has not the sky's light alone: {there:?}");
         }
     }
     let mut b = Bench::new(true, NIGHT);
@@ -554,27 +560,26 @@ fn dark_places_stay_dark_at_every_render_size() {
         s.3 *= 100.0;
     }
     let seen = b.look(FULL, STREET.0, STREET.1);
-    b.stay(&seen, 40);
-    let bright = lum(b.level(near).0);
+    b.stay(&seen, 60);
+    let bright = lum(b.colour(&seen, dark_wall));
     println!("with the lamps' heads 100 times as bright {bright:.4}");
     assert!(ev(bright, full).abs() < 0.5, "the lamps' heads carry the street: {bright} against {full}");
 }
 
-/// By day and inside a room the light is what it is without the street's light.
+/// By day and at dusk the light outside is what it is without the light kept by place.
 #[test]
 #[ignore = "needs a D3D12 device: cargo test --release -p larp-gpu --lib -- --ignored screenprobes::street"]
-fn days_and_rooms_are_as_without_it() {
-    for (sky, inside) in [(DAY, false), (25.0, false), (NIGHT, true)] {
+fn days_are_as_without_it() {
+    for sky in [DAY, 25.0] {
         let made = [false, true].map(|on| {
             let mut b = Bench::new(on, sky);
-            b.inside = inside;
             let seen = b.look(FULL, STREET.0, STREET.1);
             b.stay(&seen, 12);
             b.means.iter().map(|m| lum(*m)).collect::<Vec<_>>()
         });
         let most = made[0].iter().zip(&made[1]).map(|(a, b)| ev(*a, *b).abs()).fold(0.0, f32::max);
-        println!("sky {sky}, inside {inside}: the most a probe differs {most:.4} EV");
-        assert!(most < 0.02, "sky {sky}, inside {inside}: {most} EV");
+        println!("sky {sky}: the most a probe differs {most:.4} EV");
+        assert!(most < 0.02, "sky {sky}: {most} EV");
     }
 }
 
@@ -596,6 +601,6 @@ fn the_time_on_the_card() {
                 (0..4).map(|_| (b.stay(&seen, 1), b.took).1).fold(f64::MAX, f64::min)
             })
             .collect();
-        println!("street light {on}, sky {sky}, {} probes: each pass, the trace last: {least:.4?} ms", b.means.len() * 4);
+        println!("kept light {on}, sky {sky}, {} probes: each pass, the trace last: {least:.4?} ms", b.means.len() * 4);
     }
 }

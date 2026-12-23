@@ -51,6 +51,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 use crate::descriptor::View;
 use crate::host::HostList;
+use crate::lighting::PerLight;
 use crate::object::This;
 use windows::core::Interface;
 
@@ -110,11 +111,12 @@ fn grid(probes: u64, width: u32, height: u32) -> Option<(u32, u32)> {
 
 mod carshade;
 mod histfill;
+mod kept;
 mod lampterm;
-mod room;
 mod score;
 mod simple;
 mod street;
+mod switch;
 mod terms;
 mod worldcache;
 pub(crate) use score::{
@@ -165,10 +167,10 @@ pub(crate) fn replaced(hash: &str) -> bool {
 pub(crate) fn watched(hash: &str) -> bool {
     fast()
         && trace()
-        && ((worldcache::on() && hash == ACTIVATE)
-            || (lamp_term() && hash == LAMPS)
-            || ((loop_share() > 0.0 || sky::refl_share() > 0.0 || lamp_term() || simple::on()) && (hash == GATHER || resolves(hash)))
-            || ((sky_cube() || sky::wants_cube()) && hash == RAY_MISS)
+        && ((hash == ACTIVATE && worldcache::on())
+            || (hash == LAMPS && lamp_term())
+            || ((hash == GATHER || resolves(hash)) && (loop_share() > 0.0 || sky::refl_share() > 0.0 || lamp_term() || simple::on()))
+            || (hash == RAY_MISS && (sky_cube() || sky::wants_cube()))
             || lampterm::watched(hash)
             || worldcache::watched(hash))
 }
@@ -364,7 +366,7 @@ static LAMPS_SEEN: Mutex<Option<(Words, Words, u32, u64)>> = Mutex::new(None);
 /// the set's lamps' level: a ray of a probe inside a room that reaches nothing on screen takes the level the
 /// room's bounce of the title's lamps reaches (`screenprobes_lamps.hlsli`). With `LARP_LIGHT_SET`, else off.
 pub(crate) fn lamp_term() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+    static ON: PerLight<bool> = PerLight::new();
     *ON.get_or_init(|| switch("lamps' level", "1").is_some_and(|v| v.trim() == "1"))
 }
 
@@ -500,6 +502,7 @@ fn traced(views: &Views, probes: u64, flags: &Words, means: &Words) -> Result<Tr
 /// tables: writes what it would have written and answers true, or answers
 /// false and the title's program runs.
 pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, hash: &str, views: &Views) -> bool {
+    let _light = crate::lighting::hold();
     let plan = match plan(hash, views) {
         Ok(plan) => plan,
         Err(why) => {
@@ -563,12 +566,12 @@ struct Pass {
     /// The light store's room mean, fill, the log's zeroing and the adaptive emitters, made with
     /// `LARP_PROBE_WORLD_CACHE` on ([`worldcache`]).
     cache: Option<[ID3D12PipelineState; 4]>,
-    /// The places the room's level is made from, with `LARP_PROBE_ROOM_PLACES` ([`room`]).
-    places: Option<room::Places>,
-    /// The vehicles' shade on the ground, with `LARP_PROBE_CAR_SHADE` ([`carshade`]).
-    cars: Option<ID3D12PipelineState>,
+    /// The light kept by its place in the world ([`kept`]).
+    kept: Option<kept::Kept>,
     /// The street's light by place, with `LARP_PROBE_STREET_LIGHT` ([`street`]).
     street: Option<street::Street>,
+    /// The vehicles' shade on the ground, with `LARP_PROBE_CAR_SHADE` ([`carshade`]).
+    cars: Option<ID3D12PipelineState>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -618,7 +621,7 @@ const G4_CONSTANTS: u32 = 10;
 /// The sky's and the room's means (256 bytes), then 64 x 64 texels of 16 bytes no longer read (kept so the offsets stay).
 /// Then the lamps' level and the openings' share of it (`screenprobes_lamps.hlsli`, 80 bytes), then the street's light
 /// by place ([`street`]).
-const SKY_BYTES: u64 = 256 + 64 * 64 * 16 + 96 + street::BYTES;
+const SKY_BYTES: u64 = 256 + 64 * 64 * 16 + 96 + kept::BYTES + street::BYTES;
 const CONSTANTS: u32 = 28;
 /// The hygiene bits of the trace's constant 24 (the shader's `HY_*`).
 const HY_RESET: u32 = 1;
@@ -628,9 +631,9 @@ const SOURCE: &str = include_str!("screenprobes.hlsl");
 /// is given no files), the set's opening plane and its log turned on in the text where their switches are, and the
 /// definitions of the parts that are on in front: each a text of its own, so our passes' cache keeps another entry for it.
 fn source() -> &'static str {
-    static S: OnceLock<String> = OnceLock::new();
+    static S: PerLight<String> = PerLight::new();
     S.get_or_init(|| {
-        let defined: Vec<&str> = [(worldcache::switched(), "WORLD_CACHE"), (terms::on(), "PROBE_TERMS"), (sky::occ_own(), "OCC_OWN"), (sky::occ_no_bodies(), "OCC_NO_BODIES"), (room::on(), "ROOM_PLACES"), (street::on(), "STREET_LIGHT"), (carshade::on(), "CAR_SHADE")]
+        let defined: Vec<&str> = [(worldcache::switched(), "WORLD_CACHE"), (terms::on(), "PROBE_TERMS"), (sky::occ_own(), "OCC_OWN"), (sky::occ_start(), "OCC_START"), (sky::occ_thin(), "OCC_THIN"), (sky::occ_no_bodies(), "OCC_NO_BODIES"), (kept::on(), "KEPT_LIGHT"), (street::on(), "STREET_LIGHT"), (carshade::on(), "CAR_SHADE")]
             .into_iter()
             .filter_map(|(on, name)| on.then_some(name))
             .collect();
@@ -664,7 +667,8 @@ fn source_with(plane: bool, log: bool, defined: &[&str]) -> String {
     if plane && log {
         text = text.replace("static const bool OPEN_PLANE_LOG = false;", "static const bool OPEN_PLANE_LOG = true;");
     }
-    if defined.contains(&"WORLD_CACHE") {
+    // (With the light kept by place the store is the emitters' alone.)
+    if defined.contains(&"WORLD_CACHE") && !defined.contains(&"KEPT_LIGHT") {
         text = worldcache::trace_part(&text);
     }
     if defined.contains(&"PROBE_TERMS") {
@@ -681,8 +685,8 @@ fn source_with(plane: bool, log: bool, defined: &[&str]) -> String {
     if defined.contains(&"WORLD_CACHE") {
         head.push_str(include_str!("screenprobes_cache.hlsli"));
     }
-    if defined.contains(&"ROOM_PLACES") {
-        head.push_str(include_str!("screenprobes_room.hlsli"));
+    if defined.contains(&"KEPT_LIGHT") {
+        kept::with(&mut head);
     }
     if defined.contains(&"STREET_LIGHT") {
         head.push_str(include_str!("screenprobes_street.hlsli"));
@@ -700,7 +704,7 @@ static EXITS: Mutex<Option<(u32, u32, u64)>> = Mutex::new(None);
 /// through it, as with ray tracing, where otherwise the misses' reflection is scaled down and held
 /// everywhere. Made with the probes' trace, from the same depth, stencil and camera.
 pub(crate) fn miss_exits() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+    static ON: PerLight<bool> = PerLight::new();
     *ON.get_or_init(|| switch("reflections through openings", "1").is_some_and(|v| v.trim() == "1"))
 }
 
@@ -708,6 +712,7 @@ pub(crate) fn miss_exits() -> bool {
 /// at times, and a mask a frame old serves): the buffer (a word a cell, rows of `.1`), and the cells
 /// across and down. What it found is said once, and once more if none is found for long.
 pub(crate) fn exits() -> Option<(&'static ID3D12Resource, u32, u32)> {
+    let _light = crate::lighting::hold();
     if !miss_exits() {
         return None;
     }
@@ -750,7 +755,7 @@ fn exit_cap() -> bool {
 /// ratio, the reprojection, the loop's break (share 1), the rays drawn within their texels and the easings by
 /// time ([`frame_steps`]).
 fn hygiene() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+    static ON: PerLight<bool> = PerLight::new();
     *ON.get_or_init(|| switch("hygiene", "1").is_some_and(|v| v.trim() == "1"))
 }
 
@@ -760,14 +765,10 @@ fn hygiene() -> bool {
 /// exit rules, the ceiling and firefly clamp, the quick occupancy carve, the local hold, the lamps' level held steady
 /// and capped against single probes, and the reflections through openings.
 fn light_set() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+    static ON: PerLight<bool> = PerLight::new();
     *ON.get_or_init(|| {
         // Not with the simple light, which takes the place of all of it.
-        let on = !simple::on() && std::env::var("LARP_LIGHT_SET").map_or(true, |v| !matches!(v.trim(), "0" | "off"));
-        if on {
-            tracing::info!("screen probes: the lighting set is on (LARP_LIGHT_SET)");
-        }
-        on
+        !simple::on() && std::env::var("LARP_LIGHT_SET").map_or(true, |v| !matches!(v.trim(), "0" | "off"))
     })
 }
 
@@ -785,7 +786,7 @@ fn hygiene_part(_part: &str) -> bool {
 /// (part of the lighting set): the next trace reads no kept colour, and the sky's, the room's and the
 /// outdoor surfaces' kept means are dropped. Otherwise the first frames after a cut are lit by the view before it.
 fn cut_reset() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+    static ON: PerLight<bool> = PerLight::new();
     *ON.get_or_init(|| hygiene_part("cut reset"))
 }
 
@@ -793,7 +794,7 @@ fn cut_reset() -> bool {
 /// being refreshed before it is dropped ([`MEAN_LIFE`] with the hygiene; without it 0, kept for ever while nothing
 /// of its kind is in view, as a day sky was held at night).
 fn mean_expire() -> u32 {
-    static FRAMES: OnceLock<u32> = OnceLock::new();
+    static FRAMES: PerLight<u32> = PerLight::new();
     *FRAMES.get_or_init(|| if hygiene() { MEAN_LIFE } else { 0 })
 }
 /// Whether the pass's easings and the kept means' ages go by the time between traces, not by the trace
@@ -801,7 +802,7 @@ fn mean_expire() -> u32 {
 /// frames at 30 a second (between a quarter and 8), so at 8 frames a second a kept mean follows a change as fast in
 /// seconds as at 30, and a mean's life ([`MEAN_LIFE`]) is five seconds at any rate. Otherwise 0: a step a trace.
 fn frame_steps() -> f32 {
-    static ON: OnceLock<bool> = OnceLock::new();
+    static ON: PerLight<bool> = PerLight::new();
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     if !*ON.get_or_init(|| hygiene_part("time steps")) {
         return 0.0;
@@ -819,7 +820,7 @@ const HY_EXPIRE: u32 = 2;
 /// level is (part of the lighting set): in the kept mean and where a ray reads the sky on screen. Otherwise a
 /// texel looking at the sun took the sun's disc, and the mean carried it.
 fn sun_clamp() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+    static ON: PerLight<bool> = PerLight::new();
     *ON.get_or_init(|| hygiene_part("sun clamp"))
 }
 const HY_SUN: u32 = 4;
@@ -828,7 +829,7 @@ const HY_SUN: u32 = 4;
 /// is written for the title's filters and resolve (part of the lighting set). One NaN or infinity spreads
 /// through a probe's cap and mean, and through the resolve's history.
 fn scrub() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+    static ON: PerLight<bool> = PerLight::new();
     *ON.get_or_init(|| hygiene_part("scrub"))
 }
 const HY_SCRUB: u32 = 8;
@@ -839,7 +840,7 @@ const HY_SCRUB: u32 = 8;
 /// a frame, which the title's resolve then keeps for some 16 frames. On, a ratio past 8 EV or not finite is a
 /// unit read wrong, and the kept colour is not read that frame.
 fn true_scale() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+    static ON: PerLight<bool> = PerLight::new();
     *ON.get_or_init(|| hygiene_part("true scale"))
 }
 const HY_SCALE: u32 = 16;
@@ -848,10 +849,11 @@ const HY_SCALE: u32 = 16;
 /// (part of the lighting set): reprojected with last frame's camera (its basis, its world position from
 /// the title's frame constants) and checked against last frame's depth within 5%; a surface last frame did not
 /// show there counts as reaching nothing. Off, hits, exits through openings and the sky on screen read last
-/// frame's colour at this frame's pixel, and a moving camera fetched another surface's light.
+/// frame's colour at this frame's pixel, and a moving camera fetched another surface's light. The simple light keeps
+/// the picture's light by place the same way.
 fn reproject() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| hygiene_part("reproject"))
+    static ON: PerLight<bool> = PerLight::new();
+    *ON.get_or_init(|| simple::on() || hygiene_part("reproject"))
 }
 const HY_REPROJECT: u32 = 32;
 const HY_EYE: u32 = 64;
@@ -865,7 +867,7 @@ const HY_EYE: u32 = 64;
 /// the pixel the ray reached) x the resolved diffuse light (last frame's, where that surface was), never below
 /// zero: what is left is the direct light, the sky and the emissive surfaces.
 fn loop_share() -> f32 {
-    static SHARE: OnceLock<f32> = OnceLock::new();
+    static SHARE: PerLight<f32> = PerLight::new();
     *SHARE.get_or_init(|| {
         match switch("loop break", "0.75").and_then(|v| v.trim().parse::<f32>().ok()) {
             Some(s) if s.is_finite() && s > 0.0 => s.min(1.0),
@@ -881,7 +883,7 @@ const HY_LOOP: u32 = 128;
 /// its solid angle. Off, the 64 directions of a probe are the same every frame, and the resolve has nothing to
 /// average: the grain stays fixed in place.
 fn jitter() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+    static ON: PerLight<bool> = PerLight::new();
     *ON.get_or_init(|| hygiene_part("jitter"))
 }
 const HY_JITTER: u32 = 256;
@@ -892,7 +894,7 @@ const HY_JITTER: u32 = 256;
 /// Otherwise those rays take no light, and outdoor probes go dark. The cube is the one the title's ray misses
 /// bind (sky plus distant ground), at the title's own scale of 8 to the scene's units.
 fn sky_cube() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+    static ON: PerLight<bool> = PerLight::new();
     *ON.get_or_init(|| switch("sky cube", "1").is_some_and(|v| v.trim() == "1"))
 }
 const HY_SKY_CUBE: u32 = 512;
@@ -929,7 +931,7 @@ fn filter_room(have: u64, probes: u64) -> Option<u64> {
 /// (part of the lighting set): a surface the player's figure covered last frame no
 /// longer reads as a hole in the room's light.
 fn reject_fill() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+    static ON: PerLight<bool> = PerLight::new();
     *ON.get_or_init(|| switch("reject fill", "1").is_some_and(|v| v.trim() == "1"))
 }
 const HY_REJECT_FILL: u32 = 1 << 12;
@@ -941,7 +943,7 @@ const HY_REJECT_FILL: u32 = 1 << 12;
 /// own camera; the sun is held under the sky cube's level where no sky mean is kept; a gap of more than half a second
 /// between traces (a loading screen) is taken as a cut; openings of rooms left are let go ([`crate::portals`]).
 pub(crate) fn robust() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+    static ON: PerLight<bool> = PerLight::new();
     *ON.get_or_init(|| switch("robust", "1").is_some_and(|v| v.trim() == "1"))
 }
 const HY_ROBUST: u32 = 1 << 13;
@@ -952,7 +954,7 @@ const HY_ROBUST: u32 = 1 << 13;
 /// (part of the lighting set). Otherwise the room's daylight followed what was on
 /// screen, and an opening was dropped for a probe whose ray that looked at it hit a surface. Its own fitted fill.
 fn open_solid() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+    static ON: PerLight<bool> = PerLight::new();
     *ON.get_or_init(|| switch("open solid", "1").is_some_and(|v| v.trim() == "1"))
 }
 const HY_OPEN_SOLID: u32 = 1 << 15;
@@ -964,7 +966,7 @@ const HY_HOLD: u32 = 1 << 14;
 /// opening. Otherwise a ray through a window at night that met a
 /// street lamp, a car's lights or a sign took its whole colour: white spots on the walls.
 fn ceiling() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+    static ON: PerLight<bool> = PerLight::new();
     *ON.get_or_init(|| switch("ceiling", "1").is_some_and(|v| v.trim() == "1"))
 }
 const HY_CEIL: u32 = 1 << 20;
@@ -973,7 +975,7 @@ const HY_CEIL: u32 = 1 << 20;
 /// (part of the lighting set): a lone bright texel
 /// is spread as a mild one, not as a speck.
 fn firefly() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+    static ON: PerLight<bool> = PerLight::new();
     *ON.get_or_init(|| switch("firefly", "1").is_some_and(|v| v.trim() == "1"))
 }
 const HY_FIREFLY: u32 = 1 << 21;
@@ -981,7 +983,7 @@ const HY_FIREFLY: u32 = 1 << 21;
 /// Whether the occupancy grid's carve takes a quarter of its pixels a frame, another quarter each frame, stepped a
 /// whole cell at a time and not writing a cell already empty (part of the lighting set). Otherwise every fourth pixel's ray each frame, at half a cell.
 fn occ_quick() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+    static ON: PerLight<bool> = PerLight::new();
     *ON.get_or_init(|| switch("occ quick", "1").is_some_and(|v| v.trim() == "1"))
 }
 const HY_OCC_QUICK: u32 = 1 << 22;
@@ -991,7 +993,7 @@ const HY_OCC_QUICK: u32 = 1 << 22;
 /// Otherwise a probe facing open air, with few hits, took a lamp's disc seen on screen whole: white spots that came
 /// and went on the surfaces near a bright lamp.
 fn local_cap() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+    static ON: PerLight<bool> = PerLight::new();
     *ON.get_or_init(|| switch("local cap", "1").is_some_and(|v| v.trim() == "1"))
 }
 const HY_LOCAL_CAP: u32 = 1 << 23;
@@ -1002,7 +1004,7 @@ const HY_LOCAL_CAP: u32 = 1 << 23;
 /// a larger one as before. Otherwise at night the whole indirect light stepped up and down by a few hundredths of an
 /// EV every frame, up to 0.2, as the probes near a lamp came into the sample and went out of it.
 fn steady_level() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+    static ON: PerLight<bool> = PerLight::new();
     *ON.get_or_init(|| light_set() && !std::env::var("LARP_PROBE_STEADY_LEVEL").is_ok_and(|v| v.trim() == "0"))
 }
 const HY_STEADY: u32 = 1 << 24;
@@ -1012,7 +1014,7 @@ const HY_STEADY: u32 = 1 << 24;
 /// carried the street's level up by as much as 9 EV in a frame as the camera turned, and with it the whole indirect
 /// light, the player's figure left dark behind it for a second.
 fn lamp_outlier() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+    static ON: PerLight<bool> = PerLight::new();
     *ON.get_or_init(|| light_set() && !std::env::var("LARP_PROBE_LAMP_OUTLIER").is_ok_and(|v| v.trim() == "0"))
 }
 const HY_LAMP_OUTLIER: u32 = 1 << 25;
@@ -1077,15 +1079,31 @@ pub(crate) fn warm(device: &ID3D12Device) -> bool {
     let made = pass(device);
     if let Some(pass) = made {
         sky::warm(device, pass);
-        simple::pipes(device, pass);
+        simple::pipe(device, pass);
     }
     made.is_some()
 }
 
+/// Makes everything `light` is drawn with (`crate::lighting`): whether it can be.
+pub(crate) fn make(light: crate::lighting::Light) -> bool {
+    if !lights() {
+        return false;
+    }
+    let Some(host) = crate::host::host() else { return false };
+    let _light = crate::lighting::hold_to(light);
+    let Some(pass) = pass(&host.device) else { return false };
+    sky::warm(&host.device, pass);
+    !simple::on() || simple::pipe(&host.device, pass).is_some()
+}
+
+/// The pass of the light held (`crate::lighting`).
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+    static PASS: PerLight<Option<Pass>> = PerLight::new();
     PASS.get_or_init(|| {
-        Pass::new(device)
+        crate::lighting::used();
+        // One root signature for both lights' passes: what they share is made with either's.
+        let root = PASS.any().and_then(Option::as_ref).map(|p| (p.root.clone(), p.root_bytes.clone()));
+        Pass::with(device, root)
             .map_err(|e| tracing::error!("screen probes: our pass could not be made ({e}); the title's filters run"))
             .ok()
     })
@@ -1130,7 +1148,13 @@ fn buffer(device: &ID3D12Device, bytes: u64) -> windows::core::Result<ID3D12Reso
 }
 
 impl Pass {
+    #[cfg(test)]
     fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
+        Pass::with(device, None)
+    }
+
+    /// With the root signature `root` and its description where there is one already.
+    fn with(device: &ID3D12Device, root: Option<(ID3D12RootSignature, Vec<u8>)>) -> windows::core::Result<Pass> {
         use windows::core::s;
         let range = |kind, register, count, at| D3D12_DESCRIPTOR_RANGE {
             RangeType: kind,
@@ -1199,12 +1223,16 @@ impl Pass {
         // the blob's bytes are used before it is dropped; plain creations
         // and queries.
         unsafe {
-            let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
-            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
-            let blob = blob.ok_or_else(windows::core::Error::empty)?;
-            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
-            let root_bytes = bytes.to_vec();
+            let (root, root_bytes) = if let Some(have) = root {
+                have
+            } else {
+                let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+                D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
+                let blob = blob.ok_or_else(windows::core::Error::empty)?;
+                let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+                let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+                (root, bytes.to_vec())
+            };
             let made = |code: &[u8]| crate::pipeline::ours_compute(device, &root, &root_bytes, code);
             let [fill, clear, lit, sky, place, trace, reflect, keep_view, lamp_level, filter] = [
                 made(&codes[0])?,
@@ -1229,13 +1257,13 @@ impl Pass {
             let gpu = views.GetGPUDescriptorHandleForHeapStart().ptr;
             let spare = buffer(device, 256)?;
             let sky_mean = buffer(device, SKY_BYTES)?;
-            let exits = buffer(device, EXITS_BYTES)?;
+            let exits = buffer(device, if miss_exits() { EXITS_BYTES } else { 256 })?;
             let filtered = Mutex::new(if filter_on() { Some((buffer(device, FILTER_PROBES * 64 * 8)?, FILTER_PROBES)) } else { None });
             let cache = worldcache::pipelines(device, &root, &root_bytes);
-            let places = room::places(device, &root, &root_bytes);
+            let kept = kept::made(device, &root, &root_bytes);
             let cars = carshade::pipeline(device, &root, &root_bytes);
             let street = street::made(device, &root, &root_bytes);
-            Ok(Pass { root, root_bytes, fill, clear, lit, sky, place, trace, reflect, keep_view, lamp_level, filter, views, cpu, gpu, step, spare, sky_mean, exits, filtered, cache, places, street, cars })
+            Ok(Pass { root, root_bytes, fill, clear, lit, sky, place, trace, reflect, keep_view, lamp_level, filter, views, cpu, gpu, step, spare, sky_mean, exits, filtered, cache, kept, street, cars })
         }
     }
 
@@ -1426,7 +1454,7 @@ fn record(list: &HostList, device: &ID3D12Device, pass: &Pass, plan: &Plan) {
 /// the room, not the sky (part of the lighting set): it takes the light seen
 /// there. Without it a room whose door and windows show trees and houses gets no daylight by them.
 fn exit_outdoors() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+    static ON: PerLight<bool> = PerLight::new();
     *ON.get_or_init(|| switch("exit outdoors", "1").is_some_and(|v| v.trim() == "1"))
 }
 
@@ -1435,7 +1463,7 @@ fn exit_outdoors() -> bool {
 /// that passes in front of a wide door or window, far from its frame on screen, counts as having left through it, and
 /// the room takes daylight it does not get.
 fn exit_deep() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+    static ON: PerLight<bool> = PerLight::new();
     *ON.get_or_init(|| switch("exit deep", "1").is_some_and(|v| v.trim() == "1"))
 }
 
@@ -1461,9 +1489,14 @@ fn traced_pass(
     let (width, height) = (d.Width as u32, d.Height);
     let history = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
     let history = history.as_ref().filter(|h| h.width == width.div_ceil(2) && h.height == height.div_ceil(2));
+    // The first trace since the light was switched: it starts with nothing kept, and as after a cut, as the run's first does.
+    let (begun, switched) = switch::began();
+    if switched {
+        switch::cleared(list, device, pass, list7);
+    }
     // A camera cut since the last trace: the colour kept is of the view before it (and lit by its probes).
     let gap = trace_gap();
-    let cut = ((cut_reset() || simple::on()) && CUT.swap(false, Relaxed)) || (robust() && gap > GAP_CUT);
+    let cut = begun || ((cut_reset() || simple::on()) && CUT.swap(false, Relaxed)) || (robust() && gap > GAP_CUT);
     // The trace's camera, and whether it only reads the kept state (away from the main view).
     let eye = if robust() || sky::occ_wanted() || simple::on() { t.globals.as_ref().and_then(eye_of) } else { None };
     static MAIN: Mutex<MainEye> = Mutex::new(MainEye { at: None, away: 0 });
@@ -1471,10 +1504,11 @@ fn traced_pass(
     // The occupancy grid's window moves only when the camera's cell does: its scroll is left out otherwise.
     static OCC_WINDOW_CELL: Mutex<Option<[i64; 3]>> = Mutex::new(None);
     let cell = eye.map(|e| e.map(|c| (c / sky::OCC_CELL).floor() as i64));
-    let scroll = hold || cell.is_none() || OCC_WINDOW_CELL.lock().unwrap_or_else(|e| e.into_inner()).replace(cell.unwrap_or_default()) != cell;
-    // The simple light reads the kept colour after a cut too (it is the cut's own frame): without it the frame had
-    // nothing to light the probes by.
-    let have_history = (!cut || simple::on()) && history.is_some_and(|h| crate::queue::presented().saturating_sub(h.frame) <= 2);
+    let scroll = hold || cell.is_none() || OCC_WINDOW_CELL.lock().unwrap_or_else(|e| e.into_inner()).replace(cell.unwrap_or_default()) != cell || switched;
+    // What keeps light by its place reads the kept colour after a cut too (it is the cut's own frame): without it the
+    // frame had nothing to light the probes by.
+    let kept_history = history.is_some_and(|h| crate::queue::presented().saturating_sub(h.frame) <= 2);
+    let have_history = (!cut || simple::on()) && kept_history;
     let (history_w, history_h) = history.map_or((0, 0), |h| (h.width, h.height));
     let (tile, sets) = t.grid;
     let tiles = (probes / u64::from(sets)) as u32;
@@ -1541,10 +1575,13 @@ fn traced_pass(
     if local_cap() {
         hygiene |= HY_LOCAL_CAP;
     }
-    // The room's level from places in the world: where the camera's own is known, and not away from the main view.
-    let places = pass.places.as_ref().filter(|_| !hold && eye.is_some());
-    // The street's light by place, likewise; it needs the stencil for what is outside and the cube for the time of day.
-    let street = pass.street.as_ref().filter(|_| !simple::on() && eye.is_some() && stencil_format.is_some() && cube.is_some());
+    // The light kept by place: where the camera's own is known.
+    let keeps = pass.kept.as_ref().filter(|_| simple::on() || (eye.is_some() && stencil_format.is_some()));
+    if keeps.is_some() {
+        hygiene |= kept::HY_KEPT;
+    }
+    // The street's light by place, likewise; it needs the cube for the time of day.
+    let street = pass.street.as_ref().filter(|_| !simple::on() && keeps.is_some() && cube.is_some());
     if street.is_some() {
         hygiene |= street::HY_STREET;
     }
@@ -1555,7 +1592,10 @@ fn traced_pass(
         hygiene |= HY_LAMP_OUTLIER;
     }
     if robust() {
-        hygiene |= HY_ROBUST | if hold { HY_HOLD } else { 0 };
+        hygiene |= HY_ROBUST;
+    }
+    if hold && (robust() || simple::on()) {
+        hygiene |= HY_HOLD;
     }
     if hold {
         static HELD: AtomicU64 = AtomicU64::new(0);
@@ -1570,13 +1610,9 @@ fn traced_pass(
         hygiene |= i.bits;
     }
     // The room's level: the lamps' light, and with the openings (and the sky cube) the daylight they let in.
-    let room_level = lamp_inputs.is_some() || (sky::openings_on() && cube.is_some());
+    let room_level = lamp_inputs.is_some() || (!simple::on() && sky::openings_on() && cube.is_some());
     if room_level && (own.is_some() || held(&ALBEDO).is_some()) {
         hygiene |= lampterm::HY_ALBEDO;
-    }
-    let places = places.filter(|_| room_level);
-    if places.is_some() {
-        hygiene |= room::HY_PLACES;
     }
     if carshade::on() && simple::on() {
         hygiene |= carshade::HY_CAR_SKY;
@@ -1630,8 +1666,8 @@ fn traced_pass(
         u32::from(exit_deep()),
         // The lamps' records bound: none past them is read.
         t.lamps.as_ref().map_or(0, |l| (l.0.len / LAMP_BYTES).min(u64::from(LAMPS_MOST)) as u32),
-        // Slots the trace no longer reads, kept so the layout stays.
-        0,
+        u32::from(kept_history),
+        // A slot the trace no longer reads, kept so the layout stays.
         0,
         // The world cache's store (LARP_PROBE_WORLD_CACHE; 0 without the switch).
         worldcache::trace_bits(device, t.globals.is_some()),
@@ -1641,7 +1677,7 @@ fn traced_pass(
         hygiene,
         mean_expire(),
         loop_share().to_bits(),
-        // The simple light eases its grid by time too.
+        // The simple light eases what it keeps by time too.
         if simple::on() { (gap * 30.0).clamp(0.0, 8.0) } else { frame_steps() }.to_bits(),
     ];
     // SAFETY: our live buffer.
@@ -1738,19 +1774,12 @@ fn traced_pass(
         crate::cardzones::own(list, "layer: screen probes, room level");
         // SAFETY: as above.
         unsafe {
-            if let Some(p) = places {
-                l.SetComputeRootUnorderedAccessView(P_WORDS, p.store.GetGPUVirtualAddress());
-            }
             l.SetPipelineState(&pass.lamp_level);
             l.Dispatch(1, 1, 1);
         }
         barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
     }
     crate::cardzones::own(list, "layer: screen probes, grids");
-    let simple = simple::pipes(device, pass);
-    if let Some(pipes) = simple.filter(|_| !hold) {
-        simple::grid(list, pipes);
-    }
     // (Beside the grid's passes, which touch nothing of it.)
     if let Some(pipe) = pass.cars.as_ref().filter(|_| !hold && t.globals.is_some() && stencil_format.is_some()) {
         carshade::record(list, device, pipe, &constants);
@@ -1759,29 +1788,21 @@ fn traced_pass(
         unsafe { l.SetComputeRootUnorderedAccessView(P_WORDS, filtered.unwrap_or(&pass.spare).GetGPUVirtualAddress()) };
     }
     sky::fill(&g4, list, list7, width, height, scroll, hygiene & HY_OCC_QUICK != 0);
-    if let Some(p) = places {
-        crate::cardzones::own(list, "layer: screen probes, room places");
-        p.record(l, || barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING));
-        list.keep(&p.store);
-        // The filter's buffer again, which the trace writes.
-        // SAFETY: an open list with our root signature bound; live buffers.
-        unsafe { l.SetComputeRootUnorderedAccessView(P_WORDS, filtered.unwrap_or(&pass.spare).GetGPUVirtualAddress()) };
-    }
     if let Some(s) = street.filter(|_| !hold) {
         crate::cardzones::own(list, "layer: screen probes, street light");
         s.record(l, || barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING));
     }
+    if let Some(k) = keeps.filter(|_| !hold) {
+        crate::cardzones::own(list, "layer: screen probes, light kept by place");
+        k.record(l, (width, height), hygiene & HY_RESET != 0, || barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING));
+    }
     crate::cardzones::own(list, "layer: screen probes, trace");
     // The simple light writes every probe itself, in the trace's place.
-    if let Some(pipes) = simple {
-        simple::record(list, list7, pipes, probes, hold);
-    } else {
-        // SAFETY: as above.
-        unsafe {
-            l.SetPipelineState(&pass.trace);
-            let (x, y) = probe_groups(probes);
-            l.Dispatch(x, y, 1);
-        }
+    // SAFETY: as above.
+    unsafe {
+        l.SetPipelineState(simple::pipe(device, pass).unwrap_or(&pass.trace));
+        let (x, y) = probe_groups(probes);
+        l.Dispatch(x, y, 1);
     }
     if filtered.is_some() {
         // The filter reads every probe's texels the trace wrote.
@@ -1846,6 +1867,7 @@ pub(crate) fn lit(list: &HostList, state: &mut crate::draw::State, colour: This,
     if !fast() || !trace() || colour.is_null() {
         return;
     }
+    let _light = crate::lighting::hold();
     if reset && (cut_reset() || simple::on()) {
         CUT.store(true, Relaxed);
         static CUTS: AtomicU64 = AtomicU64::new(0);
@@ -2168,8 +2190,6 @@ mod tests {
         let end = call + off[call..].find("\n                }\n").expect("its end") + "\n                }\n".len();
         let without = format!("{}{}", &off[..call], &off[end..]);
         let without = without.replace("static const bool OPEN_PLANE = false;", "").replace("static const bool OPEN_PLANE_LOG = false;", "");
-        // No plane test is left: the room places' own (`rp_openings`) is pasted only with
-        // ROOM_PLACES defined, which this call does not define.
         assert!(!without.contains("if (OPEN_PLANE)"));
         let trace = |text: &str| crate::host::compile(text, s!("trace"), s!("cs_5_1")).expect("the trace compiles");
         assert_eq!(trace(&off), trace(&without), "with the opening plane off the trace is its code without the test");

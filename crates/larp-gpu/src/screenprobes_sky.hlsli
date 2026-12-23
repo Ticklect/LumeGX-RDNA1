@@ -91,7 +91,25 @@ bool body_at(int2 at) {
 }
 #endif
 
-// The cell of the surface every second pixel shows is solid.
+// Whether what a pixel shows (linear depth z) is narrower than some 0.3 m one way or another, with what lies behind it a
+// good way off on both sides: a fan's bars, a stud, a rail, a lamp's bulb.
+bool thin_at(int2 at, float z) {
+    float2 size = render_size();
+    float3x3 r = basis();
+    int px = int(0.15 * size.x / (2 * z * length(float3(r[0].x, r[1].x, r[2].x))));
+    if (px < 1) return false;
+    int2 a = max(at - px, 0), b = min(at + px, int2(size) - 1);
+    // (The slanted pairs for where two bars cross.)
+    float4 d = float4(depth[int2(a.x, at.y)], depth[int2(b.x, at.y)], depth[int2(at.x, a.y)], depth[int2(at.x, b.y)]);
+    float4 s = float4(depth[a], depth[b], depth[int2(a.x, b.y)], depth[int2(b.x, a.y)]);
+    bool4 behind = d <= 0 || DEPTH_TERMS.x / (DEPTH_TERMS.y + 1 - d) > z + 0.2;
+    bool4 slanted = s <= 0 || DEPTH_TERMS.x / (DEPTH_TERMS.y + 1 - s) > z + 0.2;
+    return all(behind.xy) || all(behind.zw) || all(slanted.xy) || all(slanted.zw);
+}
+
+// The cell of the surface every second pixel shows is solid. (OCC_THIN: not in a room for what `thin_at` finds: it stops
+// little of the light, and its cell, half a metre a side, stopped all of it: a dark patch on the wall behind it, and a
+// frame wall one sees through was a wall. `LARP_PROBE_OCC_THIN`.)
 [numthreads(8, 8, 1)]
 void occ_solid(uint3 id : SV_DispatchThreadID)
 {
@@ -103,10 +121,50 @@ void occ_solid(uint3 id : SV_DispatchThreadID)
 #ifdef OCC_NO_BODIES
     if (body_at(at)) return;
 #endif
-    float3 p = eye() + position(basis(), at, lin_depth(d), size);
+    float z = lin_depth(d);
+#ifdef OCC_THIN
+    if (has_stencil != 0 && (stencil[at].g & stencil_bits) != 0 && thin_at(at, z)) return;
+#endif
+    float3 p = eye() + position(basis(), at, z, size);
     int cell = occ_at(int3(floor(p / occ_cell)), occ_origin());
     if (cell >= 0) occ.Store(cell, OCC_SOLID);
 }
+
+#ifdef OCC_START
+// Where the ways of a probe inside at `o` (camera-relative, normal n) start in the grid (the world's): half a cell off the
+// surface, or where that cell is solid (a fan before the wall, a beam under the ceiling, a wall beside it: any of them fills
+// the cell it is in) the first cell that is not on the way to the camera, which sees the surface, so no wall lies between
+// (`LARP_PROBE_OCC_START`). Started in a solid cell every way was blocked, and the wall there took no light from a window:
+// a black patch with the cell's edges.
+float3 occ_start(float3 e, float3 o, float3 n, int3 origin) {
+    float3 from = e + o + n * (0.5 * occ_cell);
+    float far = length(o);
+    float3 to_eye = far > 1e-4 ? -o / far : n;
+    float3 p = from;
+    [loop] for (float t = 0.1; t < min(far, 2.5); t += 0.2) {
+        int cell = occ_at(int3(floor(p / occ_cell)), origin);
+        if (cell < 0 || occ.Load(cell) != OCC_SOLID) return p;
+        p = e + o + n * 0.05 + to_eye * t;
+    }
+    return from;
+}
+// The `i`th start about `start` (from `occ_start`), somewhere else on the surface's plane each frame, up to 0.35 m either
+// way: less than a cell, so no wall lies between. From one point all the probes over a cell saw a window or none did, and
+// what stands beside them threw the shadow of whole cells; so the shadow goes softly, about as wide as the cells are.
+float3 occ_start_about(float3 start, float3 n, uint i, int3 origin) {
+    float2 u = frac(ray_offset(asuint(start.x) ^ asuint(start.y) * 3 ^ asuint(start.z) * 5) + i * float2(0.7548776662, 0.5698402910)) * 0.7 - 0.35;
+    float3 a = normalize(cross(n, abs(n.z) < 0.9 ? float3(0, 0, 1) : float3(1, 0, 0)));
+    float3 p = start + a * u.x + cross(n, a) * u.y;
+    int cell = occ_at(int3(floor(p / occ_cell)), origin);
+    return cell >= 0 && occ.Load(cell) == OCC_SOLID ? start : p;
+}
+// The way from there to `v` from the probe at `at` (both the world's).
+float opening_way(float3 from, float3 v, int3 origin);
+float start_way(float3 start, float3 n, uint i, float3 at, float3 v, int3 origin) {
+    float3 from = occ_start_about(start, n, i, origin);
+    return opening_way(from, at + v - from, origin);
+}
+#endif
 
 // Whether a ray from a camera-relative place on a surface (normal n) reaches the open sky through the grid: 16 coarse
 // steps out to about 15 metres, started half a cell off the surface. A solid cell blocks it; a cell never seen blocks
@@ -312,6 +370,9 @@ float3 openings_light(uint gi, bool use, bool any, float3 o, float3 n, float3 d,
     float sky_level = cube.sky;
     float3 ground = cube.ground * k_street();
     float3 e = eye();
+#ifdef OCC_START
+    float3 start = any && gi < count && (g4_flags & G4_OCC) != 0 ? occ_start(e, o, n, occ_origin()) : 0;
+#endif
     for (uint k = gi; k < (any ? count : 0); k += 64) {
         float4 c0 = asfloat(portals.Load4(k * 64)), c1 = asfloat(portals.Load4(k * 64 + 16));
         float4 c2 = asfloat(portals.Load4(k * 64 + 32)), c3 = asfloat(portals.Load4(k * 64 + 48));
@@ -332,7 +393,6 @@ float3 openings_light(uint gi, bool use, bool any, float3 o, float3 n, float3 d,
             float seen = 1;
             if ((g4_flags & G4_OCC) != 0) {
                 int3 origin = occ_origin();
-                float3 from = e + o + n * (0.5 * occ_cell);
                 bool quad = c0.w >= 4;
                 // What hangs at the opening itself (`opening_plane_open`) first: shut there, the ways to it
                 // (five marches) are multiplied by 0 and need not be walked. The log is kept either way.
@@ -343,10 +403,19 @@ float3 openings_light(uint gi, bool use, bool any, float3 o, float3 n, float3 d,
                     if (OPEN_PLANE_LOG) occ.Store(occ_plane_at(k), (value & 0xffffu) << 16 | total << 8 | shut);
                 }
                 seen = 0;
-                [branch] if (plane > 0)
+                [branch] if (plane > 0) {
+#ifdef OCC_START
+                    seen = plane * ((start_way(start, n, 0, e + o, centre, origin)
+                        + start_way(start, n, 1, e + o, lerp(a, centre, 0.25), origin) + start_way(start, n, 2, e + o, lerp(b, centre, 0.25), origin)
+                        + start_way(start, n, 3, e + o, lerp(c, centre, 0.25), origin)
+                        + (quad ? start_way(start, n, 4, e + o, lerp(q, centre, 0.25), origin) : 0)) / (quad ? 5 : 4));
+#else
+                    float3 from = e + o + n * (0.5 * occ_cell);
                     seen = plane * ((opening_way(from, centre, origin) + opening_way(from, lerp(a, centre, 0.25), origin)
                         + opening_way(from, lerp(b, centre, 0.25), origin) + opening_way(from, lerp(c, centre, 0.25), origin)
                         + (quad ? opening_way(from, lerp(q, centre, 0.25), origin) : 0)) / (quad ? 5 : 4));
+#endif
+                }
             }
             if (seen > 0) {
                 // Beyond the opening: the open sky where the grid lets the way out through (outside rules: unseen is
@@ -484,6 +553,13 @@ void car_shade(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 float3 sky_term(float3 light, bool inside, float3 o, float3 n, float3 d, float albedo, float inv_k, float3 openings, uint way, float p_open, CubeLevels levels) {
     bool cube = (g4_flags & G4_CUBE) != 0 && inv_k > 0 && inv_k < 1e20;
     if ((g4_flags & G4_SKY) == 0 || !cube) return inside ? light + openings : light;
+#ifdef OCC_START
+    if (inside && (g4_flags & G4_OCC) != 0) o = occ_start(eye(), o, n, occ_origin()) - eye() - n * (0.5 * occ_cell);
+#endif
+#ifdef KEPT_LIGHT
+    // (The air has looked out through the grid: `kept_air`.)
+    if (inside && (hygiene & (1u << 27)) != 0) return light + openings;
+#endif
     if (inside && occ_open(o, n, d, true)) {
         // Out of the room through the grid: what the ray meets beyond; with HY_OPEN_SOLID, the room's level where that is
         // brighter (a long open line inside, through a door left open, does not take a room lit by its lamps below it).

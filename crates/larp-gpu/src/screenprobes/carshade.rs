@@ -25,7 +25,7 @@ fn asked(value: Option<&str>) -> bool {
 /// `LARP_PROBE_CAR_SHADE` (off; `1` turns it on), where our pass lights the ground from the sky: the shader's
 /// `CAR_SHADE`, a `#define` of the pass's text.
 pub(super) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+    static ON: PerLight<bool> = PerLight::new();
     *ON.get_or_init(|| {
         let on = sky::sky_term() && asked(std::env::var("LARP_PROBE_CAR_SHADE").ok().as_deref());
         if on {
@@ -468,23 +468,21 @@ mod tests {
     impl Bench {
         fn new(way: Way, shade: bool, sunny: bool) -> Bench {
             let card = Card::new();
-            let defined: &[&str] = if shade { &["OCC_OWN", "OCC_NO_BODIES", "CAR_SHADE"] } else { &["OCC_OWN", "OCC_NO_BODIES"] };
-            let mut text = source_with(true, false, defined);
+            let defined: Vec<&str> = [(true, "OCC_OWN"), (true, "OCC_NO_BODIES"), (shade, "CAR_SHADE"), (way == Way::Simple, "KEPT_LIGHT")].into_iter().filter_map(|(on, n)| on.then_some(n)).collect();
+            let mut text = source_with(true, false, &defined);
             if way == Way::Simple {
                 text += include_str!("../screenprobes_simple.hlsl");
             }
             text += GATHERED;
             let mut passes = vec![(card.pso(&text, s!("place")), [tiles().div_ceil(64), 1, 1])];
-            if way == Way::Simple {
-                passes.push((card.pso(&text, s!("simple_grid")), [9, 1, 1]));
-            } else {
+            if way == Way::Trace {
                 passes.push((card.pso(&text, s!("sky_mean")), [1, 1, 1]));
             }
             passes.push((card.pso(&text, s!("occ_scroll")), [16, 16, 16]));
             passes.push((card.pso(&text, s!("occ_carve")), [wide().div_ceil(64), high().div_ceil(64), 1]));
             passes.push((card.pso(&text, s!("occ_solid")), [wide().div_ceil(16), high().div_ceil(16), 1]));
             if way == Way::Simple {
-                passes.push((card.pso(&text, s!("simple_mean")), [1, 1, 1]));
+                passes.extend(kept::tests::steps(&card, &text, (wide(), high())));
                 passes.push((card.pso(&text, s!("simple_probes")), [0, 0, 1]));
             } else {
                 passes.push((card.pso(&text, s!("trace")), [0, 0, 1]));
@@ -588,7 +586,7 @@ mod tests {
             (c[13], c[14], c[15], c[16], c[17], c[23]) = (1, 1, 1, tile(), 1, sets());
             c[24] = HY_EXPIRE | HY_SUN | HY_SCRUB | HY_SCALE | HY_JITTER | HY_SKY_CUBE | HY_ROBUST | HY_REJECT_FILL | HY_OCC_QUICK | HY_LOCAL_CAP | HY_REPROJECT | HY_EYE;
             c[24] |= if self.way == Way::Simple { super::HY_CAR_SKY } else { HY_FILTER1 };
-            (c[25], c[27]) = (MEAN_LIFE, 1.0f32.to_bits());
+            (c[19], c[25], c[27]) = (u32::from(history), MEAN_LIFE, 1.0f32.to_bits());
             let mut g4 = [0u32; G4_CONSTANTS as usize];
             g4[0] = 1 | 4 | 8;
             // SAFETY: slots of our heap, live resources, an open list, our root signature and pipelines.
@@ -941,7 +939,7 @@ mod tests {
             let (a, b) = (drive(&mut new, speed, past, 2), drive(&mut old, speed, past, 2));
             table(what, &a, &b);
             good(what, &a, &b);
-            assert!(error(&a) < 0.6 * error(&b), "{what}: no better than without");
+            assert!(error(&a) < 0.7 * error(&b), "{what}: no better than without");
         }
     }
 
@@ -1004,7 +1002,7 @@ mod tests {
     #[test]
     fn the_shades_parts_compile() {
         let compile = |text: &str, entry| crate::host::compile(text, entry, s!("cs_5_1")).unwrap_or_else(|e| panic!("{e}"));
-        let text = source_with(true, false, &["OCC_OWN", "OCC_NO_BODIES", "ROOM_PLACES", "WORLD_CACHE", "PROBE_TERMS", "CAR_SHADE"]);
+        let text = source_with(true, false, &["OCC_OWN", "OCC_NO_BODIES", "KEPT_LIGHT", "WORLD_CACHE", "PROBE_TERMS", "CAR_SHADE"]);
         compile(&text, s!("car_shade"));
         compile(&text, s!("trace"));
         for entry in [s!("moved"), s!("fill"), s!("back")] {

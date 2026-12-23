@@ -4,7 +4,7 @@ cbuffer C : register(b0) {
     uint steps; float reach; uint history_w; uint history_h;
     uint stencil_bits; uint exit_frame; uint exit_cap; uint exit_outdoors;
     // The title's probe grid: a tile's side in pixels, and the probes a tile has (its global illumination quality).
-    uint probe_tile; uint exit_deep; uint lamps_held; uint unused2;
+    uint probe_tile; uint exit_deep; uint lamps_held; uint kept_history;
     uint unused3; uint unused4;
     uint unused5; uint probe_sets;
     // The pass's hygiene by bit (`HY_*`), the frames a kept mean lasts unrefreshed, and the share of our own
@@ -583,6 +583,20 @@ float light_ceiling(bool hit, bool exited, bool inside, int2 stop_at, float3 dir
 static const uint HY_LOCAL_CAP = 1u << 23;
 static const float LOCAL_K = 8;
 
+
+#ifdef KEPT_LIGHT
+// The light kept by its place in the world (`screenprobes_kept.hlsli`, pasted at the end): what a ray takes where it
+// reaches nothing on screen, inside and by night outside, whatever the camera looks at (HY_KEPT: it is kept).
+static const uint HY_KEPT = 1u << 27;
+float kept_night();
+void air_about(uint gi, uint p, bool wanted, float3 surface, float3 n);
+void air_face(uint gi, bool inside);
+float3 air_towards(float3 d);
+float3 air_round();
+float3 air_half(float3 n);
+bool air_known();
+void air_told(uint p, bool active, bool inside);
+#endif
 #ifdef STREET_LIGHT
 // The street's light by place (`screenprobes_street.hlsli`, pasted at the end): its level at a world point (rgb, the
 // scene's units) and the share of it the trace takes (w: 0 by day, and while too little of the street is known).
@@ -638,11 +652,23 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
     int2 sky_at = 0;
     bool sky_crossed = false;
     bool inside = has_stencil != 0 && (stencil[clamp(pixel, 0, hi)].g & stencil_bits) != 0;
+#ifdef KEPT_LIGHT
+    // The light of the air about the probe (this frame's units) and the share of it taken: whole inside, by night outside.
+    float kept_share = active && (hygiene & HY_KEPT) != 0 && inv_k_now > 0 && inv_k_now < 1e20 ? (inside ? 1 : kept_night()) : 0;
+    air_about(gi, p, kept_share > 0 && (g4_flags & G4_OCC) != 0, position(r, pixel, z, size), n);
+    GroupMemoryBarrierWithGroupSync();
+    if (kept_share > 0 && gi < 6) air_face(gi, inside);
+    GroupMemoryBarrierWithGroupSync();
+    float3 kept_room = kept_share > 0 ? kept_share * inv_k_now * air_round() : 0;
+    float3 kept_way = kept_share > 0 ? kept_share * inv_k_now * air_towards(dir) : 0;
 #ifdef STREET_LIGHT
-    // The light of the street's surfaces at the probe's place (this frame's units), and its luminance by the share taken.
-    float4 street = active && !inside && inv_k_now > 0 && inv_k_now < 1e20 ? street_light(eye() + position(r, pixel, z, size)) : 0;
-    street.rgb *= inv_k_now;
-    float street_level = street.w * dot(street.rgb, LUMA);
+    // The street's surfaces farther off than the air looks, by night; past the air (14 m) they alone.
+    float4 street = kept_share > 0 && !inside ? street_light(eye() + position(r, pixel, z, size)) : 0;
+    street.rgb *= street.w * inv_k_now;
+    if (street.w > 0 && !air_known()) { kept_room = street.rgb; kept_way = street.rgb; }
+    if (dot(street.rgb, LUMA) > dot(kept_room, LUMA)) kept_room = street.rgb;
+#endif
+    float kept_level = dot(kept_room, LUMA);
 #endif
     // The loop's break, whole inside as outside: a hit reads last frame's light less our own that came round, so
     // surfaces lit only by our probes cannot hold a room at a dark fixed point of their own.
@@ -655,6 +681,12 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
     float ground_level = open_level_on() ? dot(cube.ground, LUMA) : 0;
     bool floor_on = active && inside && (g4_flags & G4_OPENINGS) != 0 && (hygiene & (HY_LOOP | HY_LAMP_ALBEDO)) != 0;
     float3 floor_light = floor_on ? lamp_term_miss(0, true, 0, inv_k_now, ground_level) : 0;
+#ifdef KEPT_LIGHT
+    if (kept_share > 0) {
+        floor_on = (hygiene & (HY_LOOP | HY_LAMP_ALBEDO)) != 0;
+        floor_light = kept_room;
+    }
+#endif
     // Where the ray stopped on a surface (reached or rejected) and how far along it (FAR_T: it reached nothing).
     float hit_t = FAR_T;
     int2 stop_at = 0;
@@ -697,6 +729,11 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
             // The G-buffer's colour there, read once for both.
             float3 a = (use_history && (hygiene & HY_LOOP) != 0) || floor_on ? albedo[int2(q.xy)].rgb : 0;
             if (use_history) light = scrubbed(kept_light(kept.rgb, kt, a, share) * scale);
+#ifdef KEPT_LIGHT
+            // What is left of last frame's colour is the light straight on the surface: what it sends back of the rest comes on top.
+            if (kept_share > 0 && floor_on) light += scrubbed(saturate(a) * floor_light);
+            else
+#endif
             if (floor_on) light = max(light, scrubbed(saturate(a) * floor_light));
             break;
         }
@@ -741,17 +778,17 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
         GroupMemoryBarrierWithGroupSync();
     }
     float cap = logs[0].y > 0 ? 8 * exp2(logs[0].x / logs[0].y) : 0;
-#ifdef STREET_LIGHT
-    // A dark wall beside a lit pavement by night: its own surroundings and its few hits are dark, and holding the ray that
-    // reached the pavement to them took most of its light. The street's level there is no outlier's.
-    cap = max(cap, 8 * street_level);
+#ifdef KEPT_LIGHT
+    // Beside the light kept about the probe a bright hit is no outlier: held to its few dark hits a probe lost most of the
+    // light of the window or the lit pavement it saw.
+    cap = max(cap, 8 * kept_level);
 #endif
     // HY_LOCAL_CAP: held before the cap, so the hits' mean and the refill take the held light.
     if (hit && logs[0].w > 0) {
         float near_level = max(exp2(logs[0].z / logs[0].w), ceiling_base);
         if (logs[0].y >= 8) near_level = max(near_level, exp2(logs[0].x / logs[0].y));
-#ifdef STREET_LIGHT
-        near_level = max(near_level, street_level);
+#ifdef KEPT_LIGHT
+        near_level = max(near_level, kept_level);
 #endif
         light = soft_held(light, LOCAL_K * near_level);
         lum = dot(light, float3(0.2126, 0.7152, 0.0722));
@@ -791,6 +828,9 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
     bool refill = (hygiene & HY_REJECT_FILL) != 0 && active && (rejected || (hit && !use_history && !inside));
     bool refilled = false;
     float3 fill_light = 0;
+#ifdef KEPT_LIGHT
+    bool from_kept = false;
+#endif
     if (refill) {
         float inv_k = inv_k_now;
         uint aw, ah;
@@ -801,17 +841,11 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
         bool have_surf = aw > 0 && dot(surf, LUMA) > 0 && all(surf < 1e30);
         refilled = have_mean || have_surf;
         fill_light = have_mean && (!have_surf || dot(hit_mean, LUMA) >= dot(surf, LUMA)) ? hit_mean : surf;
-#ifdef ROOM_PLACES
-        // Inside, with the room's level known whatever the view, halfway between the two: the mean of the few rays that
-        // found last frame's colour runs high on what a turn has just brought into view, the level alone (none of the
-        // light a lamp or a window throws on that surface) low.
-        if (inside && have_mean && have_surf && places_on()) fill_light = 0.5 * (hit_mean + surf);
-#endif
-#ifdef STREET_LIGHT
-        // Outside by night a surface a turn has just brought into view takes no less than the street's surfaces there.
-        if (street_level > (refilled ? dot(fill_light, LUMA) : 0)) {
+#ifdef KEPT_LIGHT
+        // A surface last frame did not show: what is kept of it.
+        if (inside ? kept_share > 0 : dot(kept_way, LUMA) > (refilled ? dot(fill_light, LUMA) : 0)) {
             refilled = true;
-            fill_light = street.w * street.rgb;
+            from_kept = true;
         }
 #endif
     }
@@ -821,12 +855,27 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
     // Their mean over the probe's rays, summed over the probes inside (the player's figure left out) for the room's
     // level (`lamp_level`, next frame), over the cube's ground level. With HY_OPEN_SOLID, from their solid angles.
     bool open_solid = (hygiene & HY_OPEN_SOLID) != 0;
+#ifdef KEPT_LIGHT
+    hits[gi] = active ? float4(open_solid ? opening_level : opening, hit ? 0 : dot(kept_way, LUMA)) : 0;
+#else
     hits[gi] = active ? float4(open_solid ? opening_level : opening, 0) : 0;
+#endif
     GroupMemoryBarrierWithGroupSync();
     for (uint gs = 32; gs > 0; gs >>= 1) {
         if (active && gi < gs) hits[gi] += hits[gi + gs];
         GroupMemoryBarrierWithGroupSync();
     }
+#ifdef KEPT_LIGHT
+    // The air holds the light of what the other rays found on screen too, and the openings' that are added as lights of
+    // their own: what those gave the probe is taken out of what is left for these.
+    float kept_all = kept_share > 0 ? 64 * kept_share * inv_k_now * dot(air_half(n), LUMA) : 0;
+    float kept_got = dot(own.rgb, LUMA) + dot(hits[0].rgb, LUMA) * (open_solid ? 64 * inv_k_now : 1);
+    if (hits[0].w > 0) kept_way *= clamp((kept_all - kept_got) / hits[0].w, 0.25, 1);
+#ifdef STREET_LIGHT
+    if (dot(street.rgb, LUMA) > dot(kept_way, LUMA)) kept_way = street.rgb;
+#endif
+    if (kept_share == 0)
+#endif
     if (gi == 0 && active && inside && open_level_on() && (hygiene & HY_HOLD) == 0 && (stencil[clamp(pixel, 0, hi)].g & 0x43u) != 0x41u) {
         float inv_k = asfloat(k_now.Load(4));
         float3 got = open_solid ? hits[0].rgb / ground_level : hits[0].rgb / (64 * inv_k * ground_level);
@@ -838,11 +887,17 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
             sky.InterlockedAdd(OPEN_SUMS + 12, 1);
         }
     }
+#ifdef KEPT_LIGHT
+    if (from_kept) fill_light = kept_way;
+#endif
     if (refilled) {
         light = fill_light;
 #ifdef CAR_SHADE
     } else if (in_vehicle) {
         light = vehicle_light(cube.ground, probe_albedo, inv_k_now);
+#ifdef KEPT_LIGHT
+        light = max(light, probe_albedo * kept_room);
+#endif
 #endif
     } else if (active && !hit) {
         float4 seen_sky = asfloat(sky.Load4(0));
@@ -870,13 +925,17 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
         }
         // The lamps' level (the set's lamps' level, screenprobes_lamps.hlsli): inside before the openings are added,
         // outside after the sky term, so the brighter of the two is kept.
+#ifdef KEPT_LIGHT
+        if (!exited && inside && kept_share > 0) light = kept_way;
+        else
+#endif
         if (!exited && inside) light = lamp_term_miss(light, inside, own, inv_k, ground_level);
         // the set's sky term, the set's openings: the sky cube through the occupancy grid, the openings inside.
         if (!exited && (g4_flags & (G4_SKY | G4_OPENINGS)) != 0) light = sky_term(light, inside, origin, n, dir, probe_albedo, inv_k, opening, way, p_open, cube);
-#ifdef STREET_LIGHT
-        // By night the street's level at the probe's place, in the view's stead.
-        if (street_level > 0) {
-            float3 level = lerp(lamp_term_miss(0, inside, own, inv_k, ground_level), street.rgb, street.w);
+#ifdef KEPT_LIGHT
+        // By night the light kept that way, in the stead of the view's lamps.
+        if (!inside && kept_share > 0) {
+            float3 level = (1 - kept_share) * lamp_term_miss(0, inside, own, inv_k, ground_level) + kept_way;
             if (dot(level, LUMA) > dot(light, LUMA)) light = level;
         } else
 #endif
@@ -897,6 +956,9 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
         if (active && gi < c) lights[gi] += lights[gi + c];
         GroupMemoryBarrierWithGroupSync();
     }
+#ifdef KEPT_LIGHT
+    if (gi == 0 && (hygiene & HY_KEPT) != 0) air_told(p, active && kept_share > 0, inside);
+#endif
     if (gi == 0 && active) {
         float3 s = lights[0].rgb + lights[1].rgb;
         if (!filtered) means.Store(p * 4, e5(s / 64));

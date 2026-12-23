@@ -16,7 +16,7 @@
 //!   the title's cache's: the scene's radiance / 8 (the shading writes x 1/8, the integration reads x 8 and writes
 //!   x 1/8, the emitters read x 8); ours is the scene's x 1/k, so store = ours x k / 8 (k and 1/8 from the 16-byte
 //!   buffer our trace reads).
-//! - **the probes' rays**: the trace's rays of probes inside that reach nothing on screen read the store along them
+//! - **the probes' rays** (only with `LARP_PROBE_KEPT_LIGHT=0`; else [`super::kept`] serves them): the trace's rays of probes inside that reach nothing on screen read the store along them
 //!   (`wc_ray`) in place of the room's level: the last cell holding light before the first solid cell of the
 //!   occupancy grid, times the room's mean colour. The room's openings' fill is not added (the store carries what the
 //!   room's surfaces send back), and a ray inside leaves the room only through an opening (the openings' lights, with
@@ -65,7 +65,7 @@ const ENTRY: u64 = 16;
 /// (`WC_SLOTS`, `WC_SLOT`, `WC_HEAD` of the shader).
 const STORE_SLOTS: u64 = 163_840;
 const STORE_SLOT: u64 = 64;
-const STORE_BYTES: u64 = STORE_SLOTS * STORE_SLOT + 512;
+pub(super) const STORE_BYTES: u64 = STORE_SLOTS * STORE_SLOT + 512;
 /// The bits of the trace's constant 21 (`screenprobes_cache_trace.hlsli`): the store is bound and the camera's world
 /// position known; the log counts the rays the store answers.
 pub(super) const WC_READ: u32 = 1;
@@ -262,6 +262,7 @@ fn emitter_constants(views: &Views) -> Option<[f32; 5]> {
 /// (t1+6 for the set at t1+2, t1+5 for t1+4). Whether anything was recorded (the caller then sets the title's state
 /// again).
 pub(crate) fn emitters(list: &HostList, views: &Views) -> bool {
+    let _light = crate::lighting::hold();
     let Some(globals) = GLOBALS.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return false };
     let Some(eye) = eye_of(&globals) else { return false };
     let Some(s) = emitter_constants(views) else {
@@ -672,19 +673,62 @@ pub(super) mod tests {
         value: std::cell::Cell<u64>,
     }
 
+    /// The bench gives its device back with all it made, and has one that no other bench shares.
+    #[test]
+    #[ignore = "needs a D3D12 device: cargo test --release -p larp-gpu --lib -- --ignored the_bench_gives"]
+    fn the_bench_gives_everything_back() {
+        // How many hold `device`, its objects among them.
+        let holders = |device: &ID3D12Device| {
+            // SAFETY: a reference taken and given back.
+            unsafe {
+                let table = &windows::core::Interface::vtable(device).base__.base__;
+                (table.AddRef)(windows::core::Interface::as_raw(device));
+                (table.Release)(windows::core::Interface::as_raw(device))
+            }
+        };
+        let (device, other) = (Card::fast(), Card::fast());
+        assert_ne!(windows::core::Interface::as_raw(&device), windows::core::Interface::as_raw(&other), "a device of its own");
+        let round = || {
+            let card = Card::of(device.clone());
+            drop(card.read(&card.buffer(&[1; 512]), 0, 512));
+            drop(card.texture(64, 64, DXGI_FORMAT_R32_UINT, 4, &[0; 64 * 64 * 4], true));
+            drop(card.pso(source(), s!("fill")));
+            card.pass.table(&card.device);
+        };
+        let before = holders(&device);
+        round();
+        let first = holders(&device);
+        for _ in 0..4 {
+            round();
+        }
+        println!("holders: {before}, after one bench {first}, after five {}", holders(&device));
+        assert!(holders(&device) <= first, "each bench leaves something");
+    }
+
     impl Card {
         pub(in crate::screenprobes) fn new() -> Card {
+            Card::of(Card::fast())
+        }
+
+        /// A device of its own on the fast card (the system's first one is another in a remote session, one that may lack
+        /// what the layer needs). `D3D12CreateDevice` hands every caller of the process the same one: a test that lost it
+        /// would take every test beside and after it along.
+        pub(in crate::screenprobes) fn fast() -> ID3D12Device {
             use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
             // SAFETY: plain creations.
             unsafe {
-                // The fast card: the system's first one is another in a remote session.
                 let fast = windows::Win32::Graphics::Dxgi::CreateDXGIFactory1::<windows::Win32::Graphics::Dxgi::IDXGIFactory6>()
                     .and_then(|f| f.EnumAdapterByGpuPreference::<windows::Win32::Graphics::Dxgi::IDXGIAdapter1>(0, windows::Win32::Graphics::Dxgi::DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE))
                     .and_then(|a| a.cast::<windows::core::IUnknown>())
                     .ok();
                 let mut device: Option<ID3D12Device> = None;
-                D3D12CreateDevice(fast.as_ref(), D3D_FEATURE_LEVEL_12_0, &mut device).expect("a device");
-                Card::of(device.expect("a device"))
+                let mut factory: Option<ID3D12DeviceFactory> = None;
+                let own = D3D12GetInterface(&CLSID_D3D12DeviceFactory, &mut factory)
+                    .and_then(|()| factory.ok_or_else(windows::core::Error::empty)?.CreateDevice(fast.as_ref(), D3D_FEATURE_LEVEL_12_0, &mut device));
+                if own.is_err() {
+                    D3D12CreateDevice(fast.as_ref(), D3D_FEATURE_LEVEL_12_0, &mut device).expect("a device");
+                }
+                device.expect("a device")
             }
         }
 
@@ -1543,10 +1587,10 @@ pub(super) mod tests {
 
     /// Ground a body uncovered (a short history beside a long one at the same depth) takes the long one's light
     /// and count; settled ground, the body, ground at another depth and ground with no longer-lived neighbour stay.
+    /// (On the system's software device, with the plain tests: a fill that does nothing shows nowhere else but in play.)
     #[test]
-    #[ignore = "needs a D3D12 device with R8_UINT and R16_FLOAT typed UAV loads"]
     fn uncovered_ground_takes_its_neighbours_history() {
-        let card = Card::new();
+        let card = Card::software();
         let (w, h) = (96u32, 64u32);
         let e5 = |v: u32| v | (v << 9) | (v << 18) | (23 << 27); // v / 2 in each channel, as the encoder writes it for v of 256..512
         let (settled, fresh, body, far) = (e5(400), e5(300), e5(270), e5(500));
@@ -1578,7 +1622,10 @@ pub(super) mod tests {
             }
         }
         let (worked, after) = history_filled(&card, w, h, &light, &counts, &depth, false, None);
-        assert_eq!(worked, after, "what the fill works out is what the images hold");
+        // (What the last round worked out: the counts, and the light where it changed one.)
+        for (w, a) in worked.chunks_exact(8).zip(after.chunks_exact(8)) {
+            assert!(w[4..] == a[4..] && (w[..4] == [0; 4] || w[..4] == a[..4]), "what the fill works out is what the images hold");
+        }
         let word = |x: u32, y: u32, k: usize| {
             let i = ((y * w + x) * 8) as usize + 4 * k;
             u32::from_le_bytes(after[i..i + 4].try_into().unwrap())
