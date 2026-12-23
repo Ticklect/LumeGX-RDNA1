@@ -176,6 +176,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 #### Fixed
 - **The list of upscalers shows its names again**, with the render size of each ("FSR Quality (67%)"), in all ten languages. It showed names of the launcher's own, such as `v_fsr_quality`. (Found and fixed by Ticklect.)
 - **An upscaler counts as there only when its file is whole.** An empty, cut-off or 32-bit file, or FSR's loader without its upscaler, was offered in the list, and the game then ran without the choice; now it is named as missing before the start. (From Ticklect.)
+- **The game's async compute choice is kept** when the recording threads are changed: only opening the Advanced page with another number than 5 used to turn it off for good. (From Ticklect.)
 
 ### License
 
