@@ -182,13 +182,23 @@ fn texture_rank(v: &str) -> u8 {
     }
 }
 
+/// Below this a card is a small one: Optimized, textures two levels down, also in what a new
+/// install starts with (`play::fresh`).
+pub const SMALL_CARD_GB: f64 = 7.0;
+/// Below this it has less memory than the game needs: [`TINY_CARD`] over that.
+const TINY_CARD_GB: f64 = 5.0;
+/// AURIX's world for such cards, and nothing that costs more memory. (Its upscaler is Optimized's:
+/// the launcher has no lighter mode than performance.)
+const TINY_CARD: &[(&str, &str)] =
+    &[("draw_scale", "40%"), ("crowd_density", "25%"), ("traffic_density", "25%"), ("frame_rate", "30"), ("frame_generation", "off")];
+
 /// The least a card of `vram_gb` should take off the textures (AURIX's memory tiers: under 9 GB
 /// a level, under 7 GB two; unknown is taken as 8 GB, since smaller textures are safe on a
 /// bigger card and full ones are not on a smaller).
 fn texture_floor(vram_gb: f64) -> u8 {
     if !vram_gb.is_finite() || vram_gb <= 0.0 {
         1 // Unknown: same conservative tier as an 8 GB card.
-    } else if vram_gb < 7.0 {
+    } else if vram_gb < SMALL_CARD_GB {
         2
     } else if vram_gb < 9.0 {
         1
@@ -358,7 +368,9 @@ pub fn advise(pc: &Pc) -> Advice {
     let v = pc.vram_gb;
     let (mut id, mut why) = if !v.is_finite() || v <= 0.0 || g.trim() == "?" || g.trim().is_empty() {
         (Id::Balanced, vec!["rec_unknown"])
-    } else if v < 7.0 {
+    } else if v < TINY_CARD_GB {
+        (Id::Optimized, vec!["rec_tiny_card"])
+    } else if v < SMALL_CARD_GB {
         (Id::Optimized, vec!["rec_small_card"])
     } else if v < 9.0 {
         if weak_cpu(pc) { (Id::Optimized, vec!["rec_8gb_weak_cpu"]) } else { (Id::Balanced, vec!["rec_8gb"]) }
@@ -381,6 +393,9 @@ pub fn advise(pc: &Pc) -> Advice {
         why.push("rec_ram");
     }
     let mut tweaks = Vec::new();
+    if why[0] == "rec_tiny_card" {
+        tweaks.extend(TINY_CARD.iter().map(|&(k, v)| (k, v.to_owned())));
+    }
     if crate::system::no_mesh_shaders(&g) {
         // Cards that draw mesh programs as compute: the frame rate they reach is the lower one,
         // an even 30 is what the earlier suggestion gave them too.
@@ -446,6 +461,7 @@ mod tests {
             "stream_budget" => one(&["auto", "default", "3500", "3000", "2500", "2000"]),
             "world_lod" => one(&["keep", "default", "0.5"]),
             "simple_light" => one(&["on", "off"]),
+            "frame_generation" => value == "off",
             "draw_scale" => crate::settings::DRAW_STEPS.contains(&value),
             "crowd_density" | "traffic_density" => crate::settings::DENSITY_STEPS.contains(&value),
             _ => false,
@@ -694,6 +710,24 @@ mod tests {
         let p = pc("NVIDIA GeForce RTX 2060", 6.0, 16.0, 8, 1080);
         assert_eq!(advise(&p).profile, Id::Optimized);
         assert_eq!(value(&values(&p, &host(6.0)), "texture_detail"), "2 levels down");
+        // A 4 GB card: that, with a lighter world yet, an even 30 and no frame generation. The
+        // upscaler is at its lightest already, and the streaming budget stays automatic.
+        for (gpu, h) in [("AMD Radeon RX 5500 XT", 1080), ("AMD Radeon RX 6500 XT", 1080), ("AMD Radeon Pro 5500M", 2160)] {
+            let p = pc(gpu, 4.0, 16.0, 8, h);
+            let v = values(&p, &host(4.0));
+            for (key, want) in [
+                ("upscaler", "fsr performance"), ("texture_detail", "2 levels down"), ("draw_scale", "40%"), ("crowd_density", "25%"),
+                ("traffic_density", "25%"), ("frame_rate", "30"), ("frame_generation", "off"), ("stream_budget", "auto"), ("console", "series-s"),
+                ("simple_light", "on"),
+            ] {
+                assert_eq!(value(&v, key), want, "{gpu}: {key}");
+            }
+            assert!(v.iter().all(|(k, v)| allowed(k, v)));
+            assert!(v.iter().enumerate().all(|(i, (k, _))| v[..i].iter().all(|(other, _)| other != k)), "a value twice");
+        }
+        // A 6 GB card keeps the profile's world, and its frame generation is not named.
+        let v = values(&pc("AMD Radeon RX 6600M", 6.0, 16.0, 8, 1080), &host(6.0));
+        assert_eq!((value(&v, "draw_scale"), value(&v, "frame_rate"), value(&v, "frame_generation")), ("60%", "60", ""));
         // A 12 GB card with a good processor: Balanced.
         assert_eq!(advise(&pc("AMD Radeon RX 6700 XT", 12.0, 32.0, 8, 1440)).profile, Id::Balanced);
         // An unknown card: Balanced, nothing else said.
@@ -848,8 +882,11 @@ mod tests {
     #[test]
     fn the_recommendation_at_its_tier_edges() {
         let gpu = "AMD Radeon RX 6700 XT";
-        // Card memory is the main axis, at 7, 9 and 15 GB; the processor breaks the middle.
+        // Card memory is the main axis, at 5, 7, 9 and 15 GB; the processor breaks the middle.
         for (vram, cores, want, why) in [
+            (0.5, 8, Id::Optimized, "rec_tiny_card"),
+            (4.99, 8, Id::Optimized, "rec_tiny_card"),
+            (5.0, 8, Id::Optimized, "rec_small_card"),
             (6.99, 8, Id::Optimized, "rec_small_card"),
             (7.0, 6, Id::Optimized, "rec_8gb_weak_cpu"),
             (7.0, 8, Id::Balanced, "rec_8gb"),

@@ -3,7 +3,7 @@
 //! key, as `texts.rs`'s own; the second (`_INLINE`) by the English of a text written in the code.
 //! Machine translated, not yet read by a native speaker. A text missing here shows in English.
 #![allow(clippy::all)]
-pub static FR: [(&str, &str); 352] = [
+pub static FR: [(&str, &str); 353] = [
     ("achievement_popup", "Notification en jeu"),
     ("achievement_popup_note", "Affiche une notification sonore par-dessus le jeu quand un succès se déverrouille. Ils sont conservés même si ceci est désactivé."),
     ("agility_missing", "manquant (requis)"),
@@ -224,6 +224,7 @@ pub static FR: [(&str, &str); 352] = [
     ("rec_no_mesh", "La carte dessine les programmes de maillage en calcul (RX 5000 et avant, GTX) : plafond régulier de 30 FPS."),
     ("rec_ram", "Peu de RAM (moins de 16 Go, ou moins de 24 Go pour Haute qualité) : un cran plus léger."),
     ("rec_small_card", "Une carte de moins de 7 Go : le profil léger, textures de deux niveaux en moins."),
+    ("rec_tiny_card", "Une carte de moins de 5 Go : 4 Go, c'est moins que ce qu'il faut au jeu. Le profil léger, textures de deux niveaux en moins, distance d'affichage plus courte, moins de passants et de voitures, et 30 FPS."),
     ("rec_unknown", "La carte ou sa mémoire n'a pas pu être lue : profil intermédiaire."),
     ("reco", "Réglages recommandés"),
     ("reco_detected", "Lu sur ce PC : {0}, {1} Go de mémoire vidéo, processeur {2} cœurs / {3} threads, {4} Go de RAM, écran {5} x {6}. C'est une estimation d'après les caractéristiques, pas un benchmark."),
@@ -542,7 +543,7 @@ pub static FR_INLINE: [(&str, &str); 183] = [
     ("Your version is newer and will be kept.", "Votre version est plus récente et sera conservée."),
     ("missing", "manquant"),
 ];
-pub static PL: [(&str, &str); 352] = [
+pub static PL: [(&str, &str); 353] = [
     ("achievement_popup", "Powiadomienie w grze"),
     ("achievement_popup_note", "Pokazuje nad grą powiadomienie z dźwiękiem, gdy odblokujesz osiągnięcie. Są zapisywane także po wyłączeniu."),
     ("agility_missing", "brak (wymagane)"),
@@ -763,6 +764,7 @@ pub static PL: [(&str, &str); 352] = [
     ("rec_no_mesh", "Karta rysuje programy siatek jako obliczenia (RX 5000 i starsze, GTX): równy limit 30 FPS."),
     ("rec_ram", "Mało RAM (poniżej 16 GB, a dla Wysokiej jakości poniżej 24 GB): o stopień lżej."),
     ("rec_small_card", "Karta poniżej 7 GB: profil lekki, tekstury o dwa poziomy niżej."),
+    ("rec_tiny_card", "Karta poniżej 5 GB: 4 GB to mniej, niż gra potrzebuje. Profil lekki, tekstury o dwa poziomy niżej, krótszy zasięg rysowania, mniej ludzi i aut oraz 30 FPS."),
     ("rec_unknown", "Nie udało się odczytać karty ani jej pamięci, więc profil pośredni."),
     ("reco", "Zalecane ustawienia"),
     ("reco_detected", "Odczytano z tego komputera: {0}, {1} GB pamięci wideo, procesor {2} rdzeni / {3} wątków, {4} GB RAM, ekran {5} x {6}. To szacunek ze specyfikacji, nie test wydajności."),
@@ -1081,7 +1083,7 @@ pub static PL_INLINE: [(&str, &str); 183] = [
     ("Your version is newer and will be kept.", "Zainstalowana wersja jest nowsza i zostanie zachowana."),
     ("missing", "brak"),
 ];
-pub static RU: [(&str, &str); 352] = [
+pub static RU: [(&str, &str); 353] = [
     ("achievement_popup", "Уведомление в игре"),
     ("achievement_popup_note", "Показывает поверх игры уведомление со звуком, когда открывается достижение. Они сохраняются и при выключенном уведомлении."),
     ("agility_missing", "нет (обязателен)"),
@@ -1302,6 +1304,7 @@ pub static RU: [(&str, &str); 352] = [
     ("rec_no_mesh", "Карта рисует mesh-программы как вычисления (RX 5000 и старше, GTX): ровный лимит 30 FPS."),
     ("rec_ram", "Мало ОЗУ (меньше 16 ГБ, а для Высокого качества меньше 24 ГБ): на ступень легче."),
     ("rec_small_card", "Карта меньше 7 ГБ: лёгкий профиль, текстуры на два уровня ниже."),
+    ("rec_tiny_card", "Карта меньше 5 ГБ: 4 ГБ — меньше, чем нужно игре. Лёгкий профиль, текстуры на два уровня ниже, меньше дальность прорисовки, меньше людей и машин и 30 FPS."),
     ("rec_unknown", "Не удалось прочитать карту или её память, поэтому средний профиль."),
     ("reco", "Рекомендуемые настройки"),
     ("reco_detected", "Считано с этого ПК: {0}, {1} ГБ видеопамяти, процессор {2} ядер / {3} потоков, {4} ГБ ОЗУ, экран {5} x {6}. Это оценка по характеристикам, а не тест производительности."),
@@ -1620,7 +1623,7 @@ pub static RU_INLINE: [(&str, &str); 183] = [
     ("Your version is newer and will be kept.", "Ваша версия новее и будет сохранена."),
     ("missing", "нет"),
 ];
-pub static DE: [(&str, &str); 352] = [
+pub static DE: [(&str, &str); 353] = [
     ("achievement_popup", "Hinweis im Spiel"),
     ("achievement_popup_note", "Zeigt über dem Spiel einen Hinweis mit Ton, wenn ein Erfolg freigeschaltet wird. Gespeichert werden sie auch, wenn dies aus ist."),
     ("agility_missing", "fehlt (erforderlich)"),
@@ -1841,6 +1844,7 @@ pub static DE: [(&str, &str); 352] = [
     ("rec_no_mesh", "Die Karte zeichnet Mesh-Programme als Compute (RX 5000 und älter, GTX): gleichmäßige 30-FPS-Grenze."),
     ("rec_ram", "Wenig RAM (unter 16 GB, für Hohe Qualität unter 24 GB): eine Stufe leichter."),
     ("rec_small_card", "Eine Karte unter 7 GB: das leichte Profil, Texturen zwei Stufen niedriger."),
+    ("rec_tiny_card", "Eine Karte unter 5 GB: 4 GB sind weniger, als das Spiel braucht. Das leichte Profil, Texturen zwei Stufen niedriger, kürzere Sichtweite, weniger Menschen und Autos und 30 FPS."),
     ("rec_unknown", "Karte oder Speicher ließen sich nicht lesen, daher das mittlere Profil."),
     ("reco", "Empfohlene Einstellungen"),
     ("reco_detected", "Von diesem PC gelesen: {0}, {1} GB Videospeicher, Prozessor {2} Kerne / {3} Threads, {4} GB RAM, Bildschirm {5} x {6}. Das ist eine Schätzung nach den Daten, kein Benchmark."),
@@ -2159,7 +2163,7 @@ pub static DE_INLINE: [(&str, &str); 183] = [
     ("Your version is newer and will be kept.", "Die eigene Version ist neuer und bleibt erhalten."),
     ("missing", "fehlt"),
 ];
-pub static TR: [(&str, &str); 352] = [
+pub static TR: [(&str, &str); 353] = [
     ("achievement_popup", "Oyun içi bildirim"),
     ("achievement_popup_note", "Bir başarım açıldığında oyunun üzerinde sesli bir bildirim gösterir. Bu kapalıyken de kaydedilirler."),
     ("agility_missing", "eksik (gerekli)"),
@@ -2380,6 +2384,7 @@ pub static TR: [(&str, &str); 352] = [
     ("rec_no_mesh", "Kart mesh programlarını hesaplama olarak çizer (RX 5000 ve eskisi, GTX): düzenli 30 FPS sınırı."),
     ("rec_ram", "Az RAM (16 GB altı, Yüksek Kalite için 24 GB altı): bir adım daha hafif."),
     ("rec_small_card", "7 GB altı bir kart: hafif profil, dokular iki seviye aşağıda."),
+    ("rec_tiny_card", "5 GB altı bir kart: 4 GB, oyunun ihtiyacından az. Hafif profil, dokular iki seviye aşağıda, daha kısa çizim mesafesi, daha az insan ve araç, 30 FPS."),
     ("rec_unknown", "Kart veya belleği okunamadı, bu yüzden orta profil."),
     ("reco", "Önerilen ayarlar"),
     ("reco_detected", "Bu bilgisayardan okunan: {0}, {1} GB video belleği, işlemci {2} çekirdek / {3} iş parçacığı, {4} GB RAM, ekran {5} x {6}. Bu özelliklerden bir tahmindir, kıyaslama değildir."),
@@ -2698,7 +2703,7 @@ pub static TR_INLINE: [(&str, &str); 183] = [
     ("Your version is newer and will be kept.", "Sürümünüz daha yeni ve korunacak."),
     ("missing", "eksik"),
 ];
-pub static ZH_CN: [(&str, &str); 352] = [
+pub static ZH_CN: [(&str, &str); 353] = [
     ("achievement_popup", "游戏内提示"),
     ("achievement_popup_note", "解锁成就时，在游戏画面上显示带音效的提示。关闭此项后成就仍会保存。"),
     ("agility_missing", "缺失（必需）"),
@@ -2919,6 +2924,7 @@ pub static ZH_CN: [(&str, &str); 352] = [
     ("rec_no_mesh", "显卡以计算方式绘制网格程序（RX 5000 及更早、GTX）：稳定的 30 FPS 上限。"),
     ("rec_ram", "内存较少（不足 16 GB，高画质则不足 24 GB）：降低一档。"),
     ("rec_small_card", "显卡不足 7 GB：轻量配置档，纹理降低两级。"),
+    ("rec_tiny_card", "显卡不足 5 GB：4 GB 低于游戏所需。轻量配置档，纹理降低两级，绘制距离更短，行人和车辆更少，30 FPS。"),
     ("rec_unknown", "无法读取显卡或其显存，因此采用中间配置档。"),
     ("reco", "推荐设置"),
     ("reco_detected", "从此电脑读取：{0}，{1} GB 显存，处理器 {2} 核 / {3} 线程，{4} GB 内存，屏幕 {5} x {6}。这是按规格作出的估计，不是基准测试。"),
@@ -3237,7 +3243,7 @@ pub static ZH_CN_INLINE: [(&str, &str); 183] = [
     ("Your version is newer and will be kept.", "你的版本更新，将予以保留。"),
     ("missing", "缺失"),
 ];
-pub static ZH_TW: [(&str, &str); 352] = [
+pub static ZH_TW: [(&str, &str); 353] = [
     ("achievement_popup", "遊戲內提示"),
     ("achievement_popup_note", "解鎖成就時，在遊戲畫面上顯示帶音效的提示。關閉此項後成就仍會保存。"),
     ("agility_missing", "缺少（必要）"),
@@ -3458,6 +3464,7 @@ pub static ZH_TW: [(&str, &str); 352] = [
     ("rec_no_mesh", "顯示卡以運算方式繪製網格程式（RX 5000 及更早、GTX）：穩定的 30 FPS 上限。"),
     ("rec_ram", "記憶體較少（不足 16 GB，高畫質則不足 24 GB）：降低一檔。"),
     ("rec_small_card", "顯示卡不足 7 GB：輕量設定檔，紋理降低兩級。"),
+    ("rec_tiny_card", "顯示卡不足 5 GB：4 GB 低於遊戲所需。輕量設定檔，紋理降低兩級，繪製距離更短，行人和車輛更少，30 FPS。"),
     ("rec_unknown", "無法讀取顯示卡或其記憶體，因此採用中間設定檔。"),
     ("reco", "建議設定"),
     ("reco_detected", "從此電腦讀取：{0}，{1} GB 顯示記憶體，處理器 {2} 核心 / {3} 執行緒，{4} GB 記憶體，螢幕 {5} x {6}。這是依規格作出的估計，不是基準測試。"),

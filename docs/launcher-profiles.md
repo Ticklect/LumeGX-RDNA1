@@ -58,8 +58,24 @@ install keeps its values until a profile is chosen.
 ## Defaults
 
 A new install, the launcher's **Default options** and **Restore built-in defaults** in the `F10` menu give the same
-values (`play::fresh`): the 16 GB profile, on every PC, with DLSS Balanced where DLSS runs, else FSR Balanced. A reset
-keeps the game folder, the language and the keys.
+values (`play::fresh`). On a card of 7 GB or more, or one whose memory is not known, that is the 16 GB profile, with
+DLSS Balanced where DLSS runs, else FSR Balanced. On a card under 7 GB it is what **Recommend for this PC** gives such a
+card, but always at 30 FPS:
+
+| Setting | 7 GB or more, or not known | 5 to under 7 GB | under 5 GB |
+|---|---|---|---|
+| Upscaler mode | Balanced | Performance | Performance |
+| FSR version (with FSR) | 3.1 | newest | newest |
+| Sharpening | 0.2 | 0.4 | 0.4 |
+| Textures | 1 level down | 2 levels down | 2 levels down |
+| World detail (LOD) | 0.5 | default | default |
+| Draw distance | the game's own | 60% | 40% |
+| Pedestrians and traffic | the game's own | 50% | 25% |
+| Simple lighting | off | on | on |
+
+The rest is the same on all: Series S, 30 FPS, borderless, no frame generation, the automatic streaming budget. The
+memory is that of the card with the most of it, as Windows lists it. An existing `launcher.ini` is not changed by any
+of this. A reset keeps the game folder, the language and the keys.
 
 ## Recommend for this PC
 
@@ -69,7 +85,8 @@ The first row that fits gives the profile (`advise`):
 | Card memory | Processor and RAM | Profile |
 |---|---|---|
 | not known | | Balanced |
-| under 7 GB | | Optimized |
+| under 5 GB | | Optimized, lighter |
+| 5 to under 7 GB | | Optimized |
 | 7 to under 15 GB | 6 cores or fewer | Optimized |
 | 7 to under 15 GB | more than 6 cores | Balanced |
 | 15 GB or more | 8 cores or more and 24 GB of RAM or more | High Quality |
@@ -77,6 +94,9 @@ The first row that fits gives the profile (`advise`):
 
 Then:
 
+- A card under 5 GB has less memory than the game needs. Over Optimized it gets a draw distance of 40%, pedestrians and
+  traffic at 25%, a frame-rate cap of 30 and no frame generation. The upscaler stays at Performance, the lightest mode
+  the launcher has.
 - Under 16 GB of RAM, the profile is one step lighter.
 - A card without mesh shaders (RX 5000 and older, GTX) gets a frame-rate cap of 30 and never High Quality.
 - On a screen of 2160 lines or more, the upscaler is one mode lighter.
@@ -85,7 +105,7 @@ Then:
 
 ## Credits
 
-- AURIX RX (GPL-3.0): the card memory limits for textures, the RAM limits, the
+- AURIX RX (GPL-3.0): the card memory limits for textures, the RAM limits, the world of cards under 5 GB, the
   60/50/50 and 80/65/65 steps of draw distance, pedestrians and traffic, and Performance with 0.4 sharpening.
 - PengVIn (GPL-3.0), after Hufflez's Linux build: where the game chooses the PS5 Pro preset, and the console values
   compared with.

@@ -1147,6 +1147,7 @@ impl App {
                     "draw_scale" => "world_draw",
                     "crowd_density" => "world_crowd",
                     "traffic_density" => "world_traffic",
+                    "frame_generation" => "framegen",
                     _ => "simple_light",
                 };
                 lines.push(format!("{}: {}  ->  {}", self.t(label), self.label_of(key, &now), self.label_of(key, &want)));

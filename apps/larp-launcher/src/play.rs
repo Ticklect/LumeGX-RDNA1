@@ -151,11 +151,42 @@ pub fn dlss_runs(layer: Option<&Layer>) -> bool {
     nvidia_dlss(layer) || helixsr_dll(layer).is_some()
 }
 
-/// What a new install starts with here: the reference profile, with DLSS where it runs. A Reset
-/// and F10's give the same.
+/// The card a new install's settings go by: its name and memory in GB.
+#[cfg(not(test))]
+fn card() -> Option<(String, f64)> {
+    crate::system::main_card()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The card's memory in GB for the tests, which do not go by this PC's; 0 is not known.
+    static CARD_GB: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+}
+
+#[cfg(test)]
+fn card() -> Option<(String, f64)> {
+    let gb = CARD_GB.get();
+    (gb > 0.0).then(|| ("AMD Radeon RX 6600M".to_owned(), gb))
+}
+
+/// What a new install starts with here: the reference profile, with DLSS where it runs. On a card
+/// known to have under 7 GB, what the suggestion gives such a card (`profiles::advise`), at the
+/// reference's 30 FPS. A Reset and F10's give the same.
 pub fn fresh(layer: Option<&Layer>) -> Settings {
+    use crate::profiles::{Host, Pc, SMALL_CARD_GB, advised_values};
     let mut s = Settings::default();
-    s.apply_16gb(dlss_runs(layer));
+    let dlss = dlss_runs(layer);
+    s.apply_16gb(dlss);
+    if let Some((gpu, vram_gb)) = card().filter(|c| c.1 < SMALL_CARD_GB) {
+        let pc = Pc { gpu, vram_gb, ram_gb: 0.0, cores: 0, threads: 0, screen_h: 0 };
+        // FSR also before its files are here, as in the reference.
+        let host = Host { dlss, fsr: true, vram_gb, ..Host::default() };
+        for (key, value) in advised_values(&pc, &s, &host).1 {
+            s.set(key, value);
+        }
+        s.set("frame_rate", "30");
+        s.set("frame_generation", "off");
+    }
     s
 }
 
@@ -2531,10 +2562,12 @@ mod tests {
 
     /// One "default": a new install opened for the first time and played, a Reset in the launcher
     /// and F10's built-in defaults give the same choices, files, variables and command line,
-    /// whichever upscalers are here.
+    /// whichever upscalers are here and whatever the card's memory.
     #[test]
     fn a_reset_gives_what_a_new_install_gives() {
-        for (fsr, dlss) in [(true, false), (true, true), (false, false), (false, true)] {
+        let hosts = [(true, false), (true, true), (false, false), (false, true)];
+        for (gb, (fsr, dlss)) in [0.0, 4.0, 6.0, 16.0].into_iter().flat_map(|gb| hosts.map(|h| (gb, h))) {
+            CARD_GB.set(gb);
             let new = scratch("fresh-new");
             std::fs::create_dir_all(new.join("game")).unwrap();
             std::fs::write(new.join("game").join("MicrosoftGame.config"), "<Game><TitleId>7952987A</TitleId></Game>").unwrap();
@@ -2549,7 +2582,9 @@ mod tests {
             };
             let new_layer = layer_with(&new);
             let mut first = load_settings(&new.join("launcher.ini"), Some(&new_layer));
-            assert_eq!(first.get("upscaler"), if dlss { "dlss balanced" } else { "fsr balanced" });
+            let small = gb > 0.0 && gb < 7.0;
+            let upscaler = format!("{} {}", if dlss { "dlss" } else { "fsr" }, if small { "performance" } else { "balanced" });
+            assert_eq!(first.get("upscaler"), upscaler, "{gb} GB");
             first.set("game_dir", new.join("game").display().to_string());
             sync_from_game(&mut first, Some(&new_layer));
             apply_keyboard(&first, &new_layer).unwrap();
@@ -2586,13 +2621,13 @@ mod tests {
                 apply_keyboard(&s, &layer).unwrap();
                 write_as_play(&mut s, &layer);
                 for key in put_back().filter(|k| !by_f10 || F10_HAS.contains(k) || *k == "keyboard") {
-                    assert_eq!(s.get(key), first.get(key), "{key}, fsr {fsr}, dlss {dlss}, F10 {by_f10}");
+                    assert_eq!(s.get(key), first.get(key), "{key}, {gb} GB, fsr {fsr}, dlss {dlss}, F10 {by_f10}");
                 }
                 assert_eq!(arguments(&s)[2..], arguments(&first)[2..]);
                 let (now, want) = (data(&layer, "settings.ini"), data(&new_layer, "settings.ini"));
                 for o in larp_game::settings::SETTINGS {
                     let of = |m: &std::collections::HashMap<String, String>| m.get(o.key).cloned().unwrap_or_else(|| "default".into());
-                    assert_eq!(of(&now), of(&want), "{}, F10 {by_f10}", o.key);
+                    assert_eq!(of(&now), of(&want), "{}, {gb} GB, F10 {by_f10}", o.key);
                 }
                 if !by_f10 {
                     assert_eq!(data(&layer, "menu_style.ini"), data(&new_layer, "menu_style.ini"));
@@ -2602,6 +2637,48 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&new);
         }
+    }
+
+    /// A small card starts lighter; any other, and one not known, as before. A launcher.ini that
+    /// is there is not touched by it.
+    #[test]
+    fn a_new_install_goes_by_the_cards_memory() {
+        let d = scratch("fresh-card");
+        let layer = layer_in(&d, true, false);
+        let mut reference = Settings::default();
+        reference.apply_16gb(false);
+        let on = |gb: f64| {
+            CARD_GB.set(gb);
+            fresh(Some(&layer))
+        };
+        for gb in [0.0, 7.0, 8.0, 16.0, 32.0] {
+            assert_eq!(on(gb), reference, "{gb} GB");
+        }
+        let all = [
+            ("upscaler", "fsr performance"), ("fsr_version", "newest"), ("sharpening", "0.4"), ("texture_detail", "2 levels down"),
+            ("world_lod", "default"), ("simple_light", "on"),
+        ];
+        for (gb, world) in [(6.0, ["60%", "50%", "50%"]), (5.0, ["60%", "50%", "50%"]), (4.0, ["40%", "25%", "25%"])] {
+            let mut want = reference.clone();
+            for (k, v) in all.into_iter().chain(["draw_scale", "crowd_density", "traffic_density"].into_iter().zip(world)) {
+                want.set(k, v);
+            }
+            // Nothing else: 30 FPS, borderless, no frame generation, the automatic budget, Series S.
+            assert_eq!(on(gb), want, "{gb} GB");
+        }
+        let ini = d.join("launcher.ini");
+        std::fs::write(&ini, "frame_rate = 60\ntexture_detail = full\n").unwrap();
+        let (mut seen, mut sent) = (Vec::new(), Vec::new());
+        for gb in [0.0, 4.0, 6.0] {
+            CARD_GB.set(gb);
+            let s = load_settings(&ini, Some(&layer));
+            let mut e = environment(&s, &layer, true, "");
+            e.retain(|(k, _)| k != "LARP_SETTING_DEFAULTS");
+            seen.push(s);
+            sent.push(e);
+        }
+        assert!(seen.iter().all(|s| *s == seen[0]) && sent.iter().all(|e| *e == sent[0]));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -2687,7 +2764,8 @@ mod tests {
     #[test]
     fn f10_takes_the_launchers_defaults() {
         let d = scratch("setting-defaults");
-        for fsr in [true, false] {
+        for (fsr, gb) in [(true, 0.0), (false, 0.0), (true, 6.0), (true, 4.0)] {
+            CARD_GB.set(gb);
             let given = crate::profiles::decode(&setting_defaults(&layer_in(&d, fsr, false)));
             assert!(given.iter().any(|(k, v)| k == "upscaler" && v == if fsr { "fsr" } else { "off" }));
             assert!(given.iter().any(|(k, v)| k == "frame_rate" && v == "30"));

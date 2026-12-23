@@ -64,7 +64,7 @@ impl Lang {
     }
 }
 
-static ES: [(&str, &str); 329] = [
+static ES: [(&str, &str); 330] = [
     ("achievement_popup", "Aviso en el juego"),
     ("achievement_popup_note", "Muestra un aviso con sonido sobre el juego al desbloquear un logro. Se guardan igual con esto apagado."),
     ("agility_missing", "Falta este componente obligatorio"),
@@ -271,6 +271,7 @@ static ES: [(&str, &str); 329] = [
     ("rec_no_mesh", "La tarjeta dibuja los programas de mallas como cómputo (RX 5000 y anteriores, GTX): límite parejo de 30 FPS."),
     ("rec_ram", "Poca RAM (menos de 16 GB, o menos de 24 GB para Alta calidad): un paso más ligero."),
     ("rec_small_card", "Una tarjeta de menos de 7 GB: el perfil ligero, texturas dos niveles abajo."),
+    ("rec_tiny_card", "Una tarjeta de menos de 5 GB: 4 GB es menos de lo que el juego necesita. El perfil ligero, texturas dos niveles abajo, dibujado más corto, menos gente y tráfico, y 30 FPS."),
     ("rec_unknown", "No se pudo leer la tarjeta o su memoria, así que el perfil intermedio."),
     ("reco", "Ajustes recomendados"),
     ("reco_detected", "Leído de este PC: {0}, {1} GB de memoria de vídeo, procesador de {2} núcleos / {3} hilos, {4} GB de RAM, pantalla de {5} x {6}. Es una estimación por las especificaciones, no una prueba de rendimiento."),
@@ -396,7 +397,7 @@ static ES: [(&str, &str); 329] = [
     ("xess_missing", "Sin instalar o incompleto. Descarga 73 MB para usar Intel XeSS (reescalado y generación de fotogramas)."),
 ];
 
-static EN: [(&str, &str); 329] = [
+static EN: [(&str, &str); 330] = [
     ("achievement_popup", "Popup in the game"),
     ("achievement_popup_note", "Shows a popup with a chime over the game when an achievement unlocks. They are kept all the same with this off."),
     ("agility_missing", "missing (required)"),
@@ -603,6 +604,7 @@ static EN: [(&str, &str); 329] = [
     ("rec_no_mesh", "The card draws mesh programs as compute (RX 5000 and older, GTX): an even 30 FPS cap."),
     ("rec_ram", "Little RAM (under 16 GB, or under 24 GB for High Quality): one step lighter."),
     ("rec_small_card", "A card under 7 GB: the light profile, textures two levels down."),
+    ("rec_tiny_card", "A card under 5 GB: 4 GB is less than the game needs. The light profile, textures two levels down, a shorter draw distance, fewer people and cars, and 30 FPS."),
     ("rec_unknown", "The card or its memory could not be read, so the middle profile."),
     ("reco", "Recommended settings"),
     ("reco_detected", "Read from this PC: {0}, {1} GB of video memory, processor {2} cores / {3} threads, {4} GB of RAM, screen {5} x {6}. This is a guess from the specs, not a benchmark."),
@@ -728,7 +730,7 @@ static EN: [(&str, &str); 329] = [
     ("xess_missing", "not there or incomplete: Get it (73 MB) for the Intel XeSS upscaler and frame generation choices"),
 ];
 
-static PT: [(&str, &str); 329] = [
+static PT: [(&str, &str); 330] = [
     ("achievement_popup", "Aviso no jogo"),
     ("achievement_popup_note", "Mostra um aviso com som sobre o jogo quando uma conquista desbloqueia. Elas são guardadas mesmo com isto desligado."),
     ("agility_missing", "faltando (obrigatório)"),
@@ -935,6 +937,7 @@ static PT: [(&str, &str); 329] = [
     ("rec_no_mesh", "A placa desenha os programas de malhas como compute (RX 5000 e anteriores, GTX): limite parelho de 30 FPS."),
     ("rec_ram", "Pouca RAM (menos de 16 GB, ou menos de 24 GB para Alta qualidade): um passo mais leve."),
     ("rec_small_card", "Uma placa com menos de 7 GB: o perfil leve, texturas dois níveis abaixo."),
+    ("rec_tiny_card", "Uma placa com menos de 5 GB: 4 GB é menos do que o jogo precisa. O perfil leve, texturas dois níveis abaixo, distância de desenho menor, menos pessoas e carros, e 30 FPS."),
     ("rec_unknown", "Não deu para ler a placa ou a memória dela, então o perfil intermediário."),
     ("reco", "Configurações recomendadas"),
     ("reco_detected", "Lido deste PC: {0}, {1} GB de memória de vídeo, processador de {2} núcleos / {3} threads, {4} GB de RAM, tela de {5} x {6}. É uma estimativa pelas especificações, não um benchmark."),
