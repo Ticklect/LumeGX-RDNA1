@@ -233,6 +233,27 @@ fn effective_block_value(
     None
 }
 
+/// Whether an apply may learn the title's own value of `key` from the block.
+/// For `taa` only the first apply may: later blocks can carry the 0 this
+/// layer forced under an external upscaler (or a value the user chose and
+/// then unchose), and learning that back as "the title's" would restore
+/// TAA 0 -- no anti-aliasing at all -- when the user switches back to the
+/// title's own upscaler. The first-read value is the title's, kept.
+fn learn_title(key: &str, first: bool, known: bool, draw_scale_guarded: bool) -> bool {
+    if key == "taa" && known {
+        return false;
+    }
+    first || !known || !draw_scale_guarded
+}
+
+/// The value a queued unchosen `taa` is given when neither the layer nor a
+/// remembered title value supplies one and no external upscaler answers:
+/// on (1), never a leftover forced 0. Only reachable before the title's
+/// first apply has been seen; the title's own value replaces it then.
+fn taa_restored(key: &str, external_upscaler_active: bool) -> Option<f64> {
+    (key == "taa" && !external_upscaler_active).then_some(1.0)
+}
+
 /// Whether the F10 settings menu overlay is currently open (lock-free read).
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
@@ -1286,10 +1307,12 @@ pub unsafe fn applying(block: *mut u8) {
         };
         match effective_block_value(o.def.key, o.written(), external_upscaler, keep_taa) {
             None => {
-                if first
-                    || o.title.is_none()
-                    || !(draw_scale.is_some() && is_draw_scale_controlled(o.def.key))
-                {
+                if learn_title(
+                    o.def.key,
+                    first,
+                    o.title.is_some(),
+                    draw_scale.is_some() && is_draw_scale_controlled(o.def.key),
+                ) {
                     o.title = Some(was);
                 }
             }
@@ -1456,6 +1479,7 @@ pub unsafe fn asking(manager: usize) {
                 keep_taa,
             )
             .or(o.title)
+            .or_else(|| taa_restored(o.def.key, external_upscaler))
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
@@ -1610,6 +1634,22 @@ mod tests {
         assert_eq!(effective_block_value("taa", None, true, true), None);
         // Other settings are unaffected.
         assert_eq!(effective_block_value("sharpen", None, true, false), None);
+    }
+
+    #[test]
+    fn a_forced_taa_zero_is_never_learned_back_as_the_titles() {
+        assert!(learn_title("taa", true, false, false));
+        assert!(!learn_title("taa", false, true, false));
+        assert!(!learn_title("taa", true, true, false));
+        assert!(learn_title("motion_blur", false, true, false));
+        assert!(!learn_title("lod_scale", false, true, true));
+    }
+
+    #[test]
+    fn unchosen_taa_restores_on_without_an_external_upscaler() {
+        assert_eq!(taa_restored("taa", false), Some(1.0));
+        assert_eq!(taa_restored("taa", true), None);
+        assert_eq!(taa_restored("motion_blur", false), None);
     }
 
     #[test]

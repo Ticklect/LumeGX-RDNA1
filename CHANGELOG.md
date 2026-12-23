@@ -149,12 +149,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Mouse movement made during a hitch** of up to a quarter of a second is no longer lost.
 - **Frame generation turns itself off while Windows is almost out of memory** (less than 1 GB of RAM and page file together left), and comes back by itself when there is room again (`LARP_FG_LEAST_COMMIT`). AMD's library does not check whether it got the memory it asks for, and closed the game when it had not. The F10 menu and the log say when it is off for this.
 - **Fewer crashes when the PC runs out of memory**: LumeGX's own threads now take the memory for their stack as they start. Before, Windows could refuse it in the middle of play, which ended the game with a stack overflow.
-- **Textures no longer stay missing after a moment short of memory.** A texture Windows or the card had no memory for stayed black, blurred or invisible until the game loaded it anew. LumeGX now asks for it again, at once and then every few seconds, and shows it as soon as it is there. (After Ticklect.) Not tried in the game yet.
-- **Models and all other work the card decides on itself no longer stay missing for the whole session** when the memory for it was refused once, on cards without mesh shaders most of all. (By Ticklect.)
-- **A piece of a model that cannot be read no longer shows as spikes across the picture**: it is empty until it can be. (By Ticklect.)
-- **A read error no longer empties LumeGX's cache of unpacked textures.** (By Ticklect.)
-- **On cards that share memory between render targets, less of it stays taken after a change of settings.** A picture made just as the game set its targets up anew kept the old memory. (By Ticklect.)
-- **When Windows refuses memory, LumeGX also gives back what a load left in the lists for the card**, and the game's own small allocations are asked of Windows a second way before they fail. (After Ticklect.)
+- **Anti-aliasing comes back when the upscaler goes back to the game's own.** With DLSS, FSR or XeSS the game's TAA is held at 0; that 0 could be taken for the game's own value, and the picture then stayed without any anti-aliasing after the switch. (Found and fixed by Ticklect.)
 
 ### Logs and reports
 
