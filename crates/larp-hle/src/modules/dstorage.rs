@@ -254,7 +254,12 @@ extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     let effective = staging_override().unwrap_or_else(|| u64::from(size));
     tracing::debug!(requested = size, effective, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
-        scheduler.lock().staging = effective;
+        let mut lanes = scheduler.lock();
+        let before = std::mem::replace(&mut lanes.staging, effective);
+        if effective > before && lanes.starved {
+            // A read that waited for room may fit now, with no submit or finish to say so.
+            scheduler.work.notify_all();
+        }
     }
     S_OK
 }
@@ -623,6 +628,17 @@ fn scheduler() -> Option<&'static Scheduler> {
 }
 
 impl Scheduler {
+    /// Wakes workers for `new` reads submitted: one for one. (A status needs none; in the
+    /// workers' experiment the one woken may be one that takes none, so all are.)
+    fn wake(&self, new: usize) {
+        match new {
+            _ if larp_gpu::storageworkers::counting() => self.work.notify_all(),
+            0 => {}
+            1 => self.work.notify_one(),
+            _ => self.work.notify_all(),
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -829,9 +845,10 @@ impl Lanes {
 
     /// Moves a queue's enqueued commands to the workers (on the title's
     /// Submit, or because the queue fills).
-    fn submit(&mut self, id: u64) {
+    /// How many reads that adds.
+    fn submit(&mut self, id: u64) -> usize {
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
-            return;
+            return 0;
         };
         // A class that had nothing waiting starts from now, not from the
         // credit it left behind.
@@ -843,9 +860,10 @@ impl Lanes {
             self.clock[class] = self.clock[class].max(self.now);
         }
         let Some(lane) = self.lanes.get_mut(&id) else {
-            return;
+            return 0;
         };
-        if lane.reads.is_empty() {
+        let before = lane.reads.len();
+        if before == 0 {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
@@ -861,7 +879,9 @@ impl Lanes {
             }
         }
         lane.flush();
+        let new = lane.reads.len() - before;
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
+        new
     }
 }
 
@@ -1179,8 +1199,8 @@ fn queue(this: QueueRef, command: Command) {
         // Full with commands the title has not submitted: nothing would
         // ever make room. They go now.
         if !lane.unsubmitted.is_empty() {
-            lanes.submit(id);
-            scheduler.work.notify_all();
+            let new = lanes.submit(id);
+            scheduler.wake(new);
             continue;
         }
         lanes = scheduler
@@ -1206,8 +1226,8 @@ extern "system" fn submit(this: QueueRef) {
     let mut lanes = scheduler.lock();
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::trace!(commands = pending, "dstorage: submit");
-    lanes.submit(id);
-    scheduler.work.notify_all();
+    let new = lanes.submit(id);
+    scheduler.wake(new);
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -2141,7 +2161,8 @@ mod queue_tests {
             let mut lanes = scheduler.lock();
             // SAFETY: the test holds its newly created queue until `release`.
             let id = unsafe { (*a).state.id };
-            lanes.submit(id);
+            // (One read to wake a worker for, and none the second time.)
+            assert_eq!([lanes.submit(id), lanes.submit(id), lanes.submit(u64::MAX)], [1, 0, 0]);
             assert!(lanes.destinations.meets(at, 32));
             let job = lanes.start().expect("the submitted read");
             assert_eq!(job.lane, id);
