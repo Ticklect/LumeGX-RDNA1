@@ -1188,7 +1188,64 @@ extern "system" fn pressure_check(streaming: usize) -> u64 {
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize) -> u64 =
         unsafe { std::mem::transmute(PRESSURE_CHECK.load(Ordering::Acquire)) };
-    original(streaming)
+    let told = larp_hle::pager::limit::before();
+    let done = original(streaming);
+    larp_hle::pager::limit::after(told);
+    done
+}
+
+/// The texture fit's reckoning of what it is to leave free, as it was.
+static FIT_RESERVE: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of it: the same, bounded where texture detail has a limit of its own
+/// (`larp_gpu::pager::limit`).
+extern "system" fn fit_reserve() -> u64 {
+    // SAFETY: the address the detour stored, of the function's moved start.
+    let original: extern "system" fn() -> u64 = unsafe { std::mem::transmute(FIT_RESERVE.load(Ordering::Acquire)) };
+    let done = original();
+    larp_hle::pager::limit::after_reserve();
+    done
+}
+
+/// The loader's step that gets a load's memory, and the title's hand-over of its
+/// requests to the loader, as they were.
+static LOAD_MEMORY: AtomicUsize = AtomicUsize::new(0);
+static ISSUE_REQUESTS: AtomicUsize = AtomicUsize::new(0);
+/// The loader's pass over the loads that wait for memory, as it was.
+static LOAD_PASS: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of that pass: the same, with a short wait after one that could do nothing.
+extern "system" fn load_pass(queue: usize) -> u8 {
+    // SAFETY: the address the detour stored, of the function's moved start.
+    let original: extern "system" fn(usize) -> u8 = unsafe { std::mem::transmute(LOAD_PASS.load(Ordering::Acquire)) };
+    larp_hle::pager::needed::pass(|| original(queue))
+}
+
+/// In place of the loader's step for one load: the same, with the pager told
+/// whose load it is (`larp_gpu::pager::needed`).
+extern "system" fn load_memory(loader: usize, map: *mut u8, flag: usize) -> u8 {
+    // SAFETY: the address the detour stored, of the function's moved start.
+    let original: extern "system" fn(usize, *mut u8, usize) -> u8 =
+        unsafe { std::mem::transmute(LOAD_MEMORY.load(Ordering::Acquire)) };
+    // SAFETY: the one caller gives the map in a load's record, which it holds for the call.
+    unsafe {
+        let record = map.sub(larp_game::hooks::LOAD_MAP_AT);
+        let id = record.cast::<u32>().read_unaligned();
+        let source = record.add(larp_game::hooks::LOAD_SOURCE_AT).cast::<u16>().read_unaligned();
+        larp_hle::pager::needed::load(id, source, map, || original(loader, map, flag))
+    }
+}
+
+/// In place of the hand-over of requests: what scripts and cutscenes need goes
+/// first where refused loads fill the loader (`larp_gpu::pager::needed`).
+extern "system" fn issue_requests(manager: *mut u8) {
+    // SAFETY: the address the detour stored, of the function's moved start.
+    let original: extern "system" fn(*mut u8) = unsafe { std::mem::transmute(ISSUE_REQUESTS.load(Ordering::Acquire)) };
+    // SAFETY: the title's request manager, on the thread that is about to issue.
+    let was = unsafe { larp_hle::pager::needed::before_issue(manager) };
+    original(manager);
+    // SAFETY: as above.
+    unsafe { larp_hle::pager::needed::after_issue(manager, was) };
 }
 
 /// Replaces the streaming pager's entry points in the image at `base` with
@@ -1248,6 +1305,11 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
         larp_hle::modules::dstorage::destination_in_flight,
         budget,
     );
+    larp_hle::pager::needed::install(larp_hle::pager::needed::Stores {
+        ranges: base + p.store_ranges,
+        count: base + p.store_count,
+        detail: base + p.texture_detail,
+    });
     for (name, f, hook) in replacements {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, its entries compared above, and no title code runs yet.
@@ -1264,12 +1326,41 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
     match unsafe {
         larp_loader::detour(base + f.rva, f.entry, f.rip_relative, pressure_check as *const () as usize, &PRESSURE_CHECK)
     } {
-        Ok(()) => tracing::debug!("hook: xmem_stream_pressure_frame_update_q at title+{:#x} (stream pager)", f.rva),
+        Ok(()) => {
+            tracing::debug!("hook: xmem_stream_pressure_frame_update_q at title+{:#x} (stream pager)", f.rva);
+            let f = p.fit_reserve_of;
+            // SAFETY: as above.
+            match unsafe {
+                larp_loader::detour(base + f.rva, f.entry, f.rip_relative, fit_reserve as *const () as usize, &FIT_RESERVE)
+            } {
+                Ok(()) => larp_hle::pager::limit::install(larp_hle::pager::limit::Fit {
+                    flag: base + p.fit_flag,
+                    reserve: base + p.fit_reserve,
+                }),
+                Err(e) => tracing::warn!("hook: the texture fit's reserve at title+{:#x} not placed: {e}; streamed textures have no \
+                                          limit of their own", f.rva),
+            }
+        }
         Err(e) => tracing::warn!(
             "hook: xmem_stream_pressure_frame_update_q at title+{:#x} not placed: {e}; a streaming pause that begins \
              with a full pool can end the title",
             f.rva
         ),
+    }
+    // Each works without the others: without the first, loads are refused as before.
+    for (name, f, hook, original) in [
+        ("the loader's memory for a load", p.load_memory, load_memory as *const () as usize, &LOAD_MEMORY),
+        ("the hand-over of requests to the loader", p.issue_requests, issue_requests as *const () as usize, &ISSUE_REQUESTS),
+        ("the loader's pass over waiting loads", p.load_pass, load_pass as *const () as usize, &LOAD_PASS),
+    ] {
+        // SAFETY: as above.
+        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (stream pager)", f.rva),
+            Err(e) => tracing::warn!(
+                "hook: {name} at title+{:#x} not placed: {e}; with a lowered stream budget a mission may wait for its parts",
+                f.rva
+            ),
+        }
     }
     Ok(())
 }

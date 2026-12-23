@@ -93,6 +93,8 @@ pub(crate) struct Pending {
     /// Its draws left out while it was made ([`leave_out_wait`]), or drawn with the ordinary
     /// pipeline in place of this variant ([`variant_ready`]).
     left: AtomicU64,
+    /// A draw or dispatch in play found it not made, and it is not yet ([`super::notice`]).
+    needed: AtomicBool,
     /// Not made because it has a blob ([`super::lost`]).
     passed: AtomicBool,
     /// How it was made last, for the lines of waits ([`Making`]).
@@ -171,6 +173,7 @@ impl Pending {
             shadow: OnceLock::new(),
             leavable: OnceLock::new(),
             left: AtomicU64::new(0),
+            needed: AtomicBool::new(false),
             passed: AtomicBool::new(false),
             making: Making::default(),
         }
@@ -201,6 +204,7 @@ impl Pending {
             shadow: OnceLock::new(),
             leavable: OnceLock::new(),
             left: AtomicU64::new(0),
+            needed: AtomicBool::new(false),
             passed: AtomicBool::new(false),
             making: Making::default(),
         }
@@ -1132,6 +1136,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         let asked = first.then(Instant::now);
         start(p, REQUESTED);
         raise_maker(p);
+        note_needed(p);
         if let Some(budget) = leave_out_wait(p) {
             // Once: a compile of a second would cost every frame of it the wait.
             if p.asked.load(Ordering::Relaxed) == frame {
@@ -1139,6 +1144,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
             if p.made.get().is_none() {
                 p.left.fetch_add(1, Ordering::Relaxed);
+                super::notice::draw_left_out();
             }
         } else if waits_for_all() {
             wait_for(p, frame);
@@ -1152,6 +1158,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 wait_shadow(p, frame);
             }
         }
+        note_made(p);
         if let Some(asked) = asked {
             note_first_draw(p, Some(asked.elapsed()));
         }
@@ -1159,6 +1166,21 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         note_first_draw(p, None);
     }
     p.made.get()?.as_deref()
+}
+
+/// `p` is needed in play and not made: counted once, until it is ([`note_made`]).
+fn note_needed(p: &Pending) {
+    if !p.needed.load(Ordering::Relaxed) && in_play() && !p.needed.swap(true, Ordering::Relaxed) {
+        super::notice::needed();
+    }
+}
+
+/// `p` may be made: if it is, nothing waits for it any more. Asked by who made it and by who needed
+/// it, as either can come last.
+fn note_made(p: &Pending) {
+    if p.made.get().is_some() && p.needed.swap(false, Ordering::Relaxed) {
+        super::notice::no_longer_needed();
+    }
 }
 
 /// First draws and dispatches in play ([`note_first_draw`]).
@@ -2578,6 +2600,7 @@ fn held_counts(of_base: u8) -> (&'static AtomicU64, &'static AtomicU64) {
 
 /// `p` left the queue made.
 fn finished(p: &Pending) {
+    note_made(p);
     FINISHED.fetch_add(1, Ordering::Relaxed);
     if !PHASES_DONE.load(Ordering::Relaxed) {
         p.behind.store(true, Ordering::Relaxed);
@@ -2605,14 +2628,15 @@ fn finished(p: &Pending) {
 /// Starts the thread that shows the queue's progress across the top of
 /// the picture while pipelines are being made, a bar and "made / of" for
 /// the batch since the queue was last empty (while the title is held, and
-/// later for a batch of [`SHOWN_FROM`] or more), and that ends the hold.
+/// until play for a batch of [`SHOWN_FROM`] or more), and that ends the hold.
+/// In play the small notice tells of those the scene needs ([`super::notice`]).
 ///
 /// With a `drawn` hold ([`hold_drawn`]) the count and the hold are those of
 /// the first lane ([`FIRST_WAITING`]); what is made after it in the
 /// background is not shown, and said in a line when it is all made.
 fn progress() {
-    /// A batch smaller than this after the hold is not shown: a handful
-    /// made in play would flash the bar.
+    /// A batch smaller than this between the hold and play is not shown: a handful
+    /// would flash the bar.
     const SHOWN_FROM: u64 = 10;
     /// The rest after a `drawn` hold is mostly passed over in less than this at a warm start.
     const LET_GO_BESIDE: Duration = Duration::from_secs(20);
@@ -2638,6 +2662,8 @@ fn progress() {
         let mut idle_since: Option<Instant> = None;
         loop {
             std::thread::sleep(Duration::from_millis(250));
+            let playing = in_play() && !AT_PHASES.load(Ordering::Relaxed);
+            super::notice::look(playing, WAITING.load(Ordering::Relaxed));
             if drawn && PHASES_DONE.load(Ordering::Relaxed) {
                 let menu = WAITING.load(Ordering::Relaxed) != 0 && crate::pager::in_menu();
                 if IN_MENU.swap(menu, Ordering::Relaxed) != menu {
@@ -2738,7 +2764,10 @@ fn progress() {
             } else {
                 empty_since = None;
             }
-            if !hold && of < SHOWN_FROM {
+            if playing && shown.take().is_some() {
+                crate::overlay::hide_top();
+            }
+            if playing || !hold && of < SHOWN_FROM {
                 continue;
             }
             let mut now = Shown { count: Some((made, of)), filled: share(made, of), left: None, compiles: false };

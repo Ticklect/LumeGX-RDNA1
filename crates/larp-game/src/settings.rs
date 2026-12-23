@@ -54,6 +54,9 @@ pub enum Target {
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
+    /// The limit of the streamed textures' detail in memory (`larp_gpu::pager::limit`): 0 none,
+    /// 1 by the card's room, else MB.
+    TextureMemory,
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
@@ -79,6 +82,11 @@ pub enum Target {
     FilmGrain,
     /// The title's lens flares (`larp_hle::screenfx`): 0 left out, 1 as the title draws them.
     LensFlares,
+    /// The notice in play that shaders are being compiled (`larp_gpu::pipeline::notice`): 0 off,
+    /// 1 while the picture waits for one, 2 also while they are compiled in the background.
+    ShaderNotice,
+    /// Our light without ray queries (`larp_gpu::lighting`): 0 the traced one with the lighting set, 1 the simple one.
+    Lighting,
 }
 
 impl Target {
@@ -98,11 +106,14 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where it can generate, else FSR, else MVFG"),
             Target::TextureDetail => Some("full"),
+            Target::TextureMemory => Some("auto"),
             Target::Language => Some("English"),
             Target::FirstPerson => Some("off"),
             Target::DarnerMouse => Some("off"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
             Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
+            Target::ShaderNotice => Some("needed"),
+            Target::Lighting => Some("normal"),
         }
     }
 
@@ -121,6 +132,7 @@ impl Target {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::TextureMemory
             | Target::FirstPerson
             | Target::DarnerMouse
             | Target::Language
@@ -128,7 +140,9 @@ impl Target {
             | Target::TrafficDensity
             | Target::Vignette
             | Target::FilmGrain
-            | Target::LensFlares => false,
+            | Target::LensFlares
+            | Target::ShaderNotice
+            | Target::Lighting => false,
         }
     }
 }
@@ -469,6 +483,25 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_TEXTURE_DETAIL"),
     },
     Setting {
+        key: "texture_memory",
+        page: Page::Picture,
+        label: "Texture memory",
+        about: "A limit for the memory of the streamed textures' finer levels. auto: none until the card's memory runs short, then as much as fits. A number: never more; the farthest textures lose detail first. Models and other things that load are not limited by it.",
+        target: Target::TextureMemory,
+        choices: &[
+            c("off", 0.0),
+            c("auto", 1.0),
+            c("400 MB", 400.0),
+            c("600 MB", 600.0),
+            c("800 MB", 800.0),
+            c("1000 MB", 1000.0),
+            c("1200 MB", 1200.0),
+            c("1500 MB", 1500.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_TEXTURE_LIMIT"),
+    },
+    Setting {
         key: "first_person",
         page: Page::Picture,
         label: "First-person view",
@@ -487,6 +520,26 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_MNK"),
+    },
+    Setting {
+        key: "shader_notice",
+        page: Page::Picture,
+        label: "Shader notice",
+        about: "A small notice at the right edge while shaders are compiled in play: when the picture waits for one or objects are missing until it is ready (needed), or also while they are compiled in the background (always).",
+        target: Target::ShaderNotice,
+        choices: &[c("off", 0.0), c("needed", 1.0), c("always", 2.0)],
+        when: When::Now,
+        env: Some("LARP_SHADER_NOTICE"),
+    },
+    Setting {
+        key: "lighting",
+        page: Page::Picture,
+        label: "Lighting",
+        about: "How light spreads without ray tracing: normal is our full lighting, simple a softer, simpler one; where ray tracing is in use this has no effect.",
+        target: Target::Lighting,
+        choices: &[c("normal", 0.0), c("simple", 1.0)],
+        when: When::Now,
+        env: Some("LARP_SCREEN_PROBES_LIGHT"),
     },
     Setting {
         key: "draw_scale",

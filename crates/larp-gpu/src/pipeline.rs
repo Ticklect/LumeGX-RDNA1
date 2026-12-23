@@ -1064,6 +1064,7 @@ pub(crate) mod blobs;
 mod created;
 mod kept;
 mod lost;
+pub mod notice;
 mod shipped;
 mod took;
 pub(crate) mod host;

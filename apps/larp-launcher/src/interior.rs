@@ -1426,6 +1426,8 @@ impl App {
             "\u{e950}",
             true,
         );
+        let row = slot(ui, 64.);
+        self.choose(ui, cell(row, 0, 2), "texture_memory", ("texture_memory", "texture_memory_note"), "\u{e950}", true);
         let r = slot(ui, 56.);
         if self.action(
             ui,
@@ -1578,6 +1580,8 @@ impl App {
             "\u{e767}",
             true,
         );
+        let row = slot(ui, 70.);
+        self.choose(ui, cell(row, 0, 2), "shader_notice", ("shader_notice", "shader_notice_note"), "\u{e7e7}", true);
         self.pad(ui);
         self.group(ui, self.t("extra_title"));
         let row = slot(ui, 54.);

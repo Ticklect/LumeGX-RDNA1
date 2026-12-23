@@ -125,6 +125,11 @@ pub fn toggle() {
 /// frame generation's own with them).
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
+/// Presents so far.
+pub(crate) fn presents() -> u64 {
+    PRESENTS.load(Ordering::Relaxed)
+}
+
 /// A swap chain present was made.
 pub(crate) fn presented() {
     PRESENTS.fetch_add(1, Ordering::Relaxed);
@@ -325,7 +330,7 @@ mod sampler {
         }
         reader::latest(&mut s.used);
         if s.view == View::Compact {
-            super::super::show_meter(compact(&s.times, rate_shown(&s.presents), s.used.cpu.clone(), card_busy(s.used.card)));
+            super::super::show_meter(compact(&s.times, rate_shown(&s.presents), s.used.cpu.clone(), card_busy(s.used.card), crate::pipeline::notice::for_the_meter()));
         } else {
             let panel = s.panel(now);
             super::super::show_in_corner(panel);
@@ -661,7 +666,7 @@ mod sampler {
     /// last [`COMPACT_GRAPH`] frames' times as bars (one more than half again
     /// the median is a hitch, as in the full panel), the processor's
     /// row and the card's use.
-    pub(in crate::overlay) fn compact(times: &VecDeque<f32>, with_generated: Option<f64>, cpu: Option<Row>, card: Option<u8>) -> Panel {
+    pub(in crate::overlay) fn compact(times: &VecDeque<f32>, with_generated: Option<f64>, cpu: Option<Row>, card: Option<u8>, making: u64) -> Panel {
         let (mut n, mut sum) = (0u32, 0.0f32);
         for &ms in times.iter().rev() {
             if sum >= RATE_OVER_MS {
@@ -706,6 +711,12 @@ mod sampler {
         rows.push(Row { band: Band::Space, spans: Vec::new() });
         rows.extend(cpu);
         rows.push(gpu::row(card));
+        // (Only while pipelines are being made.)
+        if making != 0 {
+            let text = making.to_string();
+            let at = COMPACT_COLUMNS.saturating_sub(text.len() as u16);
+            rows.push(Row { band: Band::Plain, spans: vec![span(0, "Shaders", Tone::Dim), span(at, text, Tone::Value)] });
+        }
         Panel { columns: COMPACT_COLUMNS, rows }
     }
 
@@ -963,8 +974,8 @@ mod sampler {
         fn the_compact_meter_is_the_rate_a_short_graph_the_processor_and_the_card() {
             let times: VecDeque<f32> = (0..300).map(|i| if i % 50 == 0 { 40.0 } else { 16.7 }).collect();
             // Without the processor's figures its row is left out.
-            assert_eq!(compact(&times, None, None, Some(50)).rows.len(), 4);
-            let panel = compact(&times, None, Some(cpu::row(Some(40), &[40; 6], 6)), Some(99));
+            assert_eq!(compact(&times, None, None, Some(50), 0).rows.len(), 4);
+            let panel = compact(&times, None, Some(cpu::row(Some(40), &[40; 6], 6)), Some(99), 0);
             assert_eq!(panel.columns, COMPACT_COLUMNS);
             assert_eq!(panel.rows.len(), 5);
             assert_eq!(panel.rows[4], gpu::row(Some(99)));
@@ -984,15 +995,28 @@ mod sampler {
         #[test]
         fn the_compact_meter_shows_the_rate_with_generated_pictures() {
             let times: VecDeque<f32> = (0..300).map(|_| 16.7).collect();
-            let (off, on) = (compact(&times, None, None, Some(50)), compact(&times, Some(119.6), None, Some(50)));
+            let (off, on) = (compact(&times, None, None, Some(50), 0), compact(&times, Some(119.6), None, Some(50), 0));
             assert_eq!(on.rows.len(), off.rows.len() + 1);
             assert_eq!(on.rows[0], off.rows[0], "the title's own rate stays");
             assert_eq!(on.rows[1].spans[1].text, "120 fps");
             assert_eq!(on.rows[2..], off.rows[1..]);
-            let wide = compact(&times, Some(1000.0), None, Some(50));
+            let wide = compact(&times, Some(1000.0), None, Some(50), 0);
             let [name, rate] = &wide.rows[1].spans[..] else { panic!("two texts") };
             assert!(rate.column as usize > name.text.len(), "{rate:?}");
             assert_eq!(rate.column as usize + rate.text.len(), COMPACT_COLUMNS as usize);
+        }
+
+        /// While pipelines are made their count has a row at the foot: the meter gets no wider, and
+        /// nothing else moves.
+        #[test]
+        fn the_compact_meter_counts_the_pipelines_being_made() {
+            let times: VecDeque<f32> = (0..300).map(|_| 16.7).collect();
+            let (off, on) = (compact(&times, None, None, Some(50), 0), compact(&times, None, None, Some(50), 98_852));
+            assert_eq!((on.columns, &on.rows[..off.rows.len()]), (off.columns, &off.rows[..]));
+            let [name, count] = &on.rows[off.rows.len()].spans[..] else { panic!("two texts") };
+            assert_eq!(count.text, "98852");
+            assert!(count.column as usize > name.text.len());
+            assert_eq!(count.column as usize + count.text.len(), COMPACT_COLUMNS as usize);
         }
 
         /// The presents of the last second, whatever share of it the samples cover.
@@ -1007,7 +1031,7 @@ mod sampler {
 
         #[test]
         fn the_compact_meter_before_a_frame_has_dashes() {
-            let panel = compact(&VecDeque::new(), None, None, None);
+            let panel = compact(&VecDeque::new(), None, None, None, 0);
             assert_eq!(panel.rows[0].spans[0].text, "-");
             assert_eq!(panel.rows.last().unwrap().spans[1].text, "-");
         }

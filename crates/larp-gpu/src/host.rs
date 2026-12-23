@@ -9299,7 +9299,7 @@ impl Host {
                     }
                     list.Close()?;
                     crate::shortmem::injected(crate::shortmem::Point::Copies)?;
-                    self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    crate::listguard::execute(&self.copy_queue, &[Some(list.cast()?)]);
                     Ok(())
                 } })?;
                 Ok((lease, list))
@@ -16033,6 +16033,7 @@ impl Meter {
         if let Some(before) = self.presented.replace(now) {
             let us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(us);
+            crate::seat::frame(us);
             self.stutter.frame(us);
         }
         #[cfg(feature = "diagnostics")]
@@ -17207,6 +17208,11 @@ impl Host {
                 String::from_utf16_lossy(&d.Description[..end]).trim().to_owned()
             })
             .unwrap_or_default()
+    }
+
+    /// The queues lists that read the title's textures go to: the host's two and the copy queue.
+    pub(crate) fn all_queues(&self) -> [&ID3D12CommandQueue; 3] {
+        [&self.queues[0], &self.queues[1], &self.copy_queue]
     }
 
     /// Both of the system's memory groups for this process, in bytes: for

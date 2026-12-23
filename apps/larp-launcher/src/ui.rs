@@ -1270,6 +1270,11 @@ impl App {
                 ("compact".into(), t("v_compact")),
                 ("on".into(), t("v_full")),
             ],
+            "shader_notice" => vec![
+                ("off".into(), t("v_off")),
+                ("needed".into(), t("v_needed")),
+                ("always".into(), t("v_always")),
+            ],
             "dlss_model" => vec![("e".into(), t("v_model_e")), ("k".into(), "Preset K".into())],
             "sharpening" => {
                 let mut v = vec![("default".to_owned(), t("v_sharp_default")), ("off".to_owned(), t("v_off_f"))];
@@ -1315,6 +1320,10 @@ impl App {
                 }
                 v
             }
+            "texture_memory" => [("off".to_owned(), t("v_off")), ("auto".to_owned(), t("v_auto"))]
+                .into_iter()
+                .chain(crate::play::TEXTURE_MEMORY.map(|v| (v.to_owned(), v.to_owned())))
+                .collect(),
             "texture_detail" => vec![("full".into(), t("v_full")), ("1 level down".into(), t("v_1down")), ("2 levels down".into(), t("v_2down"))],
             "stream_budget" => vec![("auto".into(), t("v_auto")), ("default".into(), t("v_default")), ("3500".into(), "3500 MB".into()), ("3000".into(), "3000 MB".into()), ("2500".into(), "2500 MB".into()), ("2000".into(), "2000 MB".into())],
             "input" => vec![("auto".into(), t("v_auto")), ("mnk".into(), t("v_mnk")), ("pad".into(), t("v_pad"))],

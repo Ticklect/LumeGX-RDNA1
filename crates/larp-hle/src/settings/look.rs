@@ -141,7 +141,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.output", &["*console", "resolution", "borderless", "+stretch"]),
             ("look.section.upscaler", &["upscaler", "upscaler_mode", "scaling_mode", "upscaler_sharpening", "manual_mip_bias", "taa"]),
-            ("look.section.image", &["exposure", "gamma"]),
+            ("look.section.image", &["exposure", "gamma", "lighting"]),
             ("look.section.effects", &["motion_blur", "motion_blur_scale", "motion_blur_limit", "vignette", "film_grain", "lens_flares"]),
         ],
     ),
@@ -150,7 +150,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.frame_rate", &["frame_rate", "sync_interval", "frame_generation", "frame_generator", "reflex", "antilag2"]),
             ("look.section.world_draws", &["draw_scale", "crowd_density", "traffic_density"]),
-            ("look.section.memory", &["texture_detail", "+stream_budget", "+card_budget", "*heap"]),
+            ("look.section.memory", &["texture_detail", "texture_memory", "+stream_budget", "+card_budget", "*heap"]),
         ],
     ),
     (
@@ -169,7 +169,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.more",
         &[
             ("look.section.menu", &["language", "*text", "*see", "*style"]),
-            ("look.section.indicators", &["+perf_overlay", "+advisor"]),
+            ("look.section.indicators", &["+perf_overlay", "shader_notice", "+advisor"]),
             ("look.section.defaults", &["*restore_launch", "*restore_builtin"]),
             ("look.section.share", &["*export", "*import", "*restart"]),
             ("look.section.compat", &["+mfg_unlocker"]),

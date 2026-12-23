@@ -19,6 +19,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("sharpening", "0.2"),
     ("frame_generation", "off"),
     ("texture_detail", "full"),
+    // The limit of the textures' memory: auto (the game's default), off or MB.
+    ("texture_memory", "auto"),
     ("stream_budget", "auto"),
     ("input", "auto"),
     ("keyboard", "classic"),
@@ -29,6 +31,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("ds_triggers", "on"),
     ("first_person", "off"),
     ("perf_panel", "off"),
+    // The notice in play that shaders are being compiled: off, needed (the game's default) or always.
+    ("shader_notice", "needed"),
     ("audio_lock", "auto"),
     // Off: a start waits only for the pipelines play is known to ask for, some seconds; `on`
     // waits for all of some 89,000, minutes with a new build. (Was `pipelines_all`, saved as `on`

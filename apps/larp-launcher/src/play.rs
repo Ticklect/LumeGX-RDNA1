@@ -447,6 +447,8 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
         file.push(("lod_scale", s.get("world_lod").into()));
     }
     file.push(("texture_detail", s.get("texture_detail").into()));
+    // The default as no choice, so that nothing of the launcher's fixes the F10 row.
+    file.push(("texture_memory", match s.get("texture_memory") { "auto" => "default", v => v }.into()));
     // The world's load, only where a choice was made (`keep`: the title's own, F10's).
     for &(key, _) in WORLD_LOAD {
         if s.get(key) != "keep" {
@@ -462,6 +464,10 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
     file.push(("first_person", s.get("first_person").into()));
     // F10's own switch for Darner's scheme.
     file.push(("darner_mouse", if s.get("keyboard") == "darner" { "on" } else { "off" }.into()));
+    // The default as no choice, so that nothing of the launcher's fixes the F10 row.
+    file.push(("shader_notice", match s.get("shader_notice") { v @ ("off" | "always") => v, _ => "default" }.into()));
+    // The same for the light, which the console's profile may have chosen.
+    file.push(("lighting", if s.on("simple_light") { "simple" } else { "default" }.into()));
     file.push(("borderless", if s.get("window_mode") == "windowed" { "off" } else { "on" }.into()));
     menu.push(("prompts", s.get("prompts").into()));
     menu.push(("controls", s.get("input").into()));
@@ -639,6 +645,9 @@ fn ini_values(path: &Path) -> std::collections::HashMap<String, String> {
     out
 }
 
+/// The limits of the textures' memory the launcher offers beside off and auto, as F10 has them.
+pub const TEXTURE_MEMORY: [&str; 6] = ["400 MB", "600 MB", "800 MB", "1000 MB", "1200 MB", "1500 MB"];
+
 /// The mouse sensitivities the launcher offers.
 pub const MOUSE_SENS: [&str; 6] = ["0.5", "0.75", "1.0", "1.25", "1.5", "2.0"];
 
@@ -658,6 +667,7 @@ const HELD: &[&[&str]] = &[
     &["f.frame_generation", "f.frame_generator"],
     &["f.exposure"],
     &["f.texture_detail"],
+    &["f.texture_memory"],
     &["f.first_person"],
     &["f.darner_mouse", "c.profile"],
     // Two names for one option: the game takes either.
@@ -668,6 +678,8 @@ const HELD: &[&[&str]] = &[
     &["m.controls"],
     &["m.ds_triggers"],
     &["m.perf_overlay"],
+    &["f.shader_notice"],
+    &["f.lighting"],
 ];
 
 /// The game's files as they are now.
@@ -882,6 +894,12 @@ pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static s
         let text = crate::profiles::encode(&kept);
         put(s, "title_options", text);
     }
+    match get(&file, "texture_memory") {
+        Some("default" | "auto") => put(s, "texture_memory", "auto".to_owned()),
+        Some("off") => put(s, "texture_memory", "off".to_owned()),
+        Some(v) if TEXTURE_MEMORY.contains(&v) => put(s, "texture_memory", v.to_owned()),
+        _ => {}
+    }
     if let Some(v) = get(&file, "texture_detail") {
         match v {
             "default" | "full" => put(s, "texture_detail", "full".to_owned()),
@@ -938,6 +956,17 @@ pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static s
         None if seen.as_ref().is_some_and(|m| m.contains_key("m.ds_triggers")) && !now.contains_key("m.ds_triggers") => {
             put(s, "ds_triggers", "on".to_owned());
         }
+        _ => {}
+    }
+    match get(&file, "shader_notice") {
+        Some("default" | "needed" | "1") => put(s, "shader_notice", "needed".to_owned()),
+        Some("off" | "0") => put(s, "shader_notice", "off".to_owned()),
+        Some("always" | "2") => put(s, "shader_notice", "always".to_owned()),
+        _ => {}
+    }
+    match get(&file, "lighting") {
+        Some("default" | "normal" | "0") => put(s, "simple_light", "off".to_owned()),
+        Some("simple" | "1") => put(s, "simple_light", "on".to_owned()),
         _ => {}
     }
     match get(&menu, "perf_overlay") {
@@ -1078,10 +1107,12 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
             ("frame_generation", "LARP_FRAME_GENERATION"),
             ("frame_generator", "LARP_FRAME_GENERATOR"),
             ("texture_detail", "LARP_TEXTURE_DETAIL"),
+            ("texture_memory", "LARP_TEXTURE_LIMIT"),
             ("draw_scale", "LARP_DRAW_SCALE"),
             ("crowd_density", "LARP_CROWD_DENSITY"),
             ("traffic_density", "LARP_TRAFFIC_DENSITY"),
             ("first_person", "LARP_FIRST_PERSON"),
+            ("shader_notice", "LARP_SHADER_NOTICE"),
             ("display_mode", "LARP_DISPLAY_MODE"),
             ("prompts", "LARP_PROMPTS"),
             ("controls", "LARP_CONTROLS"),
@@ -1141,11 +1172,8 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if !s.on("mesh_defer") {
         set(&mut e, "LARP_MESH_DEFER_PIPELINE", "0".into());
     }
-    // The probes lit softly by the light on screen in place of their trace, on cards running without
-    // ray tracing; the layer ignores it where ray tracing is used.
-    if s.on("simple_light") {
-        set(&mut e, "LARP_SCREEN_PROBES_LIGHT", "simple".into());
-    }
+    // (Simple lighting goes to the game's file alone, `lighting`: as a variable it would hold the
+    // F10 row, also where only a profile chose it.)
     // The title's recording threads: five (the game's own) to eight. Automatic sends nothing: the
     // layer goes by the processors itself.
     // Its async compute is off in the layer unless asked for, and runs only with five.
@@ -1649,7 +1677,10 @@ mod tests {
             ("exposure", &["-2", "-1.5", "-1", "-0.75", "-0.5", "-0.25", "0", "0.25", "0.5", "0.75", "1", "1.5", "2"]),
             ("world_lod", &["keep", "default", "0.5"]),
             ("texture_detail", &["full", "1 level down", "2 levels down"]),
+            ("texture_memory", &["off", "auto", "400 MB", "1500 MB"]),
             ("first_person", &["on", "off"]),
+            ("shader_notice", &["off", "needed", "always"]),
+            ("simple_light", &["on", "off"]),
             ("keyboard", &["classic", "darner"]),
             ("window_mode", &["windowed", "borderless", "fullscreen"]),
         ] {
@@ -1918,9 +1949,14 @@ mod tests {
     fn simple_lighting_is_off_by_default_and_asks_for_the_simple_light() {
         let d = scratch("simple-light");
         let layer = layer_in(&d, true, false);
-        for (ini, on) in [("", false), ("simple_light = on\n", true)] {
-            let env = environment(&Settings::parse(ini), &layer, true, "");
-            assert_eq!(env.contains(&("LARP_SCREEN_PROBES_LIGHT".into(), "simple".into())), on, "{ini}");
+        for (ini, value) in [("", "default"), ("simple_light = on\n", "simple")] {
+            let s = Settings::parse(ini);
+            assert!(menu_choices(&s, Some(&layer)).0.contains(&("lighting", value.into())), "{ini}");
+            // Never as a variable, which would hold the F10 row; one the player set by hand goes along.
+            for written in [true, false] {
+                assert!(environment(&s, &layer, written, "").iter().all(|(k, _)| k != "LARP_SCREEN_PROBES_LIGHT"), "{ini}");
+            }
+            let env = environment(&s, &layer, true, "");
             assert!(!env.iter().any(|(k, _)| k == "LARP_SCREEN_PROBES_TRACE" || k == "LARP_LIST_THIN"), "{ini}");
         }
         let _ = std::fs::remove_dir_all(d);
@@ -2171,6 +2207,89 @@ mod tests {
         write_as_play(&mut s, &layer);
         assert_eq!(value("settings.ini", "upscaler_sharpening"), "0.6");
         assert_eq!(value("settings.ini", "upscaler_mode"), "ultra performance", "another choice, not touched");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The shader notice's choice goes to the game's file and comes back from F10's changes there;
+    /// it is never sent as a variable, which would hold the F10 row.
+    #[test]
+    fn the_shader_notice_follows_f10_and_the_launcher_and_holds_no_row() {
+        let (d, layer, mut s) = played("shader-notice", true, &[]);
+        let ini = layer.home.join("data").join("7952987A").join("settings.ini");
+        let value = || ini_values(&ini).get("shader_notice").cloned();
+        assert_eq!(value().as_deref(), Some("default"));
+        for (f10, here) in [("off", "off"), ("always", "always"), ("default", "needed"), ("always", "always"), ("needed", "needed")] {
+            set_ini_values(&ini, &vec![("shader_notice", f10.into())]).unwrap();
+            s = reopened(&s, &layer);
+            assert_eq!(s.get("shader_notice"), here);
+            write_as_play(&mut s, &layer);
+            assert_eq!(value().as_deref(), Some(f10), "not touched here");
+        }
+        for (here, file) in [("off", "off"), ("always", "always"), ("needed", "default")] {
+            s.set("shader_notice", here);
+            write_as_play(&mut s, &layer);
+            assert_eq!(value().as_deref(), Some(file));
+            assert!(environment(&s, &layer, true, "").iter().all(|(n, _)| n != "LARP_SHADER_NOTICE"));
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The limit of texture memory likewise.
+    #[test]
+    fn the_texture_memory_follows_f10_and_the_launcher_and_holds_no_row() {
+        let (d, layer, mut s) = played("texture-memory", true, &[]);
+        let ini = layer.home.join("data").join("7952987A").join("settings.ini");
+        let value = || ini_values(&ini).get("texture_memory").cloned();
+        assert_eq!(value().as_deref(), Some("default"));
+        for (f10, here) in [("off", "off"), ("800 MB", "800 MB"), ("auto", "auto"), ("default", "auto")] {
+            set_ini_values(&ini, &vec![("texture_memory", f10.into())]).unwrap();
+            s = reopened(&s, &layer);
+            assert_eq!(s.get("texture_memory"), here);
+            write_as_play(&mut s, &layer);
+            assert_eq!(value().as_deref(), Some(f10), "not touched here");
+        }
+        for (here, file) in [("off", "off"), ("1200 MB", "1200 MB"), ("auto", "default")] {
+            s.set("texture_memory", here);
+            write_as_play(&mut s, &layer);
+            assert_eq!(value().as_deref(), Some(file));
+            assert!(environment(&s, &layer, true, "").iter().all(|(n, _)| n != "LARP_TEXTURE_LIMIT"));
+        }
+        // The launcher's numbers are F10's.
+        let row = larp_game::settings::SETTINGS.iter().find(|s| s.key == "texture_memory").unwrap();
+        assert_eq!(row.choices[2..].iter().map(|c| c.text).collect::<Vec<_>>(), TEXTURE_MEMORY);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Simple lighting goes to the game's file and comes back from F10's changes there, and a choice of the launcher's
+    /// from before F10 had the row is written at the next start.
+    #[test]
+    fn the_light_follows_f10_and_the_launcher_and_holds_no_row() {
+        let (d, layer, mut s) = played("lighting", true, &[("simple_light", "on")]);
+        let ini = layer.home.join("data").join("7952987A").join("settings.ini");
+        let value = || ini_values(&ini).get("lighting").cloned();
+        assert_eq!(value().as_deref(), Some("simple"));
+        for (f10, here) in [("normal", "off"), ("simple", "on"), ("default", "off"), ("simple", "on")] {
+            set_ini_values(&ini, &vec![("lighting", f10.into())]).unwrap();
+            s = reopened(&s, &layer);
+            assert_eq!(s.get("simple_light"), here);
+            write_as_play(&mut s, &layer);
+            assert_eq!(value().as_deref(), Some(f10), "not touched here");
+        }
+        for (here, file) in [("off", "default"), ("on", "simple")] {
+            s.set("simple_light", here);
+            write_as_play(&mut s, &layer);
+            assert_eq!(value().as_deref(), Some(file));
+            assert!(environment(&s, &layer, true, "").iter().all(|(n, _)| n != "LARP_SCREEN_PROBES_LIGHT"));
+        }
+        // An earlier launcher's: on here, no such line in the file and none noted.
+        let without = std::fs::read_to_string(&ini).unwrap().lines().filter(|l| !l.starts_with("lighting")).collect::<Vec<_>>().join("\r\n");
+        std::fs::write(&ini, without).unwrap();
+        let seen = s.get("game_seen").split(';').filter(|p| !p.contains("f.lighting=")).collect::<Vec<_>>().join(";");
+        s.set("game_seen", seen);
+        s = reopened(&s, &layer);
+        assert_eq!(s.get("simple_light"), "on");
+        write_as_play(&mut s, &layer);
+        assert_eq!(value().as_deref(), Some("simple"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

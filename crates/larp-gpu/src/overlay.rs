@@ -1,8 +1,9 @@
 //! Panels of text the layer draws over the frame it presents: the settings
 //! menu (`larp_hle::settings`) in the middle, the performance panel
 //! ([`perf`]) in the top left corner, and the pipelines' progress
-//! (`crate::pipeline`) in the middle of the top, each shown and hidden on
-//! its own.
+//! (`crate::pipeline`) in the middle of the top, and in play the small
+//! notice of pipelines being made (`crate::pipeline::notice`) at the right
+//! edge, each shown and hidden on its own.
 //! Drawn on the host side, at the output size, after the title's frame is
 //! copied into the swap chain's buffer.
 //!
@@ -116,10 +117,14 @@ enum Place {
     /// scale that follows the output's height (it is never shown with the
     /// performance panel, which has the corner's place).
     Meter = 4,
+    /// The notice of pipelines the scene needs, at the right edge
+    /// ([`notice_corner`]). Not drawn while the menu or the progress at the
+    /// top shows.
+    Notice = 5,
 }
 
 /// Every place, in the order they are drawn: the menu lies over the popup.
-const PLACES: [Place; 5] = [Place::Popup, Place::Middle, Place::Corner, Place::Top, Place::Meter];
+const PLACES: [Place; 6] = [Place::Notice, Place::Popup, Place::Middle, Place::Corner, Place::Top, Place::Meter];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -140,7 +145,7 @@ enum Content {
     Painted(Painter),
 }
 
-static SLOTS: [Slot; 5] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 5];
+static SLOTS: [Slot; 6] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 6];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -215,6 +220,31 @@ pub(crate) fn show_at_top(panel: Panel) {
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
     take_away(Place::Top);
+}
+
+/// Shows the notice `panel` at the right edge from the next present on, in
+/// place of the one shown there.
+pub(crate) fn show_notice(panel: Panel) {
+    put(Place::Notice, panel);
+}
+
+/// Shows no notice from the next present on.
+pub(crate) fn hide_notice() {
+    take_away(Place::Notice);
+}
+
+/// Whether `place` is drawn while the places `shows` says show: the notice
+/// gives way to the menu, which can cover the whole output, and to the
+/// progress at the top, which says the same.
+fn drawn_beside(place: Place, shows: impl Fn(Place) -> bool) -> bool {
+    shows(place) && !(place == Place::Notice && (shows(Place::Middle) || shows(Place::Top)))
+}
+
+/// The top left corner of the notice, `w` x `h`, on the output, `inset` from
+/// its right edge: a third of the way down, under the title's money and
+/// weapon and the popup in that corner, over its phone and buttons.
+fn notice_corner((width, height): (u32, u32), (w, h): (u32, u32), inset: u32) -> (u32, u32) {
+    (width.saturating_sub(w + inset), (height / 3).min(height.saturating_sub(h + inset)))
 }
 
 /// Where on the output the popup stands.
@@ -1009,7 +1039,7 @@ mod copy {
     #[cfg(test)]
     pub(super) static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-    static DRAWN: [Mutex<Option<Drawn>>; 5] = [const { Mutex::new(None) }; 5];
+    static DRAWN: [Mutex<Option<Drawn>>; 6] = [const { Mutex::new(None) }; 6];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -1037,7 +1067,7 @@ mod copy {
         let texel = texel(format)?;
         let mut buffers: Vec<ID3D12Resource> = Vec::new();
         for &place in &PLACES {
-            if SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire) {
+            if super::drawn_beside(place, |p| SLOTS[p as usize].shown.load(std::sync::atomic::Ordering::Acquire)) {
                 let drawn = record_one(host, list, back, format, texel, width, height, place, &mut buffers);
                 buffers.extend(drawn);
             }
@@ -1069,7 +1099,7 @@ mod copy {
                 let s = scale(panel, width, height);
                 (s > 0).then(|| Look::menu(s))
             }
-            Place::Corner | Place::Top | Place::Popup | Place::Meter => fit_corner(panel, corner_scale(height), width, height),
+            Place::Corner | Place::Top | Place::Popup | Place::Meter | Place::Notice => fit_corner(panel, corner_scale(height), width, height),
         };
         if let Some((number, picture, look)) = picture(place, d.number, (width, height), look_of) {
             if let Some(rgba) = picture.rgba.as_ref().filter(|_| super::blend::ready(host, format)) {
@@ -1132,6 +1162,7 @@ mod copy {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner | Place::Meter => (inset, inset),
             Place::Top => ((width - f.Width) / 2, inset),
+            Place::Notice => super::notice_corner((width, height), (f.Width, f.Height), inset),
             Place::Popup => super::popup_at((width, height), (f.Width, f.Height)),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
@@ -1187,7 +1218,7 @@ mod tests {
 
     fn meter(with_generated: Option<f64>) -> Panel {
         let times: VecDeque<f32> = (0..200).map(|i| if i % 40 == 0 { 38.0 } else { 6.9 + (i % 7) as f32 * 0.3 }).collect();
-        perf::compact(&times, with_generated, Some(cpu::row(Some(37), &[20, 45, 71, 12, 96, 30], 6)), Some(97))
+        perf::compact(&times, with_generated, Some(cpu::row(Some(37), &[20, 45, 71, 12, 96, 30], 6)), Some(97), 0)
     }
 
     /// The meter is small at every output: at the scale each height asks of
@@ -1296,6 +1327,81 @@ mod tests {
         }
     }
 
+    /// The outputs the notice is looked at on: 720p, 1080p, 4K and 21:9.
+    const OUTPUTS: [(&str, u32, u32); 4] = [("720", 1280, 720), ("1080", 1920, 1080), ("2160", 3840, 2160), ("21x9", 3440, 1440)];
+
+    fn by_height(h: u32) -> f32 {
+        ((h as f32 / 1080.0 * 0.75 * 8.0).round() / 8.0).clamp(0.5, 4.0)
+    }
+
+    /// Where a corner panel's picture is on the output: left, top, right, bottom.
+    fn stands(panel: &Panel, (w, h): (u32, u32), at: impl Fn((u32, u32), (u32, u32), u32) -> (u32, u32)) -> [u32; 4] {
+        let look = copy::fit_corner(panel, by_height(h), w, h).expect("fits");
+        let of = size(panel, &look);
+        let of = (look.px(of.0), look.px(of.1));
+        let (x, y) = at((w, h), of, look.px(16));
+        [x, y, x + of.0, y + of.1]
+    }
+
+    /// The notice is small, stands at the right edge, and is clear of the meter, of the popup in
+    /// every place at its largest, of the picture's middle and of the title's foot and head.
+    #[test]
+    fn the_notice_is_small_and_out_of_the_way() {
+        let meter = perf::compact(&(0..200).map(|_| 6.9).collect(), Some(286.0), Some(cpu::row(Some(37), &[40; 6], 6)), Some(97), 128);
+        for (name, w, h) in OUTPUTS {
+            for (which, panel) in crate::pipeline::notice::examples() {
+                let n = stands(&panel, (w, h), notice_corner);
+                assert!((n[2] - n[0]) * 3 < w && (n[3] - n[1]) * 14 < h, "{name} {which}: {n:?}");
+                assert!(n[2] < w && n[0] * 100 > w * 62 && n[1] * 5 > h && n[3] * 2 < h, "{name} {which}: {n:?}");
+                let clear = |o: [u32; 4]| n[2] <= o[0] || o[2] <= n[0] || n[3] <= o[1] || o[3] <= n[1];
+                assert!(clear(stands(&meter, (w, h), |_, _, inset| (inset, inset))), "{name} {which}: the meter");
+                // (its largest plate, with the room around it for its shadow)
+                let popup = (712 * h / 1080, 192 * h / 1080);
+                for at in [PopupAt::Bottom, PopupAt::Top, PopupAt::TopLeft, PopupAt::TopRight, PopupAt::BottomLeft, PopupAt::BottomRight] {
+                    let (x, y) = popup_corner(at, (w, h), popup);
+                    assert!(clear([x, y, x + popup.0, y + popup.1]), "{name} {which}: {at:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_notice_gives_way_to_the_menu_and_the_progress() {
+        let with = |others: &[Place]| drawn_beside(Place::Notice, |p| p == Place::Notice || others.contains(&p));
+        assert!(with(&[]) && with(&[Place::Meter, Place::Corner, Place::Popup]));
+        assert!(!with(&[Place::Middle]) && !with(&[Place::Top]));
+        assert!(!drawn_beside(Place::Notice, |_| false));
+        assert!(drawn_beside(Place::Meter, |_| true));
+    }
+
+    /// Draws the notice in every form on a grey output of each size, beside the meter, in the
+    /// language of `LARP_LANGUAGE`, to `LARP_METER_SHOT` (a folder) as .ppm files.
+    #[test]
+    #[ignore = "writes pictures; run with LARP_METER_SHOT"]
+    fn notice_pictures() {
+        let Some(dir) = std::env::var_os("LARP_METER_SHOT") else { return };
+        larp_core::i18n::initialize(None);
+        let times: VecDeque<f32> = (0..200).map(|i| if i % 40 == 0 { 38.0 } else { 6.9 + (i % 7) as f32 * 0.3 }).collect();
+        let meter = perf::compact(&times, Some(286.0), Some(cpu::row(Some(37), &[20, 45, 71, 12, 96, 30], 6)), Some(97), 128);
+        for (name, w, h) in OUTPUTS {
+            for (which, notice) in crate::pipeline::notice::examples() {
+                let mut output = vec![[96u8, 104, 112]; (w * h) as usize];
+                let mut lay = |panel: &Panel, [x, y, ..]: [u32; 4]| {
+                    let p = raster(panel, copy::fit_corner(panel, by_height(h), w, h).expect("fits"));
+                    for (n, row) in p.pixels.chunks(p.width as usize).enumerate() {
+                        let at = ((y + n as u32) * w + x) as usize;
+                        output[at..at + row.len()].copy_from_slice(row);
+                    }
+                };
+                lay(&meter, stands(&meter, (w, h), |_, _, inset| (inset, inset)));
+                lay(&notice, stands(&notice, (w, h), notice_corner));
+                let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+                ppm.extend(output.iter().flatten());
+                std::fs::write(std::path::Path::new(&dir).join(format!("notice-{which}-{name}.ppm")), ppm).unwrap();
+            }
+        }
+    }
+
     /// Draws the meter at 1080 and 2160 rows to `LARP_METER_SHOT` (a folder) as .ppm files.
     #[test]
     #[ignore = "writes pictures; run with LARP_METER_SHOT"]
@@ -1370,7 +1476,7 @@ mod tests {
             let row = cpu::row(whole, &loads, fast);
             let card = whole.map(|w| if w == 12 { 41 } else { 99 });
             let times: VecDeque<f32> = (0..200).map(|i| if i % 40 == 0 { 38.0 } else { 6.9 + (i % 7) as f32 * 0.3 }).collect();
-            for (view, panel) in [("compact", perf::compact(&times, None, Some(row.clone()), card)), ("full", perf::full(times, row, card))] {
+            for (view, panel) in [("compact", perf::compact(&times, None, Some(row.clone()), card, 0)), ("full", perf::full(times, row, card))] {
                 for (rows, s) in [("1080", 0.75f32), ("2160", 1.5)] {
                     let p = raster(&panel, Look::corner(s));
                     let mut ppm = format!("P6\n{} {}\n255\n", p.width, p.height).into_bytes();

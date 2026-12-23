@@ -64,7 +64,7 @@ impl Lang {
     }
 }
 
-static ES: [(&str, &str); 323] = [
+static ES: [(&str, &str); 329] = [
     ("achievement_popup", "Aviso en el juego"),
     ("achievement_popup_note", "Muestra un aviso con sonido sobre el juego al desbloquear un logro. Se guardan igual con esto apagado."),
     ("agility_missing", "Falta este componente obligatorio"),
@@ -283,6 +283,8 @@ static ES: [(&str, &str); 323] = [
     ("resolution", "Resolución de salida"),
     ("resolution_note", "El valor predeterminado usa la del juego."),
     ("sens", "Sensibilidad del ratón"),
+    ("shader_notice", "Aviso de compilación de shaders"),
+    ("shader_notice_note", "En la partida, cuando la imagen espera a un shader; siempre: también en segundo plano"),
     ("share_logs", "Apoyarnos con registros automáticos"),
     ("share_logs_note", "Tras cada sesión, el mismo ZIP de «Informar de un problema» llega al equipo de LumeGX: registros, ajustes y notas de cierres, sin tu usuario ni el nombre del equipo de Windows. Nos ayuda a ver patrones entre tarjetas y ajustes. Nunca mientras juegas. Se guardan 90 días."),
     ("sharpening", "Nitidez"),
@@ -325,6 +327,8 @@ static ES: [(&str, &str); 323] = [
     ("tab_quality", "Calidad"),
     ("tab_tools", "Herramientas"),
     ("texture", "Detalle de texturas"),
+    ("texture_memory", "Memoria de texturas"),
+    ("texture_memory_note", "Límite solo para las texturas. Auto: actúa cuando a la tarjeta le falta memoria"),
     ("texture_note", "Con 8 GB de VRAM o menos, baja un nivel. El juego puede reducirlo si la memoria se llena."),
     ("triggers", "Gatillos adaptativos DualSense"),
     ("triggers_note", "Requiere un mando DualSense de PS5."),
@@ -337,6 +341,7 @@ static ES: [(&str, &str); 323] = [
     ("upscaling_note", "El reescalado mejora el rendimiento a costa de algo de nitidez."),
     ("v_1down", "Un nivel menos"),
     ("v_2down", "Dos niveles menos"),
+    ("v_always", "Siempre"),
     ("v_auto", "Automático"),
     ("v_auto_threads", "Auto ({0} en este PC)"),
     ("v_borderless", "Sin bordes"),
@@ -362,6 +367,7 @@ static ES: [(&str, &str); 323] = [
     ("v_max", "máximo"),
     ("v_mnk", "Teclado y ratón"),
     ("v_model_e", "Modelo E"),
+    ("v_needed", "Si hace falta"),
     ("v_newest", "Más reciente"),
     ("v_off", "Desactivado"),
     ("v_off_f", "Desactivada"),
@@ -390,7 +396,7 @@ static ES: [(&str, &str); 323] = [
     ("xess_missing", "Sin instalar o incompleto. Descarga 73 MB para usar Intel XeSS (reescalado y generación de fotogramas)."),
 ];
 
-static EN: [(&str, &str); 323] = [
+static EN: [(&str, &str); 329] = [
     ("achievement_popup", "Popup in the game"),
     ("achievement_popup_note", "Shows a popup with a chime over the game when an achievement unlocks. They are kept all the same with this off."),
     ("agility_missing", "missing (required)"),
@@ -609,6 +615,8 @@ static EN: [(&str, &str); 323] = [
     ("resolution", "Output resolution"),
     ("resolution_note", "Default: the game's own"),
     ("sens", "Mouse sensitivity"),
+    ("shader_notice", "Notice while shaders compile"),
+    ("shader_notice_note", "In play, when the picture waits for a shader; always: in the background too"),
     ("share_logs", "Support us with automated logs"),
     ("share_logs_note", "After each session, the same zip as \"Report a problem\" goes to the LumeGX team: logs, settings and crash notes, with your Windows user and computer names taken out. It helps us spot patterns across cards and settings. Never while you play. Kept 90 days."),
     ("sharpening", "Sharpening"),
@@ -651,6 +659,8 @@ static EN: [(&str, &str); 323] = [
     ("tab_quality", "Quality"),
     ("tab_tools", "Tools"),
     ("texture", "Texture detail"),
+    ("texture_memory", "Texture memory"),
+    ("texture_memory_note", "A limit for textures alone. Automatic: acts only when the card runs short of memory"),
     ("texture_note", "Lower: one level down on cards of 8 GB or less. On a card that stays full the game takes a level off by itself"),
     ("triggers", "DualSense adaptive triggers"),
     ("triggers_note", "Only with a DualSense (PlayStation 5) pad"),
@@ -663,6 +673,7 @@ static EN: [(&str, &str); 323] = [
     ("upscaling_note", "Upscaling renders below the output size: faster, a little softer."),
     ("v_1down", "1 level lower"),
     ("v_2down", "2 levels lower"),
+    ("v_always", "Always"),
     ("v_auto", "Automatic"),
     ("v_auto_threads", "Auto ({0} on this PC)"),
     ("v_borderless", "Borderless"),
@@ -688,6 +699,7 @@ static EN: [(&str, &str); 323] = [
     ("v_max", "strongest"),
     ("v_mnk", "Mouse and keyboard"),
     ("v_model_e", "Model E (default)"),
+    ("v_needed", "When needed"),
     ("v_newest", "Newest"),
     ("v_off", "Off"),
     ("v_off_f", "Off"),
@@ -716,7 +728,7 @@ static EN: [(&str, &str); 323] = [
     ("xess_missing", "not there or incomplete: Get it (73 MB) for the Intel XeSS upscaler and frame generation choices"),
 ];
 
-static PT: [(&str, &str); 323] = [
+static PT: [(&str, &str); 329] = [
     ("achievement_popup", "Aviso no jogo"),
     ("achievement_popup_note", "Mostra um aviso com som sobre o jogo quando uma conquista desbloqueia. Elas são guardadas mesmo com isto desligado."),
     ("agility_missing", "faltando (obrigatório)"),
@@ -935,6 +947,8 @@ static PT: [(&str, &str); 323] = [
     ("resolution", "Resolução de saída"),
     ("resolution_note", "Padrão: a do próprio jogo"),
     ("sens", "Sensibilidade do mouse"),
+    ("shader_notice", "Aviso de compilação de shaders"),
+    ("shader_notice_note", "No jogo, quando a imagem espera por um shader; sempre: também em segundo plano"),
     ("share_logs", "Apoiar com logs automáticos"),
     ("share_logs_note", "Depois de cada sessão, o mesmo zip de \"Relatar um problema\" vai para a equipe do LumeGX: logs, configurações e notas de falhas, sem o seu usuário e o nome do computador no Windows. Ajuda a ver padrões entre placas e configurações. Nunca durante o jogo. Ficam guardados 90 dias."),
     ("sharpening", "Nitidez"),
@@ -977,6 +991,8 @@ static PT: [(&str, &str); 323] = [
     ("tab_quality", "Qualidade"),
     ("tab_tools", "Ferramentas"),
     ("texture", "Detalhe de textura"),
+    ("texture_memory", "Memória de texturas"),
+    ("texture_memory_note", "Um limite só para as texturas. Automático: age só quando falta memória na placa"),
     ("texture_note", "Menor: um nível abaixo em placas de 8 GB ou menos. Se a placa fica cheia, o jogo tira um nível sozinho"),
     ("triggers", "Gatilhos adaptativos do DualSense"),
     ("triggers_note", "Só com um controle DualSense (PlayStation 5)"),
@@ -989,6 +1005,7 @@ static PT: [(&str, &str); 323] = [
     ("upscaling_note", "O upscaling renderiza abaixo da saída: mais rápido, um pouco mais suave."),
     ("v_1down", "1 nível abaixo"),
     ("v_2down", "2 níveis abaixo"),
+    ("v_always", "Sempre"),
     ("v_auto", "Automático"),
     ("v_auto_threads", "Auto ({0} neste PC)"),
     ("v_borderless", "Sem bordas"),
@@ -1014,6 +1031,7 @@ static PT: [(&str, &str); 323] = [
     ("v_max", "máxima"),
     ("v_mnk", "Mouse e teclado"),
     ("v_model_e", "Model E (padrão)"),
+    ("v_needed", "Quando necessário"),
     ("v_newest", "Mais nova"),
     ("v_off", "Desligado"),
     ("v_off_f", "Desligada"),

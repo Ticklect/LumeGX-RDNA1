@@ -393,6 +393,10 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         // One of the option's own values, by its text.
         Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        // `off`, `auto`, `share` or any number of MB.
+        Target::TextureMemory => larp_gpu::pager::limit::value_of(&text),
+        // The same, or its number.
+        Target::ShaderNotice | Target::Lighting => parse(s, text.trim()).flatten().map(|i| s.choices[i].value),
         // Also the switch's old numbers, which the documented variable
         // takes: 0 off, 1 on.
         Target::AntiLag2 => match text.trim() {
@@ -472,6 +476,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Borderless => larp_gpu::ask_borderless(value.map(|v| v >= 0.5)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
+        Target::TextureMemory => larp_gpu::pager::limit::ask(value.unwrap_or(larp_gpu::pager::limit::AUTO_VALUE)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::DarnerMouse => crate::modules::gameinput::mnk::set_enabled(value == Some(1.0)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
@@ -479,6 +484,18 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Vignette => crate::screenfx::set(crate::screenfx::Effect::Vignette, value == Some(0.0)),
         Target::FilmGrain => crate::screenfx::set(crate::screenfx::Effect::FilmGrain, value == Some(0.0)),
         Target::LensFlares => crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == Some(0.0)),
+        Target::ShaderNotice => {
+            use larp_gpu::pipeline::notice::{self, Choice};
+            notice::set(match value {
+                Some(0.0) => Choice::Off,
+                Some(2.0) => Choice::Always,
+                _ => Choice::Needed,
+            });
+        }
+        Target::Lighting => {
+            use larp_gpu::lighting::{self, Light};
+            lighting::ask(if value == Some(1.0) { Light::Simple } else { Light::Normal });
+        }
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
@@ -513,6 +530,10 @@ fn display_choice(target: Target, text: &str) -> String {
         "1 level down" => Some("menu.choice.1_level_down"),
         "2 levels down" => Some("menu.choice.2_levels_down"),
         "auto" => Some("menu.choice.auto"),
+        "needed" => Some("menu.choice.needed"),
+        "always" => Some("menu.choice.always"),
+        "normal" => Some("menu.choice.normal"),
+        "simple" => Some("menu.choice.simple"),
         _ => None,
     };
     key.map_or_else(|| text.to_owned(), |k| larp_core::i18n::text(k).to_owned())
@@ -532,7 +553,13 @@ fn ours_status(target: Target) -> String {
         Target::Borderless => larp_gpu::borderless_status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
+        Target::TextureMemory => match larp_gpu::pager::limit::now() {
+            Some((used, Some(limit))) => larp_core::i18n::format("status.texture_memory", &[&used, &limit]),
+            Some((used, None)) => larp_core::i18n::format("status.texture_memory_free", &[&used]),
+            None => String::new(),
+        },
         Target::CrowdDensity | Target::TrafficDensity => crate::population::status(),
+        Target::Lighting => larp_gpu::lighting::status(),
         Target::Language
         | Target::FirstPerson
         | Target::DarnerMouse
@@ -540,6 +567,7 @@ fn ours_status(target: Target) -> String {
         | Target::Vignette
         | Target::FilmGrain
         | Target::LensFlares
+        | Target::ShaderNotice
         | Target::Field { .. }
         | Target::OutputSize { .. } => {
             String::new()
@@ -1300,6 +1328,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::TextureMemory
             | Target::FirstPerson
             | Target::DarnerMouse
             | Target::Language
@@ -1308,7 +1337,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TrafficDensity
             | Target::Vignette
             | Target::FilmGrain
-            | Target::LensFlares => None,
+            | Target::LensFlares
+            | Target::ShaderNotice
+            | Target::Lighting => None,
         }
     }
 }
@@ -1346,6 +1377,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::TextureMemory
             | Target::FirstPerson
             | Target::DarnerMouse
             | Target::Language
@@ -1354,7 +1386,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TrafficDensity
             | Target::Vignette
             | Target::FilmGrain
-            | Target::LensFlares => {}
+            | Target::LensFlares
+            | Target::ShaderNotice
+            | Target::Lighting => {}
         }
     }
 }
@@ -1858,6 +1892,72 @@ mod tests {
         for v in ["", "2", "keep", "enabled"] {
             assert_eq!(parse_keep_game_taa(v), None, "{v}");
         }
+    }
+
+    /// The limit of texture memory, by its name from the file, any number of MB by the variable,
+    /// and none of ours fixes the row.
+    #[test]
+    fn the_texture_memorys_choice_comes_back_from_the_file() {
+        let s = SETTINGS.iter().find(|s| s.key == "texture_memory").expect("the option");
+        assert_eq!((s.when, s.env, s.target.layer_default()), (When::Now, Some("LARP_TEXTURE_LIMIT"), Some("auto")));
+        for (i, c) in s.choices.iter().enumerate() {
+            let mut file = file::File::parse(&file::default_text());
+            file.set(s.key, c.text, s.page);
+            let again = file::File::parse(&file.text());
+            let kept = again.entries().filter(|e| e.key == s.key).last().expect("written");
+            assert_eq!(parse(s, kept.value), Some(Some(i)), "{}", c.text);
+            assert_eq!(larp_gpu::pager::limit::value_of(c.text), Some(c.value), "{}", c.text);
+        }
+        assert_eq!(parse(s, "default"), Some(None));
+        let opt = test_state().opts.into_iter().find(|o| o.def.key == s.key).expect("a row");
+        assert!(opt.env.is_none() && opt.wanted.is_none());
+    }
+
+    /// The notice's choice, by its name or its number, is the same again from the file it is
+    /// written to, and no choice at all is the default: nothing of ours fixes the row.
+    #[test]
+    fn the_shader_notices_choice_comes_back_from_the_file() {
+        let s = SETTINGS.iter().find(|s| s.key == "shader_notice").expect("the notice's option");
+        assert_eq!((s.when, s.env), (When::Now, Some("LARP_SHADER_NOTICE")));
+        for (i, name) in ["off", "needed", "always"].into_iter().enumerate() {
+            assert_eq!((parse(s, name), parse(s, &i.to_string())), (Some(Some(i)), Some(Some(i))), "{name}");
+            let mut file = file::File::parse(&file::default_text());
+            file.set(s.key, name, s.page);
+            let again = file::File::parse(&file.text());
+            let kept = again.entries().filter(|e| e.key == s.key).last().expect("written");
+            assert_eq!(parse(s, kept.value), Some(Some(i)), "{name}");
+        }
+        assert_eq!(parse(s, "default"), Some(None));
+        assert_eq!(parse(s, "sometimes"), None);
+        let opt = test_state().opts.into_iter().find(|o| o.def.key == s.key).expect("a row");
+        assert!(opt.env.is_none() && opt.wanted.is_none());
+        assert_eq!(opt.when(false), When::Now);
+    }
+
+    /// The light's choice, by its name or its number, is the same again from the file it is written to; no choice is the
+    /// normal light and holds no row. Only the variable does, by either name.
+    #[test]
+    fn the_lights_choice_comes_back_from_the_file_and_only_the_variable_holds_it() {
+        let s = SETTINGS.iter().find(|s| s.key == "lighting").expect("the light's option");
+        assert_eq!((s.when, s.env), (When::Now, Some("LARP_SCREEN_PROBES_LIGHT")));
+        for (i, name) in ["normal", "simple"].into_iter().enumerate() {
+            assert_eq!((parse(s, name), parse(s, &i.to_string())), (Some(Some(i)), Some(Some(i))), "{name}");
+            let mut file = file::File::parse(&file::default_text());
+            file.set(s.key, name, s.page);
+            let again = file::File::parse(&file.text());
+            let kept = again.entries().filter(|e| e.key == s.key).last().expect("written");
+            assert_eq!(parse(s, kept.value), Some(Some(i)), "{name}");
+        }
+        assert_eq!((parse(s, "default"), parse(s, "trace")), (Some(None), None));
+        let mut opt = test_state().opts.into_iter().find(|o| o.def.key == s.key).expect("a row");
+        assert!(opt.env.is_none() && opt.wanted.is_none() && opt.written().is_none());
+        assert_eq!(opt.when(false), When::Now);
+        // From the file alone it is what runs, and nothing is fixed.
+        opt.running = Some(1);
+        assert_eq!((opt.written(), opt.env.is_none()), (Some(1.0), true));
+        // Set by hand it goes before the file.
+        opt.env = Some(("normal".to_owned(), 0.0));
+        assert_eq!(opt.written(), Some(0.0));
     }
 
     #[test]

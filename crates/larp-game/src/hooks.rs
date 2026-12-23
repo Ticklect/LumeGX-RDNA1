@@ -858,6 +858,11 @@ pub struct SettingsManager {
     pub set_slot: usize,
 }
 
+/// Where the resource map and the request's source (two bytes) lie in a load's
+/// record; its number (four bytes) is at the start.
+pub const LOAD_MAP_AT: usize = 8;
+pub const LOAD_SOURCE_AT: usize = 140;
+
 /// The streaming pager's entry points, which the layer's allocator
 /// (`larp_gpu::pager`) replaces whole: every call the rest of the title
 /// makes into the pager for memory, and the readback's destination, which
@@ -890,6 +895,31 @@ pub struct StreamPager {
     /// refused too often in a streaming pause (`larp_gpu::pager`
     /// `before_pressure_check`). Detoured, not replaced.
     pub pressure_check: Function,
+    /// The loader's step that gets the memory of one load, `fn(loader, map,
+    /// flag) -> bool`: the resource map lies in the load's record
+    /// ([`LOAD_MAP_AT`]). Its one caller tries every load that waits for memory
+    /// again at each pass. Detoured (`larp_gpu::pager::needed`).
+    pub load_memory: Function,
+    /// The title's hand-over of its requests to the loader, `fn(manager)`,
+    /// once an update. Detoured (`larp_gpu::pager::needed`).
+    pub issue_requests: Function,
+    /// The loader's pass over the loads that wait for memory, `fn(queue) ->
+    /// bool`: on its thread, made again at once while any waits. Detoured
+    /// (`larp_gpu::pager::needed::pass`).
+    pub load_pass: Function,
+    /// The table of the loads' numbers (a pointer to entries of 16 bytes: the
+    /// store, its first number at +8, its index at +12) and its count (two
+    /// bytes), and the bytes of texture detail in use, eight for each category
+    /// (`larp_gpu::pager::needed::Stores`).
+    pub store_ranges: usize,
+    pub store_count: usize,
+    pub texture_detail: usize,
+    /// The texture fit's own reckoning of what it is to leave free, `fn()`: it
+    /// writes `fit_reserve` (eight bytes). The fit runs while `fit_flag` (a
+    /// byte) is up. Detoured (`larp_gpu::pager::limit`).
+    pub fit_reserve_of: Function,
+    pub fit_reserve: usize,
+    pub fit_flag: usize,
     /// Offsets in the image of `g_xmem_pager_lock` and the functions that
     /// take and give it.
     pub lock: usize,
@@ -1799,6 +1829,31 @@ const HOOKS: &[Hooks] = &[Hooks {
             entry: &[0x56, 0x57, 0x53, 0xB8, 0xB0, 0x10, 0x00, 0x00],
             rip_relative: &[],
         },
+        // Four pushes (r15, r14, r13, r12); rsi, rdi, rbp, rbx follow.
+        load_memory: Function {
+            rva: 0x501_41E0,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54],
+            rip_relative: &[],
+        },
+        // `push rbp` and four pushes (r15, r14, r13, r12).
+        issue_requests: Function {
+            rva: 0x544_27B0,
+            entry: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54],
+            rip_relative: &[],
+        },
+        // Four pushes (r15, r14, r13, r12); rsi, rdi, rbp, rbx follow.
+        load_pass: Function {
+            rva: 0x259_0E60,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54],
+            rip_relative: &[],
+        },
+        store_ranges: 0xABC_D200,
+        store_count: 0xABC_D208,
+        texture_detail: 0x9C3_E120,
+        // `push rsi`, `sub rsp, 40h`; the save of xmm6 follows.
+        fit_reserve_of: Function { rva: 0x3E4_46E0, entry: &[0x56, 0x48, 0x83, 0xEC, 0x40], rip_relative: &[] },
+        fit_reserve: 0x98C_C298,
+        fit_flag: 0x98C_C2A6,
         lock: 0x71B_FAD8,
         lock_fn: 0x4B40,
         unlock_fn: 0x4D9_DAB0,

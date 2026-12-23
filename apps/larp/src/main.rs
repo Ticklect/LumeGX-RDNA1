@@ -14,6 +14,7 @@ mod hooks;
 mod inspect;
 mod mips;
 mod mods;
+mod ownheap;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
@@ -44,11 +45,14 @@ use clap::{Parser, Subcommand, ValueEnum};
 /// guarantee. Freed pages are scheduled for decommit once
 /// `MIMALLOC_PURGE_DELAY` (1000 ms by default) has passed, and that expiry
 /// is checked while the allocator runs or collects, so idle time alone
-/// does not promise the memory back. A block it cannot have is asked for
-/// again for some seconds (`larp_gpu::Insisting`).
+/// does not promise the memory back; where much was freed at once it is
+/// asked for (`larp_gpu::ownheap`). A block it cannot have is asked for
+/// again for some seconds (`larp_gpu::Insisting`), and each is counted for
+/// the log's line on what is held and not in use.
 #[cfg(not(feature = "diagnostics"))]
 #[global_allocator]
-static HEAP: larp_gpu::Insisting<mimalloc::MiMalloc> = larp_gpu::Insisting(mimalloc::MiMalloc);
+static HEAP: larp_gpu::Insisting<larp_gpu::Tallied<mimalloc::MiMalloc>> =
+    larp_gpu::Insisting(larp_gpu::Tallied(mimalloc::MiMalloc));
 
 /// In diagnostics builds every block of ours is counted on its way to
 /// mimalloc (`larp_gpu` `copystat`'s memory lines). Only this binary's own
@@ -57,8 +61,8 @@ static HEAP: larp_gpu::Insisting<mimalloc::MiMalloc> = larp_gpu::Insisting(mimal
 /// included), leave their allocator uncounted and those counters at zero.
 #[cfg(feature = "diagnostics")]
 #[global_allocator]
-static HEAP: larp_gpu::Insisting<larp_gpu::Counting<mimalloc::MiMalloc>> =
-    larp_gpu::Insisting(larp_gpu::Counting(mimalloc::MiMalloc));
+static HEAP: larp_gpu::Insisting<larp_gpu::Tallied<larp_gpu::Counting<mimalloc::MiMalloc>>> =
+    larp_gpu::Insisting(larp_gpu::Tallied(larp_gpu::Counting(mimalloc::MiMalloc)));
 
 #[derive(Parser)]
 #[command(
@@ -275,6 +279,7 @@ fn load_held_back() {
 }
 
 fn main() -> Result<()> {
+    ownheap::named();
     larp_core::logging::init();
     let _settled = larp_core::logqueue::Settled;
     larp_tracy::thread_name("larp-main");

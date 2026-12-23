@@ -57,6 +57,7 @@ mod shortmem;
 mod budgets;
 mod hostmem;
 mod poolheap;
+mod seat;
 mod ownedslab;
 mod uppack;
 mod upscalerinput;
@@ -118,6 +119,9 @@ mod copystat;
 /// own in.
 #[cfg(feature = "diagnostics")]
 pub use copystat::Counting;
+mod heaptally;
+pub mod ownheap;
+pub use heaptally::{Tallied, tally};
 mod insist;
 mod madeonce;
 mod aheadlist;
@@ -144,6 +148,7 @@ pub(crate) mod hudless;
 mod host;
 mod indirect;
 mod meshrecords;
+pub mod lighting;
 pub mod list;
 mod listguard;
 #[cfg(feature = "diagnostics")]
