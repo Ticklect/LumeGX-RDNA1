@@ -1033,6 +1033,98 @@ mod tests {
         println!("pixel programs in the live-quads form: {form}; dxil {bytes_live} -> {bytes_left} bytes in all");
     }
 
+    /// The title's creations as a table, for the shipped list to be made from players' logs, which
+    /// name waits by their programs and not by key (`docs/shipped-pipelines.md`): written to
+    /// `LARP_LIST_OUT`, a line each in the order created.
+    #[test]
+    #[ignore = "offline: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
+    fn the_creations_as_a_table() {
+        use std::fmt::Write as _;
+        let (Some(dir), Some(out)) = (std::env::var_os("LARP_LIST_BENCH_DIR"), std::env::var_os("LARP_LIST_OUT")) else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
+        let mut stored = ListedShaders::new(&bytes);
+        let list = parse(&std::fs::read(dir.join(FILE)).unwrap()).0;
+        let mut text = String::from("key\tvariant\tstate\tshaders\tbytes\tnames\tleavable\ttargets\n");
+        for listed in &list {
+            let shaders: Option<Vec<_>> = listed.shaders.iter().map(|(stage, hash)| stored.resolve(stage, hash)).collect();
+            let Some(shaders) = shaders else { continue };
+            let graphics = listed.graphics();
+            let targets = graphics.as_ref().map(|g| g.target_set()).unwrap_or_default().replace(['\t', '\n'], " ");
+            let p = super::super::make::Pending::new(shaders, graphics);
+            let _ = writeln!(text, "{}\t{}\t{targets}", p.key(), p.table_columns());
+        }
+        std::fs::write(out, text).unwrap();
+        println!("{} creations", list.len());
+    }
+
+    /// Every key of the shipped list is one the title creates, as this cache's list has its
+    /// creations: a variant's is made from its pipeline's.
+    #[test]
+    #[ignore = "offline: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
+    fn the_shipped_keys_are_of_pipelines_the_title_creates() {
+        let Some(dir) = std::env::var_os("LARP_LIST_BENCH_DIR").map(std::path::PathBuf::from) else { return };
+        let created: HashSet<String> = parse(&std::fs::read(dir.join(FILE)).unwrap()).0.iter().map(Listed::key).collect();
+        let variants: HashSet<String> = created.iter().map(|k| super::super::make::quad_key(k)).collect();
+        let text = include_str!("../../../larp-game/src/hot_pipelines/b99f876b74d4a77f.txt");
+        let mut unknown = std::collections::BTreeMap::new();
+        let mut of = std::collections::BTreeMap::new();
+        for (kind, key) in text.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once(' ')) {
+            let key = key.split(' ').next().unwrap();
+            *of.entry(kind).or_insert(0) += 1;
+            if !created.contains(key) && !(kind == "g" && variants.contains(key)) {
+                *unknown.entry(kind).or_insert(0) += 1;
+            }
+        }
+        // Each of the late forms is the title's own pipeline to the last bit of its state.
+        let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
+        let mut stored = ListedShaders::new(&bytes);
+        let shipped = super::super::shipped::parse(text);
+        let mut late = 0;
+        for listed in parse(&std::fs::read(dir.join(FILE)).unwrap()).0.iter().filter(|l| shipped.late.contains_key(&l.key())) {
+            let shaders = listed.shaders.iter().map(|(stage, hash)| stored.resolve(stage, hash)).collect::<Option<Vec<_>>>().unwrap();
+            for form in super::super::make::late_forms(&super::super::make::Pending::new(shaders, listed.graphics()), &shipped) {
+                assert!(created.contains(form.key()), "{}", listed.key());
+                late += 1;
+            }
+        }
+        assert_eq!(late, shipped.late.values().map(Vec::len).sum::<usize>());
+        println!("{} creations; keys by kind {of:?}, not among them {unknown:?}", created.len());
+        // (a few were gathered on another card, whose formats differ: `crate::resource::target_format`)
+        assert!(unknown.iter().all(|(kind, n)| *kind == "g" && *n < 20));
+    }
+
+    /// What a first start is held for by the rule itself: each pipeline the title creates before its
+    /// world, its lane, and by family how many programs those bring and what they cost.
+    #[test]
+    #[ignore = "offline: LARP_LIST_BENCH_DIR is a private, populated pipeline cache; alone, with LARP_PIPELINE_HOLD=drawn"]
+    fn what_a_first_start_is_held_for() {
+        use super::super::make::{held_for, Pending};
+        const FIRST: usize = 83_498;
+        let Some(dir) = std::env::var_os("LARP_LIST_BENCH_DIR").map(std::path::PathBuf::from) else { return };
+        super::super::shipped::use_list(include_str!("../../../larp-game/src/hot_pipelines/b99f876b74d4a77f.txt"));
+        let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
+        let mut stored = ListedShaders::new(&bytes);
+        let mut rows = std::collections::BTreeMap::<_, [u64; 3]>::new();
+        let mut programs = HashSet::new();
+        let mut all: Vec<_> = Vec::new();
+        for listed in parse(&std::fs::read(dir.join(FILE)).unwrap()).0.iter().take(FIRST) {
+            let shaders = listed.shaders.iter().map(|(stage, hash)| stored.resolve(stage, hash)).collect::<Option<Vec<_>>>().unwrap();
+            let own: Vec<String> = listed.shaders.iter().filter(|s| s.0 != "vertex").map(|s| s.1.clone()).collect();
+            all.push((held_for(&Pending::new(shaders, listed.graphics())), own));
+        }
+        all.sort_by_key(|((lane, ..), _)| *lane);
+        for ((lane, family, ms), own) in all {
+            assert!(lane != "3 later" || family == "World" && ms < 500, "{family} {ms} {own:?}");
+            let new = own.into_iter().filter(|h| programs.insert(h.clone())).count() as u64;
+            let row = rows.entry((lane, family)).or_default();
+            *row = [row[0] + 1, row[1] + new, row[2] + if new == 0 { 0 } else { u64::from(ms) }];
+        }
+        for ((lane, family), [n, programs, ms]) in rows {
+            println!("{lane} | {family} | {n} | {programs} | {} s", ms / 1000);
+        }
+    }
+
     #[test]
     #[ignore = "offline timing: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
     fn compare_listed_shader_resolution() {

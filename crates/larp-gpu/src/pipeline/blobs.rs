@@ -17,6 +17,8 @@
 //!   library's file: a header of ours (a tag, the blob's length and a hash
 //!   of it), then the host's blob. A file that is short, of another tag or
 //!   whose hash does not match is counted as damaged and taken as absent.
+//! - On NVIDIA a blob holds numbers the driver gave the static samplers in the order they were
+//!   made: the title's are made first in one order, and are in the names ([`place_samplers`]).
 //! - Entries are written once, by one writer thread below normal priority
 //!   fed by a channel, to a temporary name and renamed when complete: a
 //!   file under an entry's name is always whole. The one lock shared with
@@ -329,11 +331,158 @@ pub(crate) fn removal_note() -> String {
 /// description holds.
 pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
     let mut h = blake3::Hasher::new();
-    for part in [kind.as_bytes(), root].into_iter().chain(code.iter().copied()).chain([state.as_bytes()]) {
+    let places = PLACES.get().map(|placed| places(placed, root)).unwrap_or_default();
+    let parts = [kind.as_bytes(), root].into_iter().chain(code.iter().copied()).chain([state.as_bytes()]);
+    for part in parts.chain((!places.is_empty()).then_some(&places[..])) {
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part);
     }
     h.finalize().to_hex()[..32].to_owned()
+}
+
+/// A static sampler as a root signature holds it: filter, the three address modes, the bias's
+/// bits, anisotropy, comparison, border colour, least and greatest level's bits.
+type Sampler = [u32; 10];
+
+/// Every static sampler of the title's programs and of `shaders/replace`, in the order they are
+/// made in ([`place_samplers`]). A blob's name holds their indices: append only.
+const SAMPLERS: &[Sampler] = &[
+    [0x15, 3, 3, 3, 0, 1, 1, 0, 0, 0x41400000],
+    [0, 3, 3, 3, 0, 1, 1, 0, 0, 0x41400000],
+    [0x15, 1, 1, 1, 0, 1, 1, 0, 0, 0x41400000],
+    [0x14, 3, 3, 3, 0, 1, 1, 0, 0, 0x41400000],
+    [0x15, 4, 4, 4, 0, 1, 1, 0, 0, 0x41400000],
+    [0, 1, 1, 1, 0, 1, 1, 0, 0, 0x41400000],
+    [0x95, 3, 3, 3, 0, 1, 4, 0, 0, 0x41400000],
+    [0x14, 1, 1, 1, 0, 1, 1, 0, 0, 0x41400000],
+    [0x95, 4, 4, 3, 0, 1, 4, 2, 0, 0x41400000],
+    [0x15, 4, 4, 3, 0, 1, 1, 2, 0, 0x41400000],
+    [0x55, 1, 1, 1, 0, 4, 1, 0, 0, 0x41400000],
+    [0, 4, 4, 4, 0, 1, 1, 0, 0, 0x41400000],
+    [0x15, 3, 1, 1, 0, 1, 1, 0, 0, 0x41400000],
+    [0x14, 1, 1, 4, 0, 1, 1, 0, 0, 0x41400000],
+    [0x55, 4, 4, 4, 0, 4, 1, 0, 0, 0x41400000],
+    [0x55, 1, 1, 1, 0xbfc00000, 2, 1, 0, 0, 0x41400000],
+    [0x55, 3, 3, 3, 0, 4, 1, 0, 0, 0x41400000],
+    [0x14, 4, 4, 4, 0, 1, 1, 0, 0, 0x41400000],
+    [0x55, 3, 3, 3, 0, 8, 1, 0, 0, 0x41400000],
+    [0x15, 1, 1, 1, 0xbf000000, 1, 1, 0, 0, 0x41400000],
+    [0x15, 4, 4, 4, 0, 1, 1, 2, 0, 0x41400000],
+    [0x15, 3, 4, 1, 0, 1, 1, 0, 0, 0x41400000],
+    [0x15, 2, 2, 2, 0, 1, 1, 0, 0, 0x41400000],
+    [0, 3, 3, 1, 0, 1, 1, 0, 0, 0x41400000],
+    [0, 4, 4, 1, 0, 1, 1, 0, 0, 0x41400000],
+    [0x15, 3, 3, 1, 0, 1, 1, 0, 0, 0x41400000],
+    [0x15, 4, 4, 1, 0, 1, 1, 0, 0, 0x41400000],
+];
+
+/// The samplers of [`SAMPLERS`] placed before every other on this host ([`place_samplers`]);
+/// none where the order of their making does not matter, empty where one was refused.
+static PLACES: OnceLock<&'static [Sampler]> = OnceLock::new();
+
+/// Makes the title's static samplers in one fixed order, before anything else has one: called
+/// once, right after the host device is made.
+///
+/// NVIDIA's driver on Windows gives each distinct static sampler a number when the first root
+/// signature with it is made, and a compiled pipeline, so its cached blob too, names its
+/// samplers by those numbers. Our pipeline threads make the root signatures in another order at
+/// every start: a blob an earlier run wrote is taken without an error and samples through other
+/// samplers (reported as blocky shadows and dark skin from the second start on). With the same
+/// ones made first each time the numbers are the same, and a blob's name holds the places
+/// ([`places`]), so none written before is taken.
+pub(crate) fn place_samplers(device: &ID3D12Device, vendor: u32) {
+    if vendor != 0x10de || crate::host::on_wine() {
+        return;
+    }
+    let made: windows::core::Result<Vec<_>> = SAMPLERS.iter().map(|s| sampler_root(device, s)).collect();
+    match made {
+        Ok(roots) => {
+            tracing::info!(samplers = roots.len(), "pipeline blobs: the title's static samplers made first, in one order at every start (NVIDIA)");
+            // Kept for the run: the driver may give a sampler's number away with its last root signature.
+            std::mem::forget(roots);
+            let _ = PLACES.set(SAMPLERS);
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "pipeline blobs: a static sampler was refused, pipelines with any are compiled again at the next start");
+            let _ = PLACES.set(&[]);
+        }
+    }
+}
+
+/// A root signature with the one static sampler `s`.
+fn sampler_root(device: &ID3D12Device, s: &Sampler) -> windows::core::Result<ID3D12RootSignature> {
+    let sampler = D3D12_STATIC_SAMPLER_DESC {
+        Filter: D3D12_FILTER(s[0] as i32),
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE(s[1] as i32),
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE(s[2] as i32),
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE(s[3] as i32),
+        MipLODBias: f32::from_bits(s[4]),
+        MaxAnisotropy: s[5],
+        ComparisonFunc: D3D12_COMPARISON_FUNC(s[6] as i32),
+        BorderColor: D3D12_STATIC_BORDER_COLOR(s[7] as i32),
+        MinLOD: f32::from_bits(s[8]),
+        MaxLOD: f32::from_bits(s[9]),
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        ..Default::default()
+    };
+    let desc = D3D12_ROOT_SIGNATURE_DESC { NumStaticSamplers: 1, pStaticSamplers: &sampler, ..Default::default() };
+    let mut blob = None;
+    // SAFETY: the description points at `sampler`, alive through the call; the blob is read
+    // before it is released.
+    unsafe {
+        D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
+        let blob = blob.ok_or_else(windows::core::Error::empty)?;
+        device.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer().cast(), blob.GetBufferSize()))
+    }
+}
+
+/// What a blob's name takes for the static samplers of the serialized root signature `root`:
+/// their places among `placed`, nothing without samplers. One that is not there has a number of
+/// this run's own, and so has the name: no later run asks for that blob.
+fn places(placed: &[Sampler], root: &[u8]) -> Vec<u8> {
+    let samplers = samplers_of(root);
+    if samplers.is_empty() {
+        return Vec::new();
+    }
+    let mut name = b"static sampler places".to_vec();
+    for s in samplers {
+        match placed.iter().position(|p| *p == s) {
+            Some(place) => name.extend((place as u32).to_le_bytes()),
+            None => {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!(sampler = ?s, "pipeline blobs: a static sampler the list does not have, its pipelines are compiled at every start");
+                });
+                static RUN: OnceLock<u128> = OnceLock::new();
+                name.extend(RUN.get_or_init(|| std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_nanos())).to_le_bytes());
+            }
+        }
+    }
+    name
+}
+
+/// The static samplers in the serialized root signature `root`: the `RTS0` part of its
+/// container, whose header names their count and place. None where it does not read as one.
+fn samplers_of(root: &[u8]) -> Vec<Sampler> {
+    let word = |at: usize| root.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap_or_default()));
+    let part = || {
+        let parts = word(28)? as usize;
+        let at = (0..parts.min(16)).filter_map(|n| word(32 + 4 * n)).find(|&at| word(at as usize) == Some(u32::from_le_bytes(*b"RTS0")))?;
+        let body = at as usize + 8;
+        let (version, count, first) = (word(body)?, word(body + 12)? as usize, word(body + 16)? as usize);
+        // (version 1.2 has a word of flags more)
+        let size = if version >= 3 { 56 } else { 52 };
+        (0..count)
+            .map(|n| {
+                let mut s = Sampler::default();
+                for (k, w) in s.iter_mut().enumerate() {
+                    *w = word(body + first + n * size + 4 * k)?;
+                }
+                Some(s)
+            })
+            .collect::<Option<Vec<_>>>()
+    };
+    part().unwrap_or_default()
 }
 
 /// The entry's file for the pipeline named `name` ([`name`], 32 hex
@@ -369,10 +518,18 @@ thread_local! {
 /// nothing of it ([`passed_over`]). For a pipeline made at the menu for
 /// its blob alone (`super::make`): at a start after the first, every one.
 pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, bool) {
+    /// However `make` ends: left warming by a panic, the thread would pass
+    /// over the next pipeline it makes, one a draw may wait for.
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            WARMING.set((false, false));
+        }
+    }
     WARMING.set((warming, false));
+    let _done = Done;
     let made = make();
-    let (_, passed) = WARMING.replace((false, false));
-    (made, passed)
+    (made, WARMING.get().1)
 }
 
 /// Whether [`pipeline`] passed over the creation it was last asked for on
@@ -646,6 +803,18 @@ enum Job {
     Created,
 }
 
+/// What the writer is at, and since when.
+static AT: Mutex<Option<(&str, Instant)>> = Mutex::new(None);
+
+/// What the writer is doing now, for a stall's report.
+pub(crate) fn writer_now() -> String {
+    let left = COUNTS.queue.load(Relaxed);
+    match *AT.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some((what, since)) => format!("their writer at {what} for {} ms, {left} files left", since.elapsed().as_millis()),
+        None => "their writer idle".to_owned(),
+    }
+}
+
 /// Hands `blob` to the writer.
 fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
     QUEUED
@@ -673,6 +842,7 @@ fn send(job: Job) -> bool {
     let writer = WRITER.get_or_init(|| {
         let (sender, jobs) = channel::<Job>();
         let spawned = std::thread::Builder::new().name("larp-pipeline-blobs".into()).spawn(move || {
+            larp_core::stack::commit();
             // Below the title's threads and ours that it waits for.
             // SAFETY: a plain call on our own thread.
             unsafe {
@@ -680,6 +850,8 @@ fn send(job: Job) -> bool {
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             }
             for job in jobs {
+                *AT.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((if matches!(job, Job::Created) { "the lists" } else { "a pipeline's file" }, Instant::now()));
                 match job {
                     Job::Entry { name, blob, replace } => {
                         write(&name, &blob, replace);
@@ -690,6 +862,7 @@ fn send(job: Job) -> bool {
                         say("a save of the list");
                     }
                 }
+                *AT.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
         });
         match spawned {
@@ -826,6 +999,65 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A serialized root signature of `version` with these samplers.
+    fn root_of(samplers: &[Sampler], version: D3D_ROOT_SIGNATURE_VERSION) -> Vec<u8> {
+        let descs: Vec<D3D12_STATIC_SAMPLER_DESC> = samplers
+            .iter()
+            .enumerate()
+            .map(|(n, s)| D3D12_STATIC_SAMPLER_DESC {
+                Filter: D3D12_FILTER(s[0] as i32),
+                AddressU: D3D12_TEXTURE_ADDRESS_MODE(s[1] as i32),
+                AddressV: D3D12_TEXTURE_ADDRESS_MODE(s[2] as i32),
+                AddressW: D3D12_TEXTURE_ADDRESS_MODE(s[3] as i32),
+                MipLODBias: f32::from_bits(s[4]),
+                MaxAnisotropy: s[5],
+                ComparisonFunc: D3D12_COMPARISON_FUNC(s[6] as i32),
+                BorderColor: D3D12_STATIC_BORDER_COLOR(s[7] as i32),
+                MinLOD: f32::from_bits(s[8]),
+                MaxLOD: f32::from_bits(s[9]),
+                ShaderRegister: n as u32,
+                RegisterSpace: 2,
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            })
+            .collect();
+        let desc = D3D12_ROOT_SIGNATURE_DESC1 {
+            NumStaticSamplers: descs.len() as u32,
+            pStaticSamplers: descs.as_ptr(),
+            ..Default::default()
+        };
+        let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC { Version: version, Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 { Desc_1_1: desc } };
+        let mut blob = None;
+        // SAFETY: the description points at `descs`; the blob is copied before it is released.
+        unsafe {
+            D3D12SerializeVersionedRootSignature(&desc, &mut blob, None).expect("a root signature");
+            let blob = blob.expect("a blob");
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec()
+        }
+    }
+
+    #[test]
+    fn a_name_holds_the_places_of_its_static_samplers() {
+        let v = D3D_ROOT_SIGNATURE_VERSION_1_1;
+        assert!(SAMPLERS.iter().enumerate().all(|(n, s)| !SAMPLERS[..n].contains(s)), "one listed twice");
+        // What is read back from the serialized form is what was put in.
+        assert_eq!(samplers_of(&root_of(SAMPLERS, v)), SAMPLERS);
+        let two = root_of(&[SAMPLERS[3], SAMPLERS[1]], v);
+        assert_eq!(places(SAMPLERS, &two), [b"static sampler places".as_slice(), &3u32.to_le_bytes(), &1u32.to_le_bytes()].concat());
+        // Another order of making is another name.
+        let turned: Vec<Sampler> = SAMPLERS.iter().rev().copied().collect();
+        assert_ne!(places(&turned, &two), places(SAMPLERS, &two));
+        // No sampler, no change to the name; bytes that are no root signature have none.
+        assert!(places(SAMPLERS, &root_of(&[], v)).is_empty());
+        assert!(places(SAMPLERS, &two[..two.len() - 60]).is_empty());
+        assert!(places(SAMPLERS, b"").is_empty());
+        // One the list does not have: the run's own, the same all through the run.
+        let mut other = SAMPLERS[0];
+        other[9] = 7.0f32.to_bits();
+        let own = places(SAMPLERS, &root_of(&[other], v));
+        assert_eq!(own.len(), b"static sampler places".len() + 16);
+        assert_eq!(own, places(&[], &root_of(&[other], v)));
+    }
 
     #[test]
     fn a_fault_in_a_guarded_call_is_an_error() {

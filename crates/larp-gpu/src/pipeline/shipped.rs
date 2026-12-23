@@ -17,6 +17,15 @@ pub(super) struct Shipped {
     pub(super) drawn: HashSet<String>,
     pub(super) dispatched: HashSet<String>,
     pub(super) quads: HashSet<String>,
+    /// The title is held for them too, up to a limit, but they are let go once made: one for each
+    /// program that players' draws waited for, and for the passes of the materials listed; with
+    /// their place in the list from 0 on.
+    pub(super) base: HashMap<String, u32>,
+    /// The pipelines the title makes others of only when it first draws them, and what those
+    /// change of its state (`super::make`'s `late_forms`).
+    pub(super) late: HashMap<String, Vec<Vec<(u8, u32)>>>,
+    /// What is made ahead of the rest, with their place in the list from 0 on.
+    pub(super) next: HashMap<String, u32>,
     /// The driver's milliseconds for some of them (`super::took`).
     pub(super) ms: HashMap<String, u32>,
 }
@@ -36,6 +45,8 @@ pub(super) fn list() -> &'static Shipped {
             drawn = list.drawn.len(),
             dispatched = list.dispatched.len(),
             quads = list.quads.len(),
+            base = list.base.len(),
+            likely = list.next.len(),
             times = list.ms.len(),
             "pipelines: the list shipped with the build is read beside this PC's own"
         );
@@ -49,12 +60,20 @@ fn of(text: Option<&str>) -> Shipped {
 }
 
 /// Reads `<kind> <key>` lines, and `t <key> <ms>` ones; comments and lines of another form are left out.
-fn parse(text: &str) -> Shipped {
+pub(super) fn parse(text: &str) -> Shipped {
     let mut list = Shipped::default();
     for line in text.lines() {
         let Some((kind, key)) = line.trim().split_once(' ') else { continue };
         if kind == "t" {
             list.ms.extend(super::took::line(key).map(|(key, ms)| (key.to_owned(), ms)));
+            continue;
+        }
+        if kind == "l" {
+            let Some((key, changes)) = key.split_once(' ') else { continue };
+            let change = |c: &str| c.split_once('=').and_then(|(at, to)| Some((at.parse().ok()?, to.parse().ok()?)));
+            if let Some(changes) = changes.split(',').map(change).collect::<Option<Vec<_>>>().filter(|_| super::took::is_key(key)) {
+                list.late.entry(key.to_owned()).or_default().push(changes);
+            }
             continue;
         }
         if !super::took::is_key(key) {
@@ -64,6 +83,14 @@ fn parse(text: &str) -> Shipped {
             "g" => list.drawn.insert(key.to_owned()),
             "c" => list.dispatched.insert(key.to_owned()),
             "q" => list.quads.insert(key.to_owned()),
+            "b" => {
+                let place = list.base.len() as u32;
+                list.base.insert(key.to_owned(), place).is_none()
+            }
+            "n" => {
+                let place = list.next.len() as u32;
+                list.next.insert(key.to_owned(), place).is_none()
+            }
             _ => continue,
         };
     }
@@ -77,12 +104,15 @@ mod tests {
     #[test]
     fn kinds_are_told_apart_and_other_lines_left_out() {
         let key = |c: char| c.to_string().repeat(32);
-        let text = format!("# g {}\n\ng {}\r\nc {}\nq {}\nx {}\ng 12\ng {}\nt {} 1500\nt {}\nt {} x\n", key('a'), key('a'), key('b'), key('c'), key('d'), key('Z'), key('b'), key('a'), key('c'));
+        let text = format!("# g {}\n\ng {}\r\nc {}\nq {}\nx {}\ng 12\ng {}\nt {} 1500\nt {}\nt {} x\nn {}\nn {}\nb {}\nl {} 3=5,90=1\nl {} 4=0\nl {} 4=\n", key('a'), key('a'), key('b'), key('c'), key('d'), key('Z'), key('b'), key('a'), key('c'), key('f'), key('e'), key('d'), key('e'), key('e'), key('f'));
         let list = parse(&text);
         assert_eq!(list.drawn, HashSet::from([key('a')]));
         assert_eq!(list.dispatched, HashSet::from([key('b')]));
         assert_eq!(list.quads, HashSet::from([key('c')]));
+        assert_eq!(list.late, HashMap::from([(key('e'), vec![vec![(3, 5), (90, 1)], vec![(4, 0)]])]));
+        assert_eq!(list.base, HashMap::from([(key('d'), 0)]));
         assert_eq!(list.ms, HashMap::from([(key('b'), 1500)]));
+        assert_eq!(list.next, HashMap::from([(key('f'), 0), (key('e'), 1)]));
     }
 
     /// The list is read with nothing set for it; a build of the title without one adds nothing
@@ -101,7 +131,11 @@ mod tests {
         let text = include_str!("../../../larp-game/src/hot_pipelines/b99f876b74d4a77f.txt");
         let list = parse(text);
         let lines = text.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()).count();
-        assert_eq!(list.drawn.len() + list.dispatched.len() + list.quads.len() + list.ms.len(), lines);
+        let of = [list.drawn.len(), list.dispatched.len(), list.quads.len(), list.base.len(), list.ms.len(), list.next.len(), list.late.values().map(Vec::len).sum()];
+        assert_eq!(of.iter().sum::<usize>(), lines);
+        let held = |k: &String| list.drawn.contains(k) || list.quads.contains(k) || list.dispatched.contains(k);
+        assert!(!list.base.keys().any(held));
+        assert!(!list.next.keys().any(|k| held(k) || list.base.contains_key(k)));
         assert!(!list.ms.is_empty() && list.ms.keys().all(|k| list.drawn.contains(k) || list.dispatched.contains(k)));
         assert!(list.drawn.len() >= 200 && !list.dispatched.is_empty());
     }
