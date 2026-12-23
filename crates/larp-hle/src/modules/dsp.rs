@@ -10,7 +10,9 @@
 //! overrun. Commands complete when submitted here.
 //!
 //! Mono 1024-sample convolution streams are computed on the CPU
-//! ([`convolver`]).
+//! ([`convolver`]), all but a block's own part of them ahead of the block, on
+//! the layer's sound threads ([`super::sound`]): the command of the block
+//! still completes when submitted.
 //! Unsupported stream kinds, channel counts, or block sizes output silence.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -19,12 +21,16 @@ use std::ffi::c_void;
 use std::sync::atomic::{Ordering, fence};
 use std::sync::{Mutex, OnceLock};
 
+use super::sound::Pool;
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
 
 mod convolver;
 use convolver::{BLOCK, Convolver};
+pub(super) use convolver::{Part, take_parts};
+#[cfg(test)]
+pub(super) use convolver::Echoes;
 
 const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
@@ -55,6 +61,18 @@ fn dsp_gain() -> f32 {
     })
 }
 
+/// Where the echoes are computed ahead; `None` with `LARP_ECHO_THREADS=0`: all of an echo is
+/// computed in the title's call.
+fn ahead() -> Option<&'static Pool> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = std::env::var("LARP_ECHO_THREADS").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, "audio DSP: echoes are computed ahead on the sound threads (LARP_ECHO_THREADS)");
+        on
+    });
+    on.then(super::sound::pool)
+}
+
 /// The reverb of a stream described so; `None` for one that is silence here.
 fn convolver_of(desc: &StreamDesc) -> Option<Convolver> {
     let (kind, frames, channels, floats, ir) = (desc.kind, desc.frames, desc.channels, desc.ir_floats, desc.ir);
@@ -62,7 +80,7 @@ fn convolver_of(desc: &StreamDesc) -> Option<Convolver> {
         return None;
     }
     // SAFETY: not null, and the title's response has `ir_floats` floats.
-    let made = Convolver::new(unsafe { std::slice::from_raw_parts(ir, floats as usize) })?;
+    let made = Convolver::new(unsafe { std::slice::from_raw_parts(ir, floats as usize) }, ahead())?;
     tracing::debug!(partitions = made.partitions(), "audio DSP: a reverb stream");
     Some(made)
 }
@@ -281,20 +299,20 @@ pub extern "system" fn XDspSubmitCommand(
         // SAFETY: optional out parameter.
         unsafe { ticket.write(next) };
     }
-    let micros = started.elapsed().as_micros() as u64;
+    let nanos = started.elapsed().as_nanos() as u64;
     DSP_CALLS.fetch_add(1, Ordering::Relaxed);
-    DSP_MICROS.fetch_add(micros, Ordering::Relaxed);
-    DSP_MAX.fetch_max(micros, Ordering::Relaxed);
-    if micros > 5_000 {
+    DSP_NANOS.fetch_add(nanos, Ordering::Relaxed);
+    DSP_MAX.fetch_max(nanos, Ordering::Relaxed);
+    if nanos > 5_000_000 {
         DSP_LONG.fetch_add(1, Ordering::Relaxed);
     }
     S_OK
 }
 
-/// Commands run, the microseconds they took, the longest, and those over 5 ms,
+/// Commands run, the nanoseconds they took, the longest, and those over 5 ms,
 /// since the last [`take_counts`] (the title treats a command that completes late as an overrun).
 static DSP_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static DSP_MICROS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DSP_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DSP_MAX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DSP_LONG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -303,8 +321,8 @@ static DSP_LONG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 pub(crate) fn take_counts() -> (u64, f64, f64, u64) {
     (
         DSP_CALLS.swap(0, Ordering::Relaxed),
-        DSP_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3,
-        DSP_MAX.swap(0, Ordering::Relaxed) as f64 / 1e3,
+        DSP_NANOS.swap(0, Ordering::Relaxed) as f64 / 1e6,
+        DSP_MAX.swap(0, Ordering::Relaxed) as f64 / 1e6,
         DSP_LONG.swap(0, Ordering::Relaxed),
     )
 }

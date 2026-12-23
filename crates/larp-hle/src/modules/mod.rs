@@ -21,6 +21,7 @@ pub mod lifecycle;
 pub mod media;
 pub mod net;
 pub mod placement;
+mod sound;
 pub mod speech;
 pub mod storage;
 pub mod theme;

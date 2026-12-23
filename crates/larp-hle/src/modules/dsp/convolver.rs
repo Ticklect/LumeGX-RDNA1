@@ -8,8 +8,18 @@
 //! ([`fft`]); the way back is the same transform with the real and imaginary
 //! parts exchanged. Written once over eight-float vectors ([`V`]) and compiled
 //! twice: with AVX2 and FMA for the processors that have them, and plain.
+//!
+//! Of a block's sum only the first partition's product needs the block itself.
+//! The others need the blocks before it, so they are summed as soon as those
+//! are in, on a sound thread of the layer ([`Part`]), and the title's call has
+//! two transforms and one product left. Nothing comes later for it. A part no
+//! thread has finished when its block comes is computed in the title's call.
 
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError, Weak};
+use std::time::Instant;
+
+use crate::modules::sound::{InQueue, Pool};
 
 /// Samples in one block, and bins kept of its spectrum.
 pub(super) const BLOCK: usize = 1024;
@@ -130,6 +140,12 @@ struct Spectrum {
 
 impl Spectrum {
     const ZERO: Self = Self { re: Plane::ZERO, im: Plane::ZERO };
+}
+
+impl Default for Spectrum {
+    fn default() -> Self {
+        Self::ZERO
+    }
 }
 
 /// The factors of eight radix-4 butterflies: `w`, `w^2`, `w^3`, each real and
@@ -389,33 +405,183 @@ fn clean(x: f32) -> f32 {
     if x.abs() >= SILENT && x.abs() <= f32::MAX { x } else { 0.0 }
 }
 
+/// The products of `pairs`, spectra of blocks with the partitions they meet, summed in `sum`.
+#[inline(always)]
+fn sum_of<const FMA: bool>(sum: &mut Spectrum, pairs: &[Pair], response: &Response) {
+    fn of<'a>((x, p): &'a Pair, response: &'a Response) -> Option<(&'a Spectrum, &'a Spectrum)> {
+        response.0[*p as usize].as_deref().map(|h| (&**x, h))
+    }
+    *sum = Spectrum::ZERO;
+    let (fours, rest) = pairs.as_chunks::<4>();
+    for four in fours {
+        if let [Some(a), Some(b), Some(c), Some(d)] = four.each_ref().map(|pair| of(pair, response)) {
+            add_products::<FMA, 4>(sum, [a, b, c, d]);
+        }
+    }
+    for pair in rest.iter().filter_map(|pair| of(pair, response)) {
+        add_products::<FMA, 1>(sum, [pair]);
+    }
+}
+
+/// Whether this processor has what the fast form needs.
+#[inline]
+fn fast() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
+/// A block's spectrum and the number of the partition it is multiplied with.
+type Pair = (Arc<Spectrum>, u32);
+
+/// With fewer products than this a part stays with the title's thread: to queue it would take as
+/// long.
+const WORTH: usize = 8;
+
+/// All of a block's sum but the first partition's product, for a sound thread to compute before
+/// the block comes. It holds what it is made of, so the stream may go on or end meanwhile.
+#[derive(Default)]
+pub(crate) struct Part {
+    queued: InQueue,
+    /// Held while it is computed, and tried, never waited for: the title's thread that finds a
+    /// sound thread at it computes the part from the stream's own ring in a new one.
+    work: Mutex<Work>,
+}
+
+#[derive(Default)]
+struct Work {
+    /// `None` in a part never filled.
+    response: Option<Arc<Response>>,
+    /// The products still to be summed; none when `sum` holds them.
+    pairs: Vec<Pair>,
+    /// Whether `sum` is or will be of any sound.
+    any: bool,
+    sum: Box<Spectrum>,
+}
+
+impl Work {
+    /// Makes it the part of the block at `head` of the ring.
+    #[inline(always)]
+    fn fill(&mut self, head: usize, ring: &[Arc<Spectrum>], heard: &[bool], response: &Arc<Response>) {
+        if self.response.is_none() {
+            self.response = Some(Arc::clone(response));
+        }
+        self.pairs.clear();
+        pairs_of(&mut self.pairs, 1, head, ring, heard, response);
+        self.any = !self.pairs.is_empty();
+    }
+
+    /// Sums what is left; true if anything was.
+    #[inline(always)]
+    fn sum_up<const FMA: bool>(&mut self) -> bool {
+        let Some(response) = self.response.as_ref().filter(|_| !self.pairs.is_empty()) else {
+            return false;
+        };
+        sum_of::<FMA>(&mut self.sum, &self.pairs, response);
+        self.pairs.clear();
+        true
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    fn sum_up_avx2(&mut self) -> bool {
+        self.sum_up::<true>()
+    }
+}
+
+/// Parts computed by sound threads and the nanoseconds they took, those computed by the title's
+/// thread and theirs, the ones among these that had been handed over and were not done in time,
+/// and of those the ones a sound thread was at; since the last [`take_parts`].
+static PARTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+fn count(i: usize, n: u64) {
+    PARTS[i].fetch_add(n, Ordering::Relaxed);
+}
+
+/// The counts since the last call, for the sound's line in the log.
+pub(crate) fn take_parts() -> String {
+    let [theirs, theirs_ns, own, own_ns, late, late_at] = std::array::from_fn(|i| PARTS[i].swap(0, Ordering::Relaxed));
+    format!(
+        "; echo parts {theirs} by sound threads in {:.0} ms, {own} by the mixer thread in {:.0} ms, sound thread late {late} ({late_at} at work)",
+        theirs_ns as f64 / 1e6,
+        own_ns as f64 / 1e6
+    )
+}
+
+impl Part {
+    /// On a sound thread: computes it, unless the title's thread has or is about to.
+    pub(crate) fn work(&self) {
+        self.queued.leave();
+        let Ok(mut work) = self.work.try_lock() else {
+            return;
+        };
+        let started = Instant::now();
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: the processor has both.
+        let done = if fast() { unsafe { work.sum_up_avx2() } } else { work.sum_up::<false>() };
+        #[cfg(not(target_arch = "x86_64"))]
+        let done = work.sum_up::<false>();
+        if done {
+            count(0, 1);
+            count(1, started.elapsed().as_nanos() as u64);
+        }
+    }
+
+    /// `None` while a sound thread is at it.
+    fn free(&self) -> Option<MutexGuard<'_, Work>> {
+        match self.work.try_lock() {
+            Ok(work) => Some(work),
+            // (A thread that failed at it: as one that never ends.)
+            Err(TryLockError::WouldBlock | TryLockError::Poisoned(_)) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn none() -> Part {
+        Part::default()
+    }
+}
+
+/// What a stream computes ahead.
+struct Ahead {
+    pool: &'static Pool,
+    /// The next block's.
+    part: Arc<Part>,
+    /// It is with the pool.
+    handed: bool,
+}
+
 /// One stream's reverb.
 pub(super) struct Convolver {
     response: Arc<Response>,
     /// The last blocks' spectra, as many as the response has partitions, and
     /// whether each has any sound.
-    ring: Vec<Spectrum>,
+    ring: Vec<Arc<Spectrum>>,
     heard: Vec<bool>,
     head: usize,
     sum: Box<Spectrum>,
     out: Box<Spectrum>,
-    /// This block's (spectrum in the ring, partition) pairs with sound in both.
-    pairs: Vec<(u32, u32)>,
+    /// This block's (spectrum, partition) pairs with sound in both.
+    pairs: Vec<Pair>,
+    ahead: Option<Ahead>,
 }
 
 impl Convolver {
-    /// For the title's response `floats`; `None` if it has no partition.
-    pub(super) fn new(floats: &[f32]) -> Option<Self> {
+    /// For the title's response `floats`; `None` if it has no partition. With
+    /// a `pool` its threads compute ahead what they can.
+    pub(super) fn new(floats: &[f32], pool: Option<&'static Pool>) -> Option<Self> {
         let response = Response::of(floats)?;
         let count = response.0.len();
         Some(Self {
             response,
-            ring: vec![Spectrum::ZERO; count],
+            ring: (0..count).map(|_| Arc::default()).collect(),
             heard: vec![false; count],
             head: 0,
-            sum: Box::new(Spectrum::ZERO),
-            out: Box::new(Spectrum::ZERO),
+            sum: Box::default(),
+            out: Box::default(),
             pairs: Vec::with_capacity(count),
+            ahead: pool.map(|pool| Ahead { pool, part: Arc::default(), handed: false }),
         })
     }
 
@@ -434,7 +600,7 @@ impl Convolver {
     /// `gains[1]`.
     pub(super) fn process(&mut self, input: &[f32; BLOCK], output: &mut [f32; BLOCK], gains: [f32; 2]) {
         #[cfg(target_arch = "x86_64")]
-        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        if fast() {
             // SAFETY: the processor has both.
             return unsafe { self.process_avx2(input, output, gains) };
         }
@@ -460,40 +626,111 @@ impl Convolver {
         self.head = if head + 1 == count { 0 } else { head + 1 };
         self.heard[head] = any != 0;
         if any != 0 {
-            forward::<FMA>(&samples, &mut self.ring[head], plan);
+            let slot = &mut self.ring[head];
+            // (A sound thread stuck in an old part may hold the spectrum still.)
+            if Arc::get_mut(slot).is_none() {
+                *slot = Arc::new(Spectrum::ZERO);
+            }
+            if let Some(slot) = Arc::get_mut(slot) {
+                forward::<FMA>(&samples, slot, plan);
+            }
+        }
+        if self.ahead.is_some() {
+            self.finish_part::<FMA>(head, output, gains, plan);
+            return;
         }
         // Partition p with the block p back.
         self.pairs.clear();
-        for (p, r) in (0..=head).rev().chain((head + 1..count).rev()).enumerate() {
-            if self.heard[r] && self.response.0[p].is_some() {
-                self.pairs.push((r as u32, p as u32));
-            }
-        }
+        pairs_of(&mut self.pairs, 0, head, &self.ring, &self.heard, &self.response);
         if self.pairs.is_empty() {
             output.fill(0.0);
             return;
         }
-        *self.sum = Spectrum::ZERO;
-        let (ring, response) = (&self.ring, &self.response.0);
-        let of = |&(r, p): &(u32, u32)| response[p as usize].as_deref().map(|h| (&ring[r as usize], h));
-        let (fours, rest) = self.pairs.as_chunks::<4>();
-        for [a, b, c, d] in fours {
-            if let (Some(a), Some(b), Some(c), Some(d)) = (of(a), of(b), of(c), of(d)) {
-                add_products::<FMA, 4>(&mut self.sum, [a, b, c, d]);
+        sum_of::<FMA>(&mut self.sum, &self.pairs, &self.response);
+        self.pairs.clear();
+        sound::<FMA>(&mut self.sum, &mut self.out, output, gains, plan);
+    }
+
+    /// The block at `head` of the ring from the part computed ahead, which then goes to the pool
+    /// for the next block.
+    #[inline(always)]
+    fn finish_part<const FMA: bool>(&mut self, head: usize, output: &mut [f32; BLOCK], gains: [f32; 2], plan: &Plan) {
+        let Some(ahead) = &mut self.ahead else {
+            return;
+        };
+        let part = Arc::clone(&ahead.part);
+        let new;
+        let (part, mut work, at_work) = match part.free() {
+            Some(work) => (&part, work, false),
+            // A sound thread is in the middle of it: from the start, in a new one, which no other
+            // thread knows.
+            None => {
+                new = Arc::<Part>::default();
+                ahead.part = Arc::clone(&new);
+                let mut work = new.work.lock().unwrap_or_else(|e| e.into_inner());
+                work.fill(head, &self.ring, &self.heard, &self.response);
+                (&new, work, true)
+            }
+        };
+        let handed = std::mem::take(&mut ahead.handed);
+        let started = Instant::now();
+        if work.sum_up::<FMA>() {
+            count(2, 1);
+            count(3, started.elapsed().as_nanos() as u64);
+            count(4, u64::from(handed));
+            count(5, u64::from(handed && at_work));
+        }
+        let Work { any, sum, .. } = &mut *work;
+        if self.heard[head]
+            && let Some(first) = &self.response.0[0]
+        {
+            if !*any {
+                **sum = Spectrum::ZERO;
+            }
+            *any = true;
+            add_products::<FMA, 1>(sum, [(&self.ring[head], first)]);
+        }
+        if *any {
+            sound::<FMA>(sum, &mut self.out, output, gains, plan);
+        } else {
+            output.fill(0.0);
+        }
+        work.fill(self.head, &self.ring, &self.heard, &self.response);
+        let worth = work.pairs.len() >= WORTH;
+        drop(work);
+        if worth {
+            ahead.handed = !part.queued.enter() || ahead.pool.echo(part);
+            if !ahead.handed {
+                part.queued.leave();
             }
         }
-        for pair in rest.iter().filter_map(of) {
-            add_products::<FMA, 1>(&mut self.sum, [pair]);
+    }
+}
+
+/// The pairs with sound in both for the block at `head` of the ring, from partition `first` on:
+/// partition p with the block p back.
+#[inline(always)]
+fn pairs_of(pairs: &mut Vec<Pair>, first: usize, head: usize, ring: &[Arc<Spectrum>], heard: &[bool], response: &Response) {
+    for (p, r) in (0..=head).rev().chain((head + 1..ring.len()).rev()).enumerate().skip(first) {
+        if heard[r] && response.0[p].is_some() {
+            pairs.push((Arc::clone(&ring[r]), p as u32));
         }
-        inverse::<FMA>(&mut self.sum, &mut self.out, plan);
-        // The second half of the samples is the block.
-        let step = (gains[1] - gains[0]) / BLOCK as f32;
-        let gain = |i: usize| (gains[0] + step * i as f32) * SCALE;
-        for (j, pair) in output.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-            *pair = [self.out.re.at(HALF + j) * gain(2 * j), self.out.im.at(HALF + j) * gain(2 * j + 1)];
-        }
+    }
+}
+
+/// The samples of `sum`, which is used up, with the gain going from `gains[0]` to `gains[1]`.
+#[inline(always)]
+fn sound<const FMA: bool>(sum: &mut Spectrum, out: &mut Spectrum, output: &mut [f32; BLOCK], gains: [f32; 2], plan: &Plan) {
+    inverse::<FMA>(sum, out, plan);
+    // The second half of the samples is the block.
+    let step = (gains[1] - gains[0]) / BLOCK as f32;
+    let gain = |i: usize| (gains[0] + step * i as f32) * SCALE;
+    for (j, pair) in output.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        *pair = [out.re.at(HALF + j) * gain(2 * j), out.im.at(HALF + j) * gain(2 * j + 1)];
     }
 }
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::Echoes;
