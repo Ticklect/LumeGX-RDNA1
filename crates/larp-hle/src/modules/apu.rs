@@ -153,6 +153,11 @@ pub struct Connection {
 struct State {
     /// Commands whose results are not yet dequeued, per stream.
     queued: Vec<u32>,
+    /// The decoder thread of each stream, chosen at its first command and kept: a stream's
+    /// commands run in order, so on one thread.
+    thread: Vec<Option<usize>>,
+    /// Streams of each decoder thread.
+    streams_of: Vec<usize>,
     /// One per command not yet dequeued, in the order of the commands.
     results: VecDeque<Slot>,
     /// How many at the front of `results` are there to be taken.
@@ -269,6 +274,12 @@ fn finish(job: &Job) {
     connection.running.fetch_sub(1, Ordering::Release);
 }
 
+/// The decoder thread with the fewest streams, the first of several. By the stream's number alone
+/// a title that uses every other one had them all on one thread of two.
+fn least_loaded(streams_of: &[usize]) -> usize {
+    (0..streams_of.len()).min_by_key(|&i| streams_of[i]).unwrap_or(0)
+}
+
 /// Packets decoded, the microseconds they took, the longest, and the times the title asked for a
 /// result still being made, since the last [`take_counts`].
 static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -349,6 +360,8 @@ pub extern "system" fn XApuConnect(
         running: AtomicU32::new(0),
         state: Mutex::new(State {
             queued: vec![0; streams],
+            thread: vec![None; streams],
+            streams_of: vec![0; decoders().len()],
             results: VecDeque::new(),
             ready: 0,
             commands: 0,
@@ -437,7 +450,15 @@ pub extern "system" fn XApuEnqueueCommand(
     let job = Job { connection: std::ptr::from_ref(connection), id, command, n };
     // All of a stream's commands go to one thread, sent under the queue's lock: they run in the
     // order they were queued.
-    let left = match threads.get(stream % threads.len().max(1)) {
+    let State { thread, streams_of, .. } = &mut *state;
+    let chosen = *thread[stream].get_or_insert_with(|| {
+        let least = least_loaded(streams_of);
+        if let Some(n) = streams_of.get_mut(least) {
+            *n += 1;
+        }
+        least
+    });
+    let left = match threads.get(chosen) {
         Some(thread) => thread.send(job).err().map(|e| e.0),
         None => Some(job),
     };
@@ -886,6 +907,21 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_goes_to_the_decoder_thread_with_the_fewest() {
+        let mut of = vec![0; 2];
+        let spread: Vec<usize> = (0..6)
+            .map(|_| {
+                let i = least_loaded(&of);
+                of[i] += 1;
+                i
+            })
+            .collect();
+        assert_eq!(spread, [0, 1, 0, 1, 0, 1]);
+        assert_eq!(least_loaded(&[3, 3, 2, 3]), 2);
+        assert_eq!(least_loaded(&[]), 0);
+    }
+
+    #[test]
     fn the_converter_follows_its_pitch() {
         // Pitch 1: the input as it is (behind by the one frame it needs).
         let mut c = Converter::new(1, 1.0);
@@ -938,7 +974,7 @@ mod tests {
     #[test]
     fn results_wait_for_the_ones_before_them() {
         let of = |n: u32| ApuResult { id: id(PROCESS, n), ..blank() };
-        let mut s = State { queued: vec![0; 3], results: VecDeque::new(), ready: 0, commands: 3, dequeued: 0 };
+        let mut s = State { queued: vec![0; 3], thread: vec![None; 3], streams_of: Vec::new(), results: VecDeque::new(), ready: 0, commands: 3, dequeued: 0 };
         s.results.extend([false, false, true].map(|signal| Slot { result: None, signal }));
         assert!(!s.done(2, of(2)), "the last one first: nothing to take yet");
         assert_eq!(s.ready, 0);
@@ -947,7 +983,7 @@ mod tests {
         assert!(s.done(1, of(1)), "now the one it was asked for can be taken");
         assert_eq!(s.ready, 3);
         // Numbers go on past where they wrap.
-        let mut s = State { queued: vec![0; 1], results: VecDeque::new(), ready: 0, commands: 1, dequeued: u32::MAX };
+        let mut s = State { queued: vec![0; 1], thread: vec![None; 1], streams_of: Vec::new(), results: VecDeque::new(), ready: 0, commands: 1, dequeued: u32::MAX };
         s.results.extend([true, true].map(|signal| Slot { result: None, signal }));
         assert!(!s.done(0, of(0)) && s.done(u32::MAX, of(0)) && s.ready == 2);
     }
