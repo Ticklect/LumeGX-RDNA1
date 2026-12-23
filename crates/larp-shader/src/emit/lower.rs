@@ -127,10 +127,40 @@ impl Drop for UnseenOldKept {
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     UNSEEN_OLD.with_borrow_mut(HashMap::clear);
     let _kept = UnseenOldKept;
+    // `NEEDS`/`LIVE_QUADS` are taken by the caller after a return, so
+    // they are only cleared where this lowering unwinds: a worker that
+    // catches the panic must not hand the next program this one's needs.
+    struct ClearOnUnwind;
+    impl Drop for ClearOnUnwind {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let _ = take_needs();
+                let _ = take_live_quads();
+            }
+        }
+    }
+    let _clear = ClearOnUnwind;
     let _zone = larp_tracy::zone!("shader: lower");
     let mut bad = HashMap::new();
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
+    // Every attempt that does not return grows `bad`, `ask`, `together`
+    // or `wavewise` (the arms below refuse where it does not), and those
+    // hold at most the program's values and blocks: a cap past that can
+    // only be a no-progress loop, which is refused and logged instead of
+    // spinning a compile worker for ever. An iteration cap, not a time
+    // one: the same program must translate or refuse the same way on a
+    // busy machine as on an idle one.
+    let values: usize = parts.p.blocks.iter()
+        .map(|b| b.phis.len() + b.insts.iter().map(|i| i.writes.len()).sum::<usize>())
+        .sum();
+    let attempt_cap = values + 3 * parts.p.blocks.len() + 16;
+    let mut attempts = 0usize;
     loop {
+        attempts += 1;
+        if attempts > attempt_cap {
+            eprintln!("shader translation: lowering attempts did not settle in {attempt_cap} rounds; refusing");
+            return Err(ShaderError::Unsupported { offset: 0, what: "lowering attempts that do not settle" });
+        }
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
         match Lower::new(parts, &bad, &ask, &together, &wavewise).run() {
@@ -146,6 +176,9 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
             // As one [`Stop::Retry`] an attempt, the first found deciding (the later ones
             // would have been found by the attempts after it).
             Err(Stop::Retries(found)) => {
+                if found.is_empty() {
+                    return Err(ShaderError::Unsupported { offset: 0, what: "a phi that does not settle" });
+                }
                 let mut found = found.into_iter();
                 if let Some((v, why)) = found.next()
                     && bad.insert(v, why).is_some()
@@ -197,6 +230,27 @@ pub(super) fn mesh_counts_exact() -> bool {
     *ON.get_or_init(|| {
         std::env::var("LARP_MESH_COUNTS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("exact"))
     })
+}
+
+/// Opt-in: a mesh export whose three power-of-two bounds reduce to one bit test. The
+/// translation cache keys the resolved value; do not cache host identity across profiles.
+pub fn packed_record_exports() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    host_is_amd() && host_rdna1() && *ASKED.get_or_init(|| {
+        std::env::var("LARP_RDNA1_PACKED_EXPORT").is_ok_and(|v| v.trim() == "1")
+    })
+}
+
+/// (bits rejecting the primitive, bits preserved in its record). Each corner occupies
+/// a 10-bit field; with a power-of-two bound, testing the excess bits is exactly the
+/// unsigned comparison. Edge flags removed by the stock mask must not reject a corner.
+/// Bit 31 culls and bit 30 never enters the record. Unknown bounds/masks keep stock.
+fn record_export_masks(limit: u32, mask: u32) -> Option<(u32, u32)> {
+    if !limit.is_power_of_two() || limit > 256 || !matches!(mask, 0x1ff | 0x3ff) {
+        return None;
+    }
+    let spread = |m: u32| m | (m << 10) | (m << 20);
+    Some((0x8000_0000 | spread(mask & !(limit - 1)), spread(mask)))
 }
 
 /// Whether mesh records are drawn indexed (`LARP_MESH_RECORDS_INDEXED=1`, larp-gpu's
@@ -1205,13 +1259,27 @@ thread_local! {
 /// takes the branch wave-wide: the form after that retry failed. The setting before is back
 /// when `f` returns or unwinds (a compile worker that catches a panic goes on with it).
 pub(super) fn with_split_joins<T>(f: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
+    with_mode(&SPLIT_JOINS, true, f)
+}
+
+/// Runs `f` with the thread-local mode `cell` set to `on`, restoring
+/// what held before when `f` returns *or unwinds*: a compile worker
+/// that catches a panic goes on translating, and a mode left set would
+/// lower every later program on that thread in a form it never asked
+/// for (mesh records, lane pairs, forced wave32 and the rest are the
+/// RDNA1 forms, so a leak changes RDNA1 translations specifically).
+/// Every `with_*` mode wrapper goes through here.
+fn with_mode<R>(cell: &'static std::thread::LocalKey<std::cell::Cell<bool>>, on: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore {
+        cell: &'static std::thread::LocalKey<std::cell::Cell<bool>>,
+        was: bool,
+    }
     impl Drop for Restore {
         fn drop(&mut self) {
-            SPLIT_JOINS.set(self.0);
+            self.cell.set(self.was);
         }
     }
-    let _restore = Restore(SPLIT_JOINS.replace(true));
+    let _restore = Restore { cell, was: cell.replace(on) };
     f()
 }
 
@@ -2544,10 +2612,7 @@ thread_local! {
 /// no wave operation and no exchange between the two host waves for those. Exact; asked for
 /// per program (`super::by_hash`), so that every other program's translation stays as it is.
 pub(super) fn with_made<R>(f: impl FnOnce() -> R) -> R {
-    let was = MADE.replace(true);
-    let r = f();
-    MADE.set(was);
-    r
+    with_mode(&MADE, true, f)
 }
 
 /// Whether [`with_made`] holds on this thread.
@@ -2561,10 +2626,7 @@ pub(super) fn made_on() -> bool {
 /// depend on the other half. Those rules are only on here, so every other program is lowered
 /// as before.
 pub(super) fn with_console_branches<R>(f: impl FnOnce() -> R) -> R {
-    let was = CONSOLE_BRANCHES.replace(true);
-    let r = f();
-    CONSOLE_BRANCHES.set(was);
-    r
+    with_mode(&CONSOLE_BRANCHES, true, f)
 }
 
 /// As [`with_local_waves`], with every other use of a lane mask as a number
@@ -2575,10 +2637,7 @@ pub(super) fn with_console_branches<R>(f: impl FnOnce() -> R) -> R {
 /// thread group gets per-half results. The last resort for programs that
 /// do not translate otherwise.
 pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
-    let was = LOCAL_ANY.replace(true);
-    let r = with_local_waves(f);
-    LOCAL_ANY.set(was);
-    r
+    with_mode(&LOCAL_ANY, true, || with_local_waves(f))
 }
 
 /// Runs `f` with (`on`) the LDS reads of lanes outside EXEC kept inside the group's memory:
@@ -2587,10 +2646,7 @@ pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
 /// [`super::by_hash::idle_lds_reads`] names, so that every other program is lowered as
 /// before.
 pub(super) fn with_idle_lds_reads<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let was = IDLE_LDS_READS.replace(on);
-    let r = f();
-    IDLE_LDS_READS.set(was);
-    r
+    with_mode(&IDLE_LDS_READS, on, f)
 }
 
 /// Runs `f` with console wave64 programs on 32-lane hosts lowered with each
@@ -2610,10 +2666,7 @@ pub(super) fn with_idle_lds_reads<R>(on: bool, f: impl FnOnce() -> R) -> R {
 /// say, with one wave per thread group) gets its half's result. It is used
 /// only for programs that do not translate otherwise.
 pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
-    let was = LOCAL_WAVES.replace(true);
-    let r = f();
-    LOCAL_WAVES.set(was);
-    r
+    with_mode(&LOCAL_WAVES, true, f)
 }
 
 /// The refusal of a descriptor load that no instruction uses.
@@ -2630,10 +2683,7 @@ thread_local! {
 /// harmless where nothing needs its dwords, and those programs must keep translating as
 /// they did.
 pub(super) fn with_measured_descriptors<R>(f: impl FnOnce() -> R) -> R {
-    let was = MEASURED.replace(true);
-    let r = f();
-    MEASURED.set(was);
-    r
+    with_mode(&MEASURED, true, f)
 }
 
 thread_local! {
@@ -2651,10 +2701,7 @@ thread_local! {
 /// UAV [`super::mesh_records::SLOT_MESH_RECORDS`], at the group's record. Every other
 /// translation is as before.
 pub(super) fn with_mesh_records<R>(f: impl FnOnce() -> R) -> R {
-    let was = MESH_RECORDS.replace(true);
-    let r = f();
-    MESH_RECORDS.set(was);
-    r
+    with_mode(&MESH_RECORDS, true, f)
 }
 
 /// Whether mesh programs are lowered now as [`with_mesh_records`] has them.
@@ -2669,10 +2716,7 @@ pub(super) fn mesh_records_on() -> bool {
 /// depth-tested before it runs (a killed pixel must not write depth or
 /// stencil). Every other translation is as before.
 pub(super) fn with_quad_mask<R>(f: impl FnOnce() -> R) -> R {
-    let was = QUAD_MASK.replace(true);
-    let r = f();
-    QUAD_MASK.set(was);
-    r
+    with_mode(&QUAD_MASK, true, f)
 }
 
 /// Runs `f` with console wave64 compute programs lowered as for a host of 64-lane waves and
@@ -2681,10 +2725,7 @@ pub(super) fn with_quad_mask<R>(f: impl FnOnce() -> R) -> R {
 /// For the program as the console runs it (every branch on a lane mask taken by the wave,
 /// [`crate::structure::structure_wide`]); other programs are refused by the rewrite.
 pub(super) fn with_lane_pairs<R>(f: impl FnOnce() -> R) -> R {
-    let was = LANE_PAIRS.replace(true);
-    let r = f();
-    LANE_PAIRS.set(was);
-    r
+    with_mode(&LANE_PAIRS, true, f)
 }
 
 /// Whether an instruction of this name samples with implicit derivatives, which the console
@@ -2758,10 +2799,49 @@ pub fn host_max_wave() -> u32 {
 /// lanes. What it makes declares its wave size (`WaveSize(32)`, or 64 where it still needs
 /// them), which such a host takes either way.
 pub(super) fn with_forced_wave32<R>(f: impl FnOnce() -> R) -> R {
-    let was = FORCED_WAVE32.replace(true);
-    let r = f();
-    FORCED_WAVE32.set(was);
-    r
+    with_mode(&FORCED_WAVE32, true, f)
+}
+
+#[cfg(test)]
+mod mode_guard_tests {
+    use super::*;
+    /// A mode wrapper restores the setting before it on unwind as well
+    /// as on return, nested or not: a compile worker that catches the
+    /// panic translates the next program in its own mode.
+    #[test]
+    fn modes_do_not_leak_on_panic() {
+        macro_rules! leaks {
+            ($with:expr, $cell:expr) => {{
+                assert!(!$cell.get());
+                assert!(std::panic::catch_unwind(|| $with(|| panic!("boom"))).is_err());
+                assert!(!$cell.get(), "mode left set after a panic");
+                $with(|| {
+                    assert!($cell.get());
+                    assert!(std::panic::catch_unwind(|| $with(|| panic!("boom"))).is_err());
+                    assert!($cell.get(), "outer mode lost after an inner panic");
+                });
+                assert!(!$cell.get());
+            }};
+        }
+        leaks!(with_made, MADE);
+        leaks!(with_console_branches, CONSOLE_BRANCHES);
+        leaks!(with_local_waves, LOCAL_WAVES);
+        leaks!(with_measured_descriptors, MEASURED);
+        leaks!(with_mesh_records, MESH_RECORDS);
+        leaks!(with_quad_mask, QUAD_MASK);
+        leaks!(with_lane_pairs, LANE_PAIRS);
+        leaks!(with_forced_wave32, FORCED_WAVE32);
+        leaks!(with_split_joins, SPLIT_JOINS);
+        // `with_local_waves_any` sets two modes; neither leaks.
+        assert!(!LOCAL_ANY.get() && !LOCAL_WAVES.get());
+        assert!(std::panic::catch_unwind(|| with_local_waves_any(|| panic!("boom"))).is_err());
+        assert!(!LOCAL_ANY.get() && !LOCAL_WAVES.get());
+        // `with_idle_lds_reads` takes the setting to restore to.
+        IDLE_LDS_READS.set(true);
+        assert!(std::panic::catch_unwind(|| with_idle_lds_reads(false, || panic!("boom"))).is_err());
+        assert!(IDLE_LDS_READS.get());
+        IDLE_LDS_READS.set(false);
+    }
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
@@ -7079,13 +7159,14 @@ impl<'a> Lower<'a> {
         let el = if primitive { &self.s.prims[id] } else { &self.s.outputs[id] };
         let row = el.row.ok_or("mesh records: an output without a register")?;
         let component = super::mesh_records::MeshRecordLayout::component(row, el.col + col);
-        let (_, stride) = layout.slice(primitive);
-        if component >= stride {
-            return Err("mesh records: an output past its signature's rows");
-        }
+        // Only declared components have a plane; this layout was built from these very
+        // outputs, so one without is a signature the record cannot hold.
+        let Some(plane) = layout.plane_of(primitive, component) else {
+            return Err("mesh records: an output its signature does not declare");
+        };
         // Component-major, so neighbouring threads store side by side.
         let (first, count) = layout.plane(primitive);
-        let plane = self.s.m.i32(first + component * count);
+        let plane = self.s.m.i32(first + plane * count);
         let at = self.s.m.bin(block, Bin::Add, plane, index);
         self.record_store(block, at, &[x]);
         Ok(())
@@ -10381,7 +10462,8 @@ impl<'a> Lower<'a> {
     /// [`super::shader::BYTES_IN_HEAP`]); the heap slot of the raw view to
     /// read them through, the heap view's then and else the word; and the
     /// byte at which they begin in the heap view (the low 28 bits, in units
-    /// of 16 bytes), which means nothing otherwise.
+    /// of 16 bytes, plus the sub-offset in bits 28-29), which means
+    /// nothing otherwise.
     fn in_heap(&mut self, entry: V) -> (V, V, V) {
         let c = self.cur;
         let zero = self.s.m.i32(0);
@@ -10390,9 +10472,20 @@ impl<'a> Lower<'a> {
         let in_heap = self.s.m.cmp(c, pred::NE, flag, zero);
         let heap_view = self.s.m.i32(super::shader::heap_view_slot());
         let slot = self.s.m.select(c, in_heap, heap_view, entry);
-        // (The shift drops the flag: offsets are below 2^32 bytes.)
+        // (The shift drops the flag and the sub-offset: offsets are below
+        // 2^32 bytes.) The sub-offset in bits 28-29 (`PLACE_SUB_SHIFT`,
+        // dwords into the 16-byte unit) is added back: a buffer view that
+        // begins 4, 8 or 12 bytes into its unit is named by its place, and
+        // its loads land on the same bytes a made view's shift gave them.
+        // A constant view's word carries 0 there.
         let four = self.s.m.i32(4);
-        let offset = self.s.m.bin(c, Bin::Shl, entry, four);
+        let units = self.s.m.bin(c, Bin::Shl, entry, four);
+        // Bits 28-29 brought to bits 2-3 are the sub-offset in bytes.
+        let sub_shift = self.s.m.i32(super::shader::PLACE_SUB_SHIFT - 2);
+        let sub = self.s.m.bin(c, Bin::LShr, entry, sub_shift);
+        let twelve = self.s.m.i32(12);
+        let sub = self.s.m.bin(c, Bin::And, sub, twelve);
+        let offset = self.s.m.bin(c, Bin::Or, units, sub);
         (in_heap, slot, offset)
     }
 
@@ -15758,7 +15851,6 @@ impl<'a> Lower<'a> {
         let at = self.begin_guarded(guard);
         let c = self.cur;
         let z = self.s.m.i32(0);
-        let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
         // A primitive that names a vertex past the declared count, or one
         // no lane writes (lane n writes vertex n alone), is culled too: the
         // host would read a vertex nothing set, at any position.
@@ -15766,6 +15858,29 @@ impl<'a> Lower<'a> {
             m.max_vertices
                 .min(self.s.threads.map_or(u32::MAX, |t| t[0]))
         });
+        // A plain records producer already receives the triangle's packed bits. Preserve
+        // the exact existing lane/export guard and write the exact old packed word to the
+        // same slot, without unpacking, selecting and repacking three separate corners.
+        if let Some(Ok(layout)) = &self.records
+            && packed_record_exports()
+            // Only the current three 10-bit destination fields match the export payload.
+            && super::mesh_records::MeshRecordLayout::index_bits() == 10
+            && !self.writes_indices()
+            && let Some((reject, keep)) = written.and_then(|n| record_export_masks(n, super::corner_index_mask()))
+        {
+            let first = self.s.m.i32(layout.indices_at());
+            let destination = self.s.m.bin(c, Bin::Add, first, flat);
+            let reject = self.s.m.i32(reject);
+            let invalid = self.s.m.bin(c, Bin::And, x, reject);
+            let valid = self.s.m.cmp(c, pred::EQ, invalid, z);
+            let keep = self.s.m.i32(keep);
+            let packed = self.s.m.bin(c, Bin::And, x, keep);
+            let output = self.s.m.select(c, valid, packed, z);
+            self.record_store(c, destination, &[output]);
+            self.end_guarded(at, &[]);
+            return Ok(());
+        }
+        let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
         let mut indices = [z; 3];
         for (k, slot) in indices.iter_mut().enumerate() {
             let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(super::corner_index_mask()));
@@ -16149,7 +16264,19 @@ impl<'a> Lower<'a> {
         // rounds until none is left without its edges.
         let mut zeroed = Vec::new();
         let mut marked = None;
+        // A round drains the pending joins and may ask for more; a chain
+        // of those is at most the program's joins deep. Past a generous
+        // multiple of that the rounds are re-asking the same joins, so
+        // refuse (and say so) instead of spinning.
+        let phis: usize = self.x.p.blocks.iter().map(|b| b.phis.len()).sum();
+        let round_cap = 64 + 4 * phis;
+        let mut rounds = 0usize;
         loop {
+            rounds += 1;
+            if rounds > round_cap {
+                eprintln!("shader translation: phi joins did not settle in {round_cap} rounds; refusing");
+                return Err(unsupported(0, "phi joins that do not settle"));
+            }
             self.fill_round(&mut zeroed, &mut marked)?;
             if self.pending_masks.is_empty()
                 && self.made_phis.is_empty()
@@ -17681,6 +17808,44 @@ mod scalar_scc_tests {
                 u8::from(overflow)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod packed_export_tests {
+    use super::record_export_masks;
+
+    #[test]
+    fn record_corners_are_bit_identical_including_flags_and_stale_input() {
+        for n in 0..=257u32 {
+            for mask in [0x1ff, 0x3ff] {
+                let Some((reject, keep)) = record_export_masks(n, mask) else {
+                    assert!(!n.is_power_of_two() || n > 256);
+                    continue;
+                };
+                let check = |x: u32| {
+                    let mut corners = [0; 3];
+                    for (k, i) in corners.iter_mut().enumerate() { *i = (x >> (10*k)) & mask; }
+                    let culled = (x as i32) < 0 || corners.iter().any(|&i| i >= n);
+                    let stock = if culled { 0 } else { corners[0] | (corners[1] << 10) | (corners[2] << 20) };
+                    assert_eq!(if x & reject == 0 { x & keep } else { 0 }, stock, "{n} {mask:x} {x:x}");
+                };
+                for high in 0..4u32 {
+                    for k in [0u32,10,20] {
+                        for i in 0..1024u32 {
+                            check((high << 30) | (i << k) | (0x1555_5555 & !(1023 << k)));
+                            check((high << 30) | (i << k));
+                        }
+                    }
+                }
+                let mut x = 0x91c3_1547u32;
+                for _ in 0..32768 {
+                    x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                    check(x);
+                }
+            }
+        }
+        assert_eq!(record_export_masks(64, 0xff), None);
     }
 }
 

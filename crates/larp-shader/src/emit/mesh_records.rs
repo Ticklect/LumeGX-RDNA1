@@ -9,12 +9,20 @@
 //!   (`SetMeshOutputCounts`), 2 and 3 unused;
 //! - one dword per primitive: its three vertex indices, 10 bits each (a culled
 //!   primitive has all three 0, no area);
-//! - per primitive, four dwords per row of its per-primitive outputs (`PSG1`);
-//! - per vertex, four dwords per row of its outputs (`OSG1`), each component at
-//!   `row * 4 + col` as the console's signature places it.
+//! - per primitive, one plane of `max_primitives` dwords per component its per-primitive
+//!   outputs (`PSG1`) actually declare;
+//! - per vertex, one plane of `max_vertices` dwords per component its outputs (`OSG1`)
+//!   actually declare.
 //!
 //! Outputs are stored component-major ([`MeshRecordLayout::plane`]) so that neighbouring threads
-//! write neighbouring dwords.
+//! write neighbouring dwords. Only declared components get a plane: a signature row of two
+//! columns used to reserve four planes (and a gap between rows four more a row), so the record
+//! spanned memory no store or load ever touched. That span is what the ring, a part's group
+//! count and the caches see, so packing the planes dense shrinks all three without changing a
+//! value written or read. The compute program and this vertex shader must agree on the packing:
+//! both layouts are built from the same container signatures (`OSG1`, and `PSG1` through
+//! `mesh_prims`), and a component's plane is its rank among the declared components in
+//! `row * 4 + col` order, a function of that set alone.
 //!
 //! The host then draws `DrawInstanced(max_primitives * 3, groups, 0, 0)` with a vertex shader
 //! of ours ([`mesh_records_vs`]) that reads the records through the same root UAV
@@ -75,9 +83,11 @@ const QNAN: u32 = 0x7FC0_0000;
 pub struct MeshRecordLayout {
     pub max_vertices: u32,
     pub max_primitives: u32,
-    /// Dwords of one vertex and of one primitive's per-primitive outputs: four per row.
-    vertex_dwords: u32,
-    prim_dwords: u32,
+    /// Declared components (`row * 4 + col`) of the per-vertex and per-primitive outputs, in
+    /// order, each once: a component's plane is its place here. At least one vertex plane, so
+    /// a program with no outputs still has the record its counts and indices need.
+    vertex_components: Vec<u32>,
+    prim_components: Vec<u32>,
     /// The dwords in the record where the primitives' indices, their per-primitive outputs
     /// and the vertices start.
     indices_at: u32,
@@ -110,17 +120,33 @@ impl MeshRecordLayout {
         if vertex_rows > 32 || prim_rows > 32 {
             return Err("mesh records: outputs past row 32");
         }
-        let vertex_dwords = vertex_rows.max(1) * 4;
-        let prim_dwords = prim_rows * 4;
+        let components = |els: &[SigElement]| {
+            let mut cs: Vec<u32> = els
+                .iter()
+                .flat_map(|e| {
+                    let row = e.row.expect("rows checked");
+                    (0..e.cols).map(move |k| Self::component(row, e.col + k))
+                })
+                .collect();
+            cs.sort_unstable();
+            cs.dedup();
+            cs
+        };
+        let mut vertex_components = components(outputs);
+        if vertex_components.is_empty() {
+            vertex_components.push(0);
+        }
+        let prim_components = components(prims);
         let indices_at = HEADER_DWORDS;
         let prims_at = indices_at + max_primitives;
-        let vertices_at = prims_at + max_primitives * prim_dwords;
-        let record_dwords = (vertices_at + max_vertices * vertex_dwords).next_multiple_of(4);
+        let vertices_at = prims_at + max_primitives * prim_components.len() as u32;
+        let record_dwords =
+            (vertices_at + max_vertices * vertex_components.len() as u32).next_multiple_of(4);
         Ok(Self {
             max_vertices,
             max_primitives,
-            vertex_dwords,
-            prim_dwords,
+            vertex_components,
+            prim_components,
             indices_at,
             prims_at,
             vertices_at,
@@ -150,11 +176,19 @@ impl MeshRecordLayout {
         self.indices_at
     }
 
-    /// Of a per-vertex (`primitive` false) or per-primitive output: the dword of
-    /// element 0's first component, the dwords between two vertices (or primitives), and the
-    /// dword of the component at `row`, `col` (the signature's own) within one.
-    pub(crate) fn slice(&self, primitive: bool) -> (u32, u32) {
-        if primitive { (self.prims_at, self.prim_dwords) } else { (self.vertices_at, self.vertex_dwords) }
+    /// The plane of a declared component (`row * 4 + col`) of a per-vertex (`primitive`
+    /// false) or per-primitive output: its rank among the declared components. The columns of
+    /// one element are consecutive components and all declared, so their planes are
+    /// consecutive too. `None` for a component the signature does not declare.
+    pub(crate) fn plane_of(&self, primitive: bool, component: u32) -> Option<u32> {
+        let cs = if primitive { &self.prim_components } else { &self.vertex_components };
+        cs.binary_search(&component).ok().map(|at| at as u32)
+    }
+
+    /// Components with a plane, per vertex and per primitive, and the record's dwords before
+    /// the dense packing (four a row): what a pipeline's log line weighs the packing by.
+    pub fn components(&self) -> (u32, u32) {
+        (self.vertex_components.len() as u32, self.prim_components.len() as u32)
     }
 
     /// Start and plane size of the per-vertex or per-primitive outputs: component `c` of item
@@ -207,7 +241,7 @@ pub fn mesh_record_layout_of(c: &Container) -> Result<MeshRecordLayout, ShaderEr
 /// Where an output of the vertex shader takes its value from.
 #[derive(Clone, Copy)]
 enum Source {
-    /// A per-vertex output of the mesh program: its first dword in a vertex, its components.
+    /// A per-vertex output of the mesh program: its first component's plane, its components.
     Vertex(u32, u8),
     /// A per-primitive output: likewise in a primitive.
     Prim(u32, u8),
@@ -236,14 +270,15 @@ fn default_interp(kind: u8, comp: u8) -> u8 {
 /// does) at rows after them.
 fn outputs(layout: &MeshRecordLayout, ps_inputs: &[SigElement]) -> Result<Vec<(SigElement, Source)>, ShaderError> {
     let source = |e: &SigElement| {
-        let place = |els: &[SigElement], e: &SigElement| {
-            els.iter().find(|h| same(e, h)).map(|h| {
-                (MeshRecordLayout::component(h.row.expect("rows checked"), h.col), h.cols)
+        let place = |els: &[SigElement], e: &SigElement, primitive: bool| {
+            els.iter().find(|h| same(e, h)).and_then(|h| {
+                let component = MeshRecordLayout::component(h.row.expect("rows checked"), h.col);
+                layout.plane_of(primitive, component).map(|plane| (plane, h.cols))
             })
         };
-        if let Some((at, cols)) = place(&layout.outputs, e) {
+        if let Some((at, cols)) = place(&layout.outputs, e, false) {
             Source::Vertex(at, cols)
-        } else if let Some((at, cols)) = place(&layout.prims, e) {
+        } else if let Some((at, cols)) = place(&layout.prims, e, true) {
             Source::Prim(at, cols)
         } else {
             Source::Zero
@@ -275,7 +310,9 @@ fn outputs(layout: &MeshRecordLayout, ps_inputs: &[SigElement]) -> Result<Vec<(S
         o.interp = default_interp(o.kind, o.comp);
         o.usage = (1u8 << o.cols) - 1;
         o.half = false;
-        out.push((o, Source::Vertex(MeshRecordLayout::component(h.row.expect("rows checked"), h.col), h.cols)));
+        let component = MeshRecordLayout::component(h.row.expect("rows checked"), h.col);
+        let plane = layout.plane_of(false, component).expect("a declared output has a plane");
+        out.push((o, Source::Vertex(plane, h.cols)));
     }
     if !out.iter().any(|(e, _)| e.kind == 3) {
         return Err(ShaderError::Unsupported { offset: 0, what: "mesh records: a mesh program without a position" });
@@ -736,11 +773,39 @@ mod tests {
         let prims = vec![el("TEXCOORD", 1, 0, 5, 0, 0, 1)];
         let l = MeshRecordLayout::new(&out, &prims, 64, 32).unwrap();
         assert_eq!(l.indices_at(), 4);
-        assert_eq!(l.slice(true), (4 + 32, 4));
-        assert_eq!(l.slice(false), (4 + 32 + 32 * 4, 8));
+        // Six declared vertex components (rows of four and two), one primitive component:
+        // no planes for the two undeclared columns of the second row.
+        assert_eq!(l.components(), (6, 1));
+        assert_eq!(l.plane(true), (4 + 32, 32));
+        assert_eq!(l.plane(false), (4 + 32 + 32, 64));
+        assert_eq!(l.plane_of(false, 5), Some(5));
+        assert_eq!(l.plane_of(false, 6), None);
         assert_eq!(l.record_bytes() % 16, 0);
-        assert_eq!(l.record_bytes(), (4 + 32 + 32 * 4 + 64 * 8) * 4);
+        assert_eq!(l.record_bytes(), (4 + 32 + 32 * 1 + 64 * 6) * 4);
         assert_eq!(l.corners(), 96);
+    }
+
+    #[test]
+    fn sparse_and_aliased_components_pack_dense() {
+        // A gap row, a two-column row, and a second name for component 0: planes only for
+        // the components declared, in component order, the alias sharing component 0's.
+        let out = vec![
+            el("SV_Position", 0, 3, 9, 0, 0, 4),
+            el("TEXCOORD", 0, 0, 9, 2, 1, 2),
+            el("TEXCOORD", 1, 0, 9, 0, 0, 1),
+        ];
+        let l = MeshRecordLayout::new(&out, &[], 128, 128).unwrap();
+        assert_eq!(l.components(), (6, 0));
+        assert_eq!(l.plane_of(false, 0), Some(0));
+        assert_eq!(l.plane_of(false, 9), Some(4));
+        assert_eq!(l.plane_of(false, 10), Some(5));
+        assert_eq!(l.plane_of(false, 4), None);
+        // Header, indices, six vertex planes; four a row would have been twelve planes.
+        assert_eq!(l.record_bytes(), (4 + 128 + 128 * 6) * 4);
+        // No outputs at all still leaves one vertex plane, as four a row left four dwords.
+        let bare = MeshRecordLayout::new(&[], &[], 64, 64).unwrap();
+        assert_eq!(bare.components(), (1, 0));
+        assert_eq!(bare.record_bytes(), (4 + 64 + 64) * 4);
     }
 
     #[test]

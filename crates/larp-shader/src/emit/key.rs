@@ -48,8 +48,15 @@ pub const REVISIONS: &[(&str, u32)] = &[
     ("mesh_counts_exact", 1),
     // Corner indices without their edge flags (`mesh_edge_flags`, on by default).
     ("mesh_edge_flags", 1),
+    // Plain records producers on RDNA 1 only; never changes record layout.
+    ("packed_record_exports", 1),
     // Mesh records with an index list (`LARP_MESH_RECORDS_INDEXED=1`).
     ("mesh_index_list", 1),
+    // Mesh records' dense component planes (`emit::mesh_records`): the record's layout, so a
+    // kept compute program and a vertex shader made now must not disagree on it. Taken
+    // everywhere here: which hosts run records is the host device's fact, not this crate's,
+    // and the host signature already tells those hosts' profiles apart.
+    ("mesh_records_layout", 1),
     // Pixel programs' non-uniform heap indices read as one value for the wave
     // (`shader::ps_nonuniform_first_lane`, AMD RDNA 1 by default).
     ("nonuniform_first_lane", 1),
@@ -78,6 +85,7 @@ fn takes(name: &str) -> bool {
         "bvh_fences" => lower::bvh_fences_enabled(),
         "amd_split_joins" => lower::amd_keeps_split_joins(),
         "mesh_counts_exact" => lower::mesh_counts_exact(),
+        "packed_record_exports" => lower::packed_record_exports(),
         "mesh_edge_flags" => super::mesh_edge_flags(),
         "mesh_index_list" => lower::mesh_index_list(),
         "nonuniform_first_lane" => super::shader::ps_nonuniform_first_lane(),

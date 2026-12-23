@@ -640,9 +640,13 @@ pub fn rules_for_code(container: &[u8], code: Option<(usize, u64)>) -> [u8; 32] 
     }
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
-    // [`point_rounded_of`]: 1/512 of a texel
+    // [`point_rounded_of`]: 1/512 of a texel. Tag 13, not 9: 9 is the
+    // cube-array tag inside the lowering block above, and a program with
+    // a cube array at 512 and no point rounding digested as the same
+    // program without the cube array but with point rounding. Renumbering
+    // changes only those programs' rule digests, once.
     if point_rounded_of(h) {
-        f.u64(9);
+        f.u64(13);
         f.u32(512);
         any = true;
     }

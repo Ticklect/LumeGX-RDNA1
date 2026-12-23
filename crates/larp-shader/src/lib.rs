@@ -53,9 +53,19 @@ pub const SOURCES: &str = env!("LARP_SHADER_SOURCES");
 pub const SOURCE_FILES: &str = env!("LARP_SHADER_SOURCE_FILES");
 
 /// The switches the translation of a shader reads (`LARP_...`): part of
-/// what a kept translation was made with.
+/// what a kept translation was made with. A switch read by the translator
+/// but missing here is served the translations an earlier run cached with
+/// it the other way (`LARP_CASCADE_POINT`, `LARP_RECORDS_CORNER_WEIGHTS`
+/// and `LARP_RECORDS_VS_BY_USE` were, until they were added: adding a name
+/// changes the host signature, so every kept translation is made once
+/// again, and toggling the switch then keys apart). Switches whose
+/// resolved value `larp-gpu`'s `shader_cache::host_values` hashes itself
+/// (the host-capability and clean-up ones) are not repeated here; the
+/// test below holds the two lists against every `LARP_` name in the
+/// sources.
 pub const SWITCHES: &[&str] = &[
     "LARP_BVH_FENCES",
+    "LARP_CASCADE_POINT",
     "LARP_DEFER_DISCARDS",
     "LARP_HEAP_FIRST_LANE",
     "LARP_HEAP_NONUNIFORM",
@@ -67,6 +77,8 @@ pub const SWITCHES: &[&str] = &[
     "LARP_PS_NONUNIFORM_FIRST_LANE",
     "LARP_EMPTY_WALKS",
     "LARP_PS_VIEW_CLAMP",
+    "LARP_RECORDS_CORNER_WEIGHTS",
+    "LARP_RECORDS_VS_BY_USE",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
 ];
@@ -163,3 +175,67 @@ mod src_hash_tests {
     }
 }
 
+
+#[cfg(test)]
+mod switches_tests {
+    /// Switches `larp-gpu`'s `shader_cache::host_values` hashes by their
+    /// resolved value (host capability and switch together), so they need
+    /// no entry in [`super::SWITCHES`].
+    const RESOLVED_IN_HOST_VALUES: &[&str] = &[
+        "LARP_AMD_BRANCHES", "LARP_AMD_NATIVE_FLOAT", "LARP_BARYCENTRICS", "LARP_HALF_CONVERT",
+        "LARP_LEGACY_MUL_PLAIN", "LARP_LOAD_X4", "LARP_NATIVE_HALF", "LARP_NO_LIVE_QUADS",
+        "LARP_RAW_UNCLAMPED", "LARP_RAY_QUERIES", "LARP_SAME_LOADS", "LARP_SHIFT_SIGN_TEST",
+        "LARP_STRUCTURED_EXITS", "LARP_TRIM_GUARDS", "LARP_RDNA1_PACKED_EXPORT",
+    ];
+    /// Names that do not change a translation's output: test/host
+    /// selection and diagnostics, and the build-time source digest.
+    const NOT_TRANSLATION_OUTPUT: &[&str] = &[
+        "LARP_D3D12_DEBUG", "LARP_DXIL", "LARP_HOST_ADAPTER", "LARP_SHADER_SOURCES",
+        "LARP_SHADER_SOURCE_FILES", "LARP_TEST_GBV", "LARP_WARP",
+    ];
+    fn larp_names(dir: &std::path::Path, out: &mut std::collections::BTreeSet<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                larp_names(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                for (at, _) in text.match_indices("\"LARP_") {
+                    let name: String = text[at + 1..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_')
+                        .collect();
+                    // Only a whole quoted name: `"LARP_..."` in a comment is not a switch.
+                    if name.len() > 5 && text[at + 1 + name.len()..].starts_with('"') {
+                        out.insert(name);
+                    }
+                }
+            }
+        }
+    }
+    /// Every `LARP_` switch the translator's sources name is keyed: in
+    /// [`super::SWITCHES`], resolved in `host_values`, or not output.
+    /// A new switch read by emit and added to none of the three would
+    /// serve stale cached translations when toggled.
+    #[test]
+    fn every_switch_the_translator_reads_is_keyed() {
+        let mut names = std::collections::BTreeSet::new();
+        larp_names(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut names);
+        assert!(names.len() > 20, "{names:?}");
+        for name in &names {
+            assert!(
+                super::SWITCHES.contains(&name.as_str())
+                    || RESOLVED_IN_HOST_VALUES.contains(&name.as_str())
+                    || NOT_TRANSLATION_OUTPUT.contains(&name.as_str()),
+                "{name} is read by the translator but not in the shader-cache key"
+            );
+        }
+        for name in ["LARP_CASCADE_POINT", "LARP_RECORDS_CORNER_WEIGHTS", "LARP_RECORDS_VS_BY_USE"] {
+            assert!(super::SWITCHES.contains(&name), "{name}");
+        }
+        let mut switches: Vec<_> = super::SWITCHES.to_vec();
+        switches.sort_unstable();
+        switches.dedup();
+        assert_eq!(switches.len(), super::SWITCHES.len(), "a switch listed twice");
+    }
+}

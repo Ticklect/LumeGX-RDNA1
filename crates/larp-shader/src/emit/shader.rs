@@ -115,11 +115,81 @@ pub const CONSTANTS_IN_HEAP: u32 = 1 << 31;
 /// The bit of a buffer view's dword in a table's list ([`SLOT_TABLES`])
 /// that says its bytes lie in title memory the card reads in place, in the
 /// form of [`CONSTANTS_IN_HEAP`]: the view's first byte is at the offset in
-/// the dword's low 28 bits, in units of 16 bytes, of the raw view at heap
-/// slot [`heap_view_slot`]. The view has no end there: a read past its
-/// bytes reads what lies after them in the title's memory. At no entry of
-/// [`super::HostShader::slot_views`].
+/// the dword's low 28 bits, in units of 16 bytes, plus the sub-offset in
+/// bits 28-29 ([`PLACE_SUB_SHIFT`]: 0, 4, 8 or 12 bytes into that unit),
+/// of the raw view at heap slot [`heap_view_slot`]. The view has no end
+/// there: a read past its bytes reads what lies after them in the title's
+/// memory. At no entry of [`super::HostShader::slot_views`].
+///
+/// Naming a view that begins 4, 8 or 12 bytes into a 16-byte unit by its
+/// place, instead of making a view of it at every bind, is the
+/// heap-bytes-by-place idea of larpcity/larp #6847 (Sergey Aksenov and
+/// gamingwithhomie), as carried by ka1qux/clancy-larp
+/// (`CLANCY_HEAP_BYTES_PLACE`, on for AMD except RDNA2, RDNA1 included);
+/// GPL-3.0-or-later. This encoding is LumeGX's own, in the two bits of the
+/// place word nothing read before: a constant view's word carries 0 there
+/// (its constants lie on 16 bytes), so its readers, translated and
+/// replacement alike, see the same offset as before.
 pub const BYTES_IN_HEAP: u32 = CONSTANTS_IN_HEAP;
+
+/// Where a place word's sub-offset (in dwords, 0-3) sits: bits 28-29,
+/// above the 28 bits of 16-byte units and below [`BYTES_IN_HEAP`]. Bit 30
+/// stays 0, so a place word is never a slot number a heap could hold.
+pub const PLACE_SUB_SHIFT: u32 = 28;
+
+/// The place word (without [`BYTES_IN_HEAP`]) naming the byte
+/// `units * 16 + sub` of the heap view, `sub` one of 0, 4, 8, 12: none
+/// for a place the word cannot name.
+pub fn place_word(units: u32, sub: u32) -> Option<u32> {
+    (units < 1 << PLACE_SUB_SHIFT && sub.is_multiple_of(4) && sub < 16)
+        .then(|| units | (sub / 4) << PLACE_SUB_SHIFT)
+}
+
+/// The byte offset in the heap view a place word names (its
+/// [`BYTES_IN_HEAP`] bit ignored): what the translation computes for it.
+pub fn place_offset(word: u32) -> u32 {
+    ((word & ((1 << PLACE_SUB_SHIFT) - 1)) << 4) | (((word >> PLACE_SUB_SHIFT) & 3) << 2)
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::*;
+
+    #[test]
+    fn a_place_word_names_its_byte() {
+        for units in [0, 1, 5, (1 << 28) - 1] {
+            for sub in [0, 4, 8, 12] {
+                let word = place_word(units, sub).unwrap();
+                assert_eq!(place_offset(BYTES_IN_HEAP | word), units * 16 + sub);
+                assert_eq!(word & (1 << 30), 0);
+            }
+        }
+        // As before for a view on 16 bytes: the word is its units alone.
+        assert_eq!(place_word(7, 0), Some(7));
+    }
+
+    #[test]
+    fn a_place_word_decodes_as_the_translation_does() {
+        // `in_heap` (lower.rs): (entry << 4) | ((entry >> 26) & 12).
+        for units in [0, 1, 255, (1 << 28) - 1] {
+            for sub in [0, 4, 8, 12] {
+                let entry = BYTES_IN_HEAP | place_word(units, sub).unwrap();
+                assert_eq!(entry.wrapping_shl(4) | ((entry >> (PLACE_SUB_SHIFT - 2)) & 12), units * 16 + sub);
+            }
+        }
+        for sub in [1, 2, 3, 5, 6, 7, 13, 14, 15, 20, u32::MAX] {
+            assert_eq!(place_word(0, sub), None);
+        }
+        assert_eq!(place_word(u32::MAX, 12), None);
+    }
+
+    #[test]
+    fn a_place_the_word_cannot_name_is_none() {
+        assert_eq!(place_word(1 << 28, 0), None);
+        assert_eq!(place_word(0, 1), None);
+        assert_eq!(place_word(0, 16), None);
+    }
+}
 
 /// The most bytes the view at [`heap_view_slot`] may show: a list's dword
 /// names an offset in 28 bits of 16 bytes ([`CONSTANTS_IN_HEAP`]), and the
@@ -1398,7 +1468,14 @@ fn record(what: impl FnOnce() -> String) {
 /// Runs `f`, and gives what it emitted ([`RECORDED`]) with its result.
 #[cfg(test)]
 pub(crate) fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            RECORDED.with(|r| *r.borrow_mut() = None);
+        }
+    }
     RECORDED.with(|r| *r.borrow_mut() = Some(Vec::new()));
+    let _clear = Clear;
     let out = f();
     let all = RECORDED.with(|r| r.borrow_mut().take()).unwrap_or_default();
     (out, all)

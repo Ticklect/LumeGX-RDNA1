@@ -753,10 +753,27 @@ thread_local! {
 
 /// Runs `f` with [`gone_on`] for the program being translated on this thread.
 pub(crate) fn with_gone<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let before = GONE.replace(on);
-    let r = f();
-    GONE.set(before);
-    r
+    // Restored on unwind too: a worker that catches a panic must not
+    // translate the next program as a stripped-gone one.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            GONE.set(self.0);
+        }
+    }
+    let _restore = Restore(GONE.replace(on));
+    f()
+}
+
+#[cfg(test)]
+mod gone_guard_tests {
+    #[test]
+    fn gone_does_not_leak_on_panic() {
+        assert!(!super::gone_on());
+        let caught = std::panic::catch_unwind(|| super::with_gone(true, || panic!("boom")));
+        assert!(caught.is_err());
+        assert!(!super::gone_on());
+    }
 }
 
 /// The natural loops of a reducible graph: per header, the blocks of its loop (the header,
@@ -977,6 +994,149 @@ fn unfit(p: &Program) -> Vec<usize> {
 /// the join may have other ways in (an inner branch that ends together with an outer one).
 /// That leaves out most of the skips of the title's large lighting programs, whose bodies
 /// are then code every lane runs.
+/// Steps [`decided_cycle`] and [`any_cycle`] search before giving up:
+/// past it the answer is the conservative one (the skip is kept), never
+/// the stripping one.
+const STALL_BUDGET: u32 = 20_000;
+
+/// Says once per process that a stall search ran out of budget, so a
+/// shader that keeps its skips for that reason is visible in the log
+/// instead of only slower.
+fn stall_budget_exhausted(which: &str) {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!(
+            "shader translation: {which} stall search ran out of its {STALL_BUDGET}-step budget; \
+             keeping the execz skip (the safe form) for this and any later such program"
+        );
+    }
+}
+
+/// Whether following only the decided steps of `step` (a state whose one
+/// successor the empty-EXEC facts decide) from `start` can go round for
+/// ever: the region behind an `s_cbranch_execz` skip loops with EXEC
+/// empty, so the skip must stay. Running out of `budget` answers yes:
+/// a decided cycle longer than the budget is exactly the hang the skip
+/// exists to prevent, and stripping it on an unfinished search
+/// reintroduces that hang (it answered no before).
+fn decided_cycle<S, F>(start: S, mut budget: u32, step: &F) -> bool
+where
+    S: Clone + Eq + std::hash::Hash,
+    F: Fn(S) -> (bool, Vec<S>),
+{
+    use std::collections::HashSet;
+    let mut seen: HashSet<S> = HashSet::new();
+    let mut work = vec![start];
+    while let Some(start) = work.pop() {
+        if !seen.insert(start.clone()) {
+            continue;
+        }
+        let mut chain = HashSet::from([start.clone()]);
+        let mut at = start;
+        loop {
+            if budget == 0 {
+                stall_budget_exhausted("decided-cycle");
+                return true;
+            }
+            budget -= 1;
+            let (decided, next) = step(at);
+            if !decided {
+                work.extend(next);
+                break;
+            }
+            let Some(next) = next.into_iter().next() else { break };
+            if !chain.insert(next.clone()) {
+                return true;
+            }
+            if !seen.insert(next.clone()) {
+                break;
+            }
+            at = next;
+        }
+    }
+    false
+}
+
+/// Whether any way through `step`'s successors from `start` can go round
+/// for ever, decided or not. Running out of `budget` answers yes, as
+/// [`decided_cycle`] does.
+fn any_cycle<S, F>(start: S, mut budget: u32, step: &F) -> bool
+where
+    S: Clone + Eq + std::hash::Hash,
+    F: Fn(S) -> (bool, Vec<S>),
+{
+    use std::collections::HashSet;
+    let mut visiting = HashSet::new();
+    let mut finished = HashSet::new();
+    let mut work = vec![(false, start)];
+    while let Some((leaving, state)) = work.pop() {
+        if leaving {
+            visiting.remove(&state);
+            finished.insert(state);
+            continue;
+        }
+        if finished.contains(&state) {
+            continue;
+        }
+        if !visiting.insert(state.clone()) {
+            return true;
+        }
+        if budget == 0 {
+            stall_budget_exhausted("any-cycle");
+            return true;
+        }
+        budget -= 1;
+        let (_, next) = step(state.clone());
+        work.push((true, state));
+        work.extend(next.into_iter().map(|s| (false, s)));
+    }
+    false
+}
+
+#[cfg(test)]
+mod stall_cycle_tests {
+    use super::{any_cycle, decided_cycle};
+    /// A decided chain of `len` states that then leaves: no cycle, but
+    /// longer than a small budget.
+    fn chain(len: u32) -> impl Fn(u32) -> (bool, Vec<u32>) {
+        move |n| if n < len { (true, vec![n + 1]) } else { (false, Vec::new()) }
+    }
+    #[test]
+    fn decided_cycle_budget_exhaustion_keeps_the_skip() {
+        assert!(!decided_cycle(0, 20_000, &chain(10)));
+        assert!(decided_cycle(0, 20_000, &|n: u32| (true, vec![(n + 1) % 10])));
+        // Acyclic but past the budget: unfinished, so keep, not strip.
+        assert!(decided_cycle(0, 100, &chain(10_000)));
+        assert!(decided_cycle(0, 20_000, &chain(30_000)));
+    }
+    #[test]
+    fn decided_chain_has_a_linear_equality_work_budget() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        static COMPARISONS: AtomicUsize = AtomicUsize::new(0);
+        #[derive(Clone, Hash, Eq)]
+        struct State(u32);
+        impl PartialEq for State {
+            fn eq(&self, other: &Self) -> bool {
+                COMPARISONS.fetch_add(1, Relaxed);
+                self.0 == other.0
+            }
+        }
+        const N: u32 = 4096;
+        assert!(!decided_cycle(State(0), N + 1, &|State(i)| {
+            (true, (i < N).then(|| State(i + 1)).into_iter().collect())
+        }));
+        // A scan of the entire prefix would compare over eight million pairs.
+        assert!(COMPARISONS.load(Relaxed) < N as usize * 64);
+    }
+
+    #[test]
+    fn any_cycle_budget_exhaustion_keeps_the_skip() {
+        assert!(!any_cycle(0, 20_000, &chain(10)));
+        assert!(any_cycle(0, 20_000, &|n: u32| (false, vec![(n + 1) % 10])));
+        assert!(any_cycle(0, 100, &chain(10_000)));
+    }
+}
+
 pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     let n = p.blocks.len();
     let ends = |b: usize| {
@@ -1042,7 +1202,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     // when EXEC is empty (otherwise the watchdog aborts the tile and leaves dark 8x8
     // mosaic slabs on the water surface, Issue #24).
     let stalls = |b: usize, target: usize, first: usize, inside: &[bool]| -> bool {
-        use std::collections::{BTreeMap, BTreeSet, HashSet};
+        use std::collections::{BTreeMap, BTreeSet};
         type Facts = (BTreeSet<Value>, BTreeMap<Value, bool>);
         type State = (usize, usize, Facts);
         let exec = |r: &(Reg, Value)| matches!(r.0, Reg::S(c) if c == EXEC || c == EXEC + 1);
@@ -1146,65 +1306,6 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 Exit::End | Exit::Indirect => (false, Vec::new()),
             }
         };
-        let decided_cycle = |start: State| -> bool {
-            let mut seen: HashSet<State> = HashSet::new();
-            let mut work = vec![start];
-            let mut budget = 20_000u32;
-            while let Some(start) = work.pop() {
-                if !seen.insert(start.clone()) {
-                    continue;
-                }
-                let mut chain = vec![start.clone()];
-                let mut at = start;
-                loop {
-                    budget -= 1;
-                    if budget == 0 {
-                        return false;
-                    }
-                    let (decided, next) = step(at);
-                    if !decided {
-                        work.extend(next);
-                        break;
-                    }
-                    let Some(next) = next.into_iter().next() else {
-                        break;
-                    };
-                    if chain.contains(&next) {
-                        return true;
-                    }
-                    if !seen.insert(next.clone()) {
-                        break;
-                    }
-                    chain.push(next.clone());
-                    at = next;
-                }
-            }
-            false
-        };
-        let any_cycle = |start: State| -> bool {
-            let mut visiting = HashSet::new();
-            let mut finished = HashSet::new();
-            let mut work = vec![(false, start)];
-            let mut budget = 20_000u32;
-            while let Some((leaving, state)) = work.pop() {
-                if leaving {
-                    visiting.remove(&state);
-                    finished.insert(state);
-                    continue;
-                }
-                if finished.contains(&state) {
-                    continue;
-                }
-                if budget == 0 || !visiting.insert(state.clone()) {
-                    return true;
-                }
-                budget -= 1;
-                let (_, next) = step(state.clone());
-                work.push((true, state));
-                work.extend(next.into_iter().map(|s| (false, s)));
-            }
-            false
-        };
         let reads_lanes = (0..n).filter(|&x| inside[x]).any(|x| {
             p.blocks[x]
                 .insts
@@ -1212,7 +1313,8 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 .any(|i| i.name().starts_with("v_readfirstlane") || i.name().starts_with("v_readlane"))
         });
         let start: State = (first, b, facts);
-        decided_cycle(start.clone()) || reads_lanes && any_cycle(start)
+        decided_cycle(start.clone(), STALL_BUDGET, &step)
+            || reads_lanes && any_cycle(start, STALL_BUDGET, &step)
     };
     // The region a skip of `b` to `target` leaves out, if it is a pure skip.
     let skipped = |b: usize, target: usize, first: usize| -> Option<Vec<bool>> {
