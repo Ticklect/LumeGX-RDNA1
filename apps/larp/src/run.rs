@@ -305,6 +305,8 @@ pub fn run(
         larp_loader::log_crash(&format!("larp: {why}"));
         anyhow::bail!(why);
     }
+    // With the device known: whether it traces the title's probe rays.
+    crate::hooks::gi_low_probes(&hash, image.base());
     // Start only after setup succeeds, immediately before title code can run.
     // The guard joins its worker before the mapped image is released.
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
