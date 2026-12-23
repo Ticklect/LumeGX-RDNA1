@@ -1441,7 +1441,7 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
                 Some((_, v)) => *v,
                 None => pick.map_or(0.5, |i| opt.def.choices[i].value),
             };
-            let side = |x: u32| (((x as f64 * r) / 16.0).round() as u32 * 16).max(16);
+            let side = |x: u32| grid_side(x, r);
             Some((side(w), side(h)))
         }
         _ => None,
@@ -1450,6 +1450,14 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
         Some((a, b)) => format!("{text} · {a} × {b}"),
         None => text,
     }
+}
+
+/// One side of the render size the menu shows for an output side `x` at
+/// scale `r`: the title's 16-pixel grid, never past the output side
+/// (`larp_gpu::dlss::render_size` is the same arithmetic; the menu must
+/// not promise a render size the layer will not ask for).
+fn grid_side(x: u32, r: f64) -> u32 {
+    ((((x as f64 * r) / 16.0).round() as u32).min(x / 16) * 16).max(16)
 }
 
 /// Shows the menu as it stands in the new look, from the next present on.
@@ -2322,6 +2330,14 @@ fn paint_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_menu_render_size_never_passes_the_output() {
+        assert_eq!(grid_side(1920, 0.58), 1120);
+        assert_eq!(grid_side(1080, 0.58), 624);
+        assert_eq!(grid_side(1366, 1.0), 1360);
+        assert_eq!(grid_side(1930, 1.0), 1920);
+    }
 
     /// Every part the mouse can press at every size: on the picture, the arrows and the value over
     /// their row, and the row under the mouse the one whose name is there.
